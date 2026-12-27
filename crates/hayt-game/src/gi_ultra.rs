@@ -64,11 +64,64 @@ pub(super) fn full_size(table: &mut [u8]) -> bool {
     true
 }
 
+/// Per-console heap size table (Series S row at +0x0, Series X row at +0x50, render-target heap 2 at +0x18).
+const HEAP_TABLE: usize = 0x0618_6250;
+const HEAP_S_OFF: usize = 8 + 2 * 8;
+const HEAP_X_OFF: usize = 0x50 + 8 + 2 * 8;
+const HEAP_SPAN: usize = HEAP_X_OFF + 8;
+const STOCK_S_HEAP: u64 = 1277 << 20;
+const STOCK_X_HEAP: u64 = 2199 << 20;
+/// 3,584 MiB (`0xe000_0000`), safely below the 32-bit allocator ceiling (`0xfff0_0000`).
+const PRO_X_HEAP: u64 = 3584 << 20;
+
+/// Returns whether Series X Pro graphics at this output size needs a larger render-target heap.
+pub fn needs_pro_rt_heap(pro_look: bool, series_x: bool, output_size: Option<(u32, u32)>) -> bool {
+    pro_look
+        && series_x
+        && output_size.is_none_or(|(w, h)| u64::from(w) * u64::from(h) > 2560 * 1440)
+}
+
+/// Raises the Series X render-target heap entry from stock (or ultrawide-grown below 3,584 MiB) to `PRO_X_HEAP`.
+pub(super) fn grow_rt_heap(span: &mut [u8]) -> Option<(u64, u64)> {
+    if span.len() != HEAP_SPAN {
+        return None;
+    }
+    let s_bytes = u64::from_le_bytes(span[HEAP_S_OFF..HEAP_S_OFF + 8].try_into().ok()?);
+    let x_bytes = u64::from_le_bytes(span[HEAP_X_OFF..HEAP_X_OFF + 8].try_into().ok()?);
+    if (s_bytes != STOCK_S_HEAP && s_bytes != x_bytes) || !(STOCK_X_HEAP..PRO_X_HEAP).contains(&x_bytes) {
+        return None;
+    }
+    span[HEAP_X_OFF..HEAP_X_OFF + 8].copy_from_slice(&PRO_X_HEAP.to_le_bytes());
+    Some((x_bytes >> 20, PRO_X_HEAP >> 20))
+}
+
 /// Repairs the three zero-length Ultra GI ranges in the mapped image at `base`
-/// before any title thread runs, and optionally enables full-resolution reflection
-/// tracing when `full_reflections` is true.
+/// before any title thread runs, optionally enables full-resolution reflection
+/// tracing when `full_reflections` is true, and optionally raises the Series X
+/// render-target heap when `grow_pro_heap` is true.
 #[cfg(windows)]
-pub fn install(base: usize, size_of_image: usize, full_reflections: bool) {
+pub fn install(base: usize, size_of_image: usize, full_reflections: bool, grow_pro_heap: bool) {
+    if grow_pro_heap && HEAP_TABLE + HEAP_SPAN <= size_of_image {
+        // SAFETY: verified within the mapped image; read into a scratch copy first.
+        let orig = unsafe { std::slice::from_raw_parts((base + HEAP_TABLE) as *const u8, HEAP_SPAN).to_vec() };
+        let mut copy = orig.clone();
+        if let Some((old_mb, new_mb)) = grow_rt_heap(&mut copy) {
+            if hayt_loader::patch_code(
+                base as u64,
+                (HEAP_TABLE + HEAP_X_OFF) as u32,
+                &orig[HEAP_X_OFF..HEAP_X_OFF + 8],
+                &copy[HEAP_X_OFF..HEAP_X_OFF + 8],
+            ) {
+                tracing::info!(
+                    "gi_ultra: raised Series X render-target heap from {old_mb} MiB to {new_mb} MiB for high-resolution Pro graphics (HAYT_PRO_LOOK=1)"
+                );
+            } else {
+                tracing::warn!("gi_ultra: could not patch Series X render-target heap");
+            }
+        } else {
+            tracing::warn!("gi_ultra: heap size table did not match expected layout; leaving Series X render-target heap unchanged");
+        }
+    }
     if TABLE + SIZE > size_of_image {
         return;
     }
@@ -174,5 +227,47 @@ mod tests {
                 assert_eq!(table, before);
             }
         }
+    }
+
+    #[test]
+    fn needs_pro_rt_heap_targets_high_res_series_x_pro_only() {
+        assert!(needs_pro_rt_heap(true, true, None));
+        assert!(needs_pro_rt_heap(true, true, Some((3840, 2160))));
+        assert!(needs_pro_rt_heap(true, true, Some((3440, 1440))));
+        assert!(!needs_pro_rt_heap(true, true, Some((2560, 1440))));
+        assert!(!needs_pro_rt_heap(true, true, Some((1920, 1080))));
+        assert!(!needs_pro_rt_heap(false, true, Some((3840, 2160))));
+        assert!(!needs_pro_rt_heap(true, false, Some((3840, 2160))));
+    }
+
+    #[test]
+    fn grow_rt_heap_validates_and_raises_series_x_entry() {
+        let mut span = [0xa5u8; HEAP_SPAN];
+        span[HEAP_S_OFF..HEAP_S_OFF + 8].copy_from_slice(&STOCK_S_HEAP.to_le_bytes());
+        span[HEAP_X_OFF..HEAP_X_OFF + 8].copy_from_slice(&STOCK_X_HEAP.to_le_bytes());
+        let orig = span;
+        assert_eq!(grow_rt_heap(&mut span), Some((2199, 3584)));
+        assert_eq!(&span[HEAP_S_OFF..HEAP_S_OFF + 8], &orig[HEAP_S_OFF..HEAP_S_OFF + 8]);
+        assert_eq!(
+            u64::from_le_bytes(span[HEAP_X_OFF..HEAP_X_OFF + 8].try_into().unwrap()),
+            PRO_X_HEAP
+        );
+        // Already at PRO_X_HEAP -> no-op
+        assert_eq!(grow_rt_heap(&mut span), None);
+
+        // Ultrawide-matched Series S == Series X below PRO_X_HEAP is accepted
+        let mut uw = [0u8; HEAP_SPAN];
+        let mid: u64 = 2560 << 20;
+        uw[HEAP_S_OFF..HEAP_S_OFF + 8].copy_from_slice(&mid.to_le_bytes());
+        uw[HEAP_X_OFF..HEAP_X_OFF + 8].copy_from_slice(&mid.to_le_bytes());
+        assert_eq!(grow_rt_heap(&mut uw), Some((2560, 3584)));
+
+        // Unexpected layout or truncated slice stays untouched
+        let mut bad = orig;
+        bad[HEAP_S_OFF] ^= 1;
+        let bad_before = bad;
+        assert_eq!(grow_rt_heap(&mut bad), None);
+        assert_eq!(bad, bad_before);
+        assert_eq!(grow_rt_heap(&mut bad[..HEAP_SPAN - 1]), None);
     }
 }

@@ -906,10 +906,16 @@ pub fn run(
     crate::hooks::first_person(image.base());
     crate::hooks::aim_vignette(image.base());
     crate::hooks::title_settings(image.base());
+    let grow_pro_heap = hayt_game::gi_ultra::needs_pro_rt_heap(
+        hayt_gpu::pro_look::on(),
+        matches!(console, Console::SeriesX),
+        output_size,
+    );
     hayt_game::gi_ultra::install(
         image.base(),
         image.info().size_of_image as usize,
         hayt_gpu::full_reflections::on(),
+        grow_pro_heap,
     );
     // Main-character network fusion (`HAYT_CHARACTER_GRAPH=1`, native Metal).
     // SAFETY: mapped title image; no title thread runs yet.
