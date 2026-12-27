@@ -3757,6 +3757,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         if let Some(group) = AFTER_GROUP.with(|g| g.take()) {
             after_group_census(p, group);
         }
+        r.note_hair_rows(p);
         r.flush_pending_clears("dispatch_with");
         r.end_pass();
         r.thread_counts = threads;
@@ -5126,6 +5127,7 @@ impl Recording {
             let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.compute) else {
                 return true;
             };
+            self.note_hair_rows(p);
             self.flush_pending_clears("indirect");
             self.end_pass();
             // Group counts come from the records: user data reads 0, every lane.
@@ -5413,6 +5415,32 @@ impl Recording {
         self.copy_region_inner(dst, at, src, source_box, true)
     }
 
+    /// Tracks the hair colour-row lookup textures bound by a hair resolve dispatch.
+    fn note_hair_rows(&self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::descriptor::View;
+        let Some((shader, _)) = p.stages.first() else { return };
+        crate::hair_rows::note(&shader.hash, || {
+            let Some(&Root::Table(table)) = self.roots[1].first() else { return [None; 2] };
+            crate::hair_rows::VIEWS_AT.map(|at| {
+                let view = crate::descriptor::view(table + at)?;
+                let placed = crate::descriptor::host::placed_texture(&view);
+                match placed.as_ref().unwrap_or(&view) {
+                    &View::Shader(resource, _) if resource != 0 => Some(resource),
+                    _ => None,
+                }
+            })
+        });
+    }
+
+    /// Reads `bytes` from title memory into segment-owned memory at recording time.
+    fn rows_now(&mut self, va: u64, bytes: u64) -> Option<(Handle, u64)> {
+        let len = usize::try_from(bytes).ok()?;
+        let (buffer, offset, to) = self.current.rect_room(len)?;
+        // SAFETY: `rect_room` yields `len` exclusively owned bytes in this segment's arena.
+        let to = unsafe { std::slice::from_raw_parts_mut(to, len) };
+        crate::host::read_into(va as *const u8, to).then_some((buffer, offset))
+    }
+
     fn copy_region_inner(
         &mut self,
         dst: &super::CopyLocation,
@@ -5639,6 +5667,20 @@ impl Recording {
                 self.fresh_dst_if_skipped(&to);
                 self.invalidate_live_writes(to.handle, None);
                 self.invalidate_discarded(to.handle);
+                // Snapshot hair colour-row lookup textures at recording time so
+                // next-frame CPU overwrites never flash wrong hair colours.
+                if crate::hair_rows::read_at_recording(dst.resource as usize)
+                    && let Some((buffer, at_byte)) = self.rows_now(base as u64 + offset, bytes)
+                {
+                    self.end_pass();
+                    let s = &mut self.current.stream;
+                    emit_blit_before(s);
+                    s.upload(buffer, at_byte, pitch, image, to.handle, level, slice, at, size);
+                    emit_blit_after(s);
+                    to.gpu_wrote();
+                    self.current.keep.push(to);
+                    return true;
+                }
                 let place = crate::metal::memory::translate(base as u64 + offset, bytes);
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
                     self.end_pass();
