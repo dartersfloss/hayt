@@ -77,6 +77,12 @@ impl Waits {
         if self.late {
             return None;
         }
+        self.window_left(presents, now, budget)
+    }
+
+    /// Like [`Waits::left`], ignoring `self.late` for one-time draws that
+    /// still have their own long-wait allowance.
+    fn window_left(&mut self, presents: u64, now: Instant, budget: Duration) -> Option<Duration> {
         let end = match self.window {
             Some((p, end)) if p == presents => end,
             _ => {
@@ -118,6 +124,12 @@ fn waits() -> std::sync::MutexGuard<'static, Waits> {
 /// `None` when it waits as the other pipelines do.
 pub(super) fn left(presents: u64) -> Option<Duration> {
     waits().left(presents, Instant::now(), budget()?)
+}
+
+/// Like [`left`], ignoring a late spell for a one-time draw whose own wait
+/// allowance has not been exhausted.
+pub(super) fn left_once(presents: u64) -> Option<Duration> {
+    waits().window_left(presents, Instant::now(), budget()?)
 }
 
 /// A screen pass was queued.

@@ -1584,6 +1584,9 @@ pub(crate) fn take_pending_skips() -> u64 {
 pub(crate) mod no_depth_write;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
+mod once;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod screen;
 #[cfg(all(test, windows, feature = "diagnostics"))]
 mod placed_uav_tests;

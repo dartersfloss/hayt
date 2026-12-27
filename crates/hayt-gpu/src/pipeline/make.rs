@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+use super::once;
 use super::screen;
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -50,6 +51,8 @@ pub(crate) struct Pending {
     metal: OnceLock<Option<super::metal::MetalPipeline>>,
     /// A pass over the screen (see [`screen`]).
     screen: bool,
+    /// A draw the title makes once (see [`once`]): always routed with screen passes.
+    once: once::Once,
     /// Its shader named by `HAYT_SKIP_PIPELINES`, if one is: it has no
     /// host pipeline and is never queued.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -84,8 +87,14 @@ impl Pending {
         if skipped_shader.is_some() {
             let _ = made.set(None);
         }
+        let over_screen = screen_pass(&shaders, graphics.as_deref());
+        let is_once = once::drawn_once(&shaders);
+        if is_once {
+            tracing::info!(?shaders, over_screen, "one-time draw pipeline given screen-pass priority");
+        }
         Pending {
-            screen: screen::budget().is_some() && screen_pass(&shaders, graphics.as_deref()),
+            screen: screen::budget().is_some() && (over_screen || is_once),
+            once: once::Once::new(is_once),
             key,
             shaders,
             graphics,
@@ -522,7 +531,13 @@ fn wait_made(p: &Pending, left: Duration) -> Duration {
 /// time screen passes have before the next present. False if none is left,
 /// and `p` waits as the others do.
 fn wait_long(p: &Pending) -> bool {
-    let Some(left) = screen::left(crate::queue::presented()) else {
+    let presents = crate::queue::presented();
+    let left = if p.once.waits_long() {
+        screen::left_once(presents)
+    } else {
+        screen::left(presents)
+    };
+    let Some(left) = left else {
         return false;
     };
     let started = Instant::now();
@@ -541,6 +556,7 @@ fn wait_long(p: &Pending) -> bool {
     drop(held);
     let made = p.made.get().is_some();
     if !made {
+        p.once.ran_out();
         screen::ran_out();
     }
     let ms = started.elapsed().as_millis() as u64;
