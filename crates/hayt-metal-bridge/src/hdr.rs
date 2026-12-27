@@ -120,6 +120,17 @@ pub fn scene_plane(colour_spaces: &[u32]) -> Option<usize> {
     colour_spaces.iter().position(|&c| c == HDR10)
 }
 
+/// Human-readable label for the presented picture in logs. Only colour space 12
+/// indicates HDR10; a 10-bit plane in an SDR colour space is still SDR.
+#[cfg(any(windows, test))]
+pub fn picture(hdr_on: bool, has_hdr_scene: bool) -> &'static str {
+    match (hdr_on, has_hdr_scene) {
+        (true, true) => "the title's own HDR10",
+        (true, false) => "SDR, converted for the HDR10 layer",
+        (false, _) => "SDR",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,6 +141,15 @@ mod tests {
         assert_eq!(scene_plane(&[HDR10, 0]), Some(0));
         assert_eq!(scene_plane(&[0, 0]), None);
         assert_eq!(scene_plane(&[]), None);
+    }
+
+    #[test]
+    fn picture_label_uses_colour_space() {
+        for spaces in [vec![0], vec![1], vec![0, 0], vec![]] {
+            assert_eq!(picture(true, scene_plane(&spaces).is_some()), "SDR, converted for the HDR10 layer");
+        }
+        assert_eq!(picture(true, scene_plane(&[0, HDR10]).is_some()), "the title's own HDR10");
+        assert_eq!(picture(false, true), "SDR");
     }
 
     #[test]

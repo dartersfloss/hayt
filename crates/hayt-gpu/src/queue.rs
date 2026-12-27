@@ -722,11 +722,19 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
 /// resources as (width, height, host format) (the first plane held a
 /// black 1920x1080 texture while a larger render target held the picture).
 #[cfg(windows)]
-fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
+fn log_planes(
+    frame: u64,
+    planes: u32,
+    plane: *const Plane,
+    found: &[Vec<This>],
+    shown: usize,
+    hdr_scene: Option<usize>,
+) {
     use std::sync::Mutex;
     /// A resource's width, height and host format.
     type Shown = (u64, u32, i32);
-    static LAST: Mutex<Option<(u32, Vec<Vec<Shown>>)>> = Mutex::new(None);
+    type Seen = (u32, Vec<Vec<Shown>>, Vec<u32>, &'static str);
+    static LAST: Mutex<Option<Seen>> = Mutex::new(None);
     let sizes: Vec<Vec<Shown>> = found
         .iter()
         .map(|plane| {
@@ -747,16 +755,19 @@ fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
                 .collect()
         })
         .collect();
-    let now = Some((planes, sizes));
+    let picture = crate::hdr::picture(crate::hdr::display_info().is_some(), hdr_scene.is_some());
+    let now = Some((planes, sizes, plane_colour_spaces(planes, plane), picture));
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if *last != now {
-        let (planes, sizes) = now.as_ref().expect("just set");
+        let (planes, sizes, spaces, picture) = now.as_ref().expect("just set");
         tracing::info!(
             frame,
             planes,
             found = sizes.len(),
             shown,
             resources = ?sizes,
+            colour_spaces = ?spaces,
+            picture,
             "presented planes: each plane's resources as (width, height, format); the first resource of plane `shown` is shown"
         );
         *last = now;
@@ -970,7 +981,7 @@ extern "system" fn present(
     #[cfg(windows)]
     let shown = hdr_scene.unwrap_or_else(|| shown_plane(&found));
     #[cfg(windows)]
-    log_planes(frame, planes, &found, shown);
+    log_planes(frame, planes, plane_parameters, &found, shown, hdr_scene);
     #[cfg(windows)]
     if crate::metal::on() {
         crate::metal::queue::run_ready();
