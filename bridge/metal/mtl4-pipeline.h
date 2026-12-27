@@ -38,7 +38,7 @@ static _Atomic u64 archive_add_failures, archive_save_failures, archive_rename_f
 static _Atomic u64 archive_dropped;
 
 static int mtl4_compiler_active = 0;
-enum { MTL4_SLOTS = 4 };
+enum { MTL4_SLOTS = 12 };
 static int mtl4_slot_count = 1;
 static NSArray *read_mtl4_archives_by_kind[ARCHIVE_KINDS];
 static _Atomic NSUInteger mtl4_last_hit_shard[ARCHIVE_KINDS];
@@ -302,10 +302,12 @@ static int mtl4_pick_slot(int kind)
     return atomic_load_explicit(&mtl4_active_slot[kind], memory_order_acquire);
 }
 
+static long compiler_xpc_default_jobs(long ncpu, u64 mem_bytes, u64 ws_bytes, int prebuild);
+
 static int mtl4_acquire_slot_wrlock(int kind)
 {
     int n = mtl4_slot_count > 0 ? mtl4_slot_count : 1;
-    int first = mtl4_pick_slot(kind) % n;
+    int first = (n > 1) ? (int)(atomic_fetch_add_explicit(&mtl4_rr[kind], 1, memory_order_relaxed) % (uint32_t)n) : 0;
     if (n > 1) {
         for (int i = 0; i < n; i++) {
             int s = (first + i) % n;
@@ -328,8 +330,19 @@ static int init_mtl4_compilers(int with_serializers)
         static const char *const k_labels[ARCHIVE_KINDS] = {
             "hayt-mtl4-render", "hayt-mtl4-compute", "hayt-mtl4-mesh", "hayt-mtl4-geom"
         };
-        int low_mem = host_is_low_mem(host_physical_mem_bytes(), device ? (u64)device.recommendedMaxWorkingSetSize : 0);
-        int slots = !with_serializers ? 1 : (prebuild_mode() ? (low_mem ? 2 : MTL4_SLOTS) : 2);
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        u64 mem = host_physical_mem_bytes();
+        u64 ws = device ? (u64)device.recommendedMaxWorkingSetSize : 0;
+        int low_mem = host_is_low_mem(mem, ws);
+        long prebuild_slots_n = compiler_xpc_default_jobs(ncpu, mem, ws, 1);
+        const char *jobs_env = getenv("HAYT_METAL_COMPILER_JOBS");
+        if (jobs_env && jobs_env[0]) {
+            prebuild_slots_n = strtol(jobs_env, NULL, 10);
+        }
+        if (prebuild_slots_n < 1) prebuild_slots_n = 1;
+        if (prebuild_slots_n > MTL4_SLOTS) prebuild_slots_n = MTL4_SLOTS;
+        int slots = !with_serializers ? 1 : (prebuild_mode() ? (int)prebuild_slots_n : (low_mem ? 2 : 4));
+        if (slots > MTL4_SLOTS) slots = MTL4_SLOTS;
         for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
             atomic_store(&mtl4_active_slot[kind], 0);
             for (int s = 0; s < MTL4_SLOTS; s++) {
@@ -557,7 +570,7 @@ static dispatch_semaphore_t compiler_xpc_sem(void)
         }
         atomic_store_explicit(&compiler_xpc_cap, (int)n, memory_order_relaxed);
         if (prebuild_mode()) {
-            fprintf(stderr, "hayt_metal: prebuild compiler XPC jobs=%ld\n", n);
+            fprintf(stderr, "hayt_metal: prebuild compiler XPC jobs=%ld (mtl4_slots=%d)\n", n, mtl4_slot_count);
         }
         sem = dispatch_semaphore_create(n);
     });

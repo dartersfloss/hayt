@@ -167,8 +167,10 @@ int main(int argc, char **argv)
             if (strcmp(mode, "m4_write") == 0) {
                 init_cache(cache_dir, YES);
                 assert(mtl4_compiler_active == 1);
-                int expect_slots = host_is_low_mem(host_physical_mem_bytes(), (u64)device.recommendedMaxWorkingSetSize) ? 2 : 4;
-                assert(mtl4_slot_count == expect_slots);
+                long expect_slots = compiler_xpc_default_jobs(sysconf(_SC_NPROCESSORS_ONLN), host_physical_mem_bytes(), (u64)device.recommendedMaxWorkingSetSize, 1);
+                if (expect_slots < 1) expect_slots = 1;
+                if (expect_slots > MTL4_SLOTS) expect_slots = MTL4_SLOTS;
+                assert(mtl4_slot_count == (int)expect_slots);
                 int slot = mtl4_acquire_slot_wrlock(ARCHIVE_KIND_COMPUTE);
                 id<MTL4Compiler> comp = mtl4_compilers[ARCHIVE_KIND_COMPUTE][slot];
                 id<MTLComputePipelineState> pso = [comp newComputePipelineStateWithDescriptor:d4 compilerTaskOptions:nil error:&err];
@@ -176,13 +178,14 @@ int main(int argc, char **argv)
                 atomic_fetch_add_explicit(&mtl4_slot_dirty[ARCHIVE_KIND_COMPUTE][slot], 1, memory_order_acq_rel);
                 pthread_rwlock_unlock(&mtl4_slot_rwlock[ARCHIVE_KIND_COMPUTE][slot]);
                 int slot2 = mtl4_acquire_slot_wrlock(ARCHIVE_KIND_COMPUTE);
-                assert(slot2 == slot);
+                int expect_slot2 = expect_slots > 1 ? (slot + 1) % (int)expect_slots : slot;
+                assert(slot2 == expect_slot2);
                 id<MTLComputePipelineState> pso2 = [mtl4_compilers[ARCHIVE_KIND_COMPUTE][slot2] newComputePipelineStateWithDescriptor:d4b compilerTaskOptions:nil error:&err];
                 assert(pso2 != nil);
                 atomic_fetch_add_explicit(&mtl4_slot_dirty[ARCHIVE_KIND_COMPUTE][slot2], 1, memory_order_acq_rel);
                 pthread_rwlock_unlock(&mtl4_slot_rwlock[ARCHIVE_KIND_COMPUTE][slot2]);
                 flush_all_archives();
-                assert(atomic_load(&archive_shards_written) == 1);
+                assert(atomic_load(&archive_shards_written) == (expect_slots > 1 ? 2 : 1));
                 return 0;
             }
 
@@ -203,7 +206,7 @@ int main(int argc, char **argv)
                     assert(atomic_load(&archive_save_scheduled) == 1);
                 }
                 dispatch_sync(archive_save_queue, ^{ save_archive_on_queue_ex(0); });
-                assert(atomic_load(&archive_shards_written) == 1);
+                assert(atomic_load(&archive_shards_written) == 2);
                 assert(atomic_load(&mtl4_timer_saves[kind]) == 1);
                 atomic_store(&mtl4_timer_saves[kind], MTL4_EARLY_SAVES);
                 assert(mtl4_timer_min_pipelines(kind) == 64);
@@ -220,7 +223,7 @@ int main(int argc, char **argv)
             if (strcmp(mode, "m4_read") == 0) {
                 init_cache(cache_dir, NO);
                 assert(mtl4_compiler_active == 1);
-                assert(atomic_load(&archive_shards_loaded) == 1);
+                assert(atomic_load(&archive_shards_loaded) == 2);
                 assert(mtl4_lookup_compute_archive(d4) != nil);
                 assert(mtl4_lookup_compute_archive(d4b) != nil);
                 for (NSString *name in [fm contentsOfDirectoryAtPath:archive_root error:nil]) {

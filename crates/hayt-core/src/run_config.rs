@@ -810,7 +810,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_NO_CACHE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TEX_MIP_DROP", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_INIT_PROBE_RAYS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_PREWARM", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_PREWARM", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PREWARM_WINDOW", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PREWARM_FORCE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PREBUILD_COMPUTE_ONLY", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },

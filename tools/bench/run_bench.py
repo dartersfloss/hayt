@@ -776,6 +776,62 @@ def stop_process_group(proc: subprocess.Popen[Any], grace_s: float = 5.0) -> Non
         pass
 
 
+def find_surviving_game_pids(
+    ps_lines: list[str],
+    *,
+    my_pid: int,
+    ancestor_pids: set[int] | None = None,
+    runtime: str,
+    game_name: str,
+) -> list[int]:
+    game_needle = game_name.lower()
+    if not game_needle:
+        return []
+    entries: list[tuple[int, int, str, str]] = []
+    ppid_map: dict[int, int] = {}
+    for line in ps_lines:
+        parts = line.strip().split(None, 3)
+        if len(parts) < 4:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+        except ValueError:
+            continue
+        ppid_map[pid] = ppid
+        entries.append((pid, ppid, parts[2], parts[3]))
+    ancestors = set(ancestor_pids) if ancestor_pids is not None else set()
+    cur = my_pid
+    for _ in range(64):
+        parent = ppid_map.get(cur)
+        if not parent or parent <= 1 or parent in ancestors:
+            break
+        ancestors.add(parent)
+        cur = parent
+    survivors: list[int] = []
+    for pid, _ppid, comm, cmdline in entries:
+        if pid == my_pid or pid in ancestors:
+            continue
+        comm_l = comm.lower()
+        comm_base = os.path.basename(comm_l)
+        if comm_base in ("ssh", "bash", "zsh", "python", "python3", "sh", "hayt"):
+            continue
+        cmdline_l = cmdline.lower()
+        if " bench " in cmdline_l:
+            continue
+        is_wine_survivor = game_needle in cmdline_l and "mast-host" not in cmdline_l and (
+            "hayt-rt.exe" in cmdline_l or "wine" in comm_l or "wine" in cmdline_l
+        )
+        is_mast_survivor = (
+            runtime == "arm64-mast"
+            and "mast-host" in cmdline_l
+            and ("hayt-rt.exe" in cmdline_l or game_needle in cmdline_l)
+        )
+        if is_wine_survivor or is_mast_survivor:
+            survivors.append(pid)
+    return survivors
+
+
 def cleanup_wine_prefix(
     proc_env: dict[str, str],
     pass_label: str,
@@ -799,35 +855,20 @@ def cleanup_wine_prefix(
                 except (subprocess.TimeoutExpired, OSError):
                     pass
     time.sleep(1.0)
-    game_needle = game_name.lower()
-    if not game_needle:
+    if not game_name:
         return
     try:
         ps_out = subprocess.check_output(
-            ["ps", "-Ao", "pid=,comm=,args="],
+            ["ps", "-Ao", "pid=,ppid=,comm=,args="],
             text=True,
             stderr=subprocess.DEVNULL,
         )
-        my_pid = os.getpid()
-        survivors: list[int] = []
-        for line in ps_out.splitlines():
-            parts = line.strip().split(None, 2)
-            if len(parts) < 3:
-                continue
-            try:
-                pid = int(parts[0])
-            except ValueError:
-                continue
-            if pid == my_pid:
-                continue
-            comm, cmdline = parts[1].lower(), parts[2]
-            if any(x in comm for x in ("ssh", "bash", "zsh", "python", "sh")):
-                continue
-            cmdline_l = cmdline.lower()
-            is_wine_survivor = game_needle in cmdline_l and "hayt" in cmdline_l
-            is_mast_survivor = runtime == "arm64-mast" and "mast-host" in cmdline_l and ("hayt-rt.exe" in cmdline_l or game_needle in cmdline_l)
-            if is_wine_survivor or is_mast_survivor:
-                survivors.append(pid)
+        survivors = find_surviving_game_pids(
+            ps_out.splitlines(),
+            my_pid=os.getpid(),
+            runtime=runtime,
+            game_name=game_name,
+        )
         for pid in survivors:
             print(
                 f"[bench-mac] [{pass_label}] killing surviving game pid={pid}",

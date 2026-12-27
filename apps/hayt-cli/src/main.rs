@@ -613,8 +613,154 @@ fn ensure_mast_native_bridge(repo_root: &Path, bridge_dir: &Path) -> Result<()> 
     Ok(())
 }
 
+fn dir_has_newer_source(dir: &Path, built: std::time::SystemTime) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name();
+        if name == "target" || name == ".git" {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            if dir_has_newer_source(&p, built) {
+                return true;
+            }
+        } else if ft.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| matches!(ext, "rs" | "toml" | "c" | "h"))
+            && mtime(&p).is_some_and(|t| t > built)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn runtime_needs_rebuild(repo_root: &Path, bin_path: &Path) -> bool {
+    let Some(built) = mtime(bin_path) else {
+        return true;
+    };
+    for rel in ["Cargo.toml", "Cargo.lock", "bridge/metal/bridge-config.h"] {
+        if mtime(&repo_root.join(rel)).is_some_and(|t| t > built) {
+            return true;
+        }
+    }
+    for rel_dir in ["crates", "apps/hayt"] {
+        if dir_has_newer_source(&repo_root.join(rel_dir), built) {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_run_prewarm_action(raw: &str) -> Option<(&'static str, bool)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "only" => Some(("only", true)),
+        "1" => Some(("only", false)),
+        "full" | "pipelines" | "all" => Some(("pipelines", false)),
+        "recent" => Some(("recent", false)),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_native_prewarm(
+    repo_root: &Path,
+    resolved: &ResolvedConfig,
+    exe: &Path,
+    mode: &str,
+    force: bool,
+    compute_only: bool,
+    no_build: bool,
+    dry_run: bool,
+) -> Result<ExitCode> {
+    let target = if exe.is_file()
+        && exe
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        exe.parent().unwrap_or(exe).to_path_buf()
+    } else {
+        exe.to_path_buf()
+    };
+    let host_rt = repo_root.join("target/release/hayt-rt");
+    let bridge_override = std::env::var("BRIDGE_DIR").ok();
+    let (bridge_dir, is_fsr4) =
+        select_bridge_dir(repo_root, resolved, bridge_override.as_deref());
+    let dylib = bridge_dir.join("arm64-unix/hayt_metal.dylib");
+    if dry_run {
+        println!(
+            "prewarm: binary={} mode={} exe={} target={} profile={} force={} compute_only={} dylib={}",
+            host_rt.display(),
+            mode,
+            exe.display(),
+            target.display(),
+            resolved.profile_name,
+            force,
+            compute_only,
+            dylib.display(),
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !no_build {
+        ensure_metal_bridge(repo_root, &bridge_dir, is_fsr4, false)?;
+        ensure_host_runtime(repo_root, &host_rt)?;
+    } else if !host_rt.is_file() {
+        bail!(
+            "native host runtime missing at {} (omit --no-build or run `cargo build --release -p hayt-runtime`)",
+            host_rt.display()
+        );
+    }
+    let mut cmd = Command::new(&host_rt);
+    cmd.arg("translate").arg("--cache");
+    if mode != "only" {
+        cmd.arg("--pipelines");
+    }
+    cmd.arg(&target)
+        .current_dir(repo_root)
+        .env("HAYT_METAL_DYLIB", &dylib)
+        .env("HAYT_HOST_CAPS", resolved.host.to_spec())
+        .envs(resolved.env_map())
+        .env("HAYT_PREWARM", mode);
+    if resolved.get("HAYT_PREWARM_WINDOW").is_empty() {
+        cmd.env("HAYT_PREWARM_WINDOW", "0");
+    }
+    if force {
+        cmd.env("HAYT_PREWARM_FORCE", "1");
+    }
+    if compute_only {
+        cmd.env("HAYT_PREBUILD_COMPUTE_ONLY", "1");
+    }
+    if std::env::var_os("PTHREAD_YIELD_TO_ZERO").is_none() {
+        cmd.env("PTHREAD_YIELD_TO_ZERO", "0");
+    }
+    if resolved.get("HAYT_CACHE_DIR").is_empty()
+        && resolved.host.runtime == WineRuntime::Arm64Mast
+    {
+        if let Some(mc) = default_host_cache_dir() {
+            let _ = std::fs::create_dir_all(&mc);
+            cmd.env("HAYT_METAL_CACHE", &mc);
+        }
+        if let Some(fw) = find_mast_framework(repo_root)
+            && let Some(container) = find_mast_container_dir(&fw)
+        {
+            let mast_cache = container.join("hayt/cache");
+            let _ = std::fs::create_dir_all(&mast_cache);
+            cmd.env("HAYT_CACHE_DIR", &mast_cache);
+        }
+    }
+    let status = cmd.status().context("running native offline prewarm")?;
+    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
 fn ensure_x86_64_runtime(repo_root: &Path, rt_exe: &Path) -> Result<()> {
-    if rt_exe.is_file() {
+    if !runtime_needs_rebuild(repo_root, rt_exe) {
         return Ok(());
     }
     eprintln!("hayt: building x86_64 runtime for Mast -> {}", rt_exe.display());
@@ -951,7 +1097,7 @@ fn ensure_metal_bridge(
 }
 
 fn ensure_arm64ec_runtime(repo_root: &Path, rt_exe: &Path) -> Result<()> {
-    if rt_exe.is_file() {
+    if !runtime_needs_rebuild(repo_root, rt_exe) {
         return Ok(());
     }
     let mingw = find_llvm_mingw(repo_root)
@@ -980,7 +1126,7 @@ fn ensure_arm64ec_runtime(repo_root: &Path, rt_exe: &Path) -> Result<()> {
 }
 
 fn ensure_host_runtime(repo_root: &Path, rt_bin: &Path) -> Result<()> {
-    if rt_bin.is_file() {
+    if !runtime_needs_rebuild(repo_root, rt_bin) {
         return Ok(());
     }
     eprintln!("hayt: building native host runtime for prewarm -> {}", rt_bin.display());
@@ -1365,6 +1511,21 @@ fn main() -> Result<ExitCode> {
                 }
                 return Ok(ExitCode::from(2));
             }
+            if let Some((pw_mode, exit_after)) = parse_run_prewarm_action(resolved.get("HAYT_PREWARM")) {
+                let code = run_native_prewarm(
+                    &repo_root,
+                    &resolved,
+                    &exe,
+                    pw_mode,
+                    resolved.get_bool("HAYT_PREWARM_FORCE"),
+                    resolved.get_bool("HAYT_PREBUILD_COMPUTE_ONLY"),
+                    no_build,
+                    dry_run,
+                )?;
+                if code != ExitCode::SUCCESS || exit_after {
+                    return Ok(code);
+                }
+            }
             if resolved.host.runtime == WineRuntime::Arm64Mast {
                 let mast_fw = find_mast_framework(&repo_root);
                 let rt_exe =
@@ -1645,66 +1806,7 @@ fn main() -> Result<ExitCode> {
             let resolved =
                 resolve_cli_config(&repo_root, &profile, None, None, kv, &[], true)?;
             println!("{}", resolved.manifest_line());
-            let target = if exe.is_file()
-                && exe
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-            {
-                exe.parent().unwrap_or(&exe).to_path_buf()
-            } else {
-                exe.clone()
-            };
-            let host_rt = repo_root.join("target/release/hayt-rt");
-            let bridge_override = std::env::var("BRIDGE_DIR").ok();
-            let (bridge_dir, is_fsr4) =
-                select_bridge_dir(&repo_root, &resolved, bridge_override.as_deref());
-            let dylib = bridge_dir.join("arm64-unix/hayt_metal.dylib");
-            if dry_run {
-                println!(
-                    "prewarm: binary={} mode={} exe={} target={} profile={} force={} compute_only={} dylib={}",
-                    host_rt.display(),
-                    mode,
-                    exe.display(),
-                    target.display(),
-                    resolved.profile_name,
-                    force,
-                    compute_only,
-                    dylib.display(),
-                );
-                return Ok(ExitCode::SUCCESS);
-            }
-            ensure_metal_bridge(&repo_root, &bridge_dir, is_fsr4, false)?;
-            ensure_host_runtime(&repo_root, &host_rt)?;
-            let mut cmd = Command::new(&host_rt);
-            cmd.arg("translate").arg("--cache");
-            if mode != "only" {
-                cmd.arg("--pipelines");
-            }
-            cmd.arg(&target)
-                .current_dir(&repo_root)
-                .env("HAYT_METAL_DYLIB", &dylib)
-                .env("HAYT_HOST_CAPS", resolved.host.to_spec())
-                .envs(resolved.env_map());
-            if std::env::var_os("PTHREAD_YIELD_TO_ZERO").is_none() {
-                cmd.env("PTHREAD_YIELD_TO_ZERO", "0");
-            }
-            if resolved.get("HAYT_CACHE_DIR").is_empty()
-                && resolved.host.runtime == WineRuntime::Arm64Mast
-            {
-                if let Some(mc) = default_host_cache_dir() {
-                    let _ = std::fs::create_dir_all(&mc);
-                    cmd.env("HAYT_METAL_CACHE", &mc);
-                }
-                if let Some(fw) = find_mast_framework(&repo_root)
-                    && let Some(container) = find_mast_container_dir(&fw)
-                {
-                    let mast_cache = container.join("hayt/cache");
-                    let _ = std::fs::create_dir_all(&mast_cache);
-                    cmd.env("HAYT_CACHE_DIR", &mast_cache);
-                }
-            }
-            let status = cmd.status().context("running native offline prewarm")?;
-            Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+            run_native_prewarm(&repo_root, &resolved, &exe, &mode, force, compute_only, false, dry_run)
         }
         TopCommand::Doctor { json } => {
             run_doctor(&repo_root, json)?;
@@ -2171,5 +2273,61 @@ TeamIdentifier=ABCDE12345
         let adhoc = "Signature=adhoc\nTeamIdentifier=not set\n";
         assert_eq!(parse_codesign_field(adhoc, "TeamIdentifier").as_deref(), Some("not set"));
         assert_eq!(parse_codesign_field(adhoc, "Authority"), None);
+    }
+
+    #[test]
+    fn runtime_needs_rebuild_detects_missing_and_stale_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let bin = root.join("target/release/hayt-rt");
+        assert!(runtime_needs_rebuild(root, &bin));
+
+        std::fs::create_dir_all(root.join("crates/demo/src")).unwrap();
+        std::fs::create_dir_all(root.join("apps/hayt/src")).unwrap();
+        std::fs::create_dir_all(root.join("bridge/metal")).unwrap();
+        std::fs::create_dir_all(root.join("crates/demo/target")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "").unwrap();
+        std::fs::write(root.join("Cargo.lock"), "").unwrap();
+        std::fs::write(root.join("bridge/metal/bridge-config.h"), "").unwrap();
+        std::fs::write(root.join("crates/demo/src/lib.rs"), "").unwrap();
+        std::fs::write(root.join("apps/hayt/src/main.rs"), "").unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, "").unwrap();
+        assert!(!runtime_needs_rebuild(root, &bin));
+
+        // Ignored target/ directory should not trigger a rebuild.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(root.join("crates/demo/target/gen.rs"), "").unwrap();
+        assert!(!runtime_needs_rebuild(root, &bin));
+
+        // Newer .rs source triggers rebuild.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(root.join("crates/demo/src/lib.rs"), "// changed\n").unwrap();
+        assert!(runtime_needs_rebuild(root, &bin));
+
+        // Touching binary clears staleness; newer bridge-config.h triggers rebuild again.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&bin, "new").unwrap();
+        assert!(!runtime_needs_rebuild(root, &bin));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(root.join("bridge/metal/bridge-config.h"), "// abi\n").unwrap();
+        assert!(runtime_needs_rebuild(root, &bin));
+    }
+
+    #[test]
+    fn parse_run_prewarm_action_maps_modes() {
+        assert_eq!(parse_run_prewarm_action("only"), Some(("only", true)));
+        assert_eq!(parse_run_prewarm_action("ONLY"), Some(("only", true)));
+        assert_eq!(parse_run_prewarm_action("1"), Some(("only", false)));
+        assert_eq!(parse_run_prewarm_action("full"), Some(("pipelines", false)));
+        assert_eq!(parse_run_prewarm_action("pipelines"), Some(("pipelines", false)));
+        assert_eq!(parse_run_prewarm_action("all"), Some(("pipelines", false)));
+        assert_eq!(parse_run_prewarm_action("recent"), Some(("recent", false)));
+        assert_eq!(parse_run_prewarm_action("0"), None);
+        assert_eq!(parse_run_prewarm_action("off"), None);
+        assert_eq!(parse_run_prewarm_action("auto"), None);
+        assert_eq!(parse_run_prewarm_action(""), None);
     }
 }

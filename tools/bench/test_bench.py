@@ -401,6 +401,35 @@ log_lines = [
                 self.assertEqual(env[opt_key], " ")
             self.assertIn("--runtime arm64-mast", text)
 
+    def test_find_surviving_game_pids_excludes_ancestors_and_cli_wrappers(self) -> None:
+        ps_lines = [
+            "100 1 /bin/bash bash run.sh",
+            "200 100 ./target/release/hayt ./target/release/hayt bench run --game /tmp/demo.exe --runtime arm64-mast",
+            "300 200 /usr/bin/python3 python3 tools/bench/run_bench.py --game /tmp/demo.exe",
+            "400 1 ./target/release/hayt ./target/release/hayt bench run --game /tmp/demo.exe --runtime arm64-crossarch",
+            "500 1 /opt/wine/bin/wine64-preloader /opt/wine/bin/wine hayt-rt.exe run --execute demo.exe",
+            "600 1 /tmp/mast.framework/Helpers/mast-host mast-host hayt-rt.exe run --execute demo.exe",
+            "700 1 /tmp/other/app other-app --note demo.exe",
+        ]
+        self.assertEqual(
+            run_bench.find_surviving_game_pids(
+                ps_lines,
+                my_pid=300,
+                runtime="arm64-mast",
+                game_name="demo.exe",
+            ),
+            [500, 600],
+        )
+        self.assertEqual(
+            run_bench.find_surviving_game_pids(
+                ps_lines,
+                my_pid=300,
+                runtime="arm64-crossarch",
+                game_name="demo.exe",
+            ),
+            [500],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
