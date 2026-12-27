@@ -239,12 +239,35 @@ pub(crate) fn function(dll: &str, name: &str) -> Option<usize> {
     imp::resolve(dll, &name)
 }
 
+/// Registers the title directory as a last-resort fallback for MSVC C++
+/// runtime DLLs (`msvcp140*`, `vcruntime140*`) only when absent from System32.
+///
+/// Hosts such as Wine and Windows with the VC++ Redistributable resolve those
+/// DLLs from System32 first, so normal resolution and `no_dll_planting` stay
+/// unchanged. Hosts that omit them from System32 and enforce
+/// `LOAD_LIBRARY_SEARCH_SYSTEM32` strictly fall back to the title's own copy.
+pub fn set_crt_fallback_dir(dir: &std::path::Path) {
+    imp::set_crt_fallback_dir(dir);
+}
+
+fn is_msvc_crt_redist(lower_dll: &str) -> bool {
+    lower_dll.starts_with("msvcp140") || lower_dll.starts_with("vcruntime140")
+}
+
 #[cfg(windows)]
 mod imp {
     use std::collections::HashMap;
     use std::ffi::CString;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{LazyLock, Mutex};
+
+    static CRT_FALLBACK_DIR: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(Default::default);
+
+    pub(super) fn set_crt_fallback_dir(dir: &Path) {
+        *CRT_FALLBACK_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
+    }
 
     #[cfg(target_arch = "x86_64")]
     pub(super) static REAL_TITLE_FMODF: AtomicUsize = AtomicUsize::new(0);
@@ -581,7 +604,8 @@ mod imp {
 
     use hayt_pe::ImportSymbol;
     use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LOAD_WITH_ALTERED_SEARCH_PATH,
+        LoadLibraryExA, LoadLibraryExW,
     };
 
     /// Module handles by lower-case DLL name (stored as usize: Send + Sync).
@@ -614,13 +638,45 @@ mod imp {
         // callback) may look a function up here.
         // System32 only: never pick up a same-named DLL from the current folder or PATH.
         // SAFETY: NUL-terminated DLL name; only allow-listed system DLLs get here.
-        let handle = unsafe {
+        let mut handle = unsafe {
             LoadLibraryExA(
                 name.as_ptr().cast(),
                 std::ptr::null_mut(),
                 LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
         } as usize;
+        if handle == 0 && super::is_msvc_crt_redist(&key) {
+            let fallback_dir = CRT_FALLBACK_DIR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(dir) = fallback_dir {
+                let candidate = dir.join(&key);
+                if candidate.is_file() {
+                    let wide: Vec<u16> = candidate
+                        .as_os_str()
+                        .encode_wide()
+                        .chain(Some(0))
+                        .collect();
+                    // SAFETY: `wide` is a NUL-terminated absolute path to an MSVC CRT
+                    // redistributable DLL inside the configured title directory.
+                    handle = unsafe {
+                        LoadLibraryExW(
+                            wide.as_ptr(),
+                            std::ptr::null_mut(),
+                            LOAD_WITH_ALTERED_SEARCH_PATH,
+                        )
+                    } as usize;
+                    if handle != 0 {
+                        tracing::info!(
+                            dll = %key,
+                            path = %candidate.display(),
+                            "host CRT fallback loaded from title directory"
+                        );
+                    }
+                }
+            }
+        }
         // A thread that loaded it meanwhile got the same module, which stays loaded.
         (handle != 0).then(|| *cache().entry(key).or_insert(handle))
     }
@@ -715,7 +771,30 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    pub(super) fn set_crt_fallback_dir(_dir: &std::path::Path) {}
+
     pub(super) fn resolve(_dll: &str, _symbol: &hayt_pe::ImportSymbol) -> Option<usize> {
         None
+    }
+}
+
+#[cfg(test)]
+mod crt_fallback_tests {
+    use super::is_msvc_crt_redist;
+
+    #[test]
+    fn msvc_crt_redist_matches_only_vc_runtime_family() {
+        for dll in [
+            "msvcp140.dll",
+            "msvcp140_1.dll",
+            "msvcp140_atomic_wait.dll",
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+        ] {
+            assert!(is_msvc_crt_redist(dll), "expected match for {dll}");
+        }
+        for dll in ["kernel32.dll", "version.dll", "ws2_32.dll", "d3d12.dll"] {
+            assert!(!is_msvc_crt_redist(dll), "expected rejection for {dll}");
+        }
     }
 }

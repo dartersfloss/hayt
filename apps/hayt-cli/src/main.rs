@@ -10,8 +10,9 @@
 //! - `hayt test`: run Tier 1/2/3 regression test suites
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -836,6 +837,7 @@ fn mast_guest_env(
 ) -> BTreeMap<String, String> {
     let mut env = resolved.env_map();
     env.remove("HAYT_MAST_DIR");
+    env.remove("HAYT_PYTHON");
     env.insert("HAYT_MAST".to_owned(), "1".to_owned());
     env.insert("HAYT_METAL_DLL".to_owned(), "hayt_metal_mast.dll".to_owned());
     env.insert("HAYT_HOST_CAPS".to_owned(), resolved.host.to_spec());
@@ -1331,6 +1333,47 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
     Ok(())
 }
 
+fn bench_python_candidates() -> &'static [&'static str] {
+    &[
+        "python3",
+        "/opt/homebrew/bin/python3.13",
+        "/opt/homebrew/bin/python3.12",
+        "/opt/homebrew/bin/python3.11",
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3.13",
+        "/usr/local/bin/python3.12",
+        "/usr/local/bin/python3.11",
+        "/usr/local/bin/python3",
+    ]
+}
+
+fn python_is_311_or_newer(candidate: &str) -> bool {
+    Command::new(candidate)
+        .args(["-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn resolve_bench_python(override_val: Option<&str>, probe: impl Fn(&str) -> bool) -> OsString {
+    if let Some(explicit) = override_val.map(str::trim).filter(|s| !s.is_empty()) {
+        return OsString::from(explicit);
+    }
+    for candidate in bench_python_candidates() {
+        if probe(candidate) {
+            return OsString::from(candidate);
+        }
+    }
+    OsString::from("python3")
+}
+
+fn find_bench_python() -> OsString {
+    let explicit = std::env::var("HAYT_PYTHON").ok();
+    resolve_bench_python(explicit.as_deref(), python_is_311_or_newer)
+}
+
 fn run_bench(repo_root: &Path, subcommand: &str, args: &[String]) -> Result<ExitCode> {
     let script = match subcommand {
         "run" => "run_bench.py",
@@ -1344,12 +1387,13 @@ fn run_bench(repo_root: &Path, subcommand: &str, args: &[String]) -> Result<Exit
     if !path.is_file() {
         bail!("benchmark script missing at {}", path.display());
     }
-    let status = Command::new("python3")
+    let python = find_bench_python();
+    let status = Command::new(&python)
         .arg(&path)
         .args(args)
         .env("HAYT_REPO_ROOT", repo_root)
         .status()
-        .with_context(|| format!("executing {}", path.display()))?;
+        .with_context(|| format!("executing {} with {}", path.display(), python.to_string_lossy()))?;
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
@@ -2329,5 +2373,21 @@ TeamIdentifier=ABCDE12345
         assert_eq!(parse_run_prewarm_action("off"), None);
         assert_eq!(parse_run_prewarm_action("auto"), None);
         assert_eq!(parse_run_prewarm_action(""), None);
+    }
+
+    #[test]
+    fn resolve_bench_python_honors_override_and_probes_in_order() {
+        assert_eq!(
+            resolve_bench_python(Some("/custom/python3"), |_| false),
+            OsString::from("/custom/python3")
+        );
+        assert_eq!(
+            resolve_bench_python(Some("  "), |c| c == "/opt/homebrew/bin/python3.12"),
+            OsString::from("/opt/homebrew/bin/python3.12")
+        );
+        assert_eq!(
+            resolve_bench_python(None, |_| false),
+            OsString::from("python3")
+        );
     }
 }

@@ -658,6 +658,9 @@ pub fn run(
     } else {
         HostPolicy::default()
     });
+    if !strict {
+        hayt_hle::set_crt_fallback_dir(title_dir);
+    }
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =

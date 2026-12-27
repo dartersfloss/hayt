@@ -30,7 +30,7 @@ pub mod speeddrop;
 mod title_fields;
 
 pub use hayt_core::hle_export;
-pub use host::HostPolicy;
+pub use host::{HostPolicy, set_crt_fallback_dir};
 pub use registry::{HleExport, HleModule, registry};
 
 /// Registers `hayt-hle` callbacks consumed by `hayt-audio` and `hayt-input`.
