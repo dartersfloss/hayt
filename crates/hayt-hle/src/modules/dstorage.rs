@@ -839,16 +839,22 @@ fn work(scheduler: &'static Scheduler, burst: bool) {
             current = priority;
         }
         let started = std::time::Instant::now();
+        let mip_hold = take_hold(&job.request);
+        let skip_watch = mip_hold.is_some();
         // `HAYT_MIPS_ON_CARD`: a mip handle is no memory to
         // write; a request that names one fails.
-        let result = if names_handle(&job.request) { Err(E_INVALIDARG) } else { execute(&job.request, &mut input) };
+        let result = if names_handle(&job.request) {
+            Err(E_INVALIDARG)
+        } else {
+            execute_with_watch(&job.request, &mut input, skip_watch)
+        };
         // A read into a mip handle's transient buffer: its bytes are in (or
         // failed), and the buffer it completes is detiled and its upload
         // queued here, before the status entry after it is written
         // (`Lanes::finish`): a view the title writes after the status never
         // names a level whose upload is not queued. Its hold on the buffer's
         // memory goes with it.
-        if let Some(into) = take_hold(&job.request) {
+        if let Some(into) = mip_hold {
             hayt_gpu::mips::landed(into, result.is_ok());
         }
         // `HAYT_PAGER_ARENA`: a read into the
@@ -1804,7 +1810,15 @@ extern "system" fn close(this: QueueRef) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
+#[cfg(test)]
 fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
+    execute_with_watch(request, input, false)
+}
+
+/// Reads, inflates and/or unpacks, and writes one request. When `skip_watch`
+/// is true, the destination is a private, unwatched mip transient buffer
+/// whose hold has already been claimed by the worker.
+fn execute_with_watch(request: &Request, input: &mut Vec<u8>, skip_watch: bool) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1833,7 +1847,7 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
+        return into_destination(request, size, skip_watch, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
     let cache_target = if options & MEMORY_SOURCE == 0 {
@@ -1872,7 +1886,7 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
             && !super::dscache::check_on()
         {
             if bytes.len() <= size {
-                into_destination(request, bytes.len(), |out| {
+                into_destination(request, bytes.len(), skip_watch, |out| {
                     out[..bytes.len()].copy_from_slice(bytes);
                     Ok(bytes.len())
                 })?;
@@ -1919,7 +1933,7 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
         && store.contains(key)
     {
         let mut hit_len = None;
-        into_destination(request, size, |out| {
+        into_destination(request, size, skip_watch, |out| {
             if let Some(n) = store.read_into(key, out) {
                 hit_len = Some(n);
                 Ok(n)
@@ -1947,7 +1961,7 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| {
+    into_destination(request, size, skip_watch, |out| {
         let written = match tables {
             Some(tables) => {
                 let decoded = match hayt_metal_bridge::mast_native::bcpack_decode(bc, &source, out) {
@@ -2114,11 +2128,12 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 fn into_destination(
     request: &Request,
     len: usize,
+    skip_watch: bool,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     let started = std::time::Instant::now();
     let filling = std::cell::Cell::new(std::time::Duration::ZERO);
-    let result = into_destination_inner(request, len, |out| {
+    let result = into_destination_inner(request, len, skip_watch, |out| {
         let t = std::time::Instant::now();
         let r = fill(out);
         filling.set(filling.get() + t.elapsed());
@@ -2131,12 +2146,14 @@ fn into_destination(
 fn into_destination_inner(
     request: &Request,
     len: usize,
+    skip_watch: bool,
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
-        // Raw reads land through the kernel, which does not fault into the
-        // GPU side's guard on title buffers; open them first.
-        let _writing = hayt_gpu::kernel_will_write(request.destination as usize, len);
+        // Raw reads into title memory land through the kernel, which does not
+        // fault into the GPU side's guard; open them first. Private mip
+        // transient buffers are unwatched, so `skip_watch` avoids the guard.
+        let _writing = (!skip_watch).then(|| hayt_gpu::kernel_will_write(request.destination as usize, len));
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
