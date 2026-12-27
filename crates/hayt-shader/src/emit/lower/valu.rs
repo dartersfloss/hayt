@@ -847,9 +847,11 @@ impl<'a> Lower<'a> {
                 let mut xs = Vec::new();
                 for i in 0..3 {
                     let op = v.src.get(i).ok_or("a missing operand")?;
-                    let low = v.opsel_hi >> i & 1 != 0 && v.opsel >> i & 1 == 0;
+                    let half = v.opsel_hi >> i & 1 != 0;
+                    let low = half && v.opsel >> i & 1 == 0;
                     let x = match self.low16_src(inst, i).filter(|_| low) {
                         Some(x) => x,
+                        None if half => self.f16_operand(inst, op)?,
                         None => self.operand(inst, op)?,
                     };
                     let mut x = if v.opsel_hi >> i & 1 != 0 {
@@ -929,7 +931,7 @@ impl<'a> Lower<'a> {
                 let mut halves = Vec::new();
                 for k in 0..2 {
                     let op = v.src.get(k).ok_or("a missing operand")?;
-                    let mut x = self.operand(inst, op)?;
+                    let mut x = self.f16_operand(inst, op)?;
                     if v.opsel >> k & 1 != 0 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(c, Bin::LShr, x, k16);
