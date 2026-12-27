@@ -324,22 +324,31 @@ impl Shader {
                             "shader translated"
                         );
                         // D3DMetal makes such a pipeline and marks it a no-op:
-                        // its draws are dropped without an error.
+                        // its draws are dropped without an error, unless the
+                        // pipeline's link with the pixel shader fits.
                         use hayt_shader::emit::{METAL_MESH_OUTPUT_BYTES, mesh_outputs};
                         if let Some(o) = mesh_outputs(&t.host.dxil)
-                            .filter(|o| o.bytes() > METAL_MESH_OUTPUT_BYTES)
                             .filter(|_| crate::shader_cache::under_wine())
                         {
-                            tracing::warn!(
-                                hash = %self.hash,
-                                bytes = o.bytes(),
-                                limit = METAL_MESH_OUTPUT_BYTES,
-                                vertices = o.vertices,
-                                primitives = o.primitives,
-                                vertex_components = o.vertex_components,
-                                primitive_components = o.primitive_components,
-                                "mesh shader outputs exceed Metal's limit; its draws are likely dropped"
-                            );
+                            match mesh_limit::alone(o.bytes(), link_mesh_outputs().then(link_mesh_over)) {
+                                mesh_limit::Alone::Fits => {}
+                                mesh_limit::Alone::Linked => tracing::info!(
+                                    hash = %self.hash,
+                                    bytes = o.bytes(),
+                                    limit = METAL_MESH_OUTPUT_BYTES,
+                                    "mesh shader outputs alone exceed Metal's limit; pipelines link it with the pixel shader to fit"
+                                ),
+                                mesh_limit::Alone::Dropped => tracing::warn!(
+                                    hash = %self.hash,
+                                    bytes = o.bytes(),
+                                    limit = METAL_MESH_OUTPUT_BYTES,
+                                    vertices = o.vertices,
+                                    primitives = o.primitives,
+                                    vertex_components = o.vertex_components,
+                                    primitive_components = o.primitive_components,
+                                    "mesh shader outputs exceed Metal's limit; its draws are likely dropped"
+                                ),
+                            }
                         }
                     }
                     Err(e) => {
@@ -1558,6 +1567,8 @@ pub(crate) mod layout;
 pub(crate) mod metal;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod library;
+#[cfg(any(windows, target_os = "macos", test))]
+mod mesh_limit;
 #[cfg(windows)]
 mod make;
 
