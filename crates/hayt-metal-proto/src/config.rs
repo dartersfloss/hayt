@@ -1,5 +1,5 @@
 //! Versioned, `#[repr(C)]` resolved Metal bridge configuration passed once at
-//! bridge init via `Call::Configure` (ABI 41, `#604` Phase 4).
+//! bridge init via `Call::Configure` (ABI 42).
 //!
 //! Every field is a 64-bit unsigned integer so Win64/ARM64EC and macOS ARM64
 //! SysV ABIs produce identical struct size and field offsets. Verified by
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::mem::{offset_of, size_of};
 
 /// Current Metal bridge ABI version (matches `ABI` in `bridge-preamble.h`).
-pub const BRIDGE_ABI_VERSION: u64 = 41;
+pub const BRIDGE_ABI_VERSION: u64 = 42;
 
 /// Current `BridgeConfig` struct schema version.
 pub const BRIDGE_CONFIG_VERSION: u64 = 1;

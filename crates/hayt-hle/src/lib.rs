@@ -16,6 +16,8 @@
 // keeps the full lint.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+pub mod display_mode;
+pub mod display_target;
 pub mod firstperson;
 mod host;
 pub mod modules;
@@ -71,6 +73,7 @@ pub fn register_subsystem_hooks() {
         input: settings::input,
         raw_keys: settings::raw_keys,
         toggle_first_person: settings::toggle_first_person,
+        toggle_display_mode: settings::toggle_display_mode,
         step: settings::step,
     });
 }

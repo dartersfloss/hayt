@@ -59,6 +59,7 @@ pub enum Call {
     HostMemory = 29,
     HdrDisplay = 30,
     Configure = 31,
+    WindowDisplay = 32,
 }
 
 /// Entry 26 (`archive_stats`): binary archive and Metal 4 / Metal 3 compiler summary.
@@ -111,6 +112,92 @@ pub struct HostMemoryArgs {
     pub has_swap: u64,
     pub swap: u64,
 }
+
+/// The most displays `window_display` op 1 lists.
+pub const SCREENS: usize = 8;
+
+/// One display returned by `window_display` op 1: CGDirectDisplayID, built-in flag,
+/// primary flag, desktop rectangle (points, signed values in the low 32 bits of each
+/// word), scale and refresh rate in thousandths, variable-refresh flag, UUID, and name.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ScreenInfo {
+    pub display_id: u64,
+    pub builtin: u64,
+    pub main: u64,
+    pub x: u64,
+    pub y: u64,
+    pub width: u64,
+    pub height: u64,
+    pub scale_milli: u64,
+    pub refresh_milli: u64,
+    pub variable: u64,
+    pub uuid: [u8; 40],
+    pub name: [u8; 64],
+}
+
+impl Default for ScreenInfo {
+    fn default() -> Self {
+        ScreenInfo {
+            display_id: 0,
+            builtin: 0,
+            main: 0,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            scale_milli: 0,
+            refresh_milli: 0,
+            variable: 0,
+            uuid: [0; 40],
+            name: [0; 64],
+        }
+    }
+}
+
+/// Entry 32 (`window_display`): `op` 0 controls native fullscreen (`native`: 0 keep, 1 leave,
+/// 2 enter) and menu bar / Dock visibility (`bars`: 0 keep, 1 restore, 2 hide), returning last
+/// observed AppKit window state (`seen`, `native_now`, `busy`, `capable`). `op` 1 enumerates
+/// active displays into `screens` (`count`) without requiring a Metal device/layer; `op` 2
+/// reads only `epoch`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WindowDisplayArgs {
+    pub native: u64,
+    pub bars: u64,
+    pub seen: u64,
+    pub native_now: u64,
+    pub busy: u64,
+    pub capable: u64,
+    pub ok: u64,
+    pub op: u64,
+    pub epoch: u64,
+    pub count: u64,
+    pub screens: [ScreenInfo; SCREENS],
+}
+
+impl Default for WindowDisplayArgs {
+    fn default() -> Self {
+        WindowDisplayArgs {
+            native: 0,
+            bars: 0,
+            seen: 0,
+            native_now: 0,
+            busy: 0,
+            capable: 0,
+            ok: 0,
+            op: 0,
+            epoch: 0,
+            count: 0,
+            screens: [ScreenInfo::default(); SCREENS],
+        }
+    }
+}
+
+const _: () = assert!(
+    size_of::<ScreenInfo>() == 10 * 8 + 104
+        && size_of::<WindowDisplayArgs>() == 10 * 8 + SCREENS * 184
+);
 
 /// `poll_mouse`'s: the AppKit mouse look's input since the last call: relative motion
 /// and scroll summed, `buttons` held or pressed since (bit 0 left, 1 right, 2 middle), whether the cursor is captured;
@@ -666,6 +753,56 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+impl Bridge {
+    /// Returns the already-loaded bridge, or loads it now without running [`Call::Init`]
+    /// (safe for pre-init entries such as display enumeration after ABI verification).
+    pub fn shared_or_load() -> Result<Bridge, String> {
+        match SHARED.get() {
+            Some(b) => Ok(*b),
+            None => Bridge::load(),
+        }
+    }
+
+    /// Verifies the bridge table ABI before pre-init entries run ahead of [`Call::Init`].
+    fn check_abi(self) -> Result<Self, String> {
+        let mut got = 0u64;
+        // SAFETY: `Call::Nop` is entry 1; old bridges ignore its pointer, ABI 42+ writes `ABI`.
+        let status = unsafe { self.call(Call::Nop, &mut got) };
+        if status != 0 || got != ABI {
+            return Err(format!(
+                "Metal bridge ABI mismatch (expected {ABI}, got {got}): rebuild both"
+            ));
+        }
+        Ok(self)
+    }
+
+    /// Runs entry 32 (`window_display`) op 0 for fullscreen/menu-bar control and state query.
+    pub fn window_display(&self, native: u64, bars: u64) -> Option<WindowDisplayArgs> {
+        let mut a = Box::new(WindowDisplayArgs {
+            native,
+            bars,
+            ..Default::default()
+        });
+        // SAFETY: `WindowDisplayArgs` matches entry 32 (`window_display`).
+        unsafe { self.call(Call::WindowDisplay, &mut *a) };
+        (a.ok != 0).then_some(*a)
+    }
+
+    /// Runs entry 32 (`window_display`) op 1 (list displays) or op 2 (epoch only),
+    /// loading the bridge if needed without initializing Metal.
+    pub fn screens(list: bool) -> Option<WindowDisplayArgs> {
+        let bridge = Bridge::shared_or_load().ok()?;
+        let mut a = Box::new(WindowDisplayArgs {
+            op: if list { 1 } else { 2 },
+            ..Default::default()
+        });
+        // SAFETY: `WindowDisplayArgs` matches entry 32 ops 1 and 2, which require no layer.
+        unsafe { bridge.call(Call::WindowDisplay, &mut *a) };
+        (a.ok != 0).then_some(*a)
+    }
+}
+
 #[cfg(windows)]
 impl Bridge {
     /// Loads the stub and finds its unix library (Wine) or MBI export (Mast).
@@ -702,6 +839,7 @@ impl Bridge {
                     let bridge = Bridge {
                         dispatch: BridgeDispatch::Mast { call },
                     };
+                    let bridge = bridge.check_abi()?;
                     let _ = SHARED.set(bridge);
                     return Ok(bridge);
                 }
@@ -760,6 +898,7 @@ impl Bridge {
             let bridge = Bridge {
                 dispatch: BridgeDispatch::Wine { handle, unix_call },
             };
+            let bridge = bridge.check_abi()?;
             let _ = SHARED.set(bridge);
             Ok(bridge)
         }
@@ -867,6 +1006,7 @@ impl Bridge {
                 return Err(format!("{} does not export __wine_unix_call_funcs", path.display()));
             }
             let bridge = Bridge { funcs: sym.cast::<DirectCall>() };
+            let bridge = bridge.check_abi()?;
             let _ = SHARED.set(bridge);
             Ok(bridge)
         }

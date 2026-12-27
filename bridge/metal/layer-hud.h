@@ -46,6 +46,12 @@ static NTSTATUS make_layer(void *p)
                     if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
                     install_mouse_monitor_main();
                     install_hud_key_monitor_main();
+                    NSWindow *mw = disp_window_for_layer_main();
+                    if (mw) {
+                        disp_observe_main(mw);
+                        disp_look_main(mw);
+                    }
+                    disp_watch_main();
                 });
             }
             CGSize size = fit_layer();
@@ -99,6 +105,12 @@ static NTSTATUS make_layer(void *p)
 #endif
                 install_mouse_monitor_main();
                 install_hud_key_monitor_main();
+                NSWindow *ww = disp_window_for_layer_main();
+                if (ww) {
+                    disp_observe_main(ww);
+                    disp_look_main(ww);
+                }
+                disp_watch_main();
             });
         }
         CGSize size = fit_layer();

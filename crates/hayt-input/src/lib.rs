@@ -61,6 +61,7 @@ pub struct SettingsHooks {
     pub input: fn(u32) -> bool,
     pub raw_keys: fn(&[u8]),
     pub toggle_first_person: fn(),
+    pub toggle_display_mode: fn(),
     pub step: fn(&str, isize) -> bool,
 }
 
@@ -84,6 +85,12 @@ pub(crate) fn settings_raw_keys(down: &[u8]) {
 pub(crate) fn settings_toggle_first_person() {
     if let Some(h) = SETTINGS_HOOKS.get() {
         (h.toggle_first_person)();
+    }
+}
+
+pub(crate) fn settings_toggle_display_mode() {
+    if let Some(h) = SETTINGS_HOOKS.get() {
+        (h.toggle_display_mode)();
     }
 }
 

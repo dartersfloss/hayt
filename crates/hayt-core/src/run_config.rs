@@ -865,6 +865,14 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_IDLE_TEXTURE_MEMORY", category: SettingCategory::HardwarePolicy, default_value: "60", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DIRECT_TEXTURES", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SKIP_LAUNCHER_BUILD", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_DISPLAY_MODE", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_DISPLAY_MODE_EXPLICIT", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_PREFERRED_DISPLAY", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_PREFERRED_DISPLAY_EXPLICIT", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_PREFERRED_DISPLAY_NAME", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_DISPLAY_FOLLOW", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_DISPLAY_KEEP_OTHER_BARS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WINDOW_RESIZABLE", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
 ];
 
 /// One resolved setting value with category and provenance.
@@ -1465,6 +1473,30 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             .get(key)
             .is_none_or(|e| !matches!(e.source, ValueSource::ExplicitEnv))
     };
+
+    // Mark explicit display-mode and preferred-display choices so they take precedence over settings.ini.
+    if entries.get("HAYT_DISPLAY_MODE").is_some_and(|e| {
+        matches!(e.source, ValueSource::ExplicitEnv) && !e.value.trim().is_empty()
+    }) && not_explicit(&entries, "HAYT_DISPLAY_MODE_EXPLICIT")
+    {
+        set(
+            &mut entries,
+            "HAYT_DISPLAY_MODE_EXPLICIT",
+            "1",
+            ValueSource::HardwarePolicy("explicit-display-mode"),
+        );
+    }
+    if entries.get("HAYT_PREFERRED_DISPLAY").is_some_and(|e| {
+        matches!(e.source, ValueSource::ExplicitEnv) && !e.value.trim().is_empty()
+    }) && not_explicit(&entries, "HAYT_PREFERRED_DISPLAY_EXPLICIT")
+    {
+        set(
+            &mut entries,
+            "HAYT_PREFERRED_DISPLAY_EXPLICIT",
+            "1",
+            ValueSource::HardwarePolicy("explicit-preferred-display"),
+        );
+    }
 
     // Derive Series S pool fitting when console resolves to series-s (unless explicitly or profile-set)
     let is_series_s = entries
@@ -2279,5 +2311,34 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         assert!(!mast_framework_allows_external_bridges(&base));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn display_mode_and_preferred_display_explicit_markers() {
+        let base = resolve(&ResolveInput::default());
+        assert_eq!(base.get("HAYT_DISPLAY_FOLLOW"), "1");
+        assert_eq!(base.get("HAYT_DISPLAY_KEEP_OTHER_BARS"), "1");
+        assert_eq!(base.get("HAYT_DISPLAY_MODE"), "");
+        assert_eq!(base.get("HAYT_DISPLAY_MODE_EXPLICIT"), "");
+        assert_eq!(base.get("HAYT_PREFERRED_DISPLAY"), "");
+        assert_eq!(base.get("HAYT_PREFERRED_DISPLAY_EXPLICIT"), "");
+
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_DISPLAY_MODE".to_owned(), "borderless".to_owned());
+        env.insert(
+            "HAYT_PREFERRED_DISPLAY".to_owned(),
+            "4A1B2C3D-0000-1111-2222-333344445555".to_owned(),
+        );
+        let explicit = resolve(&ResolveInput {
+            explicit_env: env,
+            ..Default::default()
+        });
+        assert_eq!(explicit.get("HAYT_DISPLAY_MODE"), "borderless");
+        assert_eq!(explicit.get("HAYT_DISPLAY_MODE_EXPLICIT"), "1");
+        assert_eq!(
+            explicit.get("HAYT_PREFERRED_DISPLAY"),
+            "4A1B2C3D-0000-1111-2222-333344445555"
+        );
+        assert_eq!(explicit.get("HAYT_PREFERRED_DISPLAY_EXPLICIT"), "1");
     }
 }

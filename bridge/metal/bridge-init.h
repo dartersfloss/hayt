@@ -98,10 +98,10 @@ static NTSTATUS init(void *p)
     return 0;
 }
 
-// 1: nothing; the cost of a call.
+// 1: timed no-op with a null argument, or ABI query with a u64 output.
 static NTSTATUS nop(void *p)
 {
-    (void)p;
+    if (p) *(u64 *)p = ABI;
     return 0;
 }
 
@@ -530,6 +530,7 @@ static void install_left_title(NSWindow *window)
 }
 
 #include "hdr.h"
+#include "display-control.h"
 #include "layer-hud.h"
 
 

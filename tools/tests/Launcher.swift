@@ -243,6 +243,46 @@ struct LauncherTests {
         precondition(advEnv["HAYT_IDLE_TEXTURE_MEMORY"] == "30")
         precondition(advEnv["HAYT_SERIES_S_POOLS"] == "fit")
 
+        // 9. Display mode & preferred display UUID choices
+        let hp = ConnectedDisplay(uuid: "4A1B2C3D-0000-1111-2222-333344445555", name: "HP 24es", builtin: false)
+        let builtinScreen = ConnectedDisplay(uuid: "10000000-0000-4000-8000-000000000001", name: "Built-in Retina Display", builtin: true)
+        var disp = Settings(exe: exe.path, folder: temp.path)
+        precondition(display.contains { $0.id == displayMode.id })
+        precondition(display.contains { $0.id == preferredDisplay.id })
+        precondition(displayMode.choices.map(\.0) == ["windowed", "borderless", "native"])
+        precondition(preferredDisplay.defaultLabel == "Automatic — Prefer External (default)")
+        precondition(disp.environment[displayMode.id] == nil)
+        precondition(disp.environment["HAYT_DISPLAY_MODE_EXPLICIT"] == nil)
+        precondition(disp.environment[preferredDisplay.id] == nil)
+        precondition(disp.environment["HAYT_PREFERRED_DISPLAY_EXPLICIT"] == nil)
+        for choice in ["windowed", "borderless", "native"] {
+            disp.values[displayMode.id] = choice
+            precondition(disp.environment[displayMode.id] == choice)
+            precondition(disp.environment["HAYT_DISPLAY_MODE_EXPLICIT"] == "1")
+            precondition(disp.environment["HAYT_OUTPUT"] == nil, "display mode sets no output size")
+        }
+        disp.values[displayMode.id] = nil
+        let ids = disp.displayChoices([builtinScreen, hp]).map(\.0)
+        precondition(ids == ["auto", "builtin", "primary", hp.uuid, builtinScreen.uuid], "\(ids)")
+        disp.selectDisplay(hp.uuid, connected: [builtinScreen, hp])
+        precondition(disp.environment[preferredDisplay.id] == hp.uuid)
+        precondition(disp.environment["HAYT_PREFERRED_DISPLAY_EXPLICIT"] == "1")
+        precondition(disp.environment[preferredDisplayName] == "HP 24es")
+        let savedDisp = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(disp))
+        precondition(savedDisp.values[preferredDisplay.id] == hp.uuid)
+        let offline = savedDisp.displayChoices([builtinScreen])
+        precondition(offline.last! == (hp.uuid, "HP 24es (not connected)"), "\(offline)")
+        precondition(offline.filter { $0.0 == hp.uuid }.count == 1)
+        disp.selectDisplay("builtin", connected: [builtinScreen, hp])
+        precondition(disp.environment[preferredDisplay.id] == "builtin")
+        precondition(disp.environment["HAYT_PREFERRED_DISPLAY_EXPLICIT"] == "1")
+        precondition(disp.environment[preferredDisplayName] == nil)
+        disp.selectDisplay(nil, connected: [])
+        precondition(disp.environment[preferredDisplay.id] == nil)
+        precondition(disp.environment["HAYT_PREFERRED_DISPLAY_EXPLICIT"] == nil)
+        precondition(isDisplayUUID(hp.uuid) && isDisplayUUID(hp.uuid.lowercased()))
+        precondition(!isDisplayUUID("2") && !isDisplayUUID("HP 24es") && !isDisplayUUID("4A1B2C3D-0000-1111-2222-33334444555G"))
+
         print("Launcher tests passed (ARM64-only + RunConfig JSON)")
     }
 }

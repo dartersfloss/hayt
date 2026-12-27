@@ -1,5 +1,5 @@
 // Typed resolved Metal bridge configuration matching crates/hayt-metal-proto/src/config.rs.
-// Passed once before Call::Init via Call::Configure (entry 31, ABI 41).
+// Passed once before Call::Init via Call::Configure (entry 31, ABI 42).
 // Verified byte-for-byte by tools/tests/bridge-abi-parity.sh.
 #pragma once
 
@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <string.h>
 
-#define HAYT_BRIDGE_ABI_VERSION 41u
+#define HAYT_BRIDGE_ABI_VERSION 42u
 #define HAYT_BRIDGE_CONFIG_VERSION 1u
 
 struct hayt_bridge_config {

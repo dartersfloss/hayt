@@ -27,7 +27,7 @@ test -f "$TMP/metal-arm64/mast-bridges/hayt-metal/libhayt_metal_mast.dylib"
 export BRIDGE_DYLIB="$TMP/metal-arm64/arm64-unix/hayt_metal.dylib"
 export BRIDGE_MAST_DYLIB="$TMP/metal-arm64/mast-bridges/hayt-metal/libhayt_metal_mast.dylib"
 
-step "Rust <-> Obj-C BridgeConfig ABI 41 parity"
+step "Rust <-> Obj-C BridgeConfig ABI 42 parity"
 sh tools/tests/bridge-abi-parity.sh
 
 step "CLI config resolver & doctor --json"
@@ -51,7 +51,7 @@ swiftc apps/launcher/Bindings.swift apps/launcher/Launch.swift apps/launcher/Run
     tools/tests/Launcher.swift -o "$TMP/launcher-tests"
 "$TMP/launcher-tests"
 
-step "Full 12-file SwiftUI launcher type-check"
+step "Full 13-file SwiftUI launcher type-check"
 if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
     SWIFTC_CHECK="env DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swiftc"
 else
@@ -68,12 +68,14 @@ $SWIFTC_CHECK \
     apps/launcher/Style.swift \
     apps/launcher/SetupGuide.swift \
     apps/launcher/DualSense.swift \
+    apps/launcher/Displays.swift \
     apps/launcher/App.swift \
     apps/launcher/CommunityModel.swift \
     apps/launcher/Community.swift
 
 for test_script in \
     tools/tests/bridge-config-apply.sh \
+    tools/tests/window-display-abi.sh \
     tools/tests/fg-scene-latch.sh \
     tools/tests/residency-teardown.sh \
     tools/tests/visual-shot-roundtrip.sh \
