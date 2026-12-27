@@ -1888,7 +1888,9 @@ mod tests {
             "series-s-1080p-rt",
             "seriesx-1440p-rt",
             "seriesx-1440p-high-rt",
+            "seriesx-1440p-pro-rt",
             "seriesx-4k-rt",
+            "seriesx-4k-pro-rt",
             "bench-seriesx-1440p-nofg",
         ] {
             assert!(names.iter().any(|n| n == expected), "missing profile {expected}");
@@ -1914,6 +1916,47 @@ mod tests {
             let json = resolved.format_json();
             assert!(json.contains("\"effective_hash\""));
             assert!(json.contains("\"manifest\""));
+        }
+    }
+
+    #[test]
+    fn pro_rt_profiles_auto_enable_full_reflections_and_allow_override() {
+        let root = workspace_root();
+        for (name, output, virtual_4k) in [
+            ("seriesx-1440p-pro-rt", "2560x1440", "1"),
+            ("seriesx-4k-pro-rt", "3840x2160", "0"),
+        ] {
+            let resolved = resolve_cli_config(
+                &root,
+                name,
+                Some("gpu=apple9,ram=64,macos=27,runtime=mast"),
+                None,
+                BTreeMap::new(),
+                &[],
+                false,
+            )
+            .unwrap();
+            assert_eq!(resolved.get("HAYT_CONSOLE"), "series-x");
+            assert_eq!(resolved.get("HAYT_OUTPUT"), output);
+            assert_eq!(resolved.get("HAYT_VIRTUAL_4K_UI"), virtual_4k);
+            assert_eq!(resolved.get("HAYT_RAYS"), "1");
+            assert_eq!(resolved.get("HAYT_PRO_LOOK"), "1");
+            assert_eq!(resolved.get("HAYT_FULL_REFLECTIONS"), "1");
+
+            let mut overrides = BTreeMap::new();
+            overrides.insert("HAYT_FULL_REFLECTIONS".to_owned(), "0".to_owned());
+            let overridden = resolve_cli_config(
+                &root,
+                name,
+                Some("gpu=apple9,ram=64,macos=27,runtime=mast"),
+                None,
+                overrides,
+                &[],
+                false,
+            )
+            .unwrap();
+            assert_eq!(overridden.get("HAYT_PRO_LOOK"), "1");
+            assert_eq!(overridden.get("HAYT_FULL_REFLECTIONS"), "0");
         }
     }
 

@@ -227,21 +227,35 @@ struct LauncherTests {
             "unexpected merged HAYT_TITLE_SET: \(gfx.environment["HAYT_TITLE_SET"] ?? "nil")"
         )
 
-        // 8. Curated Advanced optional/experimental switches all carry explanations and emit cleanly
-        precondition(advancedExperimental.count == 8, "expected 8 curated advanced switches, got \(advancedExperimental.count)")
+        // 8. Pro graphics live on Graphics; curated Advanced switches all carry explanations and emit cleanly
+        precondition(proGraphics.count == 2, "expected 2 pro graphics switches, got \(proGraphics.count)")
+        precondition(proGraphics.map(\.id) == ["HAYT_PRO_LOOK", "HAYT_FULL_REFLECTIONS"])
+        for opt in proGraphics {
+            precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
+        }
+        precondition(advancedExperimental.count == 6, "expected 6 curated advanced switches, got \(advancedExperimental.count)")
         for opt in advancedExperimental {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
         var adv = Settings(exe: exe.path, folder: temp.path)
         adv.values["HAYT_DIRECT_TEXTURES"] = "1"
         adv.values["HAYT_PRO_LOOK"] = "1"
+        adv.values["HAYT_FULL_REFLECTIONS"] = "1"
         adv.values["HAYT_IDLE_TEXTURE_MEMORY"] = "30"
         adv.values["HAYT_SERIES_S_POOLS"] = "fit"
         let advEnv = adv.environment
         precondition(advEnv["HAYT_DIRECT_TEXTURES"] == "1")
         precondition(advEnv["HAYT_PRO_LOOK"] == "1")
+        precondition(advEnv["HAYT_FULL_REFLECTIONS"] == "1")
         precondition(advEnv["HAYT_IDLE_TEXTURE_MEMORY"] == "30")
         precondition(advEnv["HAYT_SERIES_S_POOLS"] == "fit")
+        for proProfile in ["seriesx-1440p-pro-rt", "seriesx-4k-pro-rt"] {
+            var p = Settings(exe: exe.path, folder: temp.path)
+            p.values[runProfile.id] = proProfile
+            precondition(runProfile.choices.contains { $0.0 == proProfile }, "missing launcher profile \(proProfile)")
+            precondition(p.supportsOutput("2560x1440"), "\(proProfile) must unlock 1440p")
+            precondition(p.supportsOutput("3840x2160"), "\(proProfile) must unlock 4K")
+        }
 
         // 9. Display mode & preferred display UUID choices
         let hp = ConnectedDisplay(uuid: "4A1B2C3D-0000-1111-2222-333344445555", name: "HP 24es", builtin: false)

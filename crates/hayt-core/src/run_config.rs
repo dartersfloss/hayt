@@ -458,6 +458,8 @@ pub struct UserIntentProfile {
     pub frame_rate: Option<u32>,
     pub keymap: Option<String>,
     pub retina: Option<bool>,
+    pub pro_look: Option<bool>,
+    pub full_reflections: Option<bool>,
 }
 
 /// Metadata entry for every managed configuration variable.
@@ -860,8 +862,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_FIRST_LANE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_TYPED_FUSE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_CHARACTER_GRAPH", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_PRO_LOOK", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: true },
-    SettingSpec { key: "HAYT_FULL_REFLECTIONS", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_PRO_LOOK", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_FULL_REFLECTIONS", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_SERIES_S_POOLS", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_IDLE_TEXTURE_MEMORY", category: SettingCategory::HardwarePolicy, default_value: "60", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DIRECT_TEXTURES", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -1414,6 +1416,12 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         if let Some(v) = i.retina {
             set(&mut entries, "HAYT_METAL_RETINA", if v { "1" } else { "0" }, src.clone());
         }
+        if let Some(v) = i.pro_look {
+            set(&mut entries, "HAYT_PRO_LOOK", if v { "1" } else { "0" }, src.clone());
+        }
+        if let Some(v) = i.full_reflections {
+            set(&mut entries, "HAYT_FULL_REFLECTIONS", if v { "1" } else { "0" }, src.clone());
+        }
         if !pf.title_set.is_empty() {
             let joined = pf
                 .title_set
@@ -1632,6 +1640,34 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             }
         }
         _ => {}
+    }
+
+    // Match crates/hayt-gpu/src/full_reflections.rs: when HAYT_PRO_LOOK=1 and ray tracing
+    // is active, enable full-resolution RT reflections unless explicitly set by profile or env.
+    let pro_look_on = entries
+        .get("HAYT_PRO_LOOK")
+        .is_some_and(|e| e.value.trim() == "1");
+    let rays_enabled = matches!(rays.as_str(), "1" | "hw" | "hybrid" | "compute");
+    let rays_active = rays_enabled
+        && (entries
+            .get("HAYT_METAL_RT")
+            .is_some_and(|e| e.value.trim() == "only")
+            || entries
+                .get("HAYT_BVH_BUILDER")
+                .is_some_and(|e| matches!(e.value.trim(), "1" | "keep")));
+    let full_refl_unset = entries.get("HAYT_FULL_REFLECTIONS").is_none_or(|e| {
+        matches!(
+            e.source,
+            ValueSource::CompiledDefault | ValueSource::HardwarePolicy(_)
+        )
+    });
+    if pro_look_on && rays_active && full_refl_unset {
+        set(
+            &mut entries,
+            "HAYT_FULL_REFLECTIONS",
+            "1",
+            ValueSource::HardwarePolicy("pro-look-full-reflections"),
+        );
     }
 
     // 6. Coded Safety Fallbacks (never silent!)
@@ -2341,5 +2377,122 @@ mod tests {
             "4A1B2C3D-0000-1111-2222-333344445555"
         );
         assert_eq!(explicit.get("HAYT_PREFERRED_DISPLAY_EXPLICIT"), "1");
+    }
+
+    #[test]
+    fn pro_look_auto_enables_full_reflections_with_rays_and_respects_overrides() {
+        // HAYT_PRO_LOOK=1 + HAYT_RAYS=1 (unset HAYT_FULL_REFLECTIONS) -> auto-enables
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_PRO_LOOK".to_owned(), "1".to_owned());
+        env.insert("HAYT_RAYS".to_owned(), "1".to_owned());
+        let auto = resolve(&ResolveInput {
+            explicit_env: env.clone(),
+            ..Default::default()
+        });
+        assert_eq!(auto.get("HAYT_FULL_REFLECTIONS"), "1");
+        assert_eq!(
+            auto.entries["HAYT_FULL_REFLECTIONS"].source,
+            ValueSource::HardwarePolicy("pro-look-full-reflections")
+        );
+
+        // Explicit HAYT_FULL_REFLECTIONS=0 wins
+        let mut env_off = env.clone();
+        env_off.insert("HAYT_FULL_REFLECTIONS".to_owned(), "0".to_owned());
+        let explicit_off = resolve(&ResolveInput {
+            explicit_env: env_off,
+            ..Default::default()
+        });
+        assert_eq!(explicit_off.get("HAYT_FULL_REFLECTIONS"), "0");
+        assert_eq!(
+            explicit_off.entries["HAYT_FULL_REFLECTIONS"].source,
+            ValueSource::ExplicitEnv
+        );
+
+        // Without ray tracing, HAYT_PRO_LOOK=1 does not enable HAYT_FULL_REFLECTIONS
+        let mut no_rays_env = BTreeMap::new();
+        no_rays_env.insert("HAYT_PRO_LOOK".to_owned(), "1".to_owned());
+        no_rays_env.insert("HAYT_RAYS".to_owned(), "0".to_owned());
+        let no_rays = resolve(&ResolveInput {
+            explicit_env: no_rays_env,
+            ..Default::default()
+        });
+        assert_eq!(no_rays.get("HAYT_FULL_REFLECTIONS"), "0");
+        assert_eq!(
+            no_rays.entries["HAYT_FULL_REFLECTIONS"].source,
+            ValueSource::CompiledDefault
+        );
+
+        // Explicit HAYT_FULL_REFLECTIONS=1 works standalone when HAYT_PRO_LOOK=0
+        let mut standalone_env = BTreeMap::new();
+        standalone_env.insert("HAYT_PRO_LOOK".to_owned(), "0".to_owned());
+        standalone_env.insert("HAYT_RAYS".to_owned(), "1".to_owned());
+        standalone_env.insert("HAYT_FULL_REFLECTIONS".to_owned(), "1".to_owned());
+        let standalone = resolve(&ResolveInput {
+            explicit_env: standalone_env,
+            ..Default::default()
+        });
+        assert_eq!(standalone.get("HAYT_FULL_REFLECTIONS"), "1");
+        assert_eq!(
+            standalone.entries["HAYT_FULL_REFLECTIONS"].source,
+            ValueSource::ExplicitEnv
+        );
+
+        // Profile with pro_look = true, lighting = "1", full_reflections = None auto-enables
+        let profile = ProfileFile {
+            name: "test-pro".to_owned(),
+            intent: UserIntentProfile {
+                lighting: Some("1".to_owned()),
+                pro_look: Some(true),
+                full_reflections: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let prof_auto = resolve(&ResolveInput {
+            profile_file: Some(profile.clone()),
+            ..Default::default()
+        });
+        assert_eq!(prof_auto.get("HAYT_PRO_LOOK"), "1");
+        assert_eq!(
+            prof_auto.entries["HAYT_PRO_LOOK"].source,
+            ValueSource::Profile("test-pro".to_owned())
+        );
+        assert_eq!(prof_auto.get("HAYT_FULL_REFLECTIONS"), "1");
+        assert_eq!(
+            prof_auto.entries["HAYT_FULL_REFLECTIONS"].source,
+            ValueSource::HardwarePolicy("pro-look-full-reflections")
+        );
+
+        // Overriding HAYT_PRO_LOOK=0 via ExplicitEnv leaves HAYT_FULL_REFLECTIONS at 0
+        let mut disable_pro = BTreeMap::new();
+        disable_pro.insert("HAYT_PRO_LOOK".to_owned(), "0".to_owned());
+        let prof_disabled = resolve(&ResolveInput {
+            profile_file: Some(profile),
+            explicit_env: disable_pro,
+            ..Default::default()
+        });
+        assert_eq!(prof_disabled.get("HAYT_PRO_LOOK"), "0");
+        assert_eq!(prof_disabled.get("HAYT_FULL_REFLECTIONS"), "0");
+
+        // Profile with explicit full_reflections = false keeps it at 0
+        let profile_half = ProfileFile {
+            name: "test-pro-half".to_owned(),
+            intent: UserIntentProfile {
+                lighting: Some("1".to_owned()),
+                pro_look: Some(true),
+                full_reflections: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let prof_half = resolve(&ResolveInput {
+            profile_file: Some(profile_half),
+            ..Default::default()
+        });
+        assert_eq!(prof_half.get("HAYT_FULL_REFLECTIONS"), "0");
+        assert_eq!(
+            prof_half.entries["HAYT_FULL_REFLECTIONS"].source,
+            ValueSource::Profile("test-pro-half".to_owned())
+        );
     }
 }

@@ -21,7 +21,8 @@ struct Option: Identifiable {
         case "HAYT_KEYS": "On (default)"
         case "HAYT_WINE_RUNTIME": "Mast Framework (default)"
         case "HAYT_PROFILE": "Default (Series S 1080p)"
-        case "HAYT_PRO_LOOK", "HAYT_FULL_REFLECTIONS", "HAYT_DIRECT_TEXTURES",
+        case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
+        case "HAYT_DIRECT_TEXTURES",
              "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY": "Off (default)"
         case "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS": "Automatic (default)"
         default: "Default"
@@ -40,8 +41,8 @@ struct Option: Identifiable {
 }
 
 let runProfile = Option("PROFILE", "Profile",
-    "default:Default (Series S 1080p)|16gb-safe:16 GB Safe|series-s-1080p-rt:Series S 1080p RT|seriesx-1440p-rt:Series X 1440p RT|seriesx-1440p-high-rt:Series X 1440p High RT|seriesx-4k-rt:Series X 4K RT|bench-seriesx-1440p-nofg:Benchmark 1440p (No FG)",
-    "Declarative profile from profiles/*.toml. Hardware policy applies automatically. M4 Max FG=1: 1440p RT ~36.2 fps (28.5 ms GPU); High RT ~33.3–34.0 fps (+2.1 ms GPU); 4K RT ~24.7 fps (+13.9 ms GPU).")
+    "default:Default (Series S 1080p)|16gb-safe:16 GB Safe|series-s-1080p-rt:Series S 1080p RT|seriesx-1440p-rt:Series X 1440p RT|seriesx-1440p-high-rt:Series X 1440p High RT|seriesx-1440p-pro-rt:Series X 1440p Pro RT|seriesx-4k-rt:Series X 4K RT|seriesx-4k-pro-rt:Series X 4K Pro RT|bench-seriesx-1440p-nofg:Benchmark 1440p (No FG)",
+    "Declarative profile from profiles/*.toml. Hardware policy applies automatically. M4 Max FG=1: 1440p RT ~36.2 fps (28.5 ms GPU); High RT ~33.3–34.0 fps (+2.1 ms GPU); 4K RT ~24.7 fps (+13.9 ms GPU). Pro RT profiles enable Pro graphics and full-res RT reflections.")
 let quick = [
     runProfile,
     Option("CONSOLE", "Console profile", "series-x:Series X", "Series X needs more memory and GPU power."),
@@ -156,6 +157,13 @@ let visualPolish = [
     Option("METALFX_UNCOVERED", "Disocclusion shimmer calm", "1:On|0:Off",
            "Gently calms noise revealed behind moving objects on the Metal 4 path. M4 Max 1440p RT FG: ~0 ms GPU impact, 0 hitches.")
 ]
+// Pro fidelity switches (also enabled by the Series X Pro RT profiles).
+let proGraphics = [
+    Option("PRO_LOOK", "Pro graphics preset", "1:On|0:Off",
+           "Raises 38 lighting, shadow, water, hair, volumetric, and texture-tier settings above Series X defaults, plus 5 RT tiers (Ultra BVH/reflections, High GI, RT dynamic/LOD shadows) and full-res RT reflections when ray tracing is on. Never lowers higher overrides."),
+    Option("FULL_REFLECTIONS", "Full-detail RT reflections", "1:On|0:Off",
+           "Traces ray-traced reflections at full render resolution for cleaner mirrors and wet surfaces at extra GPU cost. Enabled automatically with Pro graphics preset when ray tracing is on; set Off here to keep half-res reflections with Pro graphics.")
+]
 // Clean-room title render quality levers composed into HAYT_TITLE_SET (never leaked as synthetic keys).
 let titleQuality = [
     Option("TITLE_FIELD_reflection_quality", "Reflections", "0:Console default (0)|1:Medium (1)|2:High (2)",
@@ -206,10 +214,6 @@ let memoryOptions = [
 ]
 // Curated optional, experimental, and auto-policy override switches shown on the Advanced page.
 let advancedExperimental = [
-    Option("PRO_LOOK", "Pro graphics preset", "1:On|0:Off",
-           "Off by default. Raises 17 internal lighting, shadow, reflection, and foliage settings above Series X defaults. Measured on M4 Max 1440p RT: ~−3.5 fps on downtown scenes, 0 hitches."),
-    Option("FULL_REFLECTIONS", "Full-detail RT reflections", "1:On|0:Off",
-           "Off by default. Removes quality cutbacks in ray-traced reflection shaders for cleaner mirrors and wet surfaces at extra GPU cost."),
     Option("DIRECT_TEXTURES", "Direct textures in game memory", "1:On|0:Off",
            "Off by default (experimental). Reads ~1,400 loaded block-compressed textures straight from game memory in Apple GPU tile order (~40 MB saved; verified on M4 Max & M5). Self-checks on startup and falls back safely if unsupported."),
     Option("METALFX_FG_SHADOWS", "Frame generation shadow check", "1:On|0:Off",
@@ -225,7 +229,7 @@ let advancedExperimental = [
 ]
 let compute = [Option("COMPUTE_PACK", "Compute helpers of your shader folder"), Option("BVH_BRANCH", "Traversal mode", "2:Previous|3:Standard|4:Experimental")]
 let hybrid = [Option("RAYS_PLUS", "Load all replacements")]
-private let commonOptions = quick + display + world + visualPolish + titleQuality + screenEffects + inputOptions + memoryOptions + advancedExperimental
+private let commonOptions = quick + display + world + visualPolish + proGraphics + titleQuality + screenEffects + inputOptions + memoryOptions + advancedExperimental
 let allOptions = commonOptions + compute + hybrid
 
 // Keep the controller page independent of Wine's input and rumble settings.

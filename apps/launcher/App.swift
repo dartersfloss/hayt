@@ -132,6 +132,8 @@ struct Launcher: View {
                             options(world)
                             heading("Visual polish")
                             options(visualPolish)
+                            heading("Pro graphics")
+                            options(proGraphics)
                             heading("Title graphics quality")
                             options(titleQuality)
                             Text("Impact figures are measured on Apple M4 Max (64 GB, 2560 × 1440, MetalFX Balanced, Frame Generation on, 0 hitches). Leaving a control at Default keeps the active profile’s setting.")

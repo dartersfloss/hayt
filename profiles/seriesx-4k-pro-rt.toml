@@ -1,0 +1,23 @@
+name = "seriesx-4k-pro-rt"
+description = "Series X native 4K (3840x2160) RT with Pro graphics preset (43 raised title settings + full-res RT reflections; 36 GB+ / Apple 9-10)"
+
+[intent]
+console = "series-x"
+output = "3840x2160"
+virtual_4k_ui = false
+upscaler = "metalfx"
+upscaler_mode = "balanced"
+frame_generation = true
+lighting = "1"
+pro_look = true
+
+[experimental_overrides]
+HAYT_SHADER_CLEAN_PASSES = "991"
+HAYT_METALFX_CALM = "0.8"
+HAYT_METALFX_CALM_EDGES = "1"
+HAYT_METALFX_RIM = "1"
+HAYT_METALFX_SOFT_LIGHT = "1"
+HAYT_WIRE_OVERLAY = "1"
+HAYT_WIRE_OVERLAY_ONCE = "1"
+HAYT_WIRE_OVERLAY_SPREAD = "1"
+HAYT_MTL4_FG_ASYNC_Q = "1"
