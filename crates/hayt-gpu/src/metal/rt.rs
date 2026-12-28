@@ -44,8 +44,8 @@
 //! shares its source's structure (`crate::rt`).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -678,6 +678,13 @@ pub(crate) fn structure(at: u64) -> Option<Arc<Built>> {
 /// The structure named `at` ends: a build there was refused, so what stood there is not what
 /// The title has there now.
 pub(crate) fn ended(at: u64) {
+    if HAS_DEFERRED.load(Ordering::Acquire) {
+        let mut q = DEFERRED_REHYDRATES.lock().unwrap_or_else(|e| e.into_inner());
+        if q.cancel(at) {
+            REHYDRATE_BUDGET_STATS[2].fetch_add(1, Ordering::Relaxed);
+        }
+        q.sync_flag();
+    }
     let gone = {
         let mut m = map();
         let g = m.remove(&at);
@@ -808,11 +815,175 @@ impl PendingRtBatch {
 /// `[calls_merged, flushes]` recorded under `HAYT_METAL_RT_COALESCE_CALLS=1`.
 static COALESCED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+const MAX_DEFERRED_REHYDRATES: usize = 512;
+
+/// `[deferred, drained, cancelled_or_spilled]` for `HAYT_METAL_RT_REHYDRATE_BUDGET`.
+static REHYDRATE_BUDGET_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static HAS_DEFERRED: AtomicBool = AtomicBool::new(false);
+
+struct DeferredRehydrates {
+    frame: u64,
+    used: usize,
+    queue: VecDeque<Job>,
+}
+
+impl DeferredRehydrates {
+    const fn new() -> Self {
+        Self { frame: u64::MAX, used: 0, queue: VecDeque::new() }
+    }
+
+    fn sync_flag(&self) {
+        HAS_DEFERRED.store(!self.queue.is_empty(), Ordering::Release);
+    }
+
+    fn advance_frame(&mut self, frame: u64) {
+        if self.frame != frame {
+            self.frame = frame;
+            self.used = 0;
+        }
+    }
+
+    fn cancel(&mut self, dest: u64) -> bool {
+        let before = self.queue.len();
+        self.queue.retain(|j| j.dest != dest);
+        let removed = before != self.queue.len();
+        if removed {
+            self.sync_flag();
+        }
+        removed
+    }
+
+    fn take_dest(&mut self, dest: u64) -> Option<Job> {
+        let idx = self.queue.iter().position(|j| j.dest == dest)?;
+        let job = self.queue.remove(idx);
+        self.sync_flag();
+        job
+    }
+
+    fn drain_budget(&mut self, frame: u64, budget: usize, incoming_dests: &[u64]) -> Vec<Job> {
+        self.advance_frame(frame);
+        if !incoming_dests.is_empty() && !self.queue.is_empty() {
+            let before = self.queue.len();
+            self.queue.retain(|j| !incoming_dests.contains(&j.dest));
+            let cancelled = before - self.queue.len();
+            if cancelled > 0 {
+                REHYDRATE_BUDGET_STATS[2].fetch_add(cancelled as u64, Ordering::Relaxed);
+            }
+        }
+        if self.queue.is_empty() || budget == 0 || self.used >= budget {
+            self.sync_flag();
+            return Vec::new();
+        }
+        let take = (budget - self.used).min(self.queue.len());
+        let mut drained = Vec::with_capacity(take);
+        for _ in 0..take {
+            if let Some(job) = self.queue.pop_front() {
+                drained.push(job);
+            }
+        }
+        self.used += drained.len();
+        self.sync_flag();
+        drained
+    }
+
+    fn split_rehydrates(&mut self, frame: u64, budget: usize, jobs: Vec<Job>, asks: &[(u64, u64)]) -> (Vec<Job>, usize, usize) {
+        self.advance_frame(frame);
+        if !jobs.is_empty() && !self.queue.is_empty() {
+            let before = self.queue.len();
+            self.queue.retain(|q| !jobs.iter().any(|j| j.dest == q.dest));
+            let cancelled = before - self.queue.len();
+            if cancelled > 0 {
+                REHYDRATE_BUDGET_STATS[2].fetch_add(cancelled as u64, Ordering::Relaxed);
+            }
+        }
+        if budget == 0 {
+            self.sync_flag();
+            return (jobs, 0, 0);
+        }
+        let mut immediate = Vec::with_capacity(jobs.len().min(budget + 4));
+        let mut deferred = 0usize;
+        let mut spilled = 0usize;
+        for job in jobs {
+            let deferrable = !job.top && !asks.iter().any(|&(name, _)| name == job.dest);
+            if !deferrable || self.used < budget {
+                if !job.top {
+                    self.used += 1;
+                }
+                immediate.push(job);
+            } else {
+                self.queue.push_back(job);
+                deferred += 1;
+                while self.queue.len() > MAX_DEFERRED_REHYDRATES {
+                    if let Some(oldest) = self.queue.pop_front() {
+                        immediate.push(oldest);
+                        spilled += 1;
+                    }
+                }
+            }
+        }
+        self.sync_flag();
+        (immediate, deferred, spilled)
+    }
+}
+
+static DEFERRED_REHYDRATES: Mutex<DeferredRehydrates> = Mutex::new(DeferredRehydrates::new());
+
+fn rehydrate_budget() -> usize {
+    if cfg!(test) { 0 } else { crate::mac_switches::metal_rt_rehydrate_budget() }
+}
+
+/// Applies the per-frame BLAS rehydrate budget, returning `(drained, immediate)`.
+fn schedule_rt_jobs(budget: usize, frame: u64, jobs: Vec<Job>, rehydrate: bool, asks: &[(u64, u64)]) -> (Vec<Job>, Vec<Job>) {
+    if budget == 0 {
+        return (Vec::new(), jobs);
+    }
+    let incoming_dests: Vec<u64> = if HAS_DEFERRED.load(Ordering::Acquire) {
+        jobs.iter().map(|j| j.dest).collect()
+    } else {
+        Vec::new()
+    };
+    let (drained, immediate, deferred, spilled) = {
+        let mut q = DEFERRED_REHYDRATES.lock().unwrap_or_else(|e| e.into_inner());
+        let drained = q.drain_budget(frame, budget, &incoming_dests);
+        if rehydrate {
+            let (immediate, deferred, spilled) = q.split_rehydrates(frame, budget, jobs, asks);
+            (drained, immediate, deferred, spilled)
+        } else {
+            (drained, jobs, 0, 0)
+        }
+    };
+    if deferred > 0 {
+        REHYDRATE_BUDGET_STATS[0].fetch_add(deferred as u64, Ordering::Relaxed);
+    }
+    if !drained.is_empty() {
+        REHYDRATE_BUDGET_STATS[1].fetch_add(drained.len() as u64, Ordering::Relaxed);
+    }
+    if spilled > 0 {
+        REHYDRATE_BUDGET_STATS[2].fetch_add(spilled as u64, Ordering::Relaxed);
+    }
+    (drained, immediate)
+}
+
 /// The title copied the structure named `source` to `dest`: both name one Metal structure
 /// from here on, until either is built at again.
 pub(crate) fn copied(list: usize, dest: u64, source: u64, compact: bool) {
     if crate::mac_switches::metal_rt_coalesce_calls() {
         crate::list::metal::flush_rt(list as crate::object::This);
+    }
+    if HAS_DEFERRED.load(Ordering::Acquire) {
+        let src_job = {
+            let mut q = DEFERRED_REHYDRATES.lock().unwrap_or_else(|e| e.into_inner());
+            if q.cancel(dest) {
+                REHYDRATE_BUDGET_STATS[2].fetch_add(1, Ordering::Relaxed);
+            }
+            q.take_dest(source)
+        };
+        if let (Some(job), Some(m)) = (src_job, super::metal()) {
+            let mut job = Some(job);
+            crate::list::metal::structures(list as crate::object::This, |stream| {
+                record_jobs(m, stream, job.take().into_iter().collect(), true)
+            });
+        }
     }
     // Stage 3 (`HAYT_METAL_RT_COPY`): a bottom level's copy is a structure of its own.
     if copy_on()
@@ -1885,7 +2056,18 @@ fn place(
 pub(crate) fn flush_batch(m: &Metal, stream: &mut Stream, batch: PendingRtBatch) -> (Vec<Kept>, Vec<u64>) {
     COALESCED[0].fetch_add(batch.calls, Ordering::Relaxed);
     COALESCED[1].fetch_add(1, Ordering::Relaxed);
-    let mut kept = record_jobs(m, stream, batch.jobs, batch.rehydrate);
+    let (drained, immediate) = schedule_rt_jobs(rehydrate_budget(), crate::frame::current(), batch.jobs, batch.rehydrate, &batch.asks);
+    let mut kept = if batch.rehydrate {
+        let mut jobs = drained;
+        jobs.extend(immediate);
+        if jobs.is_empty() { Vec::new() } else { record_jobs(m, stream, jobs, true) }
+    } else {
+        let mut k = if drained.is_empty() { Vec::new() } else { record_jobs(m, stream, drained, true) };
+        if !immediate.is_empty() {
+            k.extend(record_jobs(m, stream, immediate, false));
+        }
+        k
+    };
     let mut written = Vec::new();
     kept.extend(answer(stream, &batch.asks, &mut written));
     (kept, written)
@@ -1902,10 +2084,27 @@ pub(crate) fn record(list: usize, jobs: Vec<Job>, rehydrate: bool, asks: Vec<(u6
         return;
     }
     let Some(m) = super::metal() else { return };
-    let mut jobs = Some(jobs);
+    let (drained, immediate) = schedule_rt_jobs(rehydrate_budget(), crate::frame::current(), jobs, rehydrate, &asks);
+    if drained.is_empty() && immediate.is_empty() && asks.is_empty() {
+        return;
+    }
+    let mut drained = Some(drained);
+    let mut immediate = Some(immediate);
     let mut written = Vec::new();
     let done = crate::list::metal::structures(list as crate::object::This, |stream| {
-        let mut kept = record_jobs(m, stream, jobs.take().unwrap_or_default(), rehydrate);
+        let d = drained.take().unwrap_or_default();
+        let imm = immediate.take().unwrap_or_default();
+        let mut kept = if rehydrate {
+            let mut all = d;
+            all.extend(imm);
+            if all.is_empty() { Vec::new() } else { record_jobs(m, stream, all, true) }
+        } else {
+            let mut k = if d.is_empty() { Vec::new() } else { record_jobs(m, stream, d, true) };
+            if !imm.is_empty() {
+                k.extend(record_jobs(m, stream, imm, false));
+            }
+            k
+        };
         kept.extend(answer(stream, &asks, &mut written));
         kept
     });
@@ -3093,6 +3292,15 @@ pub(crate) fn tick() {
             t[0], t[1], t[2], t[3], top_refits(), t[4]
         );
     }
+    let rb_def = REHYDRATE_BUDGET_STATS[0].load(Ordering::Relaxed);
+    if rb_def > 0 {
+        let rb_drain = REHYDRATE_BUDGET_STATS[1].load(Ordering::Relaxed);
+        let rb_cancel = REHYDRATE_BUDGET_STATS[2].load(Ordering::Relaxed);
+        let qlen = DEFERRED_REHYDRATES.lock().unwrap_or_else(|e| e.into_inner()).queue.len();
+        tracing::info!(
+            "metal rt: rehydrate budget: deferred {rb_def}, drained {rb_drain}, cancelled/spilled {rb_cancel}, queued {qlen}"
+        );
+    }
     if let Some(p) = pool() {
         let s = p.state.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!(
@@ -3619,5 +3827,47 @@ mod tests {
             assert!(assigned.insert(e.2), "duplicate free slot {}", e.2);
             assert!(!remaining.contains(&e.2), "assigned slot {} still marked free", e.2);
         }
+    }
+
+    #[test]
+    fn deferred_rehydrates_budget_drain_cancel_copy_and_spill() {
+        let mut d = DeferredRehydrates::new();
+        // 1. 25 rehydrates with budget 12: 12 immediate, 13 deferred.
+        let batch: Vec<Job> = (0..25).map(|i| dummy_job(0x1000 + i * 0x100)).collect();
+        let (imm, def, spilled) = d.split_rehydrates(1, 12, batch, &[]);
+        assert_eq!((imm.len(), def, spilled, d.queue.len()), (12, 13, 0, 13));
+
+        // 2. Top-level and ask-bearing jobs bypass the cap and stay immediate.
+        let mut top_job = dummy_job(0x9000);
+        top_job.top = true;
+        let ask_job = dummy_job(0xA000);
+        let (imm2, def2, spilled2) = d.split_rehydrates(1, 12, vec![top_job, ask_job, dummy_job(0xB000)], &[(0xA000, 0xC000)]);
+        assert_eq!(imm2.iter().map(|j| j.dest).collect::<Vec<_>>(), vec![0x9000, 0xA000]);
+        assert_eq!((def2, spilled2, d.queue.len()), (1, 0, 14));
+
+        // 3. Cancel removes a queued dest; take_dest extracts source for copied().
+        assert!(d.cancel(0x1000 + 13 * 0x100));
+        assert!(!d.cancel(0xDEAD));
+        let extracted = d.take_dest(0x1000 + 14 * 0x100).expect("queued source exists");
+        assert_eq!(extracted.dest, 0x1000 + 14 * 0x100);
+        assert_eq!(d.queue.len(), 12);
+
+        // 4. Cross-frame drain on frame 2 respects budget 12 and cancels incoming dynamic dest.
+        let superseded = 0x1000 + 15 * 0x100;
+        let drained = d.drain_budget(2, 12, &[superseded]);
+        assert_eq!(drained.len(), 11);
+        assert!(!drained.iter().any(|j| j.dest == superseded));
+        assert_eq!(d.queue.len(), 0);
+
+        // 5. MAX_DEFERRED_REHYDRATES cap spills oldest jobs into immediate batch.
+        let mut d2 = DeferredRehydrates::new();
+        let big: Vec<Job> = (0..(MAX_DEFERRED_REHYDRATES as u64 + 10)).map(|i| dummy_job(0x20000 + i * 0x100)).collect();
+        let (imm_big, def_big, spill_big) = d2.split_rehydrates(3, 4, big, &[]);
+        assert_eq!(d2.queue.len(), MAX_DEFERRED_REHYDRATES);
+        assert_eq!(def_big, MAX_DEFERRED_REHYDRATES + 6);
+        assert_eq!(spill_big, 6);
+        assert_eq!(imm_big.len(), 4 + 6);
+        assert_eq!(imm_big[0].dest, 0x20000);
+        assert_eq!(imm_big[4].dest, 0x20000 + 4 * 0x100);
     }
 }

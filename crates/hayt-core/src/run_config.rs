@@ -828,6 +828,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_TEX_MIP_HYGIENE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_AS_HEAP", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_COALESCE_CALLS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_RT_REHYDRATE_BUDGET", category: SettingCategory::DiagnosticOrExperimental, default_value: "32", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_SKIP_STATIC_TLAS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_FREE", category: SettingCategory::EngineBaseline, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_REFIT", category: SettingCategory::EngineBaseline, default_value: "", affects_shader_cache: false },

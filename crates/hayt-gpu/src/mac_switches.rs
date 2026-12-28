@@ -1254,6 +1254,28 @@ pub(crate) fn metal_rt_coalesce_calls() -> bool {
     )
 }
 
+/// mac, `HAYT_METAL_RT_REHYDRATE_BUDGET` (default `32`; `0`: unlimited; needs
+/// [`metal_rt`]): maximum static BLAS rehydrates recorded per frame before
+/// deferring overflow to subsequent frames.
+pub(crate) fn metal_rt_rehydrate_budget() -> usize {
+    static ON: OnceLock<usize> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !metal_rt() {
+            return 0;
+        }
+        let raw = std::env::var("HAYT_METAL_RT_REHYDRATE_BUDGET").ok();
+        let budget = match raw.as_deref().map(str::trim) {
+            Some("0") => 0,
+            Some(s) => s.parse::<usize>().ok().map_or(32, |v| v.clamp(1, 256)),
+            None => 32,
+        };
+        if budget > 0 {
+            tracing::info!("HAYT_METAL_RT_REHYDRATE_BUDGET={budget}: capping per-frame BLAS rehydrates");
+        }
+        budget
+    })
+}
+
 /// mac, `HAYT_METAL_RT_VIEW=1` (off unless set; needs [`metal_rt`]): a map traced
 /// straight down through the scene's Metal top level (the one with the most instances that
 /// name a built bottom level) is drawn in a corner of the picture
