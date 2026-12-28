@@ -721,6 +721,9 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
 /// Logs what the title presents whenever it changes: each plane's
 /// resources as (width, height, host format) (the first plane held a
 /// black 1920x1080 texture while a larger render target held the picture).
+/// `spaces`: the planes' colour spaces when the frame read them (HDR on),
+/// otherwise read once here when the presentation's `(planes, sizes)` change,
+/// so an HDR-off frame never reads the plane parameters.
 #[cfg(windows)]
 fn log_planes(
     frame: u64,
@@ -728,6 +731,7 @@ fn log_planes(
     plane: *const Plane,
     found: &[Vec<This>],
     shown: usize,
+    read_spaces: Option<Vec<u32>>,
     hdr_scene: Option<usize>,
 ) {
     use std::sync::Mutex;
@@ -756,8 +760,15 @@ fn log_planes(
         })
         .collect();
     let picture = crate::hdr::picture(crate::hdr::display_info().is_some(), hdr_scene.is_some());
-    let now = Some((planes, sizes, plane_colour_spaces(planes, plane), picture));
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = last.as_ref().is_none_or(|(p, s, _, _)| *p != planes || *s != sizes);
+    let spaces = spaces_to_log(
+        read_spaces.as_deref(),
+        changed,
+        last.as_ref().map_or(&[][..], |(_, _, s, _)| &s[..]),
+        || plane_colour_spaces(planes, plane),
+    );
+    let now = Some((planes, sizes, spaces, picture));
     if *last != now {
         let (planes, sizes, spaces, picture) = now.as_ref().expect("just set");
         tracing::info!(
@@ -771,6 +782,26 @@ fn log_planes(
             "presented planes: each plane's resources as (width, height, format); the first resource of plane `shown` is shown"
         );
         *last = now;
+    }
+}
+
+/// The colour spaces a presented-planes log line carries. `read`: the
+/// spaces the frame already read for HDR scene detection; `changed`: the
+/// `(planes, sizes)` differ from the last logged line; `last`: the spaces
+/// of that line; `read_spaces`: reads them from the plane parameters.
+/// HDR off (`read` is `None`) reads only when the presentation changes and
+/// otherwise reuses `last`, so an HDR-off frame reads nothing per frame.
+#[cfg(windows)]
+fn spaces_to_log(
+    read: Option<&[u32]>,
+    changed: bool,
+    last: &[u32],
+    read_spaces: impl FnOnce() -> Vec<u32>,
+) -> Vec<u32> {
+    match read {
+        Some(spaces) => spaces.to_vec(),
+        None if changed => read_spaces(),
+        None => last.to_vec(),
     }
 }
 
@@ -797,12 +828,21 @@ fn plane_colour_spaces(planes: u32, plane: *const Plane) -> Vec<u32> {
 }
 
 /// mac (`HAYT_HDR`): the plane holding the title's HDR10 scene, when HDR
-/// output is on and a plane is in colour space 12. Said once when found; a
-/// warning once if the title was told HDR is on but 600 frames passed without
-/// such a plane (the picture then stays SDR on the HDR10 layer).
+/// output is on and a plane is in colour space 12, and the spaces read for
+/// it (shared with [`log_planes`] so they are not read twice a frame). Said
+/// once when found; a warning once if the title was told HDR is on but 600
+/// frames passed without such a plane (the picture then stays SDR on the
+/// HDR10 layer). HDR off: nothing is read, `(None, None)`.
 #[cfg(windows)]
-fn hdr_scene_plane(frame: u64, planes: u32, plane: *const Plane, found: usize) -> Option<usize> {
-    crate::hdr::display_info()?;
+fn hdr_scene_plane(
+    frame: u64,
+    planes: u32,
+    plane: *const Plane,
+    found: usize,
+) -> (Option<usize>, Option<Vec<u32>>) {
+    if crate::hdr::display_info().is_none() {
+        return (None, None);
+    }
     static FOUND: AtomicBool = AtomicBool::new(false);
     let spaces = plane_colour_spaces(planes, plane);
     let scene = crate::hdr::scene_plane(&spaces).filter(|&k| k < found);
@@ -818,7 +858,7 @@ fn hdr_scene_plane(frame: u64, planes: u32, plane: *const Plane, found: usize) -
             "HAYT_HDR: the title was told HDR is on, but no presented plane is in colour space 12 (HDR10); its SDR picture is shown converted to PQ"
         );
     }
-    scene
+    (scene, Some(spaces))
 }
 
 /// The plane whose first resource is shown: `HAYT_PRESENT_PLANE=<n>`
@@ -977,11 +1017,11 @@ extern "system" fn present(
     let found = plane_resources(planes, plane_parameters);
     // mac (`HAYT_HDR`): with HDR output on, the HDR10 scene plane is shown, wherever it is.
     #[cfg(windows)]
-    let hdr_scene = hdr_scene_plane(frame, planes, plane_parameters, found.len());
+    let (hdr_scene, colour_spaces) = hdr_scene_plane(frame, planes, plane_parameters, found.len());
     #[cfg(windows)]
     let shown = hdr_scene.unwrap_or_else(|| shown_plane(&found));
     #[cfg(windows)]
-    log_planes(frame, planes, plane_parameters, &found, shown, hdr_scene);
+    log_planes(frame, planes, plane_parameters, &found, shown, colour_spaces, hdr_scene);
     #[cfg(windows)]
     if crate::metal::on() {
         crate::metal::queue::run_ready();
@@ -1429,5 +1469,28 @@ mod tests {
         assert_eq!(plane_colour_spaces(3, at), [0, 12]);
         assert_eq!(crate::hdr::scene_plane(&plane_colour_spaces(2, at)), Some(1));
         assert!(plane_colour_spaces(2, std::ptr::null()).is_empty());
+    }
+
+    /// `HAYT_HDR`: HDR off reads the plane colour spaces only when the
+    /// presentation changes; HDR on reuses the spaces already read, and
+    /// neither re-reads them for the log.
+    #[cfg(windows)]
+    #[test]
+    fn colour_spaces_are_not_read_per_frame_with_hdr_off() {
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            vec![0u32, 12]
+        };
+        // HDR off, unchanged presentation: no read, previous spaces kept.
+        assert_eq!(spaces_to_log(None, false, &[0, 12], read), [0, 12]);
+        assert_eq!(reads.get(), 0);
+        // HDR off, presentation changed: one read.
+        assert_eq!(spaces_to_log(None, true, &[], read), [0, 12]);
+        assert_eq!(reads.get(), 1);
+        // HDR on: the spaces the scene probe read are reused, no second read.
+        assert_eq!(spaces_to_log(Some(&[0, 12]), true, &[], read), [0, 12]);
+        assert_eq!(spaces_to_log(Some(&[]), false, &[0, 12], read), Vec::<u32>::new());
+        assert_eq!(reads.get(), 1);
     }
 }
