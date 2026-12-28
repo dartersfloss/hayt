@@ -472,6 +472,9 @@ pub(crate) struct Built {
     places: Option<Arc<Places>>,
     /// A bottom level built to allow compaction: where its compacted size is written.
     compacted: Option<Arc<SizeSlot>>,
+    /// The compacted slot was inherited through a refit of an earlier full build. A refit
+    /// writes no compacted size, so the size the slot holds is stale.
+    compacted_from_refit: bool,
     /// Content hash of the last top-level build when `HAYT_METAL_RT_SKIP_STATIC_TLAS=1`.
     tlas_hash: Option<[u64; 2]>,
 }
@@ -852,6 +855,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, compact: bool) {
                         updates: from.updates,
                         places: from.places.clone(),
                         compacted: from.compacted.clone(),
+                        compacted_from_refit: from.compacted_from_refit,
                         tlas_hash: None,
                     })
                 };
@@ -1263,9 +1267,10 @@ fn sizes() -> Option<&'static Sizes> {
 }
 
 /// Whether a compacting copy may use `written` instead of copying at `object` size.
-/// A refit writes no compacted size, so once `updates > 0` the stored size is stale.
-fn can_compact_copy(written: u64, object: u64, updates: u32) -> bool {
-    written > 0 && written < object && updates == 0
+/// `from_refit`: the source inherited its compacted size slot from an earlier full build
+/// through a refit, which writes no compacted size, so the stored size is stale.
+fn can_compact_copy(written: u64, object: u64, from_refit: bool) -> bool {
+    written > 0 && written < object && !from_refit
 }
 
 /// Retired [`SizeSlot`] offsets waiting [`RESTING_FRAMES`] before reuse so in-flight
@@ -1337,7 +1342,7 @@ pub(crate) fn copy_into(m: &Metal, stream: &mut Stream, dest: u64, source: u64, 
         return Vec::new();
     }
     let size = from.compacted.as_ref().map_or(0, |s| s.read());
-    let compacting = compact && compact_on() && can_compact_copy(size, from.object.size, from.updates);
+    let compacting = compact && compact_on() && can_compact_copy(size, from.object.size, from.compacted_from_refit);
     if compact && compact_on() && !compacting {
         STAGE3[4].fetch_add(1, Ordering::Relaxed);
     }
@@ -1369,6 +1374,7 @@ pub(crate) fn copy_into(m: &Metal, stream: &mut Stream, dest: u64, source: u64, 
         updates: from.updates,
         places: from.places.clone(),
         compacted: None,
+        compacted_from_refit: false,
         tlas_hash: None,
     });
     let displaced = {
@@ -2175,6 +2181,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 updates: 0,
                 places: None,
                 compacted: None,
+                compacted_from_refit: false,
                 tlas_hash: None,
             });
             pending.push((job.dest, Some(built)));
@@ -2283,7 +2290,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 object, top: true, empty: false, shared: false, usage: desc.usage,
                 data: Some(data), holds, members: n, positions: None, ranges, side,
                 shape: Vec::new(), sizes: [desc.size, desc.scratch, desc.refit_scratch],
-                updates: refits.unwrap_or(0), places: laid.map(|l| Arc::new(l.0)), compacted: None, tlas_hash,
+                updates: refits.unwrap_or(0), places: laid.map(|l| Arc::new(l.0)), compacted: None, compacted_from_refit: false, tlas_hash,
             });
             if let Some(view) = view {
                 stream.rt_view(built.object.handle, None, VIEW_SIZE, view);
@@ -2312,11 +2319,13 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             if let (Some(slot), Some(sizes)) = (&compacted, sizes()) {
                 pending_sizes.push((object.handle, (sizes.buffer.handle(), slot.0)));
             }
-            // (a refit keeps the size its build wrote)
+            // (a refit keeps the size its build wrote, which the refit itself does not rewrite:
+            // the inherited slot is marked so a compacting copy does not trust it)
+            let compacted_from_refit = refit && standing_slot.is_some();
             let compacted = compacted.or_else(|| standing_slot.clone().filter(|_| refit));
             count(C_BOTTOMS, 1);
             count(C_TRIANGLES, triangles);
-            Arc::new(Built { object, top: false, empty: false, shared: false, usage: desc.usage, data: None, holds: Vec::new(), members: triangles, positions: copy, ranges: Vec::new(), side: None, shape, sizes: [desc.size, desc.scratch, desc.refit_scratch], updates, places: None, compacted, tlas_hash: None })
+            Arc::new(Built { object, top: false, empty: false, shared: false, usage: desc.usage, data: None, holds: Vec::new(), members: triangles, positions: copy, ranges: Vec::new(), side: None, shape, sizes: [desc.size, desc.scratch, desc.refit_scratch], updates, places: None, compacted, compacted_from_refit, tlas_hash: None })
         };
         if rehydrate {
             count(C_REHYDRATES, 1);
@@ -3410,11 +3419,11 @@ mod tests {
     fn compact_copy_rejects_refitted_source() {
         for written in [0u64, 1, 99, 100, 101] {
             for object in [100u64, 200] {
-                for updates in [0u32, 1, 7] {
+                for from_refit in [false, true] {
                     assert_eq!(
-                        can_compact_copy(written, object, updates),
-                        written > 0 && written < object && updates == 0,
-                        "{written} {object} {updates}"
+                        can_compact_copy(written, object, from_refit),
+                        written > 0 && written < object && !from_refit,
+                        "{written} {object} {from_refit}"
                     );
                 }
             }
