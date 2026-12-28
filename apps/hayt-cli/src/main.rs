@@ -148,7 +148,7 @@ enum TopCommand {
 
     /// Clean-room standardized benchmarking, visual A/B, and temporal flicker checks.
     Bench {
-        /// Subcommand: run, ab, score, compare, flicker.
+        /// Subcommand: run, ab, score, compare, flicker, export.
         subcommand: String,
         /// Arguments forwarded directly to tools/bench/<subcommand>.py.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -1381,7 +1381,8 @@ fn run_bench(repo_root: &Path, subcommand: &str, args: &[String]) -> Result<Exit
         "score" => "score_log.py",
         "compare" => "compare_visuals.py",
         "flicker" => "check_burst_flicker.py",
-        other => bail!("unknown bench subcommand '{other}' (expected: run, ab, score, compare, flicker)"),
+        "export" => "export_report.py",
+        other => bail!("unknown bench subcommand '{other}' (expected: run, ab, score, compare, flicker, export)"),
     };
     let path = repo_root.join("tools/bench").join(script);
     if !path.is_file() {

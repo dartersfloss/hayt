@@ -50,3 +50,12 @@ hayt bench ab --runtime arm64-crossarch --arm-a-ref main --arm-b-ref HEAD --prof
 2. **APFS Copy-on-Write Cache Isolation:** Clones the warm shader/pipeline cache via `cp -cR` per arm so Arm A and Arm B cannot cross-contaminate.
 3. **`hayt-run:` Manifest Verification:** Parses the startup manifest from both arms and fails if `host=` or `intent=` hashes diverge (unless `--allow-intent-diff` is explicitly set).
 4. **JSON Baseline Regression Gates (`--baseline-json`):** Enforces `max_gpu_errors`, `max_unmap_waits`, `max_hitches`, `min_fps_med`, `min_fps_p5`, and `require_warm_cache`.
+
+## Sharing a Session as a Benchmark Report (`hayt bench export`)
+
+`hayt bench export <session-log> [--json]` turns one `hayt run` log captured with `HAYT_METAL_STATS=1` into a plain-text report matching the community benchmark form: project, repo and short commit, stock or custom build, Mac details recorded by Hayt, stack, console profile, ray tracing, frame generation OFF, fps average and median, frame ms, GPU ms, cpu_gap ms, p10, slowest 5 seconds, minutes played, hitches, GPU errors, output resolution and upscaler. A value the log does not contain is written as `not recorded`.
+
+- The first 120 seconds are left out (shader warm-up). Under 3 minutes left: exits 2 and says how much longer to play.
+- A log whose `hayt-run:` manifest has `fg=1` is refused.
+- Text only: no user name, home folder, file path, computer name or serial number is included.
+- `--json` prints `{ok, fields, manual, text}`; `manual` lists the form's dropdowns (build type, scene, console profile, ray tracing) that GitHub does not accept in a prefilled link. The launcher's Session page **Benchmark** card starts a frame-generation-off session and opens the Share result sheet for this command.

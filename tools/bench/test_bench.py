@@ -18,6 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ab_pr  # noqa: E402
 import check_burst_flicker  # noqa: E402
+import export_report  # noqa: E402
 import run_bench  # noqa: E402
 import score_log  # noqa: E402
 
@@ -644,6 +645,145 @@ log_lines = [
                 rc = ab_pr.main(["--dry-run", "--runtime", rt, "--profile", "bench-seriesx-1440p-nofg"])
             self.assertEqual(rc, 0)
             self.assertIn(f"runtime={rt}", buf.getvalue())
+
+
+
+
+GOOD_MANIFEST = (
+    "hayt-run: profile=seriesx-1440p-rt intent=11223344 effective=aabbccdd | "
+    "console=series-x out=2560x1440 up=metalfx/balanced rays=1 fg=0 hdr=0 | "
+    "host=apple9/24g/macos26/crossarch | overrides=1 fallbacks=0 warnings=0"
+)
+
+
+def make_bench_log(
+    *,
+    seconds: float = 540.0,
+    fg: str = "0",
+    manifest: bool = True,
+    home_line: bool = True,
+) -> str:
+    """Small made-up session log: one summary every 15 s from 01:00:00Z, fps 30.0-31.6."""
+    from datetime import datetime, timedelta, timezone
+
+    lines: list[str] = []
+    if home_line:
+        lines.append("2026-12-28T00:59:50Z INFO hayt_metal: session log at /Users/alice/hayt")
+    if manifest:
+        lines.append(f"2026-12-28T00:59:51Z INFO {GOOD_MANIFEST.replace('fg=0', 'fg=' + fg)}")
+    start = datetime(2026, 12, 28, 1, 0, 0, tzinfo=timezone.utc)
+    frame = 100
+    step = 0
+    t = 0.0
+    while t <= seconds + 1e-9:
+        fps = 30.0 + (step % 5) * 0.4
+        frame += 450
+        ts = (start + timedelta(seconds=t)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        lines.append(
+            f"{ts} INFO metal frame summary frame={frame} fps={fps:.2f} frame_ms={1000.0 / fps:.1f} "
+            f"gpu_ms={1000.0 / fps - 1.5:.1f} upload_ms=0.4 present_ms=0.2 worst_ms=40 "
+            f"hitches=1 gpu_errors=0 skipped=0"
+        )
+        t += 15.0
+        step += 1
+    return "\n".join(lines) + "\n"
+
+class BenchExportReportTests(unittest.TestCase):
+    def _write(self, tmp: Path, text: str) -> Path:
+        log = tmp / "run.log"
+        log.write_text(text, encoding="utf-8")
+        return log
+
+    def _analyze(self, log: Path) -> dict:
+        old = os.environ.pop("HAYT_REPO_ROOT", None)
+        try:
+            return export_report.analyze(log)
+        finally:
+            if old is not None:
+                os.environ["HAYT_REPO_ROOT"] = old
+
+    def test_good_run_report_has_every_field(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-export-") as td:
+            log = self._write(Path(td), make_bench_log())
+            res = export_report.analyze(log)
+            self.assertTrue(res["ok"], res)
+            text = res["text"]
+            self.assertIn("project: Hayt (dartersfloss)", text)
+            self.assertIn("profile: Xbox Series X", text)
+            self.assertTrue(res["fields"]["ray_tracing"].startswith("Hardware Metal RT"))
+            self.assertTrue(res["fields"]["fg_mode"].startswith("Frame Generation OFF"))
+            self.assertIn("minutes played", res["fields"]["stability"])
+            self.assertIn("avg /", res["fields"]["metrics"])
+            self.assertIn("median native FPS", res["fields"]["metrics"])
+            self.assertIn("slowest 5s", res["fields"]["metrics"])
+            self.assertIn("output 2560x1440", res["fields"]["visuals"])
+            self.assertIn("upscaler metalfx (balanced)", res["fields"]["visuals"])
+            self.assertIn("inner resolution not recorded", res["fields"]["visuals"])
+            # Warm-up: 120 s of 540 s skipped, so about 7 minutes remain (not 9).
+            stability = res["fields"]["stability"]
+            minutes = float(stability.split(" ")[0])
+            self.assertTrue(6.5 <= minutes <= 7.1, stability)
+            # Home-folder path from the log never reaches the report.
+            self.assertNotIn("alice", text)
+            self.assertNotIn("/Users/", text)
+            self.assertNotIn("Mac model: Mac", text)
+
+    def test_too_short_run_says_how_much_longer(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-export-") as td:
+            log = self._write(Path(td), make_bench_log(seconds=240.0))
+            res = export_report.analyze(log)
+            self.assertFalse(res["ok"])
+            # 240 s total leaves 120 s after warm-up: 60 s short.
+            self.assertIn("60 more seconds", res["error"])
+            self.assertEqual(export_report.main([str(log)]), 2)
+
+    def test_frame_generation_on_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-export-") as td:
+            log = self._write(Path(td), make_bench_log(fg="1"))
+            res = export_report.analyze(log)
+            self.assertFalse(res["ok"])
+            self.assertIn("frame generation was on", res["error"])
+
+    def test_missing_values_are_not_recorded_never_guessed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-export-") as td:
+            log = self._write(Path(td), make_bench_log(manifest=False))
+            res = self._analyze(log)
+            self.assertTrue(res["ok"], res)
+            fields = res["fields"]
+            self.assertEqual(fields["hardware"], "not recorded")
+            self.assertEqual(fields["track"], "not recorded")
+            self.assertEqual(fields["profile"], "not recorded")
+            self.assertEqual(fields["ray_tracing"], "not recorded")
+            self.assertEqual(fields["fg_mode"], "not recorded")
+            self.assertIn("output resolution not recorded", fields["visuals"])
+            self.assertIn("upscaler not recorded", fields["visuals"])
+            self.assertIn("inner resolution not recorded", fields["visuals"])
+            self.assertNotIn("Mac", fields["hardware"])
+
+    def test_home_folder_path_is_redacted(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-export-") as td:
+            log = self._write(Path(td), make_bench_log())
+            res = self._analyze(log)
+            blob = res["text"] + json.dumps(res["fields"]) + json.dumps(res["manual"])
+            for bad in ("alice", "/Users/", "/home/", "C:\\Users", "baloo"):
+                self.assertNotIn(bad, blob)
+
+    def test_json_mode_and_prefilled_url(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-export-") as td:
+            log = self._write(Path(td), make_bench_log())
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = export_report.main([str(log), "--json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["manual"], ["build_type", "scene", "profile", "ray_tracing"])
+            url = export_report.prefilled_url("https://example.invalid/issues/new", payload["fields"])
+            self.assertIn("template=benchmark_report.yml", url)
+            self.assertIn("project=Hayt+%28dartersfloss%29", url)
+            for manual in payload["manual"]:
+                self.assertNotIn(manual + "=", url)
+            self.assertIn("metrics=", url)
 
 
 if __name__ == "__main__":
