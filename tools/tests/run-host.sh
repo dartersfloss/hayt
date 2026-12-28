@@ -54,7 +54,7 @@ PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" -m unittest discover -s tools/bench -p "
 step "Bailout-safe live smoke harness self-tests"
 PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" tools/tests/live-smoke.py --self-test
 
-step "Swift launcher unit test suites (BindingTests, Updates, CommunityTests, Launcher)"
+step "Swift launcher unit test suites (BindingTests, Updates, CommunityTests, Launcher, BenchmarkReportTests)"
 swiftc apps/launcher/Bindings.swift tools/tests/BindingTests.swift -o "$TMP/binding-tests"
 "$TMP/binding-tests"
 swiftc apps/launcher/Update.swift tools/tests/Updates.swift -o "$TMP/update-tests"
@@ -65,8 +65,11 @@ swiftc apps/launcher/Bindings.swift apps/launcher/Launch.swift apps/launcher/Run
 swiftc apps/launcher/Bindings.swift apps/launcher/Launch.swift apps/launcher/RunConfig.swift \
     tools/tests/Launcher.swift -o "$TMP/launcher-tests"
 "$TMP/launcher-tests"
+swiftc apps/launcher/Bindings.swift apps/launcher/Launch.swift apps/launcher/RunConfig.swift \
+    apps/launcher/BenchmarkReport.swift tools/tests/BenchmarkReportTests.swift -o "$TMP/benchmark-report-tests"
+"$TMP/benchmark-report-tests"
 
-step "Full 13-file SwiftUI launcher type-check"
+step "Full 14-file SwiftUI launcher type-check"
 if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
     SWIFTC_CHECK="env DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swiftc"
 else
@@ -86,7 +89,8 @@ $SWIFTC_CHECK \
     apps/launcher/Displays.swift \
     apps/launcher/App.swift \
     apps/launcher/CommunityModel.swift \
-    apps/launcher/Community.swift
+    apps/launcher/Community.swift \
+    apps/launcher/BenchmarkReport.swift
 
 for test_script in \
     tools/tests/bridge-config-apply.sh \

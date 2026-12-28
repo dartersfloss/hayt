@@ -44,6 +44,9 @@ final class Session: ObservableObject {
     }
     @Published var running = false
     @Published var settingUp = false
+    @Published var benchmarkModeActive = false
+    @Published var liveBenchmark: LiveBenchmarkStatus?
+    @Published var benchmarkReport: BenchmarkReportParseResult?
     @Published var dmg: URL?
     @Published var arm64Dmg: URL?
     @Published var arm64Loader: URL?
@@ -55,6 +58,7 @@ final class Session: ObservableObject {
     private var task: Process?
     private var temporary = false
     private var timer: Timer?
+    private var telemetrySampler: LiveTelemetrySampler?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -166,17 +170,41 @@ final class Session: ObservableObject {
             let tail = String(decoding: data, as: UTF8.self)
             if output != tail { output = tail }
         }
+        if running, !settingUp, let sampler = telemetrySampler, let pid = task?.processIdentifier {
+            sampler.sample(rootPid: pid)
+            updateLiveBenchmark(sampler: sampler)
+        }
+    }
+
+    private func updateLiveBenchmark(sampler: LiveTelemetrySampler) {
+        let snap = sampler.snapshot
+        let frame = BenchmarkReport.latestFrameSummary(fromTail: output)
+        liveBenchmark = LiveBenchmarkStatus(
+            elapsedText: BenchmarkReport.formatDuration(snap.durationSeconds),
+            latestFPS: frame?.fps,
+            peakRAMGB: Double(snap.peakProcessTreeBytes) / 1_073_741_824.0,
+            thermalLevel: snap.peakThermalLevel,
+            thermalLabel: TelemetrySnapshot.thermalLabel(snap.peakThermalLevel),
+            gpuErrors: frame?.gpuErrors ?? 0,
+            benchmarkMode: benchmarkModeActive
+        )
     }
 
     func cleanUp() {
         if temporary, !running, let log { try? fm.removeItem(at: log) }
     }
 
-    func start(prepareRecent: Bool = false, prewarmMode: String? = nil) {
+    func start(prepareRecent: Bool = false, prewarmMode: String? = nil, benchmarkMode: Bool = false) {
         guard !running else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
         if needsSetup { error = "Missing components. See System for setup instructions."; return }
-        run(settings.process(root: root, prepareRecent: prepareRecent, prewarmMode: prewarmMode), setup: false)
+        run(settings.process(root: root, prepareRecent: prepareRecent, prewarmMode: prewarmMode, benchmarkMode: benchmarkMode),
+            setup: false,
+            benchmarkMode: benchmarkMode && prewarmMode == nil && !prepareRecent)
+    }
+
+    func startBenchmark() {
+        start(benchmarkMode: true)
     }
 
     func setup() {
@@ -205,7 +233,7 @@ final class Session: ObservableObject {
         run(Settings.arm64SetupProcess(root: root, dmg: arm64Dmg ?? dmg, signedLoader: arm64Loader, profile: arm64Profile), setup: true)
     }
 
-    private func run(_ p: Process, setup: Bool) {
+    private func run(_ p: Process, setup: Bool, benchmarkMode: Bool = false) {
         cleanUp()
         do {
             temporary = !setup && !settings.keepLog
@@ -214,6 +242,10 @@ final class Session: ObservableObject {
             let file = dir.appendingPathComponent("hayt-\(UUID().uuidString).log")
             try Data().write(to: file, options: .withoutOverwriting)
             log = file
+            benchmarkReport = nil
+            liveBenchmark = nil
+            benchmarkModeActive = benchmarkMode
+            telemetrySampler = nil
             let writer = try FileHandle(forWritingTo: file)
             defer { try? writer.close() }
             p.standardOutput = writer
@@ -224,6 +256,20 @@ final class Session: ObservableObject {
                     guard let self else { return }
                     self.timer?.invalidate()
                     self.refresh()
+                    if !setup, let sampler = self.telemetrySampler, let logURL = self.log {
+                        let finalSnapshot = sampler.finish(rootPid: nil)
+                        let fullLog = (try? String(contentsOf: logURL, encoding: .utf8)) ?? self.output
+                        self.benchmarkReport = BenchmarkReport.parse(
+                            logText: fullLog,
+                            telemetry: finalSnapshot,
+                            hardware: BenchmarkHardware.current(),
+                            build: BuildMeta.detect(root: root),
+                            benchmarkModeLaunch: self.benchmarkModeActive
+                        )
+                    }
+                    self.telemetrySampler = nil
+                    self.benchmarkModeActive = false
+                    self.liveBenchmark = nil
                     self.running = false
                     self.task = nil
                     self.settingUp = false
@@ -236,7 +282,13 @@ final class Session: ObservableObject {
             output = ""
             running = true
             settingUp = setup
-            status = setup ? "Setting up" : "Running"
+            status = setup ? "Setting up" : (benchmarkMode ? "Benchmarking (FG Off)" : "Running")
+            if !setup {
+                let sampler = LiveTelemetrySampler()
+                sampler.start(rootPid: p.processIdentifier)
+                telemetrySampler = sampler
+                updateLiveBenchmark(sampler: sampler)
+            }
             timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.refresh() }
             }

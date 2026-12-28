@@ -840,7 +840,7 @@ struct Settings: Codable {
         }
     }
 
-    func process(root: URL, prepareRecent: Bool = false, prewarmMode: String? = nil) -> Process {
+    func process(root: URL, prepareRecent: Bool = false, prewarmMode: String? = nil, benchmarkMode: Bool = false) -> Process {
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = RunConfigBridge.cliBinary(root: root) ?? root.appendingPathComponent("target/release/hayt")
@@ -855,6 +855,11 @@ struct Settings: Codable {
         for key in ignoredOverrides { base.removeValue(forKey: key) }
         let launchEnv = launchEnvironment(fsrInstalled: Self.fsrInstalled(root: root))
         var launch = base.merging(launchEnv) { _, new in new }
+        if benchmarkMode && prewarmMode == nil && !prepareRecent {
+            launch["HAYT_METALFX_FG"] = "0"
+            launch["HAYT_METAL_STATS"] = "1"
+            launch["HAYT_METAL_HITCH_MS"] = "100"
+        }
         launch["HAYT_ARM64_TRANSLATOR"] = effectiveTranslator(root: root)
         launch["HAYT_REPO_ROOT"] = root.path
         p.environment = launch

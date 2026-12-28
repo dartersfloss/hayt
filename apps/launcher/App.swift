@@ -70,6 +70,8 @@ struct Launcher: View {
     @ViewState private var showRawOverrides = false
     @ViewState private var copied = false
     @ViewState private var copiedManifest = false
+    @ViewState private var copiedReport = false
+    @ViewState private var showReportPreview = false
     @ViewState private var firstVisit = true
     static let radicleRID = "rad:zGeax8ekE8HBitQ4gYkBPx6ihY3P"
     static let radicleURL = URL(string: "https://radicle.network/nodes/radicle.blackprism.org/rad%3AzGeax8ekE8HBitQ4gYkBPx6ihY3P")!
@@ -414,6 +416,19 @@ struct Launcher: View {
                         Label(s.running ? "View session" : s.needsSetup ? "Set up Hayt" : s.settings.exe.isEmpty ? "Choose .exe" : "Play game",
                               systemImage: s.running ? "waveform" : s.settings.exe.isEmpty ? "folder.fill" : "play.fill")
                     }.buttonStyle(Primary())
+                    if !s.running && !s.needsSetup && !s.settings.exe.isEmpty {
+                        Button {
+                            if let issue = s.settings.problem(root: root) { s.error = issue }
+                            else {
+                                s.startBenchmark()
+                                if s.running { page = .session }
+                            }
+                        } label: {
+                            Label("Benchmark (FG Off)", systemImage: "stopwatch")
+                        }
+                        .buttonStyle(SecondaryCapsule())
+                        .help("Launch with Frame Generation off and stats enabled for a text-only native FPS report.")
+                    }
                     if !s.settings.exe.isEmpty {
                         Button("Change game…") { s.choose("exe") }.buttonStyle(SecondaryCapsule())
                     }
@@ -545,8 +560,116 @@ struct Launcher: View {
         NSWorkspace.shared.open(root.appendingPathComponent(name))
     }
 
+    func saveReportText(_ text: String) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "hayt-benchmark-report.txt"
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            s.error = "Could not save benchmark report.\n\n" + error.localizedDescription
+        }
+    }
+
     var session: some View {
         Group {
+            if s.running, !s.settingUp, let live = s.liveBenchmark {
+                Panel {
+                    HStack(spacing: 8) {
+                        if live.benchmarkMode {
+                            TelemetryChip(text: "FG OFF BENCHMARK", icon: "stopwatch", tint: spiceGlow)
+                        }
+                        TelemetryChip(text: live.elapsedText, icon: "clock")
+                        if let fps = live.latestFPS {
+                            TelemetryChip(text: String(format: "%.1f FPS", fps), icon: "speedometer", tint: ibad)
+                        }
+                        TelemetryChip(text: String(format: "Peak RAM %.2f GB", live.peakRAMGB), icon: "memorychip")
+                        TelemetryChip(text: live.thermalLabel, icon: "thermometer.medium")
+                        TelemetryChip(text: "GPU errors: \(live.gpuErrors)", tint: live.gpuErrors == 0 ? ibad : .red)
+                        Spacer()
+                    }
+                }
+            }
+            if !s.running, !s.settingUp, let result = s.benchmarkReport {
+                switch result {
+                case .ready(let report):
+                    Panel {
+                        HStack {
+                            Label("Benchmark Report (Text Only · FG Off)", systemImage: "stopwatch")
+                                .font(.headline)
+                                .foregroundStyle(spiceGlow)
+                            Spacer()
+                            TelemetryChip(
+                                text: report.warmCache ? "WARM CACHE" : "COLD CACHE",
+                                icon: report.warmCache ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                                tint: report.warmCache ? ibad : spiceGlow
+                            )
+                        }
+                        HStack(spacing: 8) {
+                            TelemetryChip(text: String(format: "%.2f med / %.2f avg FPS", report.fpsMedian, report.fpsMean), tint: ibad)
+                            TelemetryChip(text: String(format: "p10 %.1f / min %.1f", report.fpsP10, report.fpsMin))
+                            TelemetryChip(text: String(format: "%.1f frame / %.1f GPU / %.1f gap ms", report.frameMsMedian, report.gpuMsMedian, report.cpuGapMsMedian))
+                        }
+                        HStack(spacing: 8) {
+                            TelemetryChip(text: BenchmarkReport.formatDuration(report.sessionDurationSeconds), icon: "clock")
+                            if report.telemetry.peakProcessTreeBytes > 0 {
+                                let gb = Double(report.telemetry.peakProcessTreeBytes) / 1_073_741_824.0
+                                TelemetryChip(text: String(format: "Peak RAM %.2f GB", gb), icon: "memorychip")
+                            }
+                            TelemetryChip(text: "Thermal \(report.telemetry.peakThermalLevel) (\(TelemetrySnapshot.thermalLabel(report.telemetry.peakThermalLevel)))", icon: "thermometer.medium")
+                            TelemetryChip(text: "GPU errors: \(report.gpuErrorsMax)", tint: report.gpuErrorsMax == 0 ? ibad : .red)
+                        }
+                        Text(report.hardware.oneLine)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        HStack(spacing: 10) {
+                            Button(copiedReport ? "Copied" : "Copy Text Report") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(report.markdown, forType: .string)
+                                copiedReport = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedReport = false }
+                            }.buttonStyle(.borderedProminent)
+                            if let url = report.submitURL() {
+                                Button {
+                                    NSWorkspace.shared.open(url)
+                                } label: {
+                                    Label("Submit Benchmark ↗", systemImage: "arrow.up.right.square")
+                                }.buttonStyle(.bordered)
+                            }
+                            Button("Save .txt…") {
+                                saveReportText(report.markdown)
+                            }.buttonStyle(.bordered)
+                        }
+                        DisclosureGroup("Preview text report", isExpanded: $showReportPreview) {
+                            Text(report.markdown)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 6)
+                        }
+                    }
+                case .frameGenEnabled:
+                    Panel {
+                        Label("Benchmark report skipped: Frame Generation was active", systemImage: "info.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(spiceGlow)
+                        Text("Use Benchmark (FG Off) on the Play page to capture a clean native FPS text report.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                case .insufficientData(let count):
+                    Panel {
+                        Label("Not enough gameplay windows for a benchmark report", systemImage: "info.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(spiceGlow)
+                        Text("Captured \(count) gameplay 5s window\(count == 1 ? "" : "s"). Play in-world for at least ~30 seconds to generate a text-only benchmark report.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
             Panel {
                 HStack {
                     Text(s.status).font(.title3.bold())
