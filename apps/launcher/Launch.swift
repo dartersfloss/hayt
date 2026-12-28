@@ -764,13 +764,6 @@ struct Settings: Codable {
                 return "Choose a readable path for \(file)."
             }
         }
-        if padActive("HAYT_DUALSENSE_SPEAKER"), padValue("HAYT_DUALSENSE_SPEAKER") == "1" {
-            for file in ["aarch64-unix/hayt_metal.so", "aarch64-windows/hayt_metal.dll"] {
-                if !fm.isReadableFile(atPath: root.appendingPathComponent("target/metal-arm64/" + file).path) {
-                    return "The ARM64 bridge is missing. Run Setup from System or turn off USB speaker trial in Controls → DualSense → Advanced."
-                }
-            }
-        }
         if RunConfigBridge.cliBinary(root: root) == nil {
             return "Build the native hayt CLI first (`cargo build -p hayt-cli --release`) or keep Hayt.app next to setup.sh."
         }
