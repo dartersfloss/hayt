@@ -1,6 +1,8 @@
 //! Log classification for mesh shaders whose standalone outputs exceed
 //! Metal's 32 KiB limit. When mesh-pixel linking is enabled and triggers for
-//! the shader's output size, the standalone translation is not what draws.
+//! the shader's output size, pipeline creation will attempt linking the
+//! standalone translation with the pixel shader; whether that fits is only
+//! known once linking has run (`translate_linked` warns if it does not).
 
 use hayt_shader::emit::METAL_MESH_OUTPUT_BYTES;
 
@@ -8,7 +10,8 @@ use hayt_shader::emit::METAL_MESH_OUTPUT_BYTES;
 pub(super) enum Alone {
     /// Standalone outputs fit within Metal's limit.
     Fits,
-    /// Standalone outputs exceed the limit, but pipelines re-link with the pixel shader.
+    /// Standalone outputs exceed the limit; pipeline creation will attempt
+    /// linking with the pixel shader (the outcome is checked once linking runs).
     Linked,
     /// Standalone outputs exceed the limit and will not be linked down.
     Dropped,

@@ -324,8 +324,8 @@ impl Shader {
                             "shader translated"
                         );
                         // D3DMetal makes such a pipeline and marks it a no-op:
-                        // its draws are dropped without an error, unless the
-                        // pipeline's link with the pixel shader fits.
+                        // its draws are dropped without an error, unless linking
+                        // with the pixel shader brings the outputs under the limit.
                         use hayt_shader::emit::{METAL_MESH_OUTPUT_BYTES, mesh_outputs};
                         if let Some(o) = mesh_outputs(&t.host.dxil)
                             .filter(|_| crate::shader_cache::under_wine())
@@ -336,7 +336,7 @@ impl Shader {
                                     hash = %self.hash,
                                     bytes = o.bytes(),
                                     limit = METAL_MESH_OUTPUT_BYTES,
-                                    "mesh shader outputs alone exceed Metal's limit; pipelines link it with the pixel shader to fit"
+                                    "mesh shader outputs alone exceed Metal's limit; pipeline creation will attempt pixel-shader linking to fit"
                                 ),
                                 mesh_limit::Alone::Dropped => tracing::warn!(
                                     hash = %self.hash,
