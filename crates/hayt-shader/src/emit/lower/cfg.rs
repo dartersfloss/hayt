@@ -497,15 +497,15 @@ impl<'a> Lower<'a> {
         r
     }
 
+    /// Block defining a value, whether by instruction or phi.
+    pub(super) fn def_block(&self, v: Value) -> Option<usize> {
+        self.inst_at.get(&v).or_else(|| self.phi_at.get(&v)).map(|site| site.0)
+    }
+
     /// The block, instruction index, and instruction writing `v`.
     pub(super) fn def_site(&self, v: Value) -> Option<(usize, usize, &'a Inst)> {
-        let b = *self.def_block.get(&v)?;
-        let (i, inst) = self.x.p.blocks[b]
-            .insts
-            .iter()
-            .enumerate()
-            .find(|(_, inst)| inst.writes.iter().any(|w| w.1 == v))?;
-        Some((b, i, inst))
+        let &(b, i) = self.inst_at.get(&v)?;
+        Some((b, i, &self.x.p.blocks[b].insts[i]))
     }
 
     /// The instruction writing `v`.
