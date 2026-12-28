@@ -43,7 +43,8 @@ pub(super) struct GfxState {
     /// Mesh vertex attribute index per output `sig_id` (`None` = `SV_Position`).
     pub mesh_attr_idx: HashMap<u32, Option<u32>>,
     /// Accumulated per-`(sig_id, vidx)` scalar writes for mesh `storeVertexOutput`,
-    /// recording the originating basic block so cross-block SSA dominance is never violated.
+    /// recording the originating DXIL basic block so linear mid-block splits
+    /// (e.g. heap buffer bounds checks) do not trigger false cross-block rejects.
     pub mesh_pending: HashMap<(u32, AirV), (usize, Vec<Option<AirV>>)>,
     /// Optional `air.thread_index_in_simdgroup` argument index when `waveGetLaneIndex` is live.
     pub lane_arg_idx: Option<u32>,
@@ -943,11 +944,11 @@ impl<'a> LowerCtx<'a> {
                     val = self.air.emit(*ab, comp_ty, AirOp::Cast { op: CastOp::Bitcast, v: f });
                 }
                 let is_half = comp_ty == self.f16_ty;
-                let cur_ab = *ab;
+                let cur_bb = self.cur_dx_bb;
                 let ready = {
                     let g = self.gfx.as_mut()?;
-                    let entry = g.mesh_pending.entry((sig_id, vidx)).or_insert_with(|| (cur_ab, vec![None; cols]));
-                    if entry.0 != cur_ab {
+                    let entry = g.mesh_pending.entry((sig_id, vidx)).or_insert_with(|| (cur_bb, vec![None; cols]));
+                    if entry.0 != cur_bb {
                         super::super::set_why("mesh_cross_block_vout");
                         return None;
                     }

@@ -874,9 +874,9 @@ All switches below are shader-cache-neutral (no retranslation required).
     9/10), Direct-AIR omits redundant per-access `ptrtoint` + 2-block heap
     buffer bounds-check diamonds so large fragment shaders compile cleanly and
     fast without triggering backend CFG bloat. On Apple 7/8
-    (`HAYT_METAL_BOUNDS=1`), bounds checks stay enabled with a conservative
-    fragment basic-block guard (`> 700` blocks falls back to
-    `libmetalirconverter`).
+    (`HAYT_METAL_BOUNDS=1`), bounds checks stay enabled using a single
+    `CondBr` diamond per `rawBufferLoad` (clamping partial-straddle OOB lanes
+    to the valid first lane and selecting zero) with full Direct-AIR coverage.
   - Emits standard LLVM VERSION=2 parameter attribute groups (`nounwind`,
     `convergent nounwind`, `nounwind memory(none)`,
     `nounwind memory(argmem: read)`, `convergent nounwind memory(argmem: read)`)
