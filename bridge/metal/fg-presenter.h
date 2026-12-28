@@ -447,6 +447,9 @@ static BOOL fg_present_show_mtl4(HaytFGPresent *job, unsigned image, double hold
             dispatch_group_leave(job->users);
         }];
         if (job->trace) pace_display(drawable, job->frame, image == FG_PRESENT_MADE);
+        const u64 al_frame = job->frame;
+        const int al_real = image == FG_PRESENT_REAL;
+        [drawable addPresentedHandler:^(id<MTLDrawable> d) { al_shown(al_frame, al_real, d.presentedTime); }];
         fg_present_commit(queue, cb, options, drawable, hold);
     }
     os_unfair_lock_unlock(&fg_present_lock);

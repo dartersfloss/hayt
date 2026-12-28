@@ -51,6 +51,17 @@ Adapted code
   clean-room `HAYT_METAL_LAZY_STEP_MB` commit-step sizing (4 MiB default across
   all RAM tiers and Apple GPU families 7–10, 1..=64 MiB range), inspired by the
   lazy-step proposal tracked in Hayt issue #21.
+- bridge/metal/anti-lag.h, bridge/metal/anti-lag-glue.h and the bridge hooks
+  that feed them (bridge/metal/bridge-preamble.h, bridge-present.h,
+  bridge-submit.h, mtl4-fx.h, mtl4-cmd-submit.h, fg-spacing.h), the anti-lag
+  state in crates/hayt-gpu/src/anti_lag.rs and crates/hayt-gpu/src/list/metal.rs,
+  the input read-ahead in crates/hayt-input/src/gameinput.rs and the DualSense
+  report request in crates/hayt-metal-bridge/src/dualsense.rs, and
+  tools/macos/tests/anti-lag.sh: the anti-lag scheme (holding the title ahead
+  of its look at the controller), adapted from earlier GPL-3.0-or-later
+  projects, changed for Hayt; always on, with no switch.
+  Contains parts of HybridMac by bobaknabe,
+  https://github.com/TheHandsomeShr3k/HybridMac
 
 Included third-party material
 -----------------------------

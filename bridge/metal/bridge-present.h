@@ -675,6 +675,9 @@ static void mfx_prewarm(void);
 
 static NTSTATUS present(void *p)
 {
+    struct present_args *al_a = p;
+    const u64 al_frame = al_a->frame;
+    al_presents(al_frame, al_frame);   // the picture's number is that of its present
     // STATUS_DEVICE_REMOVED. Do not acquire more drawables on a revoked device.
     if (atomic_load(&present_revoked)) return 0xc00002b6u;
     if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
@@ -707,6 +710,7 @@ static NTSTATUS present(void *p)
         // Let already-committed copies schedule their presents before any
         // inline frame on a different GPU queue can overtake them.
         if (drop || (!job && !fg_present_stop(NO))) {
+            al_drop(a->frame);
             a->cpu_ns = now_ns() - start;
             if (before_fg) pace_frame(a->frame, a->pipes_left, 0, 0, 0);
             return 0;
@@ -715,6 +719,7 @@ static NTSTATUS present(void *p)
         u64 before_real = !job && before_fg && want_fg ? now_ns() : before_fg;
         id<CAMetalDrawable> drawable = job ? nil : [layer nextDrawable];
         a->waited_ns = job ? 0 : now_ns() - asked;
+        al_got(a->frame, asked, now_ns());           // window pictures, or a slot of the deferred presenter
         if (!job && (a->waited_ns > 100000000ULL || !drawable)) {
             static dispatch_once_t slow_stats_once;
             static int slow_stats_on;
@@ -753,6 +758,7 @@ static NTSTATUS present(void *p)
             drawable_interp = nil;
         }
         if (!job && !drawable) {
+            al_drop(a->frame);
             if (before_fg) pace_frame(a->frame, a->pipes_left, before_real-before_fg, real_ns, 0);
             if (fg_project_enabled || fg_ui_split_enabled || fg_pass_capture_enabled()) {
                 pthread_mutex_lock(&submit_lock);
@@ -1048,8 +1054,15 @@ static NTSTATUS present(void *p)
                                     spacing_delay(&spacing, 0, 1);
                                     os_unfair_lock_unlock(&spacing_lock);
                                 }
+                                al_sends(al_frame, 0);
+                                [drawable_interp addPresentedHandler:^(id<MTLDrawable> d) { al_shown(al_frame, 0, d.presentedTime); }];
+                                [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                    const int al_well = done.status != MTLCommandBufferStatusError;
+                                    al_pair_over('g', al_frame, al_well ? done.GPUStartTime : 0, al_well ? done.GPUEndTime : 0, al_well);
+                                }];
                                 if (before_fg) pace_display(drawable_interp, a->frame, 1);
                                 [cb_interp presentDrawable:drawable_interp];
+                                AL_PART_M3(cb_interp);
                                 commit_timed(cb_interp);
                                 fg_note_shown_kind(HUD_FG_REDSTONE);
                                 ++fg_interp_count;
@@ -1082,6 +1095,7 @@ static NTSTATUS present(void *p)
                                 drawable_interp = nil;
                             } else if (made == 0) {
                                 rs_depth_used = rs_depth_no[rs_turn];
+                                AL_PART_M3(cb_interp);
                                 commit_timed(cb_interp);
                                 fg_need_reset = 0;
                                 rs_prev_layered = (int)rs_layered;
@@ -1389,8 +1403,11 @@ static NTSTATUS present(void *p)
                                 [ienc endEncoding];
 
                                 [fg_retain addObject:fg];
+                                [drawable_interp addPresentedHandler:^(id<MTLDrawable> d) { al_shown(al_frame, 0, d.presentedTime); }];
                                 u64 pace_id = before_fg ? a->frame : 0;
                                 [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                    const int al_well = done.status != MTLCommandBufferStatusError;
+                                    al_pair_over('g', al_frame, al_well ? done.GPUStartTime : 0, al_well ? done.GPUEndTime : 0, al_well);
                                     (void)fg_retain;
                                     if (done.status == MTLCommandBufferStatusError) {
                                         if (error_word) atomic_fetch_add(error_word, 1);
@@ -1421,8 +1438,10 @@ static NTSTATUS present(void *p)
                                     spacing_delay(&spacing, 0, 1);
                                     os_unfair_lock_unlock(&spacing_lock);
                                 }
+                                al_sends(al_frame, 0);
                                 if (before_fg) pace_display(drawable_interp, a->frame, 1);
                                 [cb_interp presentDrawable:drawable_interp];
+                                AL_PART_M3(cb_interp);
                                 commit_timed(cb_interp);
                                 fg_note_shown_kind(HUD_FG_METALFX);
 
@@ -1580,6 +1599,8 @@ static NTSTATUS present(void *p)
         }
         NSMutableArray<id<MTLAllocation>> *pres_defer_unres = defer_unresident_take();
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            const int al_well = done.status != MTLCommandBufferStatusError;
+            al_pair_over('p', al_frame, al_well ? done.GPUStartTime : 0, al_well ? done.GPUEndTime : 0, al_well);
             visual_shot_finish(vshot_tex, vshot_path, vshot_frame, done.status == MTLCommandBufferStatusCompleted);
             defer_unresident_drain(pres_defer_unres);
             if (done.status == MTLCommandBufferStatusError) {
@@ -1597,10 +1618,13 @@ static NTSTATUS present(void *p)
             spacing_delay(&spacing, 0, 1);
             os_unfair_lock_unlock(&spacing_lock);
         }
+        al_sends(al_frame, 1);
+        [drawable addPresentedHandler:^(id<MTLDrawable> d) { al_shown(al_frame, 1, d.presentedTime); }];
         if (before_fg) pace_display(drawable, a->frame, 0);
         if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
         else [commands presentDrawable:drawable];
         mtl4_sync_from_m3(commands);
+        AL_PART_M3(commands);
         commit_timed(commands);
         if (lv_frame) cap_present(lv_next - 1);
         pthread_mutex_unlock(&submit_lock);
