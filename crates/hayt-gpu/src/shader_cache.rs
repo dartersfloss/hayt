@@ -750,7 +750,7 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     let key = if options.dxil_fast_math {
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        h.update(b"dxil fast math");
+        h.update(b"dxil fast math 2");
         *h.finalize().as_bytes()
     } else {
         key
