@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Scratch for one dead-edge proof. A successful check drains the stack.
+/// A tainted condition ends the proof immediately.
+#[derive(Default)]
+struct GuardWalk {
+    stack: Vec<Bool>,
+    seen: Set<Bool>,
+}
+
 impl<'a> Lower<'a> {
     /// Whether no lane that runs the instruction at `site` has been where
     /// `unless` says: a lane that came along such an edge or ran (skipped)
@@ -332,6 +340,8 @@ impl<'a> Lower<'a> {
         // the phi values known there, over the paths so far.
         let mut at: HashMap<(usize, BTreeSet<Reg>), Map<Value, u32>> = HashMap::new();
         let mut visits = 0;
+        let mut guards = GuardWalk::default();
+        let mut memo = Map::default();
         while let Some((b, n, mut env, mut regs)) = work.pop() {
             let block = &p.blocks[b];
             let known: Vec<_> = block
@@ -364,12 +374,15 @@ impl<'a> Lower<'a> {
             if visits > visits_per_block * p.blocks.len() + 64 {
                 return false;
             }
+            // Conditions already checked here stay safe only while the
+            // incoming constants and the set of tainted values are fixed.
+            guards.seen.clear();
             for (i, inst) in block.insts.iter().enumerate() {
                 if regs.is_empty() {
                     break;
                 }
                 let guard = st.guards[b][i];
-                if guard.is_some_and(|g| self.touches(g, &env, &tainted)) {
+                if guard.is_some_and(|g| self.touches(g, &env, &tainted, &mut guards)) {
                     return false;
                 }
                 // The closing branch is the lane's exit, tested below.
@@ -383,6 +396,7 @@ impl<'a> Lower<'a> {
                     if !pure {
                         return false;
                     }
+                    guards.seen.clear();
                     for &(r, w) in &inst.writes {
                         regs.insert(r);
                         tainted.insert(w);
@@ -418,8 +432,9 @@ impl<'a> Lower<'a> {
                     taken,
                     not_taken,
                 } => {
-                    let (no, yes) = self.can_be(when, &env, &mut Map::default());
-                    !(no && yes && self.touches(when, &env, &tainted))
+                    memo.clear();
+                    let (no, yes) = self.can_be(when, &env, &mut memo);
+                    !(no && yes && self.touches(when, &env, &tainted, &mut guards))
                         && (!yes || go(taken, env.clone(), regs.clone()))
                         && (!no || go(not_taken, env, regs))
                 }
@@ -433,9 +448,9 @@ impl<'a> Lower<'a> {
 
     /// Whether deciding `b`, given the values in `env`, may test an atom
     /// of a `tainted` value.
-    pub(super) fn touches(&self, b: Bool, env: &Map<Value, u32>, tainted: &Set<Value>) -> bool {
-        let mut stack = vec![b];
-        let mut seen = Set::default();
+    fn touches(&self, b: Bool, env: &Map<Value, u32>, tainted: &Set<Value>, walk: &mut GuardWalk) -> bool {
+        let GuardWalk { stack, seen } = walk;
+        stack.push(b);
         while let Some(b) = stack.pop() {
             let Some((atom, lo, hi)) = self.x.st.bools.node(b) else {
                 continue;
