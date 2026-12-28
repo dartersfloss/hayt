@@ -125,7 +125,6 @@ pub struct Diagnostic {
     pub message: String,
 }
 
-/// Hardware and OS capability descriptor detected from host or simulated via `--host`.
 /// Physical Mac form factor for thermal/power-aware policy decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -161,6 +160,7 @@ impl fmt::Display for FormFactor {
     }
 }
 
+/// Hardware and OS capability descriptor detected from host or simulated via `--host`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostCaps {
     /// Apple GPU family number: 7 (M1), 8 (M2), 9 (M3/M4), 10 (M5), 11+ (future).
@@ -376,32 +376,50 @@ fn classify_model_name(name: &str) -> FormFactor {
     }
 }
 
+/// Whether `hw.model` is one of the opaque Apple Silicon identifiers (`Mac14,x`..`Mac17,x`)
+/// that name neither a laptop nor a desktop.
+fn is_opaque_mac_model(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed
+        .strip_prefix("Mac")
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Classifies an opaque `MacNN,x` model from an `ioreg -r -c AppleSmartBattery -d 1` probe.
+/// Laptops carry an `AppleSmartBattery` entry; Mac Studio, Mac mini, iMac, and Mac Pro do not.
+/// A failed probe leaves the form factor unknown.
+fn classify_battery_probe(probe_ok: bool, ioreg_out: &str) -> FormFactor {
+    if !probe_ok {
+        return FormFactor::Unknown;
+    }
+    if ioreg_out.contains("AppleSmartBattery") {
+        FormFactor::Laptop
+    } else {
+        FormFactor::Desktop
+    }
+}
+
 fn detect_form_factor() -> FormFactor {
-    if let Ok(out) = std::process::Command::new("sysctl")
+    let model = std::process::Command::new("sysctl")
         .args(["-n", "hw.model"])
         .output()
-        && out.status.success()
-        && let Ok(model) = std::str::from_utf8(&out.stdout)
-    {
-        let ff = classify_model_name(model);
-        if ff != FormFactor::Unknown {
-            return ff;
-        }
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok());
+    let Some(model) = model else {
+        return FormFactor::Unknown;
+    };
+    let ff = classify_model_name(&model);
+    if ff != FormFactor::Unknown || !is_opaque_mac_model(&model) {
+        return ff;
     }
-    // Modern Apple Silicon Macs report opaque `Mac14,x`..`Mac17,x` via hw.model.
-    if let Ok(out) = std::process::Command::new("system_profiler")
-        .arg("SPHardwareDataType")
-        .output()
-        && out.status.success()
-        && let Ok(text) = std::str::from_utf8(&out.stdout)
-    {
-        for line in text.lines() {
-            if let Some(name) = line.trim().strip_prefix("Model Name:") {
-                return classify_model_name(name);
-            }
-        }
+    // Modern Apple Silicon Macs report opaque `Mac14,x`..`Mac17,x` via hw.model. `ioreg` is
+    // lightweight (unlike `system_profiler`, which adds hundreds of ms to each CLI call):
+    // only MacBooks have an `AppleSmartBattery` entry, which separates them from desktops.
+    match std::process::Command::new("ioreg").args(["-r", "-c", "AppleSmartBattery", "-d", "1"]).output() {
+        Ok(out) => classify_battery_probe(out.status.success(), &String::from_utf8_lossy(&out.stdout)),
+        Err(_) => FormFactor::Unknown,
     }
-    FormFactor::Unknown
 }
 
 fn entitlements_allow_disable_library_validation(xml: &str) -> bool {
@@ -2395,6 +2413,19 @@ mod tests {
         assert_eq!(classify_model_name("Macmini9,1"), FormFactor::Desktop);
         assert_eq!(classify_model_name("iMac21,1"), FormFactor::Desktop);
         assert_eq!(classify_model_name("Mac17,8"), FormFactor::Unknown);
+
+        assert!(is_opaque_mac_model("Mac17,8"));
+        assert!(is_opaque_mac_model("Mac14,2"));
+        assert!(!is_opaque_mac_model("MacBookPro18,3"));
+        assert!(!is_opaque_mac_model("Macmini9,1"));
+        assert!(!is_opaque_mac_model("iMac21,1"));
+
+        assert_eq!(
+            classify_battery_probe(true, "+-o AppleSmartBattery <class AppleSmartBattery>"),
+            FormFactor::Laptop
+        );
+        assert_eq!(classify_battery_probe(true, ""), FormFactor::Desktop);
+        assert_eq!(classify_battery_probe(false, ""), FormFactor::Unknown);
 
         let parsed = HostCaps::parse_override("gpu=apple10,ram=24,macos=27,form=desktop", &HostCaps::default()).unwrap();
         assert_eq!(parsed.form_factor, FormFactor::Desktop);
