@@ -26,15 +26,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import score_log  # noqa: E402
 
 PROJECT = "Hayt (dartersfloss)"
+MAIN_REPO = "https://github.com/dartersfloss/hayt"
 WARMUP_SECONDS = 120.0
 MIN_MEASURED_SECONDS = 180.0
 NOT_RECORDED = "not recorded"
 
-STACK_MAST = "Pure ARM64 + Direct Metal - Zero Wine, Zero Rosetta (BareMetalVI, shitisix, Rustory VI)"
-STACK_WINE = (
-    "Hybrid - Wine (Native ARM64 CrossArch or Rosetta 2) + Direct Metal "
-    "(WinMac, Florida Driving Sim, HybridMac, MacBox GDK, ZverDVD, Silica)"
-)
+# The start of each form option; the names the form lists after it are left out here.
+STACK_MAST = "Pure ARM64 + Direct Metal - Zero Wine, Zero Rosetta"
+STACK_WINE = "Hybrid - Wine (Native ARM64 CrossArch or Rosetta 2) + Direct Metal"
 BUILD_STOCK = "Stock release / unmodified main"
 BUILD_CUSTOM = "Custom build (open PRs, local patches, or custom branch)"
 FG_OFF = "Frame Generation OFF (preferred - pure native FPS)"
@@ -161,7 +160,8 @@ def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
 def repo_info(repo: Path | None) -> dict[str, str]:
     """Repo address, short commit, and stock vs custom, from git. Never returns paths.
 
-    A commit that is on upstream/main reports the upstream address and the commit.
+    A commit that is on upstream/main reports the upstream address and the commit. A plain clone
+    of the main repository has no `upstream` remote: its origin/main counts then.
     Any other commit (a fork or a local branch) reports the origin address, the branch
     and the commit.
     """
@@ -170,14 +170,18 @@ def repo_info(repo: Path | None) -> dict[str, str]:
         return info
     upstream_url = github_url(_git(repo, "remote", "get-url", "upstream") or "")
     origin_url = github_url(_git(repo, "remote", "get-url", "origin") or "")
+    main_ref = "upstream/main"
+    if not upstream_url and origin_url and origin_url.lower() == MAIN_REPO:
+        upstream_url = origin_url
+        main_ref = "origin/main"
     sha = _git(repo, "rev-parse", "--short", "HEAD")
     if sha:
         info["commit"] = sha
     branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
     if branch:
         info["branch"] = "detached HEAD" if branch == "HEAD" else branch
-    has_upstream_main = _git(repo, "rev-parse", "--verify", "--quiet", "upstream/main^{commit}") is not None
-    on_upstream = bool(sha and has_upstream_main and _is_ancestor(repo, "HEAD", "upstream/main"))
+    has_upstream_main = _git(repo, "rev-parse", "--verify", "--quiet", f"{main_ref}^{{commit}}") is not None
+    on_upstream = bool(sha and has_upstream_main and _is_ancestor(repo, "HEAD", main_ref))
     info["on_upstream"] = "1" if on_upstream else "0"
     if on_upstream:
         info["url"] = upstream_url or NOT_RECORDED

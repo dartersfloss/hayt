@@ -864,6 +864,19 @@ class BenchExportReportTests(unittest.TestCase):
             self.assertIn("title=", url)
             self.assertIn("template=benchmark_report.yml", url)
 
+    def test_plain_clone_of_the_main_repository_is_a_stock_build(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = self._git_repo(Path(td), on_upstream=True)
+            for args in (
+                ["remote", "remove", "origin"],
+                ["remote", "rename", "upstream", "origin"],
+            ):
+                subprocess.run(["git", "-C", str(work), *args], check=True, capture_output=True)
+            info = export_report.repo_info(work)
+            self.assertEqual(info["url"], "https://github.com/dartersfloss/hayt")
+            self.assertEqual(info["on_upstream"], "1")
+            self.assertEqual(info["build"], export_report.BUILD_STOCK)
+
     def test_source_url_upstream_commit_vs_origin_branch(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hayt-export-git-") as td:
             root = Path(td)
