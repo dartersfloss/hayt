@@ -549,7 +549,7 @@ struct Launcher: View {
                     Button("Change…") { s.chooseSavesFolder() }.disabled(s.running)
                 }
                 Text(s.savesShared
-                     ? "Saves, in-game settings and controls for Hayt, imported from Mast containers and Wine prefixes. Changing the folder copies everything into the new one and leaves the old one as it is; when two copies differ, the newest saves are used and the other copy goes to Backups in the folder."
+                     ? "Saves, in-game settings and controls for Hayt, imported from WinMac, Mast containers and Wine prefixes. Changing the folder copies everything into the new one and leaves the old one as it is; when two copies differ, the newest saves are used and the other copy goes to Backups in the folder."
                      : "HAYT_DATA_DIR, HAYT_SAVES_FOLDER=0 or data_dir in hayt.toml keeps saves elsewhere, so this folder is not used.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
