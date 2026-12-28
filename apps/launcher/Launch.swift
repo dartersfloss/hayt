@@ -699,8 +699,6 @@ struct Settings: Codable {
         if let translator = arm64Translator {
             result["HAYT_WINE_ARM64"] = "1"
             result["HAYT_ARM64_TRANSLATOR"] = translator
-        } else if padActive("HAYT_DUALSENSE_SPEAKER"), padValue("HAYT_DUALSENSE_SPEAKER") == "1" {
-            result["BRIDGE_DIR"] = "metal-speaker-trial"
         }
         // FSR 4 takes MetalFX temporal's place on the same inputs, and frame generation works from them as before.
         if let mode = fsrMode {
@@ -766,10 +764,10 @@ struct Settings: Codable {
                 return "Choose a readable path for \(file)."
             }
         }
-        if environment["BRIDGE_DIR"] == "metal-speaker-trial" {
+        if padActive("HAYT_DUALSENSE_SPEAKER"), padValue("HAYT_DUALSENSE_SPEAKER") == "1" {
             for file in ["aarch64-unix/hayt_metal.so", "aarch64-windows/hayt_metal.dll"] {
-                if !fm.isReadableFile(atPath: root.appendingPathComponent("target/metal-speaker-trial/" + file).path) {
-                    return "Wired speaker support is missing. Run Setup from System or turn off USB speaker trial in Controls → DualSense → Advanced."
+                if !fm.isReadableFile(atPath: root.appendingPathComponent("target/metal-arm64/" + file).path) {
+                    return "The ARM64 bridge is missing. Run Setup from System or turn off USB speaker trial in Controls → DualSense → Advanced."
                 }
             }
         }
