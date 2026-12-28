@@ -130,7 +130,7 @@ merge() {
     for item in "$src"/* "$src"/.[!.]*; do
         [ -e "$item" ] || continue
         name=$(basename "$item")
-        case "$name" in .copying-*|Backups|.DS_Store) continue ;; esac
+        case "$name" in .copying-*|.old-*|Backups|.DS_Store|.hayt-synced-at) continue ;; esac
         if [ ! -e "$dest/$name" ]; then
             copy "$item" "$dest/$name" || return 1
             continue
