@@ -282,7 +282,7 @@ pub(crate) struct Parts<'a> {
 
 enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
-    Retry(Value, Why),
+    Retry(Vec<(Value, Why)>),
     Fail(ShaderError),
 }
 
@@ -291,6 +291,8 @@ thread_local! {
     /// Tests: [`lower_pruned`] makes a fresh [`exchange::Kept`] for each
     /// retry, as each did before they were kept.
     pub(crate) static FRESH_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test the same joins one full attempt at a time.
+    pub(crate) static SINGLE_RETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: the retries [`lower_pruned`] made on this thread.
     pub(crate) static RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests (mac, the marks census): the read marks this thread's
@@ -336,14 +338,16 @@ pub(crate) fn lower_with(
         MARK_SITES.set([0; 7]);
         match Lower::new(parts, &bad, keep, &kept, lockstep).run() {
             Ok(l) => return Ok(l),
-            Err(Stop::Retry(v, why)) => {
+            Err(Stop::Retry(missing)) => {
                 #[cfg(test)]
                 RETRIES.set(RETRIES.get() + 1);
-                if bad.insert(v, why).is_some() {
-                    return Err(ShaderError::Unsupported {
-                        offset: 0,
-                        what: "a phi that does not settle",
-                    });
+                for (v, why) in missing {
+                    if bad.insert(v, why).is_some() {
+                        return Err(ShaderError::Unsupported {
+                            offset: 0,
+                            what: "a phi that does not settle",
+                        });
+                    }
                 }
             }
             Err(Stop::Fail(e)) => return Err(e),
@@ -459,6 +463,9 @@ struct Lower<'a> {
     /// Phis that code reads. Left a std set: [`Lower::live_edges`] starts
     /// its walk in this set's iteration order, and few phis are read.
     read_phis: HashSet<Value>,
+    /// Every phi consulted, including guarded writes whose old value
+    /// does not count as a live read and previously filled phi inputs.
+    observed_phis: Set<Value>,
     params: Map<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
@@ -1190,6 +1197,7 @@ impl<'a> Lower<'a> {
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
+            observed_phis: Set::default(),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             read_marked: Vec::new(),
@@ -1841,6 +1849,7 @@ impl<'a> Lower<'a> {
     fn get(&mut self, v: Value) -> Result<Val, Why> {
         if self.phi_at.contains_key(&v) {
             self.read_phis.insert(v);
+            self.observed_phis.insert(v);
         }
         let found = self.vals.get(&v).copied();
         // Most values have a DXIL form, which is the answer whatever they

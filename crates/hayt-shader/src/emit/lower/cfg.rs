@@ -830,7 +830,8 @@ impl<'a> Lower<'a> {
     pub(super) fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
         let live = self.live_edges();
-        for (v, b, i) in std::mem::take(&mut self.data_phis) {
+        let mut missing = Vec::new();
+        'phis: for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
             let mut incoming = Vec::new();
@@ -839,6 +840,9 @@ impl<'a> Lower<'a> {
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
                 let read = live.contains(&(phi.value, n));
+                if read && self.phi_at.contains_key(&arg) {
+                    self.observed_phis.insert(arg);
+                }
                 let x = match (self.vals.get(&arg).copied(), bit) {
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
                     // No lane from this edge reads it, or no lane comes
@@ -860,7 +864,8 @@ impl<'a> Lower<'a> {
                         self.s.m.undef(self.s.t.i32)
                     }
                     (Some(Val::Bit(_)), false) if read => {
-                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
+                        missing.push((phi.value, "an SCC joined with SGPR values"));
+                        break 'phis;
                     }
                     // A lane mask joined with data at a join every lane
                     // enters along one edge: the register holds the mask's
@@ -871,13 +876,37 @@ impl<'a> Lower<'a> {
                         && (self.x.st.masks.contains_key(&arg) || self.x.st.highs.contains_key(&arg))
                         && self.uniform_join(b) =>
                     {
-                        self.mask_dword(arg).map_err(|w| Stop::Retry(phi.value, w))?
+                        // Omitting this phi could also omit a ballot or a
+                        // cross-half exchange. Rebuild if it fails.
+                        self.observed_phis.insert(phi.value);
+                        match self.mask_dword(arg) {
+                            Ok(x) => x,
+                            Err(why) => {
+                                missing.push((phi.value, why));
+                                break 'phis;
+                            }
+                        }
                     }
                     (Some(Val::Missing(why)), _) if read => {
-                        return Err(Stop::Retry(phi.value, why));
+                        missing.push((phi.value, why));
+                        // A join only forwarded to later joins cannot affect
+                        // the instruction walk, its live edges or an earlier
+                        // live input (including a loop back edge). Propagate
+                        // its failure in order, stopping at the first phi
+                        // whose absence could change any of those decisions.
+                        #[cfg(test)]
+                        if SINGLE_RETRY.get() {
+                            break 'phis;
+                        }
+                        if self.observed_phis.contains(&phi.value) {
+                            break 'phis;
+                        }
+                        self.vals.insert(phi.value, Val::Missing(why));
+                        continue 'phis;
                     }
                     _ if read => {
-                        return Err(Stop::Retry(phi.value, "a join of mismatched values"));
+                        missing.push((phi.value, "a join of mismatched values"));
+                        break 'phis;
                     }
                     _ if bit => self.s.m.bool(false),
                     _ => self.s.m.i32(0),
@@ -885,6 +914,11 @@ impl<'a> Lower<'a> {
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(v, incoming);
+        }
+        // Never emit the provisional module, even if no instruction
+        // observed the failed joins. Rebuild with all of them missing.
+        if !missing.is_empty() {
+            return Err(Stop::Retry(missing));
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
