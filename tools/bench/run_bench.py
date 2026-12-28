@@ -16,11 +16,13 @@ import hashlib
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from dataclasses import dataclass, field
@@ -561,6 +563,159 @@ def extract_hayt_manifest(log_path: Path) -> str | None:
     return None
 
 
+def lock_without_own_versions(lock_text: str) -> str:
+    """Strip `version =` lines from workspace crates (no `source =`), matching `crates/hayt-shader/build.rs`."""
+    out: list[str] = []
+    for i, block in enumerate(lock_text.split("[[package]]")):
+        if i > 0:
+            out.append("[[package]]")
+        own = i > 0 and not any(line.startswith("source = ") for line in block.splitlines())
+        for line in block.splitlines(keepends=True):
+            if not (own and line.startswith("version = ")):
+                out.append(line)
+    return "".join(out)
+
+
+def _shader_input_files(repo: Path) -> list[Path]:
+    shader_dir = repo / "crates" / "hayt-shader"
+    src_dir = shader_dir / "src"
+    if not src_dir.is_dir():
+        return []
+    files: list[Path] = []
+    for p in (
+        repo / "rust-toolchain.toml",
+        shader_dir / "Cargo.toml",
+        shader_dir / "build.rs",
+        repo / "Cargo.lock",
+    ):
+        if p.is_file():
+            files.append(p)
+    files.extend(p for p in src_dir.rglob("*") if p.is_file())
+    files.sort()
+    return files
+
+
+def compute_shader_inputs_digest(repo: Path) -> str:
+    """24-char SHA-256 hex digest over shader translator inputs, mirroring `hayt_shader::SOURCE_HASH`."""
+    files = _shader_input_files(repo)
+    if not files:
+        return "unknown"
+    shader_dir = repo / "crates" / "hayt-shader"
+    h = hashlib.sha256()
+    for p in files:
+        try:
+            rel = p.relative_to(shader_dir).as_posix()
+        except ValueError:
+            try:
+                rel = p.relative_to(repo).as_posix()
+            except ValueError:
+                rel = p.as_posix()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        try:
+            data = p.read_bytes()
+        except OSError:
+            continue
+        if p.name == "Cargo.lock":
+            data = lock_without_own_versions(data.decode("utf-8", errors="replace")).encode("utf-8")
+        h.update(data)
+        h.update(b"\0")
+    return h.hexdigest()[:24]
+
+
+def newest_shader_source_mtime(repo: Path) -> float | None:
+    files = _shader_input_files(repo)
+    if not files:
+        return None
+    mtimes: list[float] = []
+    for p in files:
+        try:
+            mtimes.append(p.stat().st_mtime)
+        except OSError:
+            pass
+    return max(mtimes) if mtimes else None
+
+
+def newest_cache_metallib_mtime(cache_dir: Path) -> float | None:
+    if not cache_dir.is_dir():
+        return None
+    mtimes: list[float] = []
+    for p in cache_dir.rglob("*.metallib"):
+        try:
+            mtimes.append(p.stat().st_mtime)
+        except OSError:
+            pass
+    return max(mtimes) if mtimes else None
+
+
+def cache_needs_offline_prewarm(
+    cache_dir: Path | None,
+    shader_digest: str,
+    markers_db: dict[str, Any],
+    repo: Path,
+) -> tuple[bool, str]:
+    """Return `(needs_prewarm, reason)` for `--prewarm auto`."""
+    if cache_dir is None:
+        return False, "no cache_dir"
+    if not has_populated_metal_cache(cache_dir):
+        return True, "missing metallib or metal-cache shards"
+    prewarm_meta = markers_db.get("_prewarm")
+    recorded = prewarm_meta.get("shader_inputs_digest") if isinstance(prewarm_meta, dict) else None
+    if shader_digest != "unknown":
+        if isinstance(recorded, str) and recorded:
+            if recorded != shader_digest:
+                return True, f"shader inputs changed ({recorded[:8]} -> {shader_digest[:8]})"
+            return False, "shader digest matches"
+        src_mtime = newest_shader_source_mtime(repo)
+        cache_mtime = newest_cache_metallib_mtime(cache_dir)
+        if src_mtime is not None and cache_mtime is not None and src_mtime > cache_mtime:
+            return True, "shader sources newer than legacy cache"
+        return False, "legacy populated cache newer than shader sources"
+    return False, "populated cache"
+
+
+def clone_cache_cow(src: Path, dst: Path) -> None:
+    """Clone a cache directory via APFS CoW (`cp -cR`) on macOS, falling back to `shutil.copytree`."""
+    if dst.exists():
+        shutil.rmtree(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if platform.system() == "Darwin":
+        res = subprocess.run(["cp", "-cR", str(src), str(dst)], check=False)
+        if res.returncode == 0:
+            return
+    shutil.copytree(src, dst)
+
+
+def prune_stale_cache_entries(cache_dir: Path) -> list[str]:
+    """Remove stale shader/archive caches while preserving `pipelines/early-pipelines.txt` and `images/`."""
+    removed: list[str] = []
+    if not cache_dir.is_dir():
+        return removed
+    shaders_dir = cache_dir / "shaders"
+    if shaders_dir.is_dir():
+        for child in sorted(shaders_dir.iterdir()):
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+            removed.append(child.relative_to(cache_dir).as_posix())
+    for entry in sorted(cache_dir.glob("metal-cache-*")):
+        if entry.is_dir():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+        removed.append(entry.relative_to(cache_dir).as_posix())
+    prebuilt = cache_dir / "pipelines" / "prebuilt-metal-pipelines.txt"
+    if prebuilt.exists():
+        prebuilt.unlink()
+        removed.append(prebuilt.relative_to(cache_dir).as_posix())
+    marker = cache_dir / ".bench-warm.json"
+    if marker.exists():
+        marker.unlink()
+        removed.append(marker.relative_to(cache_dir).as_posix())
+    return removed
+
+
 def has_populated_metal_cache(cache_dir: Path | None) -> bool:
     if cache_dir is None or not cache_dir.is_dir():
         return False
@@ -618,8 +773,8 @@ def build_warm_key(
     rays: str,
     hayt_metal4: str,
     runtime: str,
-    repo_sha: str,
     shader_dirs: list[str],
+    shader_inputs_digest: str = "unknown",
 ) -> tuple[str, dict[str, Any]]:
     payload: dict[str, Any] = {
         "track_path": str(track_path.resolve()),
@@ -627,7 +782,7 @@ def build_warm_key(
         "rays": rays,
         "hayt_metal4": hayt_metal4,
         "runtime": runtime,
-        "repo_sha": repo_sha,
+        "shader_inputs_digest": shader_inputs_digest,
         "shader_dirs": shader_dirs,
     }
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:24]
@@ -1485,6 +1640,21 @@ def main() -> int:
     ap.add_argument("--rays", choices=("0", "1", "compute"), help="Optional RAYS override")
     ap.add_argument("--cache-dir", type=Path, help="Explicit HAYT_CACHE_DIR for shader/pipeline caches")
     ap.add_argument(
+        "--clone-cache",
+        type=Path,
+        help="APFS CoW-clone a warm master cache into an isolated temp HAYT_CACHE_DIR (cleaned up on exit)",
+    )
+    ap.add_argument(
+        "--keep-cloned-cache",
+        action="store_true",
+        help="Keep the temporary directory created by --clone-cache after the run exits",
+    )
+    ap.add_argument(
+        "--prune-stale-cache",
+        action="store_true",
+        help="Prune stale shaders/*, metal-cache-*, prebuilt-metal-pipelines.txt, and .bench-warm.json before offline prewarm",
+    )
+    ap.add_argument(
         "--seed-pipelines",
         type=Path,
         help="Optional warm cache root (with pipelines/) or pipelines/ dir to seed before prewarm=recent",
@@ -1636,8 +1806,16 @@ def main() -> int:
         k, v = item.split("=", 1)
         extra_env[k] = v
 
+    if args.clone_cache is not None and args.cache_dir is not None:
+        ap.error("--clone-cache cannot be combined with --cache-dir")
+
+    clone_cache_source: Path | None = args.clone_cache.resolve() if args.clone_cache else None
     resolved_cache_raw = extra_env.get("HAYT_CACHE_DIR") or os.environ.get("HAYT_CACHE_DIR")
-    cache_dir: Path | None = Path(resolved_cache_raw).resolve() if resolved_cache_raw else None
+    cache_dir: Path | None = (
+        clone_cache_source
+        if clone_cache_source is not None
+        else (Path(resolved_cache_raw).resolve() if resolved_cache_raw else None)
+    )
     seed_pipelines: Path | None = args.seed_pipelines.resolve() if args.seed_pipelines else None
 
     if args.runtime == "arm64-mast":
@@ -1678,6 +1856,7 @@ def main() -> int:
     hayt_cmd = resolve_hayt_cli(repo)
 
     repo_sha = git_short_head(repo)
+    shader_inputs_digest = compute_shader_inputs_digest(repo)
     rays_eff = str(combined_overrides.get("HAYT_RAYS", os.environ.get("HAYT_RAYS", "default")))
     metal4_eff = str(
         combined_overrides.get("HAYT_METAL4_CMD", os.environ.get("HAYT_METAL4_CMD", "default"))
@@ -1690,16 +1869,20 @@ def main() -> int:
         rays=rays_eff,
         hayt_metal4=metal4_eff,
         runtime=args.runtime,
-        repo_sha=repo_sha,
         shader_dirs=cache_shader_dirs(cache_dir),
+        shader_inputs_digest=shader_inputs_digest,
     )
 
     if args.prewarm == "always":
         would_offline_prewarm = cache_dir is not None
+        prewarm_reason = "forced (--prewarm always)"
     elif args.prewarm == "auto":
-        would_offline_prewarm = cache_dir is not None and not has_populated_metal_cache(cache_dir)
+        would_offline_prewarm, prewarm_reason = cache_needs_offline_prewarm(
+            cache_dir, shader_inputs_digest, markers_db, repo
+        )
     else:
         would_offline_prewarm = False
+        prewarm_reason = "disabled (--prewarm off)"
 
     if args.warmup == "always":
         would_live_warmup = args.max_warm_passes > 0
@@ -1710,8 +1893,12 @@ def main() -> int:
 
     cache_policy: dict[str, Any] = {
         "cache_dir": str(cache_dir) if cache_dir else None,
+        "clone_cache_source": str(clone_cache_source) if clone_cache_source else None,
+        "prune_stale_cache": bool(args.prune_stale_cache),
+        "shader_inputs_digest": shader_inputs_digest,
         "seed_pipelines": str(seed_pipelines) if seed_pipelines else None,
         "prewarm": args.prewarm,
+        "prewarm_reason": prewarm_reason,
         "warmup": args.warmup,
         "max_warm_passes": args.max_warm_passes,
         "allow_cold": args.allow_cold,
@@ -1775,208 +1962,254 @@ def main() -> int:
             )
             return 1
 
-    run_dir.mkdir(parents=True, exist_ok=True)
-    print(
-        f"[bench-mac] track={args.track} passes={len(passes)} measured={total_measured_s}s "
-        f"runtime={args.runtime} console={args.console} sha={repo_sha} "
-        f"prewarm={args.prewarm} warmup={args.warmup}",
-        file=sys.stderr,
-    )
-    print(f"[bench-mac] run_dir={run_dir}", file=sys.stderr)
-    bg_browsers = detect_chromium_gpu_helpers()
-    if bg_browsers:
-        print(
-            f"[bench-mac] warning: Chromium GPU helper active ({', '.join(bg_browsers)}); "
-            "this can contend with WindowServer/CAMetalLayer nextDrawable and cause 300-980 ms present_wait_ms stalls — "
-            "close the browser for clean A/B pacing",
-            file=sys.stderr,
-        )
+    if clone_cache_source is not None and not clone_cache_source.is_dir():
+        print(f"error: --clone-cache source not found: {clone_cache_source}", file=sys.stderr)
+        return 1
 
-    # Step 1: seed pipelines + offline host prebuild when needed.
-    if cache_dir is not None and seed_pipelines is not None:
-        seed_pipelines_if_needed(cache_dir, seed_pipelines)
-    if args.prewarm == "always" and cache_dir is None:
-        print(
-            "[bench-mac] warning: --prewarm always requires --cache-dir (or HAYT_CACHE_DIR); skipping offline prewarm",
-            file=sys.stderr,
-        )
-    if would_offline_prewarm and cache_dir is not None:
-        ok = run_offline_prewarm(
-            hayt_cmd=hayt_cmd,
-            repo=repo,
-            game=game,
-            profile=args.profile,
-            run_dir=run_dir,
-            cache_dir=cache_dir,
-            base_env=extra_env,
-        )
-        if not ok:
-            return 1
-
-    # Recompute warm key after any offline prewarm so newly populated shader dirs are seen.
-    warm_key, _warm_key_payload = build_warm_key(
-        track_path=track_path,
-        console=args.console,
-        rays=rays_eff,
-        hayt_metal4=metal4_eff,
-        runtime=args.runtime,
-        repo_sha=repo_sha,
-        shader_dirs=cache_shader_dirs(cache_dir),
-    )
-    meta_template["cache_policy"]["warm_key"] = warm_key
-    if args.warmup == "always":
-        need_initial_warmup = args.max_warm_passes > 0
-    elif args.warmup == "auto":
-        need_initial_warmup = args.max_warm_passes > 0 and warm_key not in markers_db
-    else:
-        need_initial_warmup = False
-
-    abort_on_gpu_error = not args.no_abort_on_gpu_error
-    if args.max_live_gpu_gb > 0:
-        max_live_gpu_bytes: int | None = int(args.max_live_gpu_gb * (1024 ** 3))
-    else:
-        host_ram = get_host_ram_bytes()
-        max_live_gpu_bytes = int(host_ram * 0.80) if host_ram else None
-
-    # Step 2: dedicated live warmup pass when track marker is absent (or --warmup always).
-    warm_passes_done = 0
-    if need_initial_warmup:
-        warm_passes_done += 1
-        warm_dir = run_dir / f"warmup-{warm_passes_done}"
-        print(
-            f"[bench-mac] running live warmup pass {warm_passes_done}/{args.max_warm_passes} -> {warm_dir}",
-            file=sys.stderr,
-            flush=True,
-        )
-        if not args.skip_gpu_mem_check:
-            used = wait_for_gpu_memory()
-            if used is not None and used >= GPU_MEM_LIMIT_BYTES:
-                mib = used // (1024 * 1024)
-                print(
-                    f"error: GPU still holds {mib} MiB before warmup; aborting",
-                    file=sys.stderr,
-                )
-                return 1
-        _w_fin, w_err = execute_single_pass(
-            hayt_cmd=hayt_cmd,
-            repo=repo,
-            game=game,
-            profile=args.profile,
-            runtime=args.runtime,
-            mods_dir=mods_dir,
-            passes=passes,
-            pass_dir=warm_dir,
-            extra_env=extra_env,
-            meta_template=meta_template,
-            startup_timeout=args.startup_timeout,
-            pass_timeout=args.pass_timeout,
-            pass_label=f"warmup-{warm_passes_done}",
-            abort_on_gpu_error=abort_on_gpu_error,
-            stall_timeout=args.stall_timeout,
-            max_live_gpu_bytes=max_live_gpu_bytes,
-            cache_dir=cache_dir,
-        )
-        if w_err:
+    cloned_root: Path | None = None
+    try:
+        if clone_cache_source is not None:
+            cloned_root = Path(tempfile.mkdtemp(prefix="hayt-bench-clone-"))
+            cache_dir = cloned_root / "cache"
             print(
-                f"[bench-mac] error: warmup pass failed/aborted (see {warm_dir}); aborting run",
+                f"[bench-mac] cloning cache (APFS CoW): {clone_cache_source} -> {cache_dir}",
                 file=sys.stderr,
             )
-            return 1
+            clone_cache_cow(clone_cache_source, cache_dir)
+            extra_env["HAYT_CACHE_DIR"] = str(cache_dir)
+            marker_file = marker_path_for(cache_dir, log_root)
+            markers_db = load_warm_markers(marker_file)
+            meta_template["cache_policy"]["cache_dir"] = str(cache_dir)
+            meta_template["cache_policy"]["marker_file"] = str(marker_file)
 
-    # Step 3: measured pass with self-healing cold-cache detection & retry.
-    finished = False
-    had_error = False
-    scored: dict[str, Any] | None = None
-    while True:
-        if not args.skip_gpu_mem_check:
-            used = wait_for_gpu_memory()
-            if used is not None and used >= GPU_MEM_LIMIT_BYTES:
-                mib = used // (1024 * 1024)
-                print(
-                    f"error: GPU still holds {mib} MiB before measured pass; aborting",
-                    file=sys.stderr,
-                )
-                return 1
-
-        finished, had_error = execute_single_pass(
-            hayt_cmd=hayt_cmd,
-            repo=repo,
-            game=game,
-            profile=args.profile,
-            runtime=args.runtime,
-            mods_dir=mods_dir,
-            passes=passes,
-            pass_dir=run_dir,
-            extra_env=extra_env,
-            meta_template=meta_template,
-            startup_timeout=args.startup_timeout,
-            pass_timeout=args.pass_timeout,
-            pass_label="measured",
-            abort_on_gpu_error=abort_on_gpu_error,
-            stall_timeout=args.stall_timeout,
-            max_live_gpu_bytes=max_live_gpu_bytes,
-            visual_shots=args.visual_shots,
-            visual_capture=args.visual_capture,
-            visual_burst=max(1, min(16, args.visual_burst)),
-            visual_burst_stride=max(1, min(60, args.visual_burst_stride)),
-            visual_interval=max(0.0, float(args.visual_interval)),
-            visual_fg=args.visual_fg,
-            cache_dir=cache_dir,
-        )
-        scored = run_scorer_json(run_dir)
-        cache_info = (scored or {}).get("cache") or {}
-        is_warm = bool(cache_info.get("warm"))
-        if is_warm or args.warmup == "off" or had_error or not finished:
-            break
-        if warm_passes_done >= args.max_warm_passes:
-            break
-        warm_passes_done += 1
-        archive_dir = run_dir / f"warmup-cold-{warm_passes_done}"
-        reasons = ", ".join(cache_info.get("cold_reasons") or ["unknown"])
+        run_dir.mkdir(parents=True, exist_ok=True)
         print(
-            f"[bench-mac] measured pass was COLD ({reasons}); archiving to {archive_dir} "
-            f"and retrying ({warm_passes_done}/{args.max_warm_passes})...",
+            f"[bench-mac] track={args.track} passes={len(passes)} measured={total_measured_s}s "
+            f"runtime={args.runtime} console={args.console} sha={repo_sha} "
+            f"prewarm={args.prewarm} ({prewarm_reason}) warmup={args.warmup}",
             file=sys.stderr,
-            flush=True,
         )
-        archive_run_artifacts(run_dir, archive_dir)
+        print(f"[bench-mac] run_dir={run_dir}", file=sys.stderr)
+        bg_browsers = detect_chromium_gpu_helpers()
+        if bg_browsers:
+            print(
+                f"[bench-mac] warning: Chromium GPU helper active ({', '.join(bg_browsers)}); "
+                "this can contend with WindowServer/CAMetalLayer nextDrawable and cause 300-980 ms present_wait_ms stalls — "
+                "close the browser for clean A/B pacing",
+                file=sys.stderr,
+            )
 
-    if SCORER.is_file():
-        subprocess.run([sys.executable, str(SCORER), str(run_dir)], check=False)
+        # Step 1: seed pipelines + offline host prebuild when needed.
+        if cache_dir is not None and seed_pipelines is not None:
+            seed_pipelines_if_needed(cache_dir, seed_pipelines)
+        if args.prewarm == "always" and cache_dir is None:
+            print(
+                "[bench-mac] warning: --prewarm always requires --cache-dir (or HAYT_CACHE_DIR); skipping offline prewarm",
+                file=sys.stderr,
+            )
+        if would_offline_prewarm and cache_dir is not None:
+            should_prune = bool(args.prune_stale_cache) or (
+                clone_cache_source is not None and "shader inputs changed" in prewarm_reason
+            )
+            if should_prune:
+                pruned = prune_stale_cache_entries(cache_dir)
+                if pruned:
+                    print(
+                        f"[bench-mac] pruned stale cache entries ({len(pruned)}): {', '.join(pruned)}",
+                        file=sys.stderr,
+                    )
+            ok = run_offline_prewarm(
+                hayt_cmd=hayt_cmd,
+                repo=repo,
+                game=game,
+                profile=args.profile,
+                run_dir=run_dir,
+                cache_dir=cache_dir,
+                base_env=extra_env,
+            )
+            if not ok:
+                return 1
+            markers_db = load_warm_markers(marker_file)
+            markers_db["_prewarm"] = {
+                "shader_inputs_digest": shader_inputs_digest,
+                "updated_utc": utc_now_iso(),
+                "repo_sha": repo_sha,
+            }
+            save_warm_markers(marker_file, markers_db)
 
-    cache_info = (scored or {}).get("cache") or {}
-    is_warm = bool(cache_info.get("warm"))
-    if finished and not had_error and is_warm:
-        post_key, post_payload = build_warm_key(
+        # Recompute warm key after any offline prewarm so newly populated shader dirs are seen.
+        warm_key, _warm_key_payload = build_warm_key(
             track_path=track_path,
             console=args.console,
             rays=rays_eff,
             hayt_metal4=metal4_eff,
             runtime=args.runtime,
-            repo_sha=repo_sha,
             shader_dirs=cache_shader_dirs(cache_dir),
+            shader_inputs_digest=shader_inputs_digest,
         )
-        markers_db = load_warm_markers(marker_file)
-        markers_db[post_key] = {
-            "updated_utc": utc_now_iso(),
-            "run_dir": str(run_dir),
-            "cache": cache_info,
-            "key_payload": post_payload,
-        }
-        save_warm_markers(marker_file, markers_db)
-        print(f"[bench-mac] recorded warm marker: {marker_file} ({post_key})", file=sys.stderr)
+        meta_template["cache_policy"]["warm_key"] = warm_key
+        if args.warmup == "always":
+            need_initial_warmup = args.max_warm_passes > 0
+        elif args.warmup == "auto":
+            need_initial_warmup = args.max_warm_passes > 0 and warm_key not in markers_db
+        else:
+            need_initial_warmup = False
 
-    if had_error or not finished:
-        return 1
-    if not is_warm and not args.allow_cold:
-        reasons = ", ".join(cache_info.get("cold_reasons") or ["unknown"])
-        print(
-            f"[bench-mac] COLD_CACHE_ERROR: final measured pass is still cold ({reasons}). "
-            "Pass --allow-cold to accept it or increase --max-warm-passes.",
-            file=sys.stderr,
-        )
-        return 2
-    return 0
+        abort_on_gpu_error = not args.no_abort_on_gpu_error
+        if args.max_live_gpu_gb > 0:
+            max_live_gpu_bytes: int | None = int(args.max_live_gpu_gb * (1024 ** 3))
+        else:
+            host_ram = get_host_ram_bytes()
+            max_live_gpu_bytes = int(host_ram * 0.80) if host_ram else None
+
+        # Step 2: dedicated live warmup pass when track marker is absent (or --warmup always).
+        warm_passes_done = 0
+        if need_initial_warmup:
+            warm_passes_done += 1
+            warm_dir = run_dir / f"warmup-{warm_passes_done}"
+            print(
+                f"[bench-mac] running live warmup pass {warm_passes_done}/{args.max_warm_passes} -> {warm_dir}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if not args.skip_gpu_mem_check:
+                used = wait_for_gpu_memory()
+                if used is not None and used >= GPU_MEM_LIMIT_BYTES:
+                    mib = used // (1024 * 1024)
+                    print(
+                        f"error: GPU still holds {mib} MiB before warmup; aborting",
+                        file=sys.stderr,
+                    )
+                    return 1
+            _w_fin, w_err = execute_single_pass(
+                hayt_cmd=hayt_cmd,
+                repo=repo,
+                game=game,
+                profile=args.profile,
+                runtime=args.runtime,
+                mods_dir=mods_dir,
+                passes=passes,
+                pass_dir=warm_dir,
+                extra_env=extra_env,
+                meta_template=meta_template,
+                startup_timeout=args.startup_timeout,
+                pass_timeout=args.pass_timeout,
+                pass_label=f"warmup-{warm_passes_done}",
+                abort_on_gpu_error=abort_on_gpu_error,
+                stall_timeout=args.stall_timeout,
+                max_live_gpu_bytes=max_live_gpu_bytes,
+                cache_dir=cache_dir,
+            )
+            if w_err:
+                print(
+                    f"[bench-mac] error: warmup pass failed/aborted (see {warm_dir}); aborting run",
+                    file=sys.stderr,
+                )
+                return 1
+
+        # Step 3: measured pass with self-healing cold-cache detection & retry.
+        finished = False
+        had_error = False
+        scored: dict[str, Any] | None = None
+        while True:
+            if not args.skip_gpu_mem_check:
+                used = wait_for_gpu_memory()
+                if used is not None and used >= GPU_MEM_LIMIT_BYTES:
+                    mib = used // (1024 * 1024)
+                    print(
+                        f"error: GPU still holds {mib} MiB before measured pass; aborting",
+                        file=sys.stderr,
+                    )
+                    return 1
+
+            finished, had_error = execute_single_pass(
+                hayt_cmd=hayt_cmd,
+                repo=repo,
+                game=game,
+                profile=args.profile,
+                runtime=args.runtime,
+                mods_dir=mods_dir,
+                passes=passes,
+                pass_dir=run_dir,
+                extra_env=extra_env,
+                meta_template=meta_template,
+                startup_timeout=args.startup_timeout,
+                pass_timeout=args.pass_timeout,
+                pass_label="measured",
+                abort_on_gpu_error=abort_on_gpu_error,
+                stall_timeout=args.stall_timeout,
+                max_live_gpu_bytes=max_live_gpu_bytes,
+                visual_shots=args.visual_shots,
+                visual_capture=args.visual_capture,
+                visual_burst=max(1, min(16, args.visual_burst)),
+                visual_burst_stride=max(1, min(60, args.visual_burst_stride)),
+                visual_interval=max(0.0, float(args.visual_interval)),
+                visual_fg=args.visual_fg,
+                cache_dir=cache_dir,
+            )
+            scored = run_scorer_json(run_dir)
+            cache_info = (scored or {}).get("cache") or {}
+            is_warm = bool(cache_info.get("warm"))
+            if is_warm or args.warmup == "off" or had_error or not finished:
+                break
+            if warm_passes_done >= args.max_warm_passes:
+                break
+            warm_passes_done += 1
+            archive_dir = run_dir / f"warmup-cold-{warm_passes_done}"
+            reasons = ", ".join(cache_info.get("cold_reasons") or ["unknown"])
+            print(
+                f"[bench-mac] measured pass was COLD ({reasons}); archiving to {archive_dir} "
+                f"and retrying ({warm_passes_done}/{args.max_warm_passes})...",
+                file=sys.stderr,
+                flush=True,
+            )
+            archive_run_artifacts(run_dir, archive_dir)
+
+        if SCORER.is_file():
+            subprocess.run([sys.executable, str(SCORER), str(run_dir)], check=False)
+
+        cache_info = (scored or {}).get("cache") or {}
+        is_warm = bool(cache_info.get("warm"))
+        if finished and not had_error and is_warm:
+            post_key, post_payload = build_warm_key(
+                track_path=track_path,
+                console=args.console,
+                rays=rays_eff,
+                hayt_metal4=metal4_eff,
+                runtime=args.runtime,
+                shader_dirs=cache_shader_dirs(cache_dir),
+                shader_inputs_digest=shader_inputs_digest,
+            )
+            markers_db = load_warm_markers(marker_file)
+            markers_db["_prewarm"] = {
+                "shader_inputs_digest": shader_inputs_digest,
+                "updated_utc": utc_now_iso(),
+                "repo_sha": repo_sha,
+            }
+            markers_db[post_key] = {
+                "updated_utc": utc_now_iso(),
+                "repo_sha": repo_sha,
+                "run_dir": str(run_dir),
+                "cache": cache_info,
+                "key_payload": post_payload,
+            }
+            save_warm_markers(marker_file, markers_db)
+            print(f"[bench-mac] recorded warm marker: {marker_file} ({post_key})", file=sys.stderr)
+
+        if had_error or not finished:
+            return 1
+        if not is_warm and not args.allow_cold:
+            reasons = ", ".join(cache_info.get("cold_reasons") or ["unknown"])
+            print(
+                f"[bench-mac] COLD_CACHE_ERROR: final measured pass is still cold ({reasons}). "
+                "Pass --allow-cold to accept it or increase --max-warm-passes.",
+                file=sys.stderr,
+            )
+            return 2
+        return 0
+    finally:
+        if cloned_root is not None and not args.keep_cloned_cache:
+            shutil.rmtree(cloned_root, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -429,6 +430,188 @@ log_lines = [
             ),
             [500],
         )
+
+    def _make_fake_shader_repo(self, root: Path, *, shader_body: str = "fn a() {}", ext_ver: str = "1.0.0", own_ver: str = "0.1.0") -> Path:
+        shader_src = root / "crates" / "hayt-shader" / "src"
+        shader_src.mkdir(parents=True, exist_ok=True)
+        (root / "crates" / "hayt-shader" / "Cargo.toml").write_text('[package]\nname = "hayt-shader"\n', encoding="utf-8")
+        (root / "crates" / "hayt-shader" / "build.rs").write_text("fn main() {}\n", encoding="utf-8")
+        (shader_src / "lib.rs").write_text(shader_body, encoding="utf-8")
+        (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.88.0"\n', encoding="utf-8")
+        (root / "Cargo.lock").write_text(
+            f'version = 4\n\n[[package]]\nname = "hayt-shader"\nversion = "{own_ver}"\n\n'
+            f'[[package]]\nname = "ext-dep"\nversion = "{ext_ver}"\nsource = "registry+https://example.invalid"\n',
+            encoding="utf-8",
+        )
+        return root
+
+    def _make_populated_cache(self, root: Path, shader_bucket: str = "aaaa1111bbbb2222") -> Path:
+        sdir = root / "shaders" / shader_bucket
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "00.metallib").write_bytes(b"MTLB")
+        mcache = root / "metal-cache-m4-v2-test"
+        mcache.mkdir(parents=True, exist_ok=True)
+        (mcache / "00.bin").write_bytes(b"1")
+        (mcache / "01.bin").write_bytes(b"2")
+        pdir = root / "pipelines"
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "early-pipelines.txt").write_text("early\n", encoding="utf-8")
+        (pdir / "prebuilt-metal-pipelines.txt").write_text("prebuilt\n", encoding="utf-8")
+        idir = root / "images"
+        idir.mkdir(parents=True, exist_ok=True)
+        (idir / "img.bin").write_bytes(b"img")
+        return root
+
+    def test_compute_shader_inputs_digest_ignores_own_version_and_docs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-digest-") as td:
+            repo = self._make_fake_shader_repo(Path(td))
+            base = run_bench.compute_shader_inputs_digest(repo)
+            self.assertEqual(len(base), 24)
+            # Non-shader doc edits and workspace crate version bumps keep the same digest.
+            (repo / "README.md").write_text("hello\n", encoding="utf-8")
+            self._make_fake_shader_repo(repo, own_ver="0.2.0")
+            self.assertEqual(run_bench.compute_shader_inputs_digest(repo), base)
+            # Shader source edit changes digest.
+            self._make_fake_shader_repo(repo, shader_body="fn b() {}", own_ver="0.2.0")
+            changed_src = run_bench.compute_shader_inputs_digest(repo)
+            self.assertNotEqual(changed_src, base)
+            # External dependency version bump changes digest.
+            self._make_fake_shader_repo(repo, shader_body="fn b() {}", ext_ver="2.0.0", own_ver="0.2.0")
+            self.assertNotEqual(run_bench.compute_shader_inputs_digest(repo), changed_src)
+
+    def test_build_warm_key_tracks_shader_digest_not_repo_sha(self) -> None:
+        track = Path("/tmp/fake-track.toml")
+        k1, _ = run_bench.build_warm_key(
+            track_path=track,
+            console="series-x",
+            rays="1",
+            hayt_metal4="default",
+            runtime="arm64-mast",
+            shader_dirs=["aaaa1111bbbb2222"],
+            shader_inputs_digest="111122223333444455556666",
+        )
+        k2, _ = run_bench.build_warm_key(
+            track_path=track,
+            console="series-x",
+            rays="1",
+            hayt_metal4="default",
+            runtime="arm64-mast",
+            shader_dirs=["aaaa1111bbbb2222"],
+            shader_inputs_digest="111122223333444455556666",
+        )
+        k3, _ = run_bench.build_warm_key(
+            track_path=track,
+            console="series-x",
+            rays="1",
+            hayt_metal4="default",
+            runtime="arm64-mast",
+            shader_dirs=["aaaa1111bbbb2222"],
+            shader_inputs_digest="999988887777666655554444",
+        )
+        self.assertEqual(k1, k2)
+        self.assertNotEqual(k1, k3)
+
+    def test_cache_needs_offline_prewarm_matrix(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-prewarm-mat-") as td:
+            root = Path(td)
+            repo = self._make_fake_shader_repo(root / "repo")
+            digest = run_bench.compute_shader_inputs_digest(repo)
+
+            empty = root / "empty"
+            empty.mkdir()
+            need, _ = run_bench.cache_needs_offline_prewarm(empty, digest, {}, repo)
+            self.assertTrue(need)
+
+            cache = self._make_populated_cache(root / "cache")
+            need, _ = run_bench.cache_needs_offline_prewarm(cache, digest, {"_prewarm": {"shader_inputs_digest": digest}}, repo)
+            self.assertFalse(need)
+
+            need, reason = run_bench.cache_needs_offline_prewarm(cache, digest, {"_prewarm": {"shader_inputs_digest": "deadbeef00000000"}}, repo)
+            self.assertTrue(need)
+            self.assertIn("shader inputs changed", reason)
+
+            # Legacy un-stamped cache: older than shader source -> prewarm; newer -> skip.
+            lib = cache / "shaders" / "aaaa1111bbbb2222" / "00.metallib"
+            for f in run_bench._shader_input_files(repo):
+                os.utime(f, (2000, 2000))
+            os.utime(lib, (1000, 1000))
+            need, _ = run_bench.cache_needs_offline_prewarm(cache, digest, {}, repo)
+            self.assertTrue(need)
+            os.utime(lib, (3000, 3000))
+            need, _ = run_bench.cache_needs_offline_prewarm(cache, digest, {}, repo)
+            self.assertFalse(need)
+
+    def test_prune_stale_cache_entries_preserves_early_pipelines_and_images(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-prune-") as td:
+            cache = self._make_populated_cache(Path(td) / "cache")
+            (cache / ".bench-warm.json").write_text("{}", encoding="utf-8")
+            removed = run_bench.prune_stale_cache_entries(cache)
+            self.assertIn("shaders/aaaa1111bbbb2222", removed)
+            self.assertIn("metal-cache-m4-v2-test", removed)
+            self.assertIn("pipelines/prebuilt-metal-pipelines.txt", removed)
+            self.assertIn(".bench-warm.json", removed)
+            self.assertTrue((cache / "pipelines" / "early-pipelines.txt").is_file())
+            self.assertTrue((cache / "images" / "img.bin").is_file())
+            self.assertFalse((cache / "pipelines" / "prebuilt-metal-pipelines.txt").exists())
+
+    def test_clone_cache_cow_and_dry_run_flags(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-clone-") as td:
+            tmp = Path(td)
+            src = self._make_populated_cache(tmp / "master")
+            dst = tmp / "copy"
+            run_bench.clone_cache_cow(src, dst)
+            self.assertTrue((dst / "shaders" / "aaaa1111bbbb2222" / "00.metallib").is_file())
+
+            repo = self._make_fake_shader_repo(tmp / "repo")
+            (tmp / "virage.dll").write_bytes(b"MZ")
+            tracks = tmp / "tracks" / "zones"
+            tracks.mkdir(parents=True)
+            (tracks / "demo.toml").write_text(
+                '[route]\nmotion = "actor"\nstart = [0, 0, 0]\nend = [10, 0, 0]\n\n[[passes]]\nname = "p1"\nseconds = 20\n',
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            old_argv = sys.argv
+            try:
+                sys.argv = [
+                    "run_bench.py",
+                    "--repo", str(repo),
+                    "--game", str(tmp / "game.exe"),
+                    "--mods-dir", str(tmp),
+                    "--tracks-dir", str(tmp / "tracks"),
+                    "--track", "demo",
+                    "--clone-cache", str(src),
+                    "--dry-run",
+                ]
+                with redirect_stdout(buf):
+                    rc = run_bench.main()
+            finally:
+                sys.argv = old_argv
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue().split("\n\nCommand:", 1)[0])
+            cp = payload["cache_policy"]
+            self.assertEqual(cp["clone_cache_source"], str(src.resolve()))
+            self.assertEqual(cp["shader_inputs_digest"], run_bench.compute_shader_inputs_digest(repo))
+
+            # Combining --clone-cache and --cache-dir must be rejected.
+            old_argv = sys.argv
+            try:
+                sys.argv = [
+                    "run_bench.py",
+                    "--repo", str(repo),
+                    "--game", str(tmp / "game.exe"),
+                    "--mods-dir", str(tmp),
+                    "--tracks-dir", str(tmp / "tracks"),
+                    "--track", "demo",
+                    "--clone-cache", str(src),
+                    "--cache-dir", str(dst),
+                    "--dry-run",
+                ]
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                    run_bench.main()
+                self.assertEqual(ctx.exception.code, 2)
+            finally:
+                sys.argv = old_argv
 
 
 if __name__ == "__main__":
