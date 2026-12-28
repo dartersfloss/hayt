@@ -1,3 +1,5 @@
 # HTTPS Git mirrors the launcher asks for release tags when GitHub does not answer, one per line, in order.
 # A mirror release installs only if its tag is SSH-signed by a key in release-signers.txt.
-# Add Hayt's own HTTPS Git mirror URLs here before publishing mirror-backed releases.
+https://radicle.blackprism.org/zGeax8ekE8HBitQ4gYkBPx6ihY3P.git
+https://oak.radicle.garden/zGeax8ekE8HBitQ4gYkBPx6ihY3P.git
+https://seed.radicle.at/zGeax8ekE8HBitQ4gYkBPx6ihY3P.git

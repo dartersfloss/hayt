@@ -71,6 +71,8 @@ struct Launcher: View {
     @ViewState private var copied = false
     @ViewState private var copiedManifest = false
     @ViewState private var firstVisit = true
+    static let radicleRID = "rad:zGeax8ekE8HBitQ4gYkBPx6ihY3P"
+    static let radicleURL = URL(string: "https://radicle.network/nodes/radicle.blackprism.org/rad%3AzGeax8ekE8HBitQ4gYkBPx6ihY3P")!
     static let switches = Bundle.main.url(forResource: "switches", withExtension: "txt")
         .flatMap { try? String(contentsOf: $0, encoding: .utf8) }?
         .split(separator: "\n").map(String.init) ?? []
@@ -375,6 +377,21 @@ struct Launcher: View {
                             .background(ibad.opacity(0.14), in: Capsule())
                             .overlay(Capsule().stroke(ibad.opacity(0.35), lineWidth: 1))
                     }
+                    Spacer()
+                    Link(destination: Self.radicleURL) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "network")
+                            Text("RADICLE ↗")
+                        }
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(1.1)
+                        .foregroundStyle(.white.opacity(0.84))
+                        .padding(.horizontal, 9).padding(.vertical, 3)
+                        .background(obsidian.opacity(0.65), in: Capsule())
+                        .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Browse Hayt mirror on Radicle (\(Self.radicleRID))")
                 }
                 Text(s.settings.exe.isEmpty ? "Choose your game" : URL(fileURLWithPath: s.settings.exe).deletingPathExtension().lastPathComponent)
                     .font(.system(size: 28, weight: .bold))
@@ -625,9 +642,12 @@ struct Launcher: View {
             }
             heading("Issues & Feedback")
             Panel {
-                Text("Report bugs, check known issues, or follow development on the Hayt GitHub repository.")
+                Text("Report bugs, check known issues, or follow development on GitHub or the Radicle mirror.")
                     .fixedSize(horizontal: false, vertical: true)
-                Link("Report an issue on GitHub ↗", destination: URL(string: "https://github.com/dartersfloss/hayt/issues")!)
+                HStack(spacing: 14) {
+                    Link("Report an issue on GitHub ↗", destination: URL(string: "https://github.com/dartersfloss/hayt/issues")!)
+                    Link("Browse mirror on Radicle ↗", destination: Self.radicleURL)
+                }
             }
         }
     }
