@@ -10,8 +10,10 @@ import io
 import json
 import os
 import sys
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
@@ -660,6 +662,8 @@ def make_bench_log(
     *,
     seconds: float = 540.0,
     fg: str = "0",
+    rays: str = "1",
+    host: str = "apple9/24g/macos26/crossarch",
     manifest: bool = True,
     home_line: bool = True,
 ) -> str:
@@ -670,7 +674,9 @@ def make_bench_log(
     if home_line:
         lines.append("2026-12-28T00:59:50Z INFO hayt_metal: session log at /Users/alice/hayt")
     if manifest:
-        lines.append(f"2026-12-28T00:59:51Z INFO {GOOD_MANIFEST.replace('fg=0', 'fg=' + fg)}")
+        line = GOOD_MANIFEST.replace("fg=0", "fg=" + fg).replace("rays=1", "rays=" + rays)
+        line = line.replace("host=apple9/24g/macos26/crossarch", "host=" + host)
+        lines.append(f"2026-12-28T00:59:51Z INFO {line}")
     start = datetime(2026, 12, 28, 1, 0, 0, tzinfo=timezone.utc)
     frame = 100
     step = 0
@@ -694,18 +700,58 @@ class BenchExportReportTests(unittest.TestCase):
         log.write_text(text, encoding="utf-8")
         return log
 
-    def _analyze(self, log: Path) -> dict:
+    def _analyze(self, log: Path, scene: str | None = None) -> dict:
         old = os.environ.pop("HAYT_REPO_ROOT", None)
         try:
-            return export_report.analyze(log)
+            return export_report.analyze(log, scene=scene)
         finally:
             if old is not None:
                 os.environ["HAYT_REPO_ROOT"] = old
 
+    FAKE_MAC = {"model": "Mac16,7", "chip": "Apple M4 Pro", "cores": "20c", "ram": "48 GB", "macos": "27.3.1", "build": "26C91"}
+
+    def _git_repo(self, root: Path, *, on_upstream: bool, dirty: bool = False) -> Path:
+        """A small real git repo: upstream/main at one commit, HEAD on it or on a fork branch."""
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+
+        def git(cwd: Path, *args: str) -> None:
+            subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, env=env)
+
+        upstream = root / "upstream.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(upstream)], check=True)
+        work = root / "work"
+        subprocess.run(["git", "init", "-q", str(work)], check=True)
+        git(work, "remote", "add", "origin", "https://github.com/kali113/hayt.git")
+        git(work, "remote", "add", "upstream", str(upstream))
+        git(work, "checkout", "-q", "-b", "main")
+        (work / "README.md").write_text("base\n", encoding="utf-8")
+        git(work, "add", "README.md")
+        git(work, "commit", "-q", "-m", "base")
+        git(work, "push", "-q", "upstream", "main")
+        if on_upstream:
+            (work / "README.md").write_text("base\nmore\n", encoding="utf-8")
+            git(work, "add", "README.md")
+            git(work, "commit", "-q", "-m", "upstream work")
+            git(work, "push", "-q", "upstream", "main")
+        else:
+            git(work, "checkout", "-q", "-b", "feat/bench-share")
+            (work / "README.md").write_text("fork work\n", encoding="utf-8")
+            git(work, "add", "README.md")
+            git(work, "commit", "-q", "-m", "fork")
+        git(work, "fetch", "-q", "upstream")
+        # Show the public address now that the tracking refs are in place.
+        git(work, "remote", "set-url", "upstream", "https://github.com/dartersfloss/hayt.git")
+        if dirty:
+            (work / "README.md").write_text("edited\n", encoding="utf-8")
+        return work
+
     def test_good_run_report_has_every_field(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hayt-export-") as td:
             log = self._write(Path(td), make_bench_log())
-            res = export_report.analyze(log)
+            with mock.patch.object(export_report, "local_mac", return_value=None), \
+                 mock.patch.dict(os.environ, {"HAYT_REPO_ROOT": td}):
+                res = export_report.analyze(log)
             self.assertTrue(res["ok"], res)
             text = res["text"]
             self.assertIn("project: Hayt (dartersfloss)", text)
@@ -719,21 +765,143 @@ class BenchExportReportTests(unittest.TestCase):
             self.assertIn("output 2560x1440", res["fields"]["visuals"])
             self.assertIn("upscaler metalfx (balanced)", res["fields"]["visuals"])
             self.assertIn("inner resolution not recorded", res["fields"]["visuals"])
-            # Warm-up: 120 s of 540 s skipped, so about 7 minutes remain (not 9).
             stability = res["fields"]["stability"]
             minutes = float(stability.split(" ")[0])
             self.assertTrue(6.5 <= minutes <= 7.1, stability)
-            # Home-folder path from the log never reaches the report.
             self.assertNotIn("alice", text)
             self.assertNotIn("/Users/", text)
-            self.assertNotIn("Mac model: Mac", text)
+
+    def test_hardware_read_from_this_mac_in_form_format(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-export-") as td:
+            # Log says Apple GPU family 9 (M3/M4); this Mac reports an M4 Pro.
+            log = self._write(Path(td), make_bench_log())
+            with mock.patch.object(export_report, "local_mac", return_value=self.FAKE_MAC), \
+                 mock.patch.dict(os.environ, {"HAYT_REPO_ROOT": td}):
+                res = export_report.analyze(log)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(
+                res["fields"]["hardware"],
+                "Model: Mac16,7 | Chip: Apple M4 Pro | GPU: 20c | RAM: 48 GB | macOS: 27.3.1 (26C91)",
+            )
+            self.assertEqual(
+                res["title"],
+                "[Mac Test] Hayt on Apple M4 Pro / 48 GB: not recorded / 30.8 FPS",
+            )
+            blob = res["text"] + json.dumps(res)
+            self.assertNotIn("Serial", blob)
+            self.assertNotIn("Computer", blob)
+
+    def test_hardware_not_recorded_when_log_is_from_another_mac(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-export-") as td:
+            # Log says Apple GPU family 9; this Mac's chip (M5 Pro) is family 10: different Mac.
+            log = self._write(Path(td), make_bench_log())
+            other = {**self.FAKE_MAC, "chip": "Apple M5 Pro"}
+            with mock.patch.object(export_report, "local_mac", return_value=other), \
+                 mock.patch.dict(os.environ, {"HAYT_REPO_ROOT": td}):
+                res = export_report.analyze(log)
+            self.assertEqual(res["fields"]["hardware"], "not recorded")
+            self.assertNotIn("Mac16,7", res["text"])
+            self.assertIn("not recorded", res["title"])
+
+    def test_local_mac_reads_system_commands_without_serial_or_name(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            out = {
+                ("sysctl", "-n", "hw.model"): "Mac16,7\n",
+                ("sysctl", "-n", "machdep.cpu.brand_string"): "Apple M4 Pro\n",
+                ("sysctl", "-n", "hw.memsize"): str(48 * 1073741824) + "\n",
+                ("sw_vers", "-productVersion"): "27.3.1\n",
+                ("sw_vers", "-buildVersion"): "26C91\n",
+            }.get(tuple(cmd), "")
+            if cmd[0] == "system_profiler":
+                out = "Chipset Model: Apple M4 Pro\n      Total Number of Cores: 20\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        with mock.patch.object(export_report.subprocess, "run", side_effect=fake_run):
+            mac = export_report.local_mac()
+        self.assertEqual(mac, self.FAKE_MAC)
+        self.assertEqual(
+            export_report.mac_line(mac),
+            "Model: Mac16,7 | Chip: Apple M4 Pro | GPU: 20c | RAM: 48 GB | macOS: 27.3.1 (26C91)",
+        )
+        flat = " ".join(" ".join(c) for c in calls)
+        self.assertNotIn("Serial", flat)
+        self.assertNotIn("ComputerName", flat)
+        self.assertNotIn("Hardware UUID", flat)
+        self.assertEqual(export_report.chip_family("Apple M5 Pro"), 10)
+        self.assertEqual(export_report.chip_family("Apple M4 Pro"), 9)
+        self.assertEqual(export_report.chip_family("Apple M1 Max"), 7)
+
+    def test_rays_off_and_compute_labels(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-export-") as td:
+            log = self._write(Path(td), make_bench_log(rays="0"))
+            with mock.patch.object(export_report, "local_mac", return_value=self.FAKE_MAC), \
+                 mock.patch.dict(os.environ, {"HAYT_REPO_ROOT": td}):
+                res = export_report.analyze(log)
+            self.assertEqual(res["fields"]["ray_tracing"], "RT / BVH Disabled (RT Off / BVH_BUILDER=0)")
+            log = self._write(Path(td), make_bench_log(rays="compute"))
+            with mock.patch.object(export_report, "local_mac", return_value=self.FAKE_MAC), \
+                 mock.patch.dict(os.environ, {"HAYT_REPO_ROOT": td}):
+                res = export_report.analyze(log)
+            self.assertEqual(res["fields"]["ray_tracing"], "Software / Compute BVH RT (default translated compute RT)")
+
+    def test_chosen_scene_goes_into_text_and_title(self) -> None:
+        scene = "Open World - Free Roam / Driving / City / Highway (heaviest)"
+        with tempfile.TemporaryDirectory(prefix="hayt-export-") as td:
+            log = self._write(Path(td), make_bench_log(host="apple10/48g/macos27/crossarch"))
+            m5 = {**self.FAKE_MAC, "chip": "Apple M5 Pro"}
+            with mock.patch.object(export_report, "local_mac", return_value=m5), \
+                 mock.patch.dict(os.environ, {"HAYT_REPO_ROOT": td}):
+                res = export_report.analyze(log, scene=scene)
+            self.assertIn(f"scene: {scene}\n", res["text"])
+            self.assertEqual(
+                res["title"],
+                f"[Mac Test] Hayt on Apple M5 Pro / 48 GB: {scene} / 30.8 FPS",
+            )
+            url = export_report.prefilled_url("https://example.invalid/issues/new", res["fields"], res["title"])
+            self.assertIn("title=", url)
+            self.assertIn("template=benchmark_report.yml", url)
+
+    def test_source_url_upstream_commit_vs_origin_branch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-export-git-") as td:
+            root = Path(td)
+            work = self._git_repo(root, on_upstream=False)
+            sha = export_report._git(work, "rev-parse", "--short", "HEAD")
+            # Fork branch: origin address, branch and commit (not the upstream address).
+            info = export_report.repo_info(work)
+            self.assertEqual(info["url"], "https://github.com/kali113/hayt")
+            self.assertEqual(info["branch"], "feat/bench-share")
+            self.assertEqual(info["commit"], sha)
+            self.assertEqual(info["on_upstream"], "0")
+            log = self._write(root, make_bench_log())
+            with mock.patch.object(export_report, "local_mac", return_value=self.FAKE_MAC), \
+                 mock.patch.dict(os.environ, {"HAYT_REPO_ROOT": str(work)}):
+                res = export_report.analyze(log)
+            self.assertEqual(
+                res["fields"]["source_url"],
+                f"https://github.com/kali113/hayt (branch feat/bench-share, commit {sha})",
+            )
+            self.assertEqual(res["fields"]["build_type"], export_report.BUILD_CUSTOM)
+
+            work2 = self._git_repo(root / "second", on_upstream=True)
+            sha2 = export_report._git(work2, "rev-parse", "--short", "HEAD")
+            info2 = export_report.repo_info(work2)
+            self.assertEqual(info2["url"], "https://github.com/dartersfloss/hayt")
+            self.assertEqual(info2["on_upstream"], "1")
+            with mock.patch.object(export_report, "local_mac", return_value=self.FAKE_MAC), \
+                 mock.patch.dict(os.environ, {"HAYT_REPO_ROOT": str(work2)}):
+                res2 = export_report.analyze(log)
+            self.assertEqual(res2["fields"]["source_url"], f"https://github.com/dartersfloss/hayt (commit {sha2})")
+            self.assertNotIn("branch", res2["fields"]["source_url"])
+            self.assertEqual(res2["fields"]["build_type"], export_report.BUILD_STOCK)
 
     def test_too_short_run_says_how_much_longer(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hayt-export-") as td:
             log = self._write(Path(td), make_bench_log(seconds=240.0))
             res = export_report.analyze(log)
             self.assertFalse(res["ok"])
-            # 240 s total leaves 120 s after warm-up: 60 s short.
             self.assertIn("60 more seconds", res["error"])
             self.assertEqual(export_report.main([str(log)]), 2)
 
@@ -747,7 +915,8 @@ class BenchExportReportTests(unittest.TestCase):
     def test_missing_values_are_not_recorded_never_guessed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hayt-export-") as td:
             log = self._write(Path(td), make_bench_log(manifest=False))
-            res = self._analyze(log)
+            with mock.patch.object(export_report, "local_mac", return_value=self.FAKE_MAC):
+                res = self._analyze(log)
             self.assertTrue(res["ok"], res)
             fields = res["fields"]
             self.assertEqual(fields["hardware"], "not recorded")
@@ -755,16 +924,19 @@ class BenchExportReportTests(unittest.TestCase):
             self.assertEqual(fields["profile"], "not recorded")
             self.assertEqual(fields["ray_tracing"], "not recorded")
             self.assertEqual(fields["fg_mode"], "not recorded")
+            self.assertEqual(fields["scene"], "not recorded")
             self.assertIn("output resolution not recorded", fields["visuals"])
             self.assertIn("upscaler not recorded", fields["visuals"])
             self.assertIn("inner resolution not recorded", fields["visuals"])
-            self.assertNotIn("Mac", fields["hardware"])
+            self.assertNotIn("Mac16,7", res["text"])
 
     def test_home_folder_path_is_redacted(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hayt-export-") as td:
             log = self._write(Path(td), make_bench_log())
-            res = self._analyze(log)
-            blob = res["text"] + json.dumps(res["fields"]) + json.dumps(res["manual"])
+            with mock.patch.object(export_report, "local_mac", return_value=None), \
+                 mock.patch.dict(os.environ, {"HAYT_REPO_ROOT": td}):
+                res = self._analyze(log)
+            blob = res["text"] + json.dumps(res)
             for bad in ("alice", "/Users/", "/home/", "C:\\Users", "baloo"):
                 self.assertNotIn(bad, blob)
 
@@ -772,19 +944,21 @@ class BenchExportReportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="hayt-export-") as td:
             log = self._write(Path(td), make_bench_log())
             buf = io.StringIO()
-            with redirect_stdout(buf):
-                rc = export_report.main([str(log), "--json"])
+            with mock.patch.object(export_report, "local_mac", return_value=self.FAKE_MAC), \
+                 mock.patch.dict(os.environ, {"HAYT_REPO_ROOT": td}), redirect_stdout(buf):
+                rc = export_report.main([str(log), "--json", "--scene", export_report.SCENES[2]])
             self.assertEqual(rc, 0)
             payload = json.loads(buf.getvalue())
             self.assertTrue(payload["ok"])
-            self.assertEqual(payload["manual"], ["build_type", "scene", "profile", "ray_tracing"])
-            url = export_report.prefilled_url("https://example.invalid/issues/new", payload["fields"])
+            self.assertEqual(payload["fields"]["scene"], export_report.SCENES[2])
+            self.assertEqual(payload["manual"], ["build_type", "track", "profile", "scene", "ray_tracing"])
+            url = export_report.prefilled_url("https://example.invalid/issues/new", payload["fields"], payload["title"])
             self.assertIn("template=benchmark_report.yml", url)
+            self.assertIn("title=", url)
             self.assertIn("project=Hayt+%28dartersfloss%29", url)
             for manual in payload["manual"]:
                 self.assertNotIn(manual + "=", url)
             self.assertIn("metrics=", url)
-
 
 if __name__ == "__main__":
     unittest.main()

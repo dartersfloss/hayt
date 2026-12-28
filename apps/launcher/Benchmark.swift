@@ -19,15 +19,19 @@ enum BenchmarkForm {
     /// Field labels as the form shows them, for the dropdowns the link cannot fill.
     static let labels: [String: String] = [
         "build_type": "Build Type (Stock vs Custom)",
-        "scene": "Benchmark Scene / Workload",
+        "track": "Execution Stack",
         "profile": "Console Build Profile",
+        "scene": "Benchmark Scene / Workload",
         "ray_tracing": "Ray Tracing / BVH Setting"
     ]
 
-    /// Address of the form with the fields GitHub accepts in a link (inputs and textareas).
+    /// Address of the form with the fields GitHub accepts in a link (inputs, textareas and title).
     /// Dropdowns are left for the player to pick in the form.
-    static func url(fields: [String: String], scene: String) -> URL {
+    static func url(fields: [String: String], scene: String, title: String) -> URL {
         var items = [URLQueryItem(name: "template", value: template)]
+        if !title.isEmpty {
+            items.append(URLQueryItem(name: "title", value: title))
+        }
         for key in ["project", "source_url", "hardware", "metrics", "stability", "visuals", "notes"] {
             if let value = fields[key], !value.isEmpty {
                 items.append(URLQueryItem(name: key, value: value))
@@ -79,6 +83,42 @@ struct BenchmarkShareSheet: View {
     @ViewState private var problem: String?
     @ViewState private var copied = false
 
+    /// Report text with the chosen scene in its scene line (the line after "profile: Console Build Profile").
+    private func text(_ report: BenchmarkReport) -> String {
+        let lines = report.text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard let sceneIndex = lines.firstIndex(where: { $0.hasPrefix("scene: ") }) else { return report.text }
+        var out = lines
+        out[sceneIndex] = "scene: \(scene)"
+        return out.joined(separator: "\n")
+    }
+
+    /// Issue title with the chosen scene and median fps, from the report's own metrics line.
+    private func title(_ report: BenchmarkReport) -> String {
+        let chip = report.fields["hardware"].flatMap { line -> String? in
+            guard let r = line.range(of: "Chip: ") else { return nil }
+            return String(line[r.upperBound...].prefix { $0 != "|" }).trimmingCharacters(in: .whitespaces)
+        } ?? "not recorded"
+        let ram = report.fields["hardware"].flatMap { line -> String? in
+            guard let r = line.range(of: "RAM: ") else { return nil }
+            return String(line[r.upperBound...].prefix { $0 != "|" }).trimmingCharacters(in: .whitespaces)
+        } ?? "not recorded"
+        let ramText = ram.hasSuffix("GB") ? String(ram.dropLast(2)).trimmingCharacters(in: .whitespaces) + " GB" : ram
+        var median = "not recorded"
+        if let r = report.fields["metrics"]?.range(of: "median native FPS") {
+            let before = report.fields["metrics"]?.prefix(upTo: r.lowerBound) ?? ""
+            if let word = before.split(whereSeparator: { $0.isWhitespace })
+                .last(where: { Double($0) != nil }) {
+                median = String(word)
+            }
+        }
+        return "[Mac Test] Hayt on \(chip) / \(ramText): \(scene) / \(median) FPS"
+    }
+
+    /// Value to pick in each dropdown the link cannot fill.
+    private func manualValue(_ key: String, _ report: BenchmarkReport) -> String {
+        key == "scene" ? scene : (report.fields[key] ?? "not recorded")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Share benchmark result").font(.title3.bold())
@@ -92,7 +132,7 @@ struct BenchmarkShareSheet: View {
                 Text("Report text (one line per form field)")
                     .font(.caption.bold()).foregroundStyle(.secondary)
                 ScrollView {
-                    Text(report.text)
+                    Text(text(report))
                         .font(.system(.caption, design: .monospaced))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -101,23 +141,30 @@ struct BenchmarkShareSheet: View {
                 .frame(minHeight: 220)
                 .background(basaltRaised, in: RoundedRectangle(cornerRadius: 10))
                 if !report.manual.isEmpty {
-                    Text("Pick these dropdowns yourself in the form: " + report.manual.map { BenchmarkForm.labels[$0] ?? $0 }.joined(separator: ", ") + ". Also paste the report text there, choose the scene you picked above, and tick the two policy boxes.")
-                        .font(.callout).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Pick these dropdowns yourself in the form:").font(.callout.bold())
+                        ForEach(report.manual, id: \.self) { key in
+                            Text("\(BenchmarkForm.labels[key] ?? key): \(manualValue(key, report))")
+                                .font(.callout)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .foregroundStyle(.secondary)
                 }
-                Text("Hayt uploads nothing. Your browser opens the form with the text fields filled in; you read it and press submit.")
+                Text("Also paste the report text into the form and tick the two policy boxes. Hayt uploads nothing. Your browser opens the form with the text fields filled in; you read it and press submit.")
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 10) {
                     Button(copied ? "Copied" : "Copy text") {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(report.text, forType: .string)
+                        NSPasteboard.general.setString(text(report), forType: .string)
                         copied = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
                     }
                     .buttonStyle(SecondaryCapsule())
                     Button("Open form") {
-                        NSWorkspace.shared.open(BenchmarkForm.url(fields: report.fields, scene: scene))
+                        NSWorkspace.shared.open(BenchmarkForm.url(fields: report.fields, scene: scene, title: title(report)))
                     }
                     .buttonStyle(Primary())
                     Spacer()
@@ -145,7 +192,7 @@ struct BenchmarkShareSheet: View {
             problem = "No benchmark log yet. Start a benchmark first."
             return
         }
-        switch s.benchmarkReport(for: log) {
+        switch s.benchmarkReport(for: log, scene: scene) {
         case .success(let value): report = value
         case .failure(let failure): problem = failure.message
         }

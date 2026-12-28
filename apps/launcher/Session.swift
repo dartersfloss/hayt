@@ -17,7 +17,6 @@ final class Session: ObservableObject {
     private var importing = false
     /// Last benchmark session log, kept until the next benchmark starts.
     private let benchmarkKey = "benchmarkLog"
-    private var benchmarkRun = false
     @Published var benchLog: URL?
     @Published var effectiveConfig: EffectiveConfig?
     @Published var settings: Settings {
@@ -190,26 +189,26 @@ final class Session: ObservableObject {
     /// HAYT_METAL_STATS=1 for this one start. Nothing is saved to their settings.
     func startBenchmark() {
         guard !running else { return }
+        if settings.exe.isEmpty { error = "Choose your game’s .exe file on System."; return }
         if let issue = settings.problem(root: root) { error = issue; return }
         if needsSetup { error = "Missing components. See System for setup instructions."; return }
         // The previous benchmark log is kept until this new benchmark starts.
         if let old = benchLog { try? fm.removeItem(at: old) }
         benchLog = nil
         defaults.removeObject(forKey: benchmarkKey)
-        if settings.exe.isEmpty { error = "Choose your game’s .exe file on System."; return }
         let p = settings.process(root: root, benchmark: true)
         run(p, setup: false, keepLog: true, benchmark: true)
     }
 
-    /// Text report produced by `hayt bench export` for a benchmark log.
-    func benchmarkReport(for log: URL) -> Result<BenchmarkReport, BenchmarkFailure> {
+    /// Text report produced by `hayt bench export` for a benchmark log, with the chosen scene.
+    func benchmarkReport(for log: URL, scene: String) -> Result<BenchmarkReport, BenchmarkFailure> {
         guard let cli = RunConfigBridge.cliBinary(root: root) else {
             return .failure(.init(message: "The Hayt command line tool is missing. Build it from the Hayt folder first."))
         }
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = cli
-        p.arguments = ["bench", "export", log.path, "--json"]
+        p.arguments = ["bench", "export", log.path, "--json", "--scene", scene]
         var env = ProcessInfo.processInfo.environment
         env["HAYT_REPO_ROOT"] = root.path
         p.environment = env
@@ -229,7 +228,8 @@ final class Session: ObservableObject {
            let fields = object["fields"] as? [String: String],
            let text = object["text"] as? String {
             let manual = object["manual"] as? [String] ?? []
-            return .success(BenchmarkReport(fields: fields, text: text, manual: manual))
+            let title = object["title"] as? String ?? ""
+            return .success(BenchmarkReport(fields: fields, text: text, manual: manual, title: title))
         }
         let message = object["error"] as? String ?? "This log cannot be shared yet."
         return .failure(.init(message: message))
@@ -272,7 +272,6 @@ final class Session: ObservableObject {
             try Data().write(to: file, options: .withoutOverwriting)
             log = file
             if benchmark {
-                benchmarkRun = true
                 benchLog = file
                 defaults.set(file.path, forKey: benchmarkKey)
             }
@@ -289,7 +288,6 @@ final class Session: ObservableObject {
                     self.running = false
                     self.task = nil
                     self.settingUp = false
-                    self.benchmarkRun = false
                     let benchmarkDone = !setup && self.benchLog?.path == self.log?.path
                     self.status = proc.terminationStatus == 0 ? (setup ? "Setup complete" : (benchmarkDone ? "Benchmark finished" : "Session ended")) : "Exit code \(proc.terminationStatus)"
                     if proc.terminationStatus != 0 { self.error = "Hayt stopped. See Session for details.\n\n" + String(self.output.suffix(450)) }
@@ -316,4 +314,5 @@ struct BenchmarkReport {
     let fields: [String: String]
     let text: String
     let manual: [String]
+    let title: String
 }

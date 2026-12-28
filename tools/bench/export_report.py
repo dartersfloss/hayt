@@ -50,12 +50,12 @@ SCENES = [
 ]
 
 # Form ids whose values GitHub ignores in a prefilled new-issue link.
-MANUAL_FIELDS = ["build_type", "scene", "profile", "ray_tracing"]
+MANUAL_FIELDS = ["build_type", "track", "profile", "scene", "ray_tracing"]
 
 RAY_LABELS = {
     "1": "Hardware Metal RT (M3+ ray queries - Full or Indoors)",
     "compute": "Software / Compute BVH RT (default translated compute RT)",
-    "0": "Ray tracing off in this run. Form choice: Stock defaults / Not sure (not filled in the link)",
+    "0": "RT / BVH Disabled (RT Off / BVH_BUILDER=0)",
 }
 
 CONSOLE_LABEL = {"series-x": "Xbox Series X", "series-s": "Xbox Series S"}
@@ -69,6 +69,48 @@ GPU_FAMILY_CHIP = {"7": "M1", "8": "M2", "9": "M3/M4", "10": "M5"}
 
 def redact(text: str) -> str:
     return HOME_RE.sub("<home>", text)
+
+
+def chip_family(chip: str) -> int | None:
+    """Apple GPU family number of a chip name: M1 = 7, M2 = 8, M3/M4 = 9, M5 and later = 10."""
+    m = re.search(r"M([0-9]+)", chip)
+    if not m:
+        return None
+    n = int(m.group(1))
+    return 7 if n == 1 else 8 if n == 2 else 9 if n <= 4 else 10
+
+
+def _run_text(cmd: list[str], env: dict[str, str] | None = None, timeout: float = 20.0) -> str:
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def local_mac() -> dict[str, str] | None:
+    """This Mac's form hardware fields, read from the system when exporting. No serial, no computer name."""
+    model = _run_text(["sysctl", "-n", "hw.model"])
+    chip = _run_text(["sysctl", "-n", "machdep.cpu.brand_string"])
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    prof = _run_text(["system_profiler", "SPDisplaysDataType"], env=env, timeout=30.0)
+    m = re.search(r"Total Number of Cores\s*:\s*([0-9]+)", prof)
+    cores = m.group(1) + "c" if m else ""
+    mem = _run_text(["sysctl", "-n", "hw.memsize"])
+    ram = f"{int(mem) // 1073741824} GB" if mem.isdigit() and int(mem) > 0 else ""
+    version = _run_text(["sw_vers", "-productVersion"])
+    build = _run_text(["sw_vers", "-buildVersion"])
+    if not (model and chip and cores and ram and version and build):
+        return None
+    return {"model": model, "chip": chip, "cores": cores, "ram": ram, "macos": version, "build": build}
+
+
+def mac_line(mac: dict[str, str]) -> str:
+    return (
+        f"Model: {mac['model']} | Chip: {mac['chip']} | GPU: {mac['cores']} | "
+        f"RAM: {mac['ram']} | macOS: {mac['macos']} ({mac['build']})"
+    )
 
 
 def _git(repo: Path, *args: str) -> str | None:
@@ -101,39 +143,49 @@ def github_url(remote: str) -> str | None:
     return r
 
 
-def repo_info(repo: Path | None) -> dict[str, str]:
-    """Repo address, short commit, and stock vs custom, from git. Never returns paths."""
-    info = {"url": NOT_RECORDED, "commit": NOT_RECORDED, "build": NOT_RECORDED}
-    if repo is None or _git(repo, "rev-parse", "HEAD") is None:
-        return info
-    url = None
-    for name in ("upstream", "origin"):
-        url = github_url(_git(repo, "remote", "get-url", name) or "")
-        if url:
-            break
-    if url:
-        info["url"] = url
-    sha = _git(repo, "rev-parse", "--short", "HEAD")
-    if sha:
-        info["commit"] = sha
-    base_ref = None
-    for ref in ("upstream/main", "origin/main"):
-        if _git(repo, "rev-parse", "--verify", "--quiet", ref + "^{commit}") is not None:
-            base_ref = ref
-            break
-    status = _git(repo, "status", "--porcelain", "--untracked-files=no")
-    if sha and base_ref and status is not None:
-        on_main = (
+def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
+    try:
+        return (
             subprocess.run(
-                ["git", "-C", str(repo), "merge-base", "--is-ancestor", "HEAD", base_ref],
+                ["git", "-C", str(repo), "merge-base", "--is-ancestor", ancestor, descendant],
                 capture_output=True,
                 timeout=10,
                 check=False,
             ).returncode
             == 0
         )
-        clean = status == ""
-        info["build"] = BUILD_STOCK if (on_main and clean) else BUILD_CUSTOM
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def repo_info(repo: Path | None) -> dict[str, str]:
+    """Repo address, short commit, and stock vs custom, from git. Never returns paths.
+
+    A commit that is on upstream/main reports the upstream address and the commit.
+    Any other commit (a fork or a local branch) reports the origin address, the branch
+    and the commit.
+    """
+    info = {"url": NOT_RECORDED, "commit": NOT_RECORDED, "build": NOT_RECORDED, "branch": NOT_RECORDED, "on_upstream": ""}
+    if repo is None or _git(repo, "rev-parse", "HEAD") is None:
+        return info
+    upstream_url = github_url(_git(repo, "remote", "get-url", "upstream") or "")
+    origin_url = github_url(_git(repo, "remote", "get-url", "origin") or "")
+    sha = _git(repo, "rev-parse", "--short", "HEAD")
+    if sha:
+        info["commit"] = sha
+    branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    if branch:
+        info["branch"] = "detached HEAD" if branch == "HEAD" else branch
+    has_upstream_main = _git(repo, "rev-parse", "--verify", "--quiet", "upstream/main^{commit}") is not None
+    on_upstream = bool(sha and has_upstream_main and _is_ancestor(repo, "HEAD", "upstream/main"))
+    info["on_upstream"] = "1" if on_upstream else "0"
+    if on_upstream:
+        info["url"] = upstream_url or NOT_RECORDED
+    else:
+        info["url"] = origin_url or ""
+    status = _git(repo, "status", "--porcelain", "--untracked-files=no")
+    if sha and has_upstream_main and status is not None:
+        info["build"] = BUILD_STOCK if (on_upstream and status == "") else BUILD_CUSTOM
     return info
 
 
@@ -178,7 +230,7 @@ def _fixed(v: float, decimals: int) -> str:
     return f"{v:.{decimals}f}"
 
 
-def analyze(log_path: Path) -> dict[str, Any]:
+def analyze(log_path: Path, scene: str | None = None) -> dict[str, Any]:
     summaries, _cpus, cache_raw = score_log.parse_hayt_log(log_path)
     manifest = cache_raw.get("manifest")
     mk = _manifest_kv(manifest)
@@ -215,12 +267,22 @@ def analyze(log_path: Path) -> dict[str, Any]:
     # Repo address and short commit; stock or custom.
     repo_arg = os.environ.get("HAYT_REPO_ROOT") or os.getcwd()
     git = repo_info(Path(repo_arg))
-    if git["url"] != NOT_RECORDED and git["commit"] != NOT_RECORDED:
-        source = f"{git['url']} (commit {git['commit']})"
-    elif git["commit"] != NOT_RECORDED:
-        source = f"commit {git['commit']}"
-    else:
+    if git["commit"] == NOT_RECORDED:
         source = NOT_RECORDED
+    elif git["on_upstream"] == "1":
+        source = (
+            f"{git['url']} (commit {git['commit']})"
+            if git["url"] != NOT_RECORDED
+            else f"commit {git['commit']}"
+        )
+    else:
+        parts = []
+        if git["url"]:
+            parts.append(git["url"])
+        if git["branch"] != NOT_RECORDED:
+            parts.append(f"branch {git['branch']}")
+        parts.append(f"commit {git['commit']}")
+        source = parts[0] + " (" + ", ".join(parts[1:]) + ")" if git["url"] else ", ".join(parts)
     fields["source_url"] = source
     if git["build"] == BUILD_STOCK:
         fields["build_type"] = BUILD_STOCK
@@ -229,16 +291,22 @@ def analyze(log_path: Path) -> dict[str, Any]:
     else:
         fields["build_type"] = NOT_RECORDED
 
-    # Mac: the log records GPU family, memory tier and macOS major only. Model, chip name,
-    # GPU core count and the macOS build are never logged and are not guessed.
+    # Mac: the log records GPU family, memory tier and macOS major only. The rest is read from
+    # this Mac when exporting, and only when the log's GPU family fits this Mac's chip (so a log
+    # from another Mac is not labelled with this one).
     host = HOST_RE.match(mk.get("host", ""))
+    chip_name = NOT_RECORDED
+    ram_text = NOT_RECORDED
     if host:
-        family, ram, macos_major, runtime = host.groups()
-        chip_hint = GPU_FAMILY_CHIP.get(family, f"Apple GPU family {family}")
-        fields["hardware"] = (
-            f"Mac model: {NOT_RECORDED} | Chip: {NOT_RECORDED} (Apple GPU family {family}, {chip_hint} class) | "
-            f"GPU cores: {NOT_RECORDED} | RAM: {ram} GB | macOS: {macos_major}.x (build {NOT_RECORDED})"
-        )
+        family, ram, _macos_major, runtime = host.groups()
+        ram_text = f"{ram} GB"
+        mac = local_mac()
+        if mac is not None and chip_family(mac["chip"]) == int(family):
+            fields["hardware"] = mac_line(mac)
+            chip_name = mac["chip"]
+            ram_text = mac["ram"]
+        else:
+            fields["hardware"] = NOT_RECORDED
     else:
         runtime = ""
         fields["hardware"] = NOT_RECORDED
@@ -253,7 +321,7 @@ def analyze(log_path: Path) -> dict[str, Any]:
     console = mk.get("console", "")
     fields["profile"] = CONSOLE_LABEL.get(console, NOT_RECORDED)
 
-    fields["scene"] = NOT_RECORDED
+    fields["scene"] = scene if scene else NOT_RECORDED
 
     rays = mk.get("rays", "")
     fields["ray_tracing"] = RAY_LABELS.get(rays, RAY_LABELS["0"]) if rays else NOT_RECORDED
@@ -296,8 +364,19 @@ def analyze(log_path: Path) -> dict[str, Any]:
         "ray_tracing", "fg_mode", "metrics", "stability", "visuals", "notes",
     ]
     fields = {k: redact(fields.get(k, NOT_RECORDED)) for k in order}
+    scene_text = fields["scene"]
+    title = redact(
+        f"[Mac Test] Hayt on {chip_name} / {ram_text}: {scene_text} / "
+        f"{_fixed(stats['fps_med'], 1)} FPS"
+    )
     lines = [f"{k}: {fields[k]}" for k in order]
-    return {"ok": True, "fields": fields, "manual": MANUAL_FIELDS, "text": "\n".join(lines) + "\n"}
+    return {
+        "ok": True,
+        "fields": fields,
+        "manual": MANUAL_FIELDS,
+        "title": title,
+        "text": "\n".join(lines) + "\n",
+    }
 
 
 def _fmt_duration(seconds: int) -> str:
@@ -313,9 +392,11 @@ def field_lines(result: dict[str, Any]) -> str:
     return result.get("text", "")
 
 
-def prefilled_url(base: str, values: dict[str, str]) -> str:
+def prefilled_url(base: str, values: dict[str, str], title: str | None = None) -> str:
     """Form URL with the fields the form accepts in the address (inputs and textareas only)."""
     query = {"template": "benchmark_report.yml"}
+    if title:
+        query["title"] = title
     for key in ("project", "source_url", "hardware", "metrics", "stability", "visuals", "notes"):
         if key in values:
             query[key] = values[key]
@@ -325,7 +406,8 @@ def prefilled_url(base: str, values: dict[str, str]) -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Export a Hayt session log as a text report for the benchmark form.")
     ap.add_argument("log", type=Path, help="Session log from `hayt run` with HAYT_METAL_STATS=1")
-    ap.add_argument("--json", action="store_true", help="Emit JSON {ok, fields, manual, text}")
+    ap.add_argument("--json", action="store_true", help="Emit JSON {ok, fields, manual, title, text}")
+    ap.add_argument("--scene", default=None, help="Chosen benchmark scene (a form dropdown option)")
     args = ap.parse_args(argv)
 
     if not args.log.is_file():
@@ -335,7 +417,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"hayt bench export: {msg}", file=sys.stderr)
         return 2
-    result = analyze(args.log)
+    result = analyze(args.log, scene=args.scene)
     if args.json:
         print(json.dumps(result, indent=2))
     elif result["ok"]:
