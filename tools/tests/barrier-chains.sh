@@ -37,6 +37,9 @@ int main(void)
     barrier_chains_reset();
     assert(barrier_chains(TO(A, R)) == TO(A, R));
     assert((barrier_chains(TO(R, D) | CHAINED) & 512ULL) == 0);
+    barrier_chains_reset();
+    assert(barrier_chains(TO(D, B) | CHAINED) == 0);
+    assert(barrier_chains(TO(B, A) | CHAINED) == 0);
     puts("barrier-chains: PASS");
     return 0;
 }

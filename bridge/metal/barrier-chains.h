@@ -43,8 +43,10 @@ static u64 barrier_chains(u64 flags)
             if (barrier_chains_from[b][x] > upto[x]) upto[x] = barrier_chains_from[b][x];
         }
     }
-    for (int x = 0; x < 4; x++) {
-        if (flags >> x & 1) upto[x] = seq;
+    if (!chained) {
+        for (int x = 0; x < 4; x++) {
+            if (flags >> x & 1) upto[x] = seq;
+        }
     }
     for (int s = 0; s < 4; s++) {
         if (!(flags >> (4 + s) & 1)) continue;
