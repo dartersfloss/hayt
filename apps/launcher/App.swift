@@ -75,6 +75,7 @@ struct Launcher: View {
     @ViewState private var firstVisit = true
     static let radicleRID = "rad:zGeax8ekE8HBitQ4gYkBPx6ihY3P"
     static let radicleURL = URL(string: "https://radicle.network/nodes/radicle.blackprism.org/rad%3AzGeax8ekE8HBitQ4gYkBPx6ihY3P")!
+    static let fluxerURL = URL(string: "https://fluxer.gg/C15r386e")!
     static let switches = Bundle.main.url(forResource: "switches", withExtension: "txt")
         .flatMap { try? String(contentsOf: $0, encoding: .utf8) }?
         .split(separator: "\n").map(String.init) ?? []
@@ -380,6 +381,20 @@ struct Launcher: View {
                             .overlay(Capsule().stroke(ibad.opacity(0.35), lineWidth: 1))
                     }
                     Spacer()
+                    Link(destination: Self.fluxerURL) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "bubble.left.and.bubble.right")
+                            Text("FLUXER ↗")
+                        }
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(1.1)
+                        .foregroundStyle(.white.opacity(0.84))
+                        .padding(.horizontal, 9).padding(.vertical, 3)
+                        .background(obsidian.opacity(0.65), in: Capsule())
+                        .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Join the Hayt community on Fluxer")
                     Link(destination: Self.radicleURL) {
                         HStack(spacing: 5) {
                             Image(systemName: "network")
@@ -763,11 +778,12 @@ struct Launcher: View {
                     Button("View session") { page = .session }
                 }
             }
-            heading("Issues & Feedback")
+            heading("Community & Feedback")
             Panel {
-                Text("Report bugs, check known issues, or follow development on GitHub or the Radicle mirror.")
+                Text("Join the Hayt community on Fluxer, report bugs, or follow development on GitHub and the Radicle mirror.")
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 14) {
+                    Link("Join Fluxer community ↗", destination: Self.fluxerURL)
                     Link("Report an issue on GitHub ↗", destination: URL(string: "https://github.com/dartersfloss/hayt/issues")!)
                     Link("Browse mirror on Radicle ↗", destination: Self.radicleURL)
                 }
