@@ -716,6 +716,18 @@ impl Stream {
         }
     }
 
+    /// A read-to-read tracking record (bit 10): it is recorded before a held barrier (which is taken
+    /// out and held again after it), so a filtered no-op group never pins a held barrier (`barrier_reach`).
+    pub(crate) fn barrier_chained(&mut self, flags: u64) {
+        match self.take_held_barrier() {
+            Some(held) => {
+                self.barrier_scoped(flags);
+                self.barrier_held(held);
+            }
+            None => self.barrier_scoped(flags),
+        }
+    }
+
     /// Whether the last command is a held barrier.
     pub(crate) fn holds_barrier(&self) -> bool {
         self.held.is_some()

@@ -4726,7 +4726,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                 // SAFETY: as above.
                 for chained in unsafe { group_chains(groups) } {
                     if chained != 0 {
-                        with_state(this, |r| r.current.stream.barrier_scoped(chained | SCOPE_CHAINED));
+                        with_state(this, |r| r.current.stream.barrier_chained(chained | SCOPE_CHAINED));
                     }
                 }
             }

@@ -19,17 +19,23 @@ int main(void)
     // dispatch -> render (read) -> dispatch: second dispatch waits for first dispatch.
     barrier_chains_reset();
     assert(barrier_chains(TO(D, R) | VIS) == (TO(D, R) | VIS));
-    assert(barrier_chains(TO(R, D) | CHAINED) == (TO(R | D, D) | VIS | CHAINED));
-    // Already waited for that dispatch; no extra wait added.
-    assert(barrier_chains(TO(R, D) | CHAINED) == (TO(R, D) | CHAINED));
+    // A chained record asks only for the added transitive stages (D), not its read-only R.
+    assert(barrier_chains(TO(R, D) | CHAINED) == (D | (D << 4) | VIS));
+    // Already waited for that dispatch; no extra wait added: no barrier at all.
+    assert(barrier_chains(TO(R, D) | CHAINED) == 0);
     // Newer work for render adds a new wait.
     assert(barrier_chains(TO(D, R)) == TO(D, R));
-    assert(barrier_chains(TO(R, D) | CHAINED) == (TO(R | D, D) | VIS | CHAINED));
+    assert(barrier_chains(TO(R, D) | CHAINED) == (D | (D << 4) | VIS));
     // Multi-hop: accel -> render -> blit.
     barrier_chains_reset();
     assert(barrier_chains(TO(A, R)) == TO(A, R));
-    assert(barrier_chains(TO(R, B) | CHAINED) == (TO(R | A, B) | VIS | CHAINED));
+    assert(barrier_chains(TO(R, B) | CHAINED) == (A | (B << 4) | VIS));
+    // A pure read-to-read record with nothing before it needs no barrier.
+    barrier_chains_reset();
+    assert(barrier_chains(TO(D, B) | CHAINED) == 0);
     // Bit 9 (ResourceAlias visibility) is never touched.
+    barrier_chains_reset();
+    assert(barrier_chains(TO(A, R)) == TO(A, R));
     assert((barrier_chains(TO(R, D) | CHAINED) & 512ULL) == 0);
     puts("barrier-chains: PASS");
     return 0;
