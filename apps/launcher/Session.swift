@@ -15,6 +15,10 @@ final class Session: ObservableObject {
     private let defaults: UserDefaults
     let profile: LaunchProfile
     private var importing = false
+    /// Last benchmark session log, kept until the next benchmark starts.
+    private let benchmarkKey = "benchmarkLog"
+    private var benchmarkRun = false
+    @Published var benchLog: URL?
     @Published var effectiveConfig: EffectiveConfig?
     @Published var settings: Settings {
         didSet {
@@ -65,6 +69,9 @@ final class Session: ObservableObject {
             exit(EXIT_FAILURE)
         }
         settings = profile.restore(defaults.data(forKey: profile.key))
+        if let saved = defaults.string(forKey: benchmarkKey), fm.fileExists(atPath: saved) {
+            benchLog = URL(fileURLWithPath: saved)
+        }
         // Bring the Wine prefixes' saves and controls into the saves folder before the Controls page reads them.
         if savesShared { SavesFolder.run(root: root, ["prepare"], environment: launchEnvironment) }
         savesFolder = SavesFolder.current(environment: launchEnvironment)
@@ -179,6 +186,55 @@ final class Session: ObservableObject {
         run(settings.process(root: root, prepareRecent: prepareRecent, prewarmMode: prewarmMode), setup: false)
     }
 
+    /// Starts the game with the player's own settings, except that frame generation is off and
+    /// HAYT_METAL_STATS=1 for this one start. Nothing is saved to their settings.
+    func startBenchmark() {
+        guard !running else { return }
+        if let issue = settings.problem(root: root) { error = issue; return }
+        if needsSetup { error = "Missing components. See System for setup instructions."; return }
+        // The previous benchmark log is kept until this new benchmark starts.
+        if let old = benchLog { try? fm.removeItem(at: old) }
+        benchLog = nil
+        defaults.removeObject(forKey: benchmarkKey)
+        if settings.exe.isEmpty { error = "Choose your game’s .exe file on System."; return }
+        let p = settings.process(root: root, benchmark: true)
+        run(p, setup: false, keepLog: true, benchmark: true)
+    }
+
+    /// Text report produced by `hayt bench export` for a benchmark log.
+    func benchmarkReport(for log: URL) -> Result<BenchmarkReport, BenchmarkFailure> {
+        guard let cli = RunConfigBridge.cliBinary(root: root) else {
+            return .failure(.init(message: "The Hayt command line tool is missing. Build it from the Hayt folder first."))
+        }
+        let p = Process()
+        p.currentDirectoryURL = root
+        p.executableURL = cli
+        p.arguments = ["bench", "export", log.path, "--json"]
+        var env = ProcessInfo.processInfo.environment
+        env["HAYT_REPO_ROOT"] = root.path
+        p.environment = env
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        do { try p.run() } catch {
+            return .failure(.init(message: "Could not read the benchmark log."))
+        }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .failure(.init(message: "Could not read the benchmark log."))
+        }
+        if let ok = object["ok"] as? Bool, ok,
+           let fields = object["fields"] as? [String: String],
+           let text = object["text"] as? String {
+            let manual = object["manual"] as? [String] ?? []
+            return .success(BenchmarkReport(fields: fields, text: text, manual: manual))
+        }
+        let message = object["error"] as? String ?? "This log cannot be shared yet."
+        return .failure(.init(message: message))
+    }
+
     func setup() {
         guard !running else { return }
         run(Settings.setupProcess(root: root, dmg: dmg), setup: true)
@@ -205,15 +261,21 @@ final class Session: ObservableObject {
         run(Settings.arm64SetupProcess(root: root, dmg: arm64Dmg ?? dmg, signedLoader: arm64Loader, profile: arm64Profile), setup: true)
     }
 
-    private func run(_ p: Process, setup: Bool) {
+    private func run(_ p: Process, setup: Bool, keepLog: Bool = false, benchmark: Bool = false) {
         cleanUp()
         do {
-            temporary = !setup && !settings.keepLog
-            let dir = temporary ? fm.temporaryDirectory : logs
+            temporary = !setup && !settings.keepLog && !keepLog
+            let dir = setup ? logs : (benchmark ? logs.appendingPathComponent("Hayt") : (temporary ? fm.temporaryDirectory : logs))
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            let file = dir.appendingPathComponent("hayt-\(UUID().uuidString).log")
+            let name = benchmark ? "bench-\(UUID().uuidString).log" : "hayt-\(UUID().uuidString).log"
+            let file = dir.appendingPathComponent(name)
             try Data().write(to: file, options: .withoutOverwriting)
             log = file
+            if benchmark {
+                benchmarkRun = true
+                benchLog = file
+                defaults.set(file.path, forKey: benchmarkKey)
+            }
             let writer = try FileHandle(forWritingTo: file)
             defer { try? writer.close() }
             p.standardOutput = writer
@@ -227,7 +289,9 @@ final class Session: ObservableObject {
                     self.running = false
                     self.task = nil
                     self.settingUp = false
-                    self.status = proc.terminationStatus == 0 ? (setup ? "Setup complete" : "Session ended") : "Exit code \(proc.terminationStatus)"
+                    self.benchmarkRun = false
+                    let benchmarkDone = !setup && self.benchLog?.path == self.log?.path
+                    self.status = proc.terminationStatus == 0 ? (setup ? "Setup complete" : (benchmarkDone ? "Benchmark finished" : "Session ended")) : "Exit code \(proc.terminationStatus)"
                     if proc.terminationStatus != 0 { self.error = "Hayt stopped. See Session for details.\n\n" + String(self.output.suffix(450)) }
                 }
             }
@@ -236,10 +300,20 @@ final class Session: ObservableObject {
             output = ""
             running = true
             settingUp = setup
-            status = setup ? "Setting up" : "Running"
+            status = setup ? "Setting up" : (benchmark ? "Benchmark playing" : "Running")
             timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.refresh() }
             }
         } catch { self.error = error.localizedDescription }
     }
+}
+
+struct BenchmarkFailure: Error {
+    let message: String
+}
+
+struct BenchmarkReport {
+    let fields: [String: String]
+    let text: String
+    let manual: [String]
 }

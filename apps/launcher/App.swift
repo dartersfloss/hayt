@@ -71,6 +71,8 @@ struct Launcher: View {
     @ViewState private var copied = false
     @ViewState private var copiedManifest = false
     @ViewState private var firstVisit = true
+    @ViewState private var shareBenchmark = false
+    @ViewState private var benchScene = BenchmarkForm.sceneOptions[4]
     static let radicleRID = "rad:zGeax8ekE8HBitQ4gYkBPx6ihY3P"
     static let radicleURL = URL(string: "https://radicle.network/nodes/radicle.blackprism.org/rad%3AzGeax8ekE8HBitQ4gYkBPx6ihY3P")!
     static let switches = Bundle.main.url(forResource: "switches", withExtension: "txt")
@@ -181,6 +183,9 @@ struct Launcher: View {
             Button("Cancel", role: .cancel) {}
             Button("Reset", role: .destructive) { s.settings = s.profile.reset(s.settings) }
         } message: { Text("Restore launch defaults on the next start. Paths and saved F10 choices stay unchanged.") }
+        .sheet(isPresented: $shareBenchmark) {
+            BenchmarkShareSheet(s: s, scene: $benchScene, open: $shareBenchmark)
+        }
     }
 
     var sidebar: some View {
@@ -573,6 +578,8 @@ struct Launcher: View {
                     }.disabled(s.settings.exe.isEmpty)
                 }
             }
+            heading("Benchmark")
+            BenchmarkCard(s: s, selectedScene: $benchScene, shareOpen: $shareBenchmark)
         }
     }
 

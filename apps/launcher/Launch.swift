@@ -831,7 +831,7 @@ struct Settings: Codable {
         }
     }
 
-    func process(root: URL, prepareRecent: Bool = false, prewarmMode: String? = nil) -> Process {
+    func process(root: URL, prepareRecent: Bool = false, prewarmMode: String? = nil, benchmark: Bool = false) -> Process {
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = RunConfigBridge.cliBinary(root: root) ?? root.appendingPathComponent("target/release/hayt")
@@ -848,6 +848,12 @@ struct Settings: Codable {
         var launch = base.merging(launchEnv) { _, new in new }
         launch["HAYT_ARM64_TRANSLATOR"] = effectiveTranslator(root: root)
         launch["HAYT_REPO_ROOT"] = root.path
+        if benchmark {
+            // For this one benchmark start only: frame generation off and Metal frame statistics on.
+            // These are never written to the player's saved settings.
+            launch["HAYT_METALFX_FG"] = "0"
+            launch["HAYT_METAL_STATS"] = "1"
+        }
         p.environment = launch
         return p
     }
