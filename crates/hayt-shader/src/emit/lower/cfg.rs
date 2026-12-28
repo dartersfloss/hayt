@@ -326,11 +326,11 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
-        let mut tainted = HashSet::new();
-        let mut work = vec![(b, n, HashMap::new(), BTreeSet::from([reg]))];
+        let mut tainted = Set::default();
+        let mut work = vec![(b, n, Map::default(), BTreeSet::from([reg]))];
         // Per block reached and registers holding tainted values on entry:
         // the phi values known there, over the paths so far.
-        let mut at: HashMap<(usize, BTreeSet<Reg>), HashMap<Value, u32>> = HashMap::new();
+        let mut at: HashMap<(usize, BTreeSet<Reg>), Map<Value, u32>> = HashMap::new();
         let mut visits = 0;
         while let Some((b, n, mut env, mut regs)) = work.pop() {
             let block = &p.blocks[b];
@@ -352,15 +352,12 @@ impl<'a> Lower<'a> {
             }
             let key = (b, regs.clone());
             if let Some(old) = at.get(&key) {
-                let agreed: HashMap<Value, u32> = old
-                    .iter()
-                    .filter(|&(v, k)| env.get(v) == Some(k))
-                    .map(|(&v, &k)| (v, k))
-                    .collect();
-                if agreed.len() == old.len() {
+                // Keep the intersection in the incoming map. As a subset
+                // of old, it is unchanged exactly when the sizes match.
+                env.retain(|v, k| old.get(v) == Some(k));
+                if env.len() == old.len() {
                     continue;
                 }
-                env = agreed;
             }
             at.insert(key, env.clone());
             visits += 1;
@@ -421,7 +418,7 @@ impl<'a> Lower<'a> {
                     taken,
                     not_taken,
                 } => {
-                    let (no, yes) = self.can_be(when, &env, &mut HashMap::new());
+                    let (no, yes) = self.can_be(when, &env, &mut Map::default());
                     !(no && yes && self.touches(when, &env, &tainted))
                         && (!yes || go(taken, env.clone(), regs.clone()))
                         && (!no || go(not_taken, env, regs))
@@ -436,9 +433,9 @@ impl<'a> Lower<'a> {
 
     /// Whether deciding `b`, given the values in `env`, may test an atom
     /// of a `tainted` value.
-    pub(super) fn touches(&self, b: Bool, env: &HashMap<Value, u32>, tainted: &HashSet<Value>) -> bool {
+    pub(super) fn touches(&self, b: Bool, env: &Map<Value, u32>, tainted: &Set<Value>) -> bool {
         let mut stack = vec![b];
-        let mut seen = HashSet::new();
+        let mut seen = Set::default();
         while let Some(b) = stack.pop() {
             let Some((atom, lo, hi)) = self.x.st.bools.node(b) else {
                 continue;
@@ -470,8 +467,8 @@ impl<'a> Lower<'a> {
     pub(super) fn can_be(
         &self,
         b: Bool,
-        env: &HashMap<Value, u32>,
-        memo: &mut HashMap<Bool, (bool, bool)>,
+        env: &Map<Value, u32>,
+        memo: &mut Map<Bool, (bool, bool)>,
     ) -> (bool, bool) {
         if b == Bool::TRUE || b == Bool::FALSE {
             return (b == Bool::FALSE, b == Bool::TRUE);
@@ -515,7 +512,7 @@ impl<'a> Lower<'a> {
 
     /// The constant `v` holds, `env` giving phi values: unguarded moves of
     /// unmodified constants.
-    pub(super) fn konst(&self, env: &HashMap<Value, u32>, v: Value) -> Option<u32> {
+    pub(super) fn konst(&self, env: &Map<Value, u32>, v: Value) -> Option<u32> {
         if let Some(&k) = env.get(&v) {
             return Some(k);
         }
@@ -544,7 +541,7 @@ impl<'a> Lower<'a> {
         self.konst_operand(env, inst, op)
     }
 
-    pub(super) fn konst_operand(&self, env: &HashMap<Value, u32>, inst: &Inst, op: &Operand) -> Option<u32> {
+    pub(super) fn konst_operand(&self, env: &Map<Value, u32>, inst: &Inst, op: &Operand) -> Option<u32> {
         match *op {
             Operand::Const(c) => crate::resource::inline(c),
             Operand::Literal(x) => Some(x),
@@ -558,7 +555,7 @@ impl<'a> Lower<'a> {
 
     /// The lane's bit of the 32-bit integer compare writing `v` (a VALU
     /// result before EXEC masking, or SCC), when its operands are constants.
-    pub(super) fn compared(&self, env: &HashMap<Value, u32>, v: Value) -> Option<bool> {
+    pub(super) fn compared(&self, env: &Map<Value, u32>, v: Value) -> Option<bool> {
         let inst = self.def_inst(v)?;
         let name = inst.name();
         let rest = ["v_cmpx_", "v_cmp_", "s_cmp_"]
