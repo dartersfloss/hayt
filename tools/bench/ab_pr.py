@@ -486,8 +486,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--profile", default="bench-seriesx-1440p-nofg")
     ap.add_argument(
         "--runtime",
-        choices=("arm64-crossarch", "arm64-fex"),
-        default="arm64-crossarch",
+        choices=("auto", "arm64-mast", "arm64-crossarch", "arm64-fex"),
+        default="auto",
+        help="Runtime selection (default: auto, matching hayt doctor)",
     )
     ap.add_argument("--console", choices=("series-s", "series-x"), default="series-x")
     ap.add_argument("--fg", choices=("0", "1"), default="0")
@@ -518,7 +519,7 @@ def main(argv: list[str] | None = None) -> int:
 
     plan = [arm for _ in range(args.pairs) for arm in ("A", "B")]
     if args.dry_run:
-        print(f"hayt-bench-ab dry-run: repo={args.repo.resolve()} profile={args.profile}")
+        print(f"hayt-bench-ab dry-run: repo={args.repo.resolve()} profile={args.profile} runtime={args.runtime}")
         print(f"  arm A: ref={args.arm_a_ref} env={args.arm_a_env}")
         print(f"  arm B: ref={args.arm_b_ref} env={args.arm_b_env}")
         print(f"  schedule: {' -> '.join(plan)} (cooldown={args.cooldown}s)")

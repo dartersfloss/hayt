@@ -563,6 +563,46 @@ def extract_hayt_manifest(log_path: Path) -> str | None:
     return None
 
 
+def resolve_runtime(requested: str, repo: Path, *, probe_system: bool = True) -> str:
+    """Resolve `--runtime auto` to `arm64-mast`, `arm64-fex`, or `arm64-crossarch`."""
+    if requested != "auto":
+        return requested
+    env_tr = os.environ.get("HAYT_ARM64_TRANSLATOR", "").strip().lower()
+    if env_tr in ("mast", "arm64-mast"):
+        return "arm64-mast"
+    if env_tr in ("fex", "arm64-fex"):
+        return "arm64-fex"
+    if env_tr in ("crossarch", "arm64-crossarch", "arm64"):
+        return "arm64-crossarch"
+    for cli in (repo / "target/release/hayt", repo / "target/debug/hayt"):
+        if cli.is_file():
+            try:
+                proc = subprocess.run(
+                    [str(cli), "doctor", "--json"],
+                    cwd=str(repo),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    rt = json.loads(proc.stdout).get("runtime")
+                    if rt in ("arm64-mast", "arm64-crossarch", "arm64-fex"):
+                        return str(rt)
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+                pass
+    if (repo / "target/mast/mast.framework/Versions/Current/Helpers/mast").is_file():
+        return "arm64-mast"
+    if probe_system and platform.system() == "Darwin":
+        for app_fw in (
+            Path("/Applications/Mast.app/Contents/Frameworks/mast.framework"),
+            Path.home() / "Applications/Mast.app/Contents/Frameworks/mast.framework",
+        ):
+            if app_fw.is_dir():
+                return "arm64-mast"
+    return "arm64-crossarch"
+
+
 def lock_without_own_versions(lock_text: str) -> str:
     """Strip `version =` lines from workspace crates (no `source =`), matching `crates/hayt-shader/build.rs`."""
     out: list[str] = []
@@ -1626,9 +1666,9 @@ def main() -> int:
     ap.add_argument("--out-dir", type=Path, help="Explicit output directory for logs and markers")
     ap.add_argument(
         "--runtime",
-        choices=("arm64-crossarch", "arm64-fex", "arm64-mast"),
-        default="arm64-crossarch",
-        help="Runtime selection (default: arm64-crossarch)",
+        choices=("auto", "arm64-mast", "arm64-crossarch", "arm64-fex"),
+        default="auto",
+        help="Runtime selection (default: auto, matching hayt doctor)",
     )
     ap.add_argument(
         "--profile",
@@ -1783,6 +1823,7 @@ def main() -> int:
     run_dir = (args.out_dir or (log_root / f"{ts}-{safe_track}{suffix}")).resolve()
     mods_dir = resolve_mods_dir(dll_path, run_dir, create=not args.dry_run)
 
+    runtime = resolve_runtime(args.runtime, repo)
     extra_env: dict[str, str] = {}
     extra_env["HAYT_PROFILE"] = args.profile
     extra_env["HAYT_CONSOLE"] = args.console
@@ -1796,9 +1837,9 @@ def main() -> int:
         extra_env["HAYT_CACHE_DIR"] = str(args.cache_dir.resolve())
     if args.fps_cap is not None:
         extra_env["HAYT_FRAME_RATE"] = str(args.fps_cap)
-    if args.runtime != "arm64-mast":
+    if runtime != "arm64-mast":
         extra_env["HAYT_WINE_ARM64"] = "1"
-        extra_env["HAYT_ARM64_TRANSLATOR"] = "fex" if args.runtime == "arm64-fex" else "crossarch"
+        extra_env["HAYT_ARM64_TRANSLATOR"] = "fex" if runtime == "arm64-fex" else "crossarch"
 
     for item in args.env:
         if "=" not in item:
@@ -1818,7 +1859,7 @@ def main() -> int:
     )
     seed_pipelines: Path | None = args.seed_pipelines.resolve() if args.seed_pipelines else None
 
-    if args.runtime == "arm64-mast":
+    if runtime == "arm64-mast":
         safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", f"{run_dir.name}-measured").strip("-")
         guest_run_preview = f"C:\\hayt-bench\\{safe_id}"
         bench_env = build_benchmark_env(
@@ -1868,7 +1909,7 @@ def main() -> int:
         console=args.console,
         rays=rays_eff,
         hayt_metal4=metal4_eff,
-        runtime=args.runtime,
+        runtime=runtime,
         shader_dirs=cache_shader_dirs(cache_dir),
         shader_inputs_digest=shader_inputs_digest,
     )
@@ -1918,7 +1959,7 @@ def main() -> int:
         "repo": str(repo),
         "repo_sha": repo_sha,
         "game": str(game),
-        "runtime": args.runtime,
+        "runtime": runtime,
         "console": args.console,
         "total_measured_seconds": total_measured_s,
         "cache_policy": cache_policy,
@@ -1941,7 +1982,7 @@ def main() -> int:
     if args.dry_run:
         print(json.dumps(meta_template, indent=2))
         print("\nCommand:")
-        print(f"  {' '.join(hayt_cmd)} run --runtime {args.runtime} --profile {args.profile} {game}")
+        print(f"  {' '.join(hayt_cmd)} run --runtime {runtime} --profile {args.profile} {game}")
         return 0
 
     if not repo.is_dir():
@@ -1985,7 +2026,7 @@ def main() -> int:
         run_dir.mkdir(parents=True, exist_ok=True)
         print(
             f"[bench-mac] track={args.track} passes={len(passes)} measured={total_measured_s}s "
-            f"runtime={args.runtime} console={args.console} sha={repo_sha} "
+            f"runtime={runtime} console={args.console} sha={repo_sha} "
             f"prewarm={args.prewarm} ({prewarm_reason}) warmup={args.warmup}",
             file=sys.stderr,
         )
@@ -2043,7 +2084,7 @@ def main() -> int:
             console=args.console,
             rays=rays_eff,
             hayt_metal4=metal4_eff,
-            runtime=args.runtime,
+            runtime=runtime,
             shader_dirs=cache_shader_dirs(cache_dir),
             shader_inputs_digest=shader_inputs_digest,
         )
@@ -2086,7 +2127,7 @@ def main() -> int:
                 repo=repo,
                 game=game,
                 profile=args.profile,
-                runtime=args.runtime,
+                runtime=runtime,
                 mods_dir=mods_dir,
                 passes=passes,
                 pass_dir=warm_dir,
@@ -2127,7 +2168,7 @@ def main() -> int:
                 repo=repo,
                 game=game,
                 profile=args.profile,
-                runtime=args.runtime,
+                runtime=runtime,
                 mods_dir=mods_dir,
                 passes=passes,
                 pass_dir=run_dir,
@@ -2176,7 +2217,7 @@ def main() -> int:
                 console=args.console,
                 rays=rays_eff,
                 hayt_metal4=metal4_eff,
-                runtime=args.runtime,
+                runtime=runtime,
                 shader_dirs=cache_shader_dirs(cache_dir),
                 shader_inputs_digest=shader_inputs_digest,
             )

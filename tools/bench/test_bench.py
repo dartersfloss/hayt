@@ -613,6 +613,38 @@ log_lines = [
             finally:
                 sys.argv = old_argv
 
+    def test_resolve_runtime_and_ab_pr_mast_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-rt-") as td:
+            repo = Path(td)
+            old_env = os.environ.pop("HAYT_ARM64_TRANSLATOR", None)
+            try:
+                # Explicit runtime passes straight through.
+                self.assertEqual(run_bench.resolve_runtime("arm64-fex", repo, probe_system=False), "arm64-fex")
+                self.assertEqual(run_bench.resolve_runtime("arm64-mast", repo, probe_system=False), "arm64-mast")
+                # Without env, CLI, or Mast helper, falls back to arm64-crossarch when system probe is disabled.
+                self.assertEqual(run_bench.resolve_runtime("auto", repo, probe_system=False), "arm64-crossarch")
+                # Local target/mast helper selects arm64-mast.
+                mast_bin = repo / "target/mast/mast.framework/Versions/Current/Helpers/mast"
+                mast_bin.parent.mkdir(parents=True)
+                mast_bin.write_bytes(b"")
+                self.assertEqual(run_bench.resolve_runtime("auto", repo, probe_system=False), "arm64-mast")
+                # HAYT_ARM64_TRANSLATOR overrides auto detection.
+                for val, expected in (("fex", "arm64-fex"), ("crossarch", "arm64-crossarch"), ("mast", "arm64-mast")):
+                    os.environ["HAYT_ARM64_TRANSLATOR"] = val
+                    self.assertEqual(run_bench.resolve_runtime("auto", repo, probe_system=False), expected)
+            finally:
+                if old_env is None:
+                    os.environ.pop("HAYT_ARM64_TRANSLATOR", None)
+                else:
+                    os.environ["HAYT_ARM64_TRANSLATOR"] = old_env
+
+        for rt in ("auto", "arm64-mast"):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = ab_pr.main(["--dry-run", "--runtime", rt, "--profile", "bench-seriesx-1440p-nofg"])
+            self.assertEqual(rc, 0)
+            self.assertIn(f"runtime={rt}", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
