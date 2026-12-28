@@ -702,6 +702,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_SINGLE_CLAMP", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT", category: SettingCategory::EngineBaseline, default_value: "only", affects_shader_cache: true },
     SettingSpec { key: "HAYT_METAL_RT_TOP_REFIT", category: SettingCategory::EngineBaseline, default_value: "12", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_RT_TOP_NEW_PCT", category: SettingCategory::DiagnosticOrExperimental, default_value: "16", affects_shader_cache: false },
     SettingSpec { key: "HAYT_RAY_QUERIES", category: SettingCategory::EngineBaseline, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_RAY_STRICT", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_NAN_BITS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },

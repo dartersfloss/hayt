@@ -1161,6 +1161,28 @@ pub(crate) fn metal_rt_top_refit() -> u32 {
     })
 }
 
+/// mac, `HAYT_METAL_RT_TOP_NEW_PCT` (default `16`; `0`: legacy `room / 16` = 6.25%;
+/// needs [`metal_rt`]): maximum percentage of top-level room allowed to be newly
+/// arrived instances before falling back from refit to a full rebuild.
+pub(crate) fn metal_rt_top_new_pct() -> usize {
+    static ON: OnceLock<usize> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !metal_rt() {
+            return 0;
+        }
+        let raw = std::env::var("HAYT_METAL_RT_TOP_NEW_PCT").ok();
+        let pct = match raw.as_deref().map(str::trim) {
+            Some("0") => 0,
+            Some(s) => s.parse::<usize>().ok().map_or(16, |v| v.clamp(1, 50)),
+            None => 16,
+        };
+        if pct > 0 {
+            tracing::info!("HAYT_METAL_RT_TOP_NEW_PCT={pct}: relaxed TLAS refit new-instance limit");
+        }
+        pct
+    })
+}
+
 /// mac, `HAYT_METAL_RT_FAST_TRACE` (0 unless set; needs [`metal_rt`]; not measured on any Apple family yet):
 /// which structures are built for faster ray traversal (`MTLAccelerationStructureUsagePreferFastIntersection`)
 /// at the cost of slower builds. `1`: every top level. `2`: also the bottom levels the title asks to trace fast

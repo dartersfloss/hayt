@@ -936,16 +936,37 @@ fn top_refits() -> u32 {
     if test_switch(16) { 4 } else { crate::mac_switches::metal_rt_top_refit() }
 }
 
+/// `HAYT_METAL_RT_TOP_NEW_PCT`: maximum newly arrived instances allowed during a top-level refit.
+fn top_new_limit_for(room: usize, pct: usize) -> usize {
+    if pct == 0 {
+        room / 16
+    } else {
+        (room.saturating_mul(pct) / 100).max(room / 16)
+    }
+}
+
+fn top_new_limit(room: usize) -> usize {
+    let pct = if cfg!(test) { 16 } else { crate::mac_switches::metal_rt_top_new_pct() };
+    top_new_limit_for(room, pct)
+}
+
 /// The places the top level at `dest` is built with for `n` instances under [`top_refits`]: some room, so that a few more or
 /// fewer keep the count, which a refit may not change, and the room it stands with while that fits.
 fn top_room_with(existing: Option<&Built>, n: usize) -> usize {
     if top_refits() == 0 || n == 0 {
         return n;
     }
-    let room = (n + n / 16).next_multiple_of(64);
+    let relaxed = !cfg!(test) && crate::mac_switches::metal_rt_top_new_pct() > 0;
+    let (room, max_slack) = if relaxed {
+        let r = (n + n / 8).next_multiple_of(64);
+        (r, r + r / 4 + 64)
+    } else {
+        let r = (n + n / 16).next_multiple_of(64);
+        (r, r + r / 8 + 64)
+    };
     existing
         .and_then(|s| s.places.as_ref().map(|p| p.now.len()))
-        .filter(|&stands| stands >= n && stands <= room + room / 8 + 64)
+        .filter(|&stands| stands >= n && stands <= max_slack)
         .unwrap_or(room)
 }
 
@@ -1076,10 +1097,106 @@ impl<K: std::hash::Hash + Eq> Chains<K> {
         self.remove_link(&key, before, found);
         Some(found as usize)
     }
+
+    /// Removes a specific node index `target` from `key`'s chain if present.
+    fn remove_index(&mut self, key: &K, target: u32) -> bool {
+        let Some(first) = self.first.get_mut(key) else { return false };
+        let mut before = NONE;
+        let mut at = *first;
+        while at != NONE {
+            if at == target {
+                let rest = self.next[at as usize];
+                if before == NONE { *first = rest } else { self.next[before as usize] = rest }
+                return true;
+            }
+            before = at;
+            at = self.next[at as usize];
+        }
+        false
+    }
+}
+
+/// Assigns each newly arrived instance index in `new` to the nearest free slot in `free`.
+/// Falls back to a 32 m × 32 m XZ cell index when `new.len() * free.len()` exceeds 2,048.
+fn assign_free_slots(list: &mut [Placed3], new: &[usize], now: &[[f32; 3]], free: &mut Vec<u32>) -> Option<()> {
+    if new.len() > free.len() {
+        return None;
+    }
+    if new.is_empty() {
+        return Some(());
+    }
+    if new.len().saturating_mul(free.len()) <= 2048 {
+        for &i in new {
+            let near = (0..free.len()).min_by(|&a, &b| apart(&now[free[a] as usize], &list[i].1).total_cmp(&apart(&now[free[b] as usize], &list[i].1)))?;
+            list[i].2 = free.swap_remove(near);
+        }
+        return Some(());
+    }
+    let cell32 = |v: f32| {
+        let q = v * 0.03125;
+        let qi = q as i32;
+        if q < qi as f32 { qi - 1 } else { qi }
+    };
+    let mut free_chains = Chains::new(
+        free.len(),
+        (0..free.len()).map(|k| {
+            let p = &now[free[k] as usize];
+            (k, (cell32(p[0]), cell32(p[2])))
+        }),
+    );
+    let mut used = vec![false; free.len()];
+    for &i in new {
+        let pos = &list[i].1;
+        let (bx, bz) = (cell32(pos[0]), cell32(pos[2]));
+        let mut best: Option<(f32, (i32, i32), u32, u32)> = None;
+        let mut limit = f32::INFINITY;
+        'neighborhood: for dx in -1..=1 {
+            for dz in -1..=1 {
+                let key = (bx + dx, bz + dz);
+                if let Some((d, before, found)) = free_chains.find_nearest(&key, limit, 1e-4, |k| apart(&now[free[k] as usize], pos)) {
+                    limit = d;
+                    best = Some((d, key, before, found));
+                    if d <= 1e-4 {
+                        break 'neighborhood;
+                    }
+                }
+            }
+        }
+        let chosen = match best {
+            Some((_, key, before, found)) => {
+                free_chains.remove_link(&key, before, found);
+                found as usize
+            }
+            None => {
+                let near = (0..free.len())
+                    .filter(|&k| !used[k])
+                    .min_by(|&a, &b| apart(&now[free[a] as usize], pos).total_cmp(&apart(&now[free[b] as usize], pos)))?;
+                let p = &now[free[near] as usize];
+                let key = (cell32(p[0]), cell32(p[2]));
+                let _ = free_chains.remove_index(&key, near as u32);
+                near
+            }
+        };
+        used[chosen] = true;
+        list[i].2 = free[chosen];
+    }
+    let mut write = 0usize;
+    for read in 0..free.len() {
+        if !used[read] {
+            free[write] = free[read];
+            write += 1;
+        }
+    }
+    free.truncate(write);
+    Some(())
 }
 
 /// [`lay_out`] for a refit: fills in the places of `list`; every place's position now, and the free ones. None: too much is new.
 fn keep_places(then: &Places, list: &mut [Placed3], room: usize) -> Option<(Vec<[f32; 3]>, Vec<u32>)> {
+    keep_places_with(then, list, room, top_new_limit(room))
+}
+
+fn keep_places_with(then: &Places, list: &mut [Placed3], _room: usize, max_new: usize) -> Option<(Vec<[f32; 3]>, Vec<u32>)> {
     let old = &then.list;
     let had = |k: &usize| old[*k].2 != NONE;
     // Positions are the camera's: all that stands still moves by the same each frame. That is the middle of how far those
@@ -1170,17 +1287,14 @@ fn keep_places(then: &Places, list: &mut [Placed3], room: usize) -> Option<(Vec<
             }
             None => new.push(i),
         }
-        if new.len() > room / 16 {
+        if new.len() > max_new {
             return None;
         }
     }
     let mut free = then.free.clone();
     free.extend((0..old.len()).filter(|k| had(k) && !taken[*k]).map(|k| old[k].2));
     TOP_REFITS[4].fetch_add(new.len() as u64, Ordering::Relaxed);
-    for i in new {
-        let near = (0..free.len()).min_by(|&a, &b| apart(&now[free[a] as usize], &list[i].1).total_cmp(&apart(&now[free[b] as usize], &list[i].1)))?;
-        list[i].2 = free.swap_remove(near);
-    }
+    assign_free_slots(list, &new, &now, &mut free)?;
     for e in list.iter().filter(|e| e.2 != NONE) {
         now[e.2 as usize] = e.1;
     }
@@ -3453,5 +3567,57 @@ mod tests {
         assert!(resting.ready(14).is_empty());
         assert_eq!(resting.ready(15), [8]);
         assert!(resting.ready(1000).is_empty());
+    }
+
+    #[test]
+    fn keep_places_respects_relaxed_new_limit() {
+        const ROOM: usize = 200;
+        const BLAS: u64 = 0x2000_0000;
+        let old_positions: Vec<[f32; 3]> = (0..ROOM).map(|k| [(k as f32) * 20.0, 0.0, 0.0]).collect();
+        let old_list: Vec<Placed3> = old_positions.iter().enumerate().map(|(k, &p)| (BLAS, p, k as u32)).collect();
+        let then = Places { list: old_list, now: old_positions.clone(), free: Vec::new() };
+        // Replace 20 instances (10%) with far-away new BLAS entries.
+        let mut base_list: Vec<Placed3> = old_positions
+            .iter()
+            .enumerate()
+            .map(|(k, &p)| if k < 20 { (BLAS + 0x100 + k as u64, [p[0] + 500.0, 0.0, 500.0], 0) } else { (BLAS, p, 0) })
+            .collect();
+        let mut legacy = base_list.clone();
+        assert!(keep_places_with(&then, &mut legacy, ROOM, top_new_limit_for(ROOM, 0)).is_none());
+        let (now, free) = keep_places_with(&then, &mut base_list, ROOM, top_new_limit_for(ROOM, 16)).expect("10% fits under 16% limit");
+        assert!(free.is_empty());
+        assert_eq!(now.len(), ROOM);
+    }
+
+    #[test]
+    fn assign_free_slots_bucketed_matches_all_and_preserves_uniqueness() {
+        const ROOM: usize = 2048;
+        const NEW: usize = 250;
+        const FREE: usize = 400;
+        let now: Vec<[f32; 3]> = (0..ROOM)
+            .map(|k| [((k % 64) as f32) * 18.0, 0.0, ((k / 64) as f32) * 18.0])
+            .collect();
+        let mut free: Vec<u32> = (0..FREE as u32).map(|k| k * 3).collect();
+        let new_indices: Vec<usize> = (0..NEW).collect();
+        let mut list: Vec<Placed3> = (0..NEW)
+            .map(|k| {
+                // Mix nearby slots with far-out positions to exercise both 3x3 cells and fallback.
+                let pos = if k % 10 == 0 {
+                    [10_000.0 + k as f32, 0.0, 10_000.0]
+                } else {
+                    now[(k * 3) % (FREE * 3)]
+                };
+                (0x100 + k as u64, pos, NONE)
+            })
+            .collect();
+        assign_free_slots(&mut list, &new_indices, &now, &mut free).expect("250 fit in 400 free slots");
+        assert_eq!(free.len(), FREE - NEW);
+        let remaining: std::collections::HashSet<u32> = free.iter().copied().collect();
+        let mut assigned = std::collections::HashSet::new();
+        for e in &list {
+            assert_ne!(e.2, NONE);
+            assert!(assigned.insert(e.2), "duplicate free slot {}", e.2);
+            assert!(!remaining.contains(&e.2), "assigned slot {} still marked free", e.2);
+        }
     }
 }
