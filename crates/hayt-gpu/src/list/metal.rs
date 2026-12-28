@@ -3956,30 +3956,31 @@ fn barrier_apply(
             r.invalidate_all_live_writes();
             r.discarded_subres.clear();
         } else {
-            let hits_target = r.pass.is_some()
-                && touched.iter().any(|&res| {
-                    let direct = r.colors.iter().flatten().any(|c| c.resource == res)
-                        || r.depth.is_some_and(|d| d.resource == res);
-                    if direct {
-                        return true;
-                    }
-                    let Some(th) = crate::metal::texture::texture(res).map(|t| t.handle) else {
-                        return false;
-                    };
-                    r.colors
-                        .iter()
-                        .flatten()
-                        .any(|c| crate::metal::texture::texture(c.resource).is_some_and(|t| t.handle == th))
-                        || r.depth.is_some_and(|d| {
-                            crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == th)
-                        })
-                });
+            let ends = ends_pass
+                || (r.pass.is_some()
+                    && touched.iter().any(|&res| {
+                        let direct = r.colors.iter().flatten().any(|c| c.resource == res)
+                            || r.depth.is_some_and(|d| d.resource == res);
+                        if direct {
+                            return true;
+                        }
+                        let Some(th) = crate::metal::texture::texture(res).map(|t| t.handle) else {
+                            return false;
+                        };
+                        r.colors
+                            .iter()
+                            .flatten()
+                            .any(|c| crate::metal::texture::texture(c.resource).is_some_and(|t| t.handle == th))
+                            || r.depth.is_some_and(|d| {
+                                crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == th)
+                            })
+                    }));
             if !clears_wait {
                 for &res in touched {
                     r.flush_clears_for(res);
                 }
             }
-            if hits_target || ends_pass {
+            if ends {
                 r.end_pass();
             }
             if tex_events.is_empty() {
