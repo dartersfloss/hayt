@@ -148,7 +148,7 @@ enum TopCommand {
 
     /// Clean-room standardized benchmarking, visual A/B, and temporal flicker checks.
     Bench {
-        /// Subcommand: run, ab, score, compare, flicker.
+        /// Subcommand: run, ab, score, report, compare, flicker.
         subcommand: String,
         /// Arguments forwarded directly to tools/bench/<subcommand>.py.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -1518,9 +1518,12 @@ fn run_bench(repo_root: &Path, subcommand: &str, args: &[String]) -> Result<Exit
         "run" => "run_bench.py",
         "ab" => "ab_pr.py",
         "score" => "score_log.py",
+        "report" => "report_bench.py",
         "compare" => "compare_visuals.py",
         "flicker" => "check_burst_flicker.py",
-        other => bail!("unknown bench subcommand '{other}' (expected: run, ab, score, compare, flicker)"),
+        other => bail!(
+            "unknown bench subcommand '{other}' (expected: run, ab, score, report, compare, flicker)"
+        ),
     };
     let path = repo_root.join("tools/bench").join(script);
     if !path.is_file() {
@@ -2724,5 +2727,18 @@ TeamIdentifier=ABCDE12345
             resolve_bench_python(None, |_| false),
             OsString::from("python3")
         );
+    }
+
+    #[test]
+    fn bench_report_subcommand_parses_trailing_args() {
+        let parsed = Cli::try_parse_from(["hayt", "bench", "report", "/tmp/run", "--url-only"])
+            .expect("parse hayt bench report");
+        assert!(matches!(
+            parsed.command,
+            TopCommand::Bench {
+                ref subcommand,
+                ref args,
+            } if subcommand == "report" && args == &["/tmp/run", "--url-only"]
+        ));
     }
 }
