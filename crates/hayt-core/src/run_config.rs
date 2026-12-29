@@ -2010,7 +2010,7 @@ mod tests {
 
     #[test]
     fn exhaustive_host_caps_safety_matrix() {
-        for gpu_family in [7u32, 8, 9, 10] {
+        for gpu_family in [7u32, 8, 9, 10, 11] {
             for ram_gb in [16u32, 24, 36, 64] {
                 for macos_major in [15u32, 26, 27] {
                     for runtime in [
