@@ -617,6 +617,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_ALPHA_LIGHT", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_AMBIENT", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_KEYS", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_SKIP_MOVIES", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PROMPTS", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SETTINGS_MENU", category: SettingCategory::UserIntent, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HOST_PADS", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
@@ -2699,5 +2700,22 @@ mod tests {
             prof_half.entries["HAYT_FULL_REFLECTIONS"].source,
             ValueSource::Profile("test-pro-half".to_owned())
         );
+    }
+
+    #[test]
+    fn skip_movies_is_registered_and_does_not_affect_shader_cache() {
+        let base = resolve(&ResolveInput::default());
+        for value in ["intro", "fast:intro", "fail:intro", "log"] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_SKIP_MOVIES".to_owned(), value.to_owned());
+            let resolved = resolve(&ResolveInput {
+                explicit_env: env,
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_SKIP_MOVIES"), value);
+            assert_eq!(resolved.warning_count(), 0);
+            assert!(!resolved.has_conflicts());
+            assert_eq!(resolved.shader_option_bitmask(), base.shader_option_bitmask());
+        }
     }
 }
