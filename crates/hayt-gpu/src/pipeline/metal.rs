@@ -413,11 +413,14 @@ fn stage_containers<'a>(
             if i == 0 && let Some(f) = fused_geom_hair {
                 return Some(Cow::Borrowed(f));
             }
-            let dxil = &s.translated()?.host.dxil;
-            if i < 2 && use_hair[i] && let Some(hair) = direct_hair(dxil) {
-                return Some(Cow::Borrowed(hair));
+            let dxil = s.dxil()?;
+            if i < 2 && use_hair[i] && direct_hair(&dxil).is_some() {
+                return match dxil {
+                    Cow::Borrowed(b) => direct_hair(b).map(Cow::Borrowed),
+                    Cow::Owned(o) => direct_hair(&o).map(|h| Cow::Owned(h.to_vec())),
+                };
             }
-            with_root_signature(dxil, &root.for_stage(*v).serialize()).ok().map(Cow::Owned)
+            with_root_signature(&dxil, &root.for_stage(*v).serialize()).ok().map(Cow::Owned)
         })
         .collect()
 }
@@ -645,7 +648,7 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
 /// written as `<folder>/<hash>.compute.dxil`, and what the host binds for it as `<hash>.compute.txt`. For
 /// reading a translation: `DXC_LIB=<D3DMetal's libdxcompiler.dylib> target/dxc-d3dmetal -dumpbin <file>`
 /// disassembles it.
-fn dump_compute(hash: &str, root: &hayt_shader::emit::root::RootLayout, host: &hayt_shader::emit::HostShader) {
+fn dump_compute(hash: &str, root: &hayt_shader::emit::root::RootLayout, host: &hayt_shader::emit::HostShader, dxil: &[u8]) {
     static WHAT: std::sync::OnceLock<Option<(std::path::PathBuf, Vec<String>)>> = std::sync::OnceLock::new();
     let Some((dir, hashes)) = WHAT.get_or_init(|| {
         let spec = std::env::var("HAYT_METAL_DUMP_COMPUTE").ok()?;
@@ -662,7 +665,7 @@ fn dump_compute(hash: &str, root: &hayt_shader::emit::root::RootLayout, host: &h
     if !hashes.is_empty() && !hashes.iter().any(|h| h == hash) {
         return;
     }
-    let Ok(container) = with_root_signature(&host.dxil, &root.for_stage(Visibility::All).serialize()) else {
+    let Ok(container) = with_root_signature(dxil, &root.for_stage(Visibility::All).serialize()) else {
         return;
     };
     let _ = std::fs::write(dir.join(format!("{hash}.compute.dxil")), container);
@@ -859,23 +862,30 @@ impl MetalPipeline {
         let translated = stage_shader
             .translated()
             .ok_or_else(|| "shader did not translate".to_owned())?;
+        let dxil = stage_shader
+            .dxil()
+            .ok_or_else(|| "shader dxil unavailable".to_owned())?;
         if vis == Visibility::Mesh
             && super::link_mesh_outputs()
-            && hayt_shader::emit::mesh_outputs(&translated.host.dxil)
+            && hayt_shader::emit::mesh_outputs(&dxil)
                 .is_some_and(|o| o.bytes() > super::link_mesh_over())
         {
+            Shader::release_dxil(&stage_shader);
             return Ok(());
         }
         if crate::mac_switches::air_direct()
-            && let Some(hair) = direct_hair(&translated.host.dxil)
+            && let Some(hair) = direct_hair(&dxil)
             && m.warm_shader_ir(hair, vis == Visibility::All).is_ok()
         {
+            Shader::release_dxil(&stage_shader);
             return Ok(());
         }
         let l = layout(&[(&translated.host, vis)], vis == Visibility::All, true);
-        let container = with_root_signature(&translated.host.dxil, &l.root.for_stage(vis).serialize())
+        let container = with_root_signature(&dxil, &l.root.for_stage(vis).serialize())
             .map_err(|e| format!("root signature: {e}"))?;
-        m.warm_shader_ir(&container, vis == Visibility::All)
+        let res = m.warm_shader_ir(&container, vis == Visibility::All);
+        Shader::release_dxil(&stage_shader);
+        res
     }
 
     fn build(
@@ -914,7 +924,7 @@ impl MetalPipeline {
             .and_then(|gs| graphics(gs).ok())
             .is_some_and(|(t, _, _, _)| is_dual_blend(t.blend[0]));
         if let Some(ms) = mesh.filter(|_| super::link_mesh_outputs())
-            && let Some(bytes) = hayt_shader::emit::mesh_outputs(&ms.translated()?.host.dxil).map(|o| o.bytes())
+            && let Some(bytes) = ms.dxil().and_then(|d| hayt_shader::emit::mesh_outputs(&d).map(|o| o.bytes()))
             && bytes > super::link_mesh_over()
             && let Some((ms, ps)) = super::translate_linked(ms, find("pixel").map(Arc::as_ref), linked_dual)
         {
@@ -949,8 +959,11 @@ impl MetalPipeline {
         };
         if compute.is_some() {
             let compute_samplers = vec![stage_samplers(&layout, Visibility::All)];
-            dump_compute(&shaders[0].hash, &layout.root, host[0].0);
-            let Some(hair) = direct_hair(&host[0].0.dxil) else {
+            let Some(cs_dxil) = stages[0].0.dxil() else {
+                return refuse(2, "missing compute shader dxil", shaders);
+            };
+            dump_compute(&shaders[0].hash, &layout.root, host[0].0, &cs_dxil);
+            let Some(hair) = direct_hair(&cs_dxil) else {
                 tracing::warn!(?shaders, "metal: compute shader missing Direct-AIR HAIR payload");
                 return refuse(2, "missing direct AIR compute shader", shaders);
             };
@@ -961,6 +974,7 @@ impl MetalPipeline {
             let heap_only_rtas = heap_ray_queries && !host[0].0.root_srvs.iter().any(|s| structure_slots.contains(s));
             return match final_res {
                 Ok(p) => {
+                    Shader::release_dxil(&stages[0].0);
                     // Compute fault notes also name handles, even without GPU timing.
                     if names_handles() || encoder_handles() {
                         tracing::info!(handle = format_args!("{:#x}", p.handle), ?shaders, threads = ?p.threads, "metal: compute pipeline made");
@@ -1013,14 +1027,19 @@ impl MetalPipeline {
         // those whose pixel shader reads non-provoking vertex values too).
         // Rectangle lists with input layouts run as plain vertex pipelines and
         // expand rectangles into triangles at submission (`primitive::expand_rects`).
+        let first_dxil = stages[0].0.dxil();
+        let pixel_dxil = stages.get(1).and_then(|(s, _)| s.dxil());
         let (geometry, fused_kind) = if rect_list(g, &inputs) {
             if stages[0].1 != Visibility::Vertex {
                 return refuse(1, "a rectangle list without a vertex shader", shaders);
             }
-            if host.get(1).is_some_and(|(ps, _)| hayt_shader::emit::needs_vertex_deltas(&ps.dxil)) {
+            if pixel_dxil.as_deref().is_some_and(hayt_shader::emit::needs_vertex_deltas) {
                 return refuse(1, "non-provoking vertex values in a rectangle list", shaders);
             }
-            match hayt_shader::emit::rectangle_gs(&host[0].0.dxil) {
+            let Some(vs_dxil) = first_dxil.as_deref() else {
+                return refuse(1, "missing vertex shader dxil", shaders);
+            };
+            match hayt_shader::emit::rectangle_gs(vs_dxil) {
                 Ok(gs) => (Some(gs), Some(hayt_shader::emit::FusedGeom::Rectangle)),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: no rectangle geometry shader");
@@ -1052,7 +1071,7 @@ impl MetalPipeline {
                 &targets,
                 stages[0].1 == Visibility::Vertex,
                 inputs.len(),
-                host.get(1).map(|(ps, _)| ps.dxil.as_slice()),
+                pixel_dxil.as_deref(),
             );
         let (geometry, fused_kind) = if grid {
             let culled = match raster.cull {
@@ -1061,9 +1080,11 @@ impl MetalPipeline {
                 _ => hayt_shader::emit::Culled::None,
             };
             let layers = grid_layers();
-            let gs = hayt_shader::emit::conservative_gs(&host[0].0.dxil, culled, raster.winding == 1, layers)
-                .inspect_err(|e| tracing::warn!(error = %e, ?shaders, "HAYT_CONSERVATIVE_GRID: no geometry shader; drawn as before"))
-                .ok();
+            let gs = first_dxil.as_deref().and_then(|vs_dxil| {
+                hayt_shader::emit::conservative_gs(vs_dxil, culled, raster.winding == 1, layers)
+                    .inspect_err(|e| tracing::warn!(error = %e, ?shaders, "HAYT_CONSERVATIVE_GRID: no geometry shader; drawn as before"))
+                    .ok()
+            });
             let fk = gs.as_ref().map(|_| hayt_shader::emit::FusedGeom::Conservative {
                 culled,
                 ccw: raster.winding == 1,
@@ -1094,7 +1115,7 @@ impl MetalPipeline {
         if dual_blend
             && geom_direct
             && let Some((ps_shader, _)) = stages.get(1)
-            && let Some(h) = direct_hair(&host[1].0.dxil)
+            && let Some(h) = pixel_dxil.as_deref().and_then(direct_hair)
             && !hair_has_dual_source(h)
         {
             let mut opts = ps_shader.options.unwrap_or_else(crate::shader_cache::runtime_options);
@@ -1106,11 +1127,14 @@ impl MetalPipeline {
                 stages[1].0 = rep;
             }
         }
-        let host: Vec<(&hayt_shader::emit::HostShader, Visibility)> =
-            stages.iter().map(|(s, v)| Some((&s.translated()?.host, *v))).collect::<Option<_>>()?;
+        let stage_dxils: Vec<Option<std::borrow::Cow<'_, [u8]>>> = stages
+            .iter()
+            .take(2)
+            .map(|(s, _)| s.dxil())
+            .collect();
         let mut use_hair = [false, false];
-        for (i, &(shader, _)) in host.iter().take(2).enumerate() {
-            let hair = direct_hair(&shader.dxil);
+        for (i, d_opt) in stage_dxils.iter().enumerate() {
+            let hair = d_opt.as_deref().and_then(direct_hair);
             let has_hair = hair.is_some();
             let dual_ok = !(i == 1 && dual_blend) || hair.is_some_and(hair_has_dual_source);
             let stage_geom_ok = if i == 0 { geometry.is_none() } else { geom_direct };
@@ -1148,7 +1172,7 @@ impl MetalPipeline {
             let variant = ps
                 .raw_container()
                 .and_then(|bytes| super::translate("pixel", &bytes, Some(options)).0.ok())
-                .filter(|changed| changed.host.dxil != host[1].0.dxil)
+                .filter(|changed| stage_dxils.get(1).and_then(|d| d.as_deref()) != Some(changed.host.dxil.as_slice()))
                 .and_then(|changed| {
                     if options.air_direct
                         && let Some(hair) = direct_hair(&changed.host.dxil)
@@ -1256,6 +1280,9 @@ impl MetalPipeline {
             Ok((render, shared)) => {
                 if shared {
                     SHARED[kind - 1].fetch_add(1, Ordering::Relaxed);
+                }
+                for (s, _) in &stages {
+                    Shader::release_dxil(s);
                 }
                 (render, shared)
             }
