@@ -422,10 +422,22 @@ fn detect_form_factor() -> FormFactor {
     }
 }
 
-fn entitlements_allow_disable_library_validation(xml: &str) -> bool {
-    if let Some(pos) = xml.find("com.apple.security.cs.disable-library-validation") {
-        let tail = &xml[pos..];
-        return tail.lines().take(3).any(|l| l.contains("<true/>"));
+fn entitlements_allow_disable_library_validation(text: &str) -> bool {
+    const KEY: &str = "com.apple.security.cs.disable-library-validation";
+    let Some(pos) = text.find(KEY) else {
+        return false;
+    };
+    let tail = &text[pos + KEY.len()..];
+    for (idx, line) in tail.lines().take(4).enumerate() {
+        if idx > 0 && (line.contains("<key>") || line.contains("[Key]")) {
+            return false;
+        }
+        if line.contains("<false/>") || line.contains("[Bool] false") {
+            return false;
+        }
+        if line.contains("<true/>") || line.contains("[Bool] true") {
+            return true;
+        }
     }
     false
 }
@@ -449,7 +461,7 @@ pub fn mast_framework_allows_external_bridges(fw: &Path) -> bool {
     ];
     for app in helpers.into_iter().map(|r| fw.join(r)).filter(|p| p.is_dir()) {
         let Ok(out) = std::process::Command::new("codesign")
-            .args(["-d", "--entitlements", ":-"])
+            .args(["-d", "--entitlements", "-"])
             .arg(&app)
             .output()
         else {
@@ -2541,12 +2553,25 @@ mod tests {
 
     #[test]
     fn mast_disable_library_validation_entitlement_parsing() {
-        let enabled = "<dict>\n<key>com.apple.security.cs.disable-library-validation</key>\n<true/>\n</dict>";
-        let disabled = "<dict>\n<key>com.apple.security.cs.disable-library-validation</key>\n<false/>\n</dict>";
-        let missing = "<dict>\n<key>com.apple.security.cs.allow-jit</key>\n<true/>\n</dict>";
-        assert!(entitlements_allow_disable_library_validation(enabled));
-        assert!(!entitlements_allow_disable_library_validation(disabled));
-        assert!(!entitlements_allow_disable_library_validation(missing));
+        let xml_enabled =
+            "<dict>\n<key>com.apple.security.cs.disable-library-validation</key>\n<true/>\n</dict>";
+        let xml_disabled =
+            "<dict>\n<key>com.apple.security.cs.disable-library-validation</key>\n<false/>\n</dict>";
+        let xml_missing = "<dict>\n<key>com.apple.security.cs.allow-jit</key>\n<true/>\n</dict>";
+        let xml_false_then_true = "<dict>\n<key>com.apple.security.cs.disable-library-validation</key>\n<false/>\n<key>com.apple.security.cs.allow-jit</key>\n<true/>\n</dict>";
+        assert!(entitlements_allow_disable_library_validation(xml_enabled));
+        assert!(!entitlements_allow_disable_library_validation(xml_disabled));
+        assert!(!entitlements_allow_disable_library_validation(xml_missing));
+        assert!(!entitlements_allow_disable_library_validation(xml_false_then_true));
+
+        let der_enabled = "[Dict]\n\t[Key] com.apple.security.cs.disable-library-validation\n\t[Value]\n\t\t[Bool] true\n";
+        let der_disabled = "[Dict]\n\t[Key] com.apple.security.cs.disable-library-validation\n\t[Value]\n\t\t[Bool] false\n";
+        let der_missing = "[Dict]\n\t[Key] com.apple.security.cs.allow-jit\n\t[Value]\n\t\t[Bool] true\n";
+        let der_false_then_true = "[Dict]\n\t[Key] com.apple.security.cs.disable-library-validation\n\t[Value]\n\t\t[Bool] false\n\t[Key] com.apple.security.cs.allow-jit\n\t[Value]\n\t\t[Bool] true\n";
+        assert!(entitlements_allow_disable_library_validation(der_enabled));
+        assert!(!entitlements_allow_disable_library_validation(der_disabled));
+        assert!(!entitlements_allow_disable_library_validation(der_missing));
+        assert!(!entitlements_allow_disable_library_validation(der_false_then_true));
 
         let base = std::env::temp_dir().join(format!("hayt-mast-own-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
