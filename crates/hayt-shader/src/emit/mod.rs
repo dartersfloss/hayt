@@ -263,6 +263,8 @@
 //!   console never exports them).
 
 pub mod air;
+pub mod cache;
+pub mod trace;
 mod bitcode;
 #[cfg(test)]
 mod census_tests;
@@ -1824,6 +1826,11 @@ fn emit_form_with(
     emit_form_with_fused(input, options, keep, lockstep, None)
 }
 
+fn native_metal() -> bool {
+    static METAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *METAL.get_or_init(|| std::env::var("HAYT_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal")))
+}
+
 fn emit_form_with_fused(
     input: &EmitInput<'_>,
     options: Options,
@@ -1922,12 +1929,7 @@ fn emit_form_with_fused(
             lds: options.halves_shared_lds,
         },
         mac: lower::Mac {
-            native_metal: options.host_wave32 && {
-                static METAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                *METAL.get_or_init(|| {
-                    std::env::var("HAYT_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"))
-                })
-            },
+            native_metal: options.host_wave32 && native_metal(),
             early_depth: options.early_depth,
             lock_helpers: options.atomic_lock_helpers,
             lock_keys: options.atomic_lock_keys,
