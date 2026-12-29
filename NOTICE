@@ -24,6 +24,10 @@ Adapted code
   float operations beside an infinity or NaN constant out of fast math,
   adapted from Silica (https://github.com/Silica01/Silica, GPL-3.0-or-later),
   changed for Hayt.
+- crates/hayt-gpu/src/sampler.rs: combining `CreateSamplerX` primary and
+  secondary `f32` LOD bias words cleanly before clamping to D3D12 bounds,
+  clean-room implementation informed by WinMac PR #300 and HybridMac commit
+  `d946edc4` / `9bf8995f` (GPL-3.0-or-later).
 - crates/hayt-core/src/title_defaults.rs, crates/hayt-gpu/src/mac_switches.rs
   and crates/hayt-gpu/src/shader_cache.rs: the built-in default list of four
   programs that get the LDS order, and the per-program key for it, adapted
