@@ -565,25 +565,29 @@ fn wine_has_crossarch(wine_dir: &Path) -> bool {
         && wine_dir.join("lib/wine/aarch64-windows/libcrossarchitecture.dll").is_file()
 }
 
+fn is_fsr4_v53_dir(dir: &Path) -> bool {
+    dir.join("src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal").is_file()
+        && dir.join("build/fsr412_native_1080").is_dir()
+        && dir.file_name().and_then(|s| s.to_str()) != Some("fsr4-native-macos-v4.7")
+}
+
 fn detect_fsr4_installed_in(repo_root: &Path) -> bool {
     if let Ok(root) = std::env::var("HAYT_FSR4_ROOT")
         && !root.trim().is_empty()
     {
-        return Path::new(root.trim()).is_dir();
+        return is_fsr4_v53_dir(Path::new(root.trim()));
     }
     let noted = repo_root.join("target/metal-arm64-fsr4/fsr4-root");
     if let Ok(text) = std::fs::read_to_string(noted)
         && let Some(line) = text.lines().next()
         && !line.trim().is_empty()
-        && Path::new(line.trim()).is_dir()
+        && is_fsr4_v53_dir(Path::new(line.trim()))
     {
         return true;
     }
     if let Ok(home) = std::env::var("HOME") {
-        let base = Path::new(&home).join("Library/Application Support");
-        if base.join("Hayt/fsr4-native-macos-v4.7").is_dir()
-            || base.join("fsr4-native-macos").is_dir()
-        {
+        let v53 = Path::new(&home).join("Library/Application Support/Hayt/fsr4-native-macos-v5.3");
+        if is_fsr4_v53_dir(&v53) {
             return true;
         }
     }
@@ -3132,5 +3136,20 @@ mod tests {
         assert_eq!(off.warning_count(), 0);
         assert!(!off.has_conflicts());
         assert_eq!(off.shader_option_bitmask(), base.shader_option_bitmask());
+    }
+
+    #[test]
+    fn fsr4_v53_marker_rejects_legacy_v47_tree() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let v47 = tmp.path().join("fsr4-native-macos-v4.7");
+        std::fs::create_dir_all(v47.join("build/fsr412_native_1080")).unwrap();
+        std::fs::create_dir_all(v47.join("src/fsr41x/shaders")).unwrap();
+        assert!(!is_fsr4_v53_dir(&v47));
+
+        let v53 = tmp.path().join("fsr4-native-macos-v5.3");
+        std::fs::create_dir_all(v53.join("build/fsr412_native_1080")).unwrap();
+        std::fs::create_dir_all(v53.join("src/fsr41x/shaders")).unwrap();
+        std::fs::write(v53.join("src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal"), b"").unwrap();
+        assert!(is_fsr4_v53_dir(&v53));
     }
 }

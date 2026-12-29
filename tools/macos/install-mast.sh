@@ -436,18 +436,15 @@ say "building Metal bridge for Mast (cc=${cc_arg:t})"
 HAYT_BRIDGE_ARCH=arm64 sh "$ROOT/tools/macos/build-metal-bridge.sh" "$ROOT/target/metal-arm64" "$cc_arg" \
   || die "Metal bridge build failed"
 
-# Optional FSR 4 bridge if FSR 4 runtime is already installed.
+# Optional FSR 4 v5.3 bridge if FSR 4 v5.3 runtime is already installed.
 fsr_noted="$(cat "$ROOT/target/metal-arm64-fsr4/fsr4-root" 2>/dev/null || true)"
 fsr_root="${HAYT_FSR4_ROOT:-${fsr_noted:-}}"
 if [[ -z $fsr_root ]]; then
-  for cand in \
-    "$HOME/Library/Application Support/Hayt/fsr4-native-macos-v4.7" \
-    "$HOME/Library/Application Support/fsr4-native-macos"; do
-    [[ -d $cand/src && -d $cand/build/fsr412_native_1080 ]] && { fsr_root="$cand"; break; }
-  done
+  cand="$HOME/Library/Application Support/Hayt/fsr4-native-macos-v5.3"
+  [[ -d $cand/src && -d $cand/build/fsr412_native_1080 ]] && fsr_root="$cand"
 fi
-if [[ -n $fsr_root && -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 ]]; then
-  say "building FSR 4 Metal bridge for Mast"
+if [[ -n $fsr_root && -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 ]] && sh "$ROOT/bridge/fsr4/build.sh" --check "$fsr_root" >/dev/null 2>&1; then
+  say "building FSR 4 v5.3 Metal bridge for Mast"
   HAYT_BRIDGE_ARCH=arm64 HAYT_FSR4_ROOT="$fsr_root" HAYT_BUILD_FSR4=1 \
     sh "$ROOT/tools/macos/build-metal-bridge.sh" "$ROOT/target/metal-arm64-fsr4" "$cc_arg" \
     && printf '%s\n' "$fsr_root" > "$ROOT/target/metal-arm64-fsr4/fsr4-root" \

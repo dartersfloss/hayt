@@ -866,24 +866,41 @@ struct Settings: Codable {
     /// Where bridge/fsr4/install.sh downloads the FSR 4 runtime: Hayt's own folder, since the port's own
     /// app keeps another version in `fsr4-native-macos` beside it.
     static let fsrDownload = URL(fileURLWithPath: NSHomeDirectory())
-        .appendingPathComponent("Library/Application Support/Hayt/fsr4-native-macos-v4.7")
+        .appendingPathComponent("Library/Application Support/Hayt/fsr4-native-macos-v5.3")
 
     /// The runtime folder the ARM64 FSR 4 bridge was built against: install.sh notes it beside the bridge.
     static func fsrRuntime(root: URL) -> URL {
         let noted = (try? String(contentsOf: root.appendingPathComponent("target/metal-arm64-fsr4/fsr4-root"), encoding: .utf8))?
             .split(separator: "\n").first.map(String.init) ?? ""
-        return noted.hasPrefix("/") ? URL(fileURLWithPath: noted)
-            : URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support/fsr4-native-macos")
+        return noted.hasPrefix("/") ? URL(fileURLWithPath: noted) : fsrDownload
     }
 
-    /// Whether the optional ARM64 FSR 4 upscaler is ready: its Wine OR Mast bridge in the checkout and its runtime folder.
+    /// Legacy FSR 4 runtime folders (v4.7, v3.2, and the port's own folder) that require upgrading to v5.3.
+    static var fsrLegacyDirectories: [URL] {
+        let appSupport = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return [
+            appSupport.appendingPathComponent("Hayt/fsr4-native-macos-v4.7"),
+            appSupport.appendingPathComponent("Hayt/fsr4-native-macos-v3.2"),
+            appSupport.appendingPathComponent("fsr4-native-macos"),
+        ]
+    }
+
+    /// Whether `dir` holds a compiled FSR 4 v5.3 runtime (distinguished from v4.7/v3.2 by its v5.3 MPP RG shader).
+    static func fsrIsV53(_ dir: URL) -> Bool {
+        let fm = FileManager.default
+        return dir.lastPathComponent != "fsr4-native-macos-v4.7"
+            && fm.fileExists(atPath: dir.appendingPathComponent("src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal").path)
+            && fm.fileExists(atPath: dir.appendingPathComponent("build/fsr412_native_1080").path)
+    }
+
+    /// Whether the optional ARM64 FSR 4 v5.3 upscaler is ready: its Wine OR Mast bridge in the checkout and a v5.3 runtime folder.
     static func fsrInstalled(root: URL, runtime: URL? = nil) -> Bool {
         let fm = FileManager.default
         let runtime = runtime ?? fsrRuntime(root: root)
         let dir = "target/metal-arm64-fsr4"
         // A bridge older than its sources is rebuilt by `hayt run`, so it does not count as installed.
         func modified(_ url: URL) -> Date? { (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
-        guard fm.fileExists(atPath: runtime.appendingPathComponent("build/fsr412_native_1080").path) else { return false }
+        guard fsrIsV53(runtime) else { return false }
         let built: Date
         if let dll = modified(root.appendingPathComponent("\(dir)/aarch64-windows/hayt_metal.dll")),
            let so = modified(root.appendingPathComponent("\(dir)/aarch64-unix/hayt_metal.so")) {
@@ -910,6 +927,36 @@ struct Settings: Codable {
             }
         }
         return true
+    }
+
+    /// True when v5.3 is not ready yet, but an older FSR 4 runtime (v4.7 or earlier) is present and must be updated.
+    static func fsrNeedsUpdate(root: URL, runtime: URL? = nil, legacyDirs: [URL]? = nil) -> Bool {
+        guard !fsrInstalled(root: root, runtime: runtime) else { return false }
+        let fm = FileManager.default
+        func hasLegacyRuntime(_ dir: URL) -> Bool {
+            guard !fsrIsV53(dir) else { return false }
+            return fm.fileExists(atPath: dir.appendingPathComponent("src").path)
+                || fm.fileExists(atPath: dir.appendingPathComponent("build").path)
+        }
+        if let runtime {
+            if hasLegacyRuntime(runtime) { return true }
+        } else {
+            let noted = (try? String(contentsOf: root.appendingPathComponent("target/metal-arm64-fsr4/fsr4-root"), encoding: .utf8))?
+                .split(separator: "\n").first.map(String.init) ?? ""
+            if noted.hasPrefix("/"), hasLegacyRuntime(URL(fileURLWithPath: noted)) { return true }
+        }
+        return (legacyDirs ?? fsrLegacyDirectories).contains(where: hasLegacyRuntime)
+    }
+
+    /// Whether the current Graphics → Upscaler choice uses FSR 4 (including the launcher's default).
+    var wantsFSR4: Bool {
+        guard let choice = values[upscaler.id] else { return true }
+        return choice.hasPrefix("fsr4-")
+    }
+
+    /// True when an outdated FSR 4 install must be updated to v5.3 before launching with FSR 4.
+    func fsrUpdateBlocksPlay(root: URL, runtime: URL? = nil, legacyDirs: [URL]? = nil) -> Bool {
+        wantsFSR4 && Self.fsrNeedsUpdate(root: root, runtime: runtime, legacyDirs: legacyDirs)
     }
 
     /// The optional FSR 4 install (System page): downloads the port's release, compiles its graphs, builds its bridge.
