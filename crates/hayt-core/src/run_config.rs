@@ -668,6 +668,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METALFX_FG_SETTLE", category: SettingCategory::HardwarePolicy, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_FLOW_DIV", category: SettingCategory::HardwarePolicy, default_value: "2", affects_shader_cache: false },
     SettingSpec { key: "HAYT_MTL4_CLAMP_BARRIER", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_NATIVE_LOD_BIAS", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TARGET_EVICT_ANY", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WIRE_OVERLAY", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_GOVERNOR", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
@@ -1470,6 +1471,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METALFX_FG_FLOW_DIV", "4", ValueSource::HardwarePolicy("apple9-settle"));
         set(&mut entries, "HAYT_MTL4_CLAMP_BARRIER", "1", ValueSource::HardwarePolicy("apple9-clamp-barrier"));
         set(&mut entries, "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "3", ValueSource::HardwarePolicy("apple9-direct-indirect"));
+        set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple9-native-lod-bias"));
         // #551: Apple-10-only defaults remain off on Apple family 9 unless profile/user opts in
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "0", ValueSource::HardwarePolicy("apple9-guard"));
         set(&mut entries, "HAYT_WIRE_OVERLAY", "0", ValueSource::HardwarePolicy("apple9-guard"));
@@ -1483,6 +1485,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METALFX_FG_SETTLE", "1", ValueSource::HardwarePolicy("apple10-settle"));
         set(&mut entries, "HAYT_MTL4_CLAMP_BARRIER", "1", ValueSource::HardwarePolicy("apple10-clamp-barrier"));
         set(&mut entries, "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "3", ValueSource::HardwarePolicy("apple10-direct-indirect"));
+        set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple10-native-lod-bias"));
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "1", ValueSource::HardwarePolicy("apple10-evict"));
         set(&mut entries, "HAYT_WIRE_OVERLAY", "1", ValueSource::HardwarePolicy("apple10-wires"));
     }
@@ -1844,7 +1847,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
 
     // macOS < 26 lacks Metal 4 & MetalFX Frame Generation
     if h.macos_major < 26 {
-        for key in ["HAYT_METALFX_FG", "HAYT_METAL4_CMD", "HAYT_MTL4_FX"] {
+        for key in ["HAYT_METALFX_FG", "HAYT_METAL4_CMD", "HAYT_MTL4_FX", "HAYT_METAL_NATIVE_LOD_BIAS"] {
             if entries.get(key).is_some_and(|e| e.value != "0") {
                 set(&mut entries, key, "0", ValueSource::Fallback("macos-pre26-no-mtl4"));
                 diagnostics.push(Diagnostic {
@@ -2049,6 +2052,7 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METAL_RT_TOP_REFIT"), "0");
                             assert_eq!(resolved.get("HAYT_MTL4_CLAMP_BARRIER"), "0");
                             assert_eq!(resolved.get("HAYT_METAL_DIRECT_INDIRECT_COMPUTE"), "0");
+                            assert_eq!(resolved.get("HAYT_METAL_NATIVE_LOD_BIAS"), "0");
                             assert_eq!(resolved.get("HAYT_FSR4_KERNELS"), "port");
                         } else {
                             assert_eq!(resolved.get("HAYT_METAL_RT_TOP_REFIT"), "12");
@@ -2061,6 +2065,10 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METALFX_FG_FLOW_DIV"), "4");
                             assert_eq!(resolved.get("HAYT_MTL4_CLAMP_BARRIER"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_DIRECT_INDIRECT_COMPUTE"), "3");
+                            assert_eq!(
+                                resolved.get("HAYT_METAL_NATIVE_LOD_BIAS"),
+                                if macos_major >= 26 { "1" } else { "0" }
+                            );
                             assert_eq!(resolved.get("HAYT_METAL_TARGET_EVICT_ANY"), "0");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY"), "0");
                         }
@@ -2069,6 +2077,10 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_NATIVE_F16"), "1");
                             assert_eq!(resolved.get("HAYT_MTL4_CLAMP_BARRIER"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_DIRECT_INDIRECT_COMPUTE"), "3");
+                            assert_eq!(
+                                resolved.get("HAYT_METAL_NATIVE_LOD_BIAS"),
+                                if macos_major >= 26 { "1" } else { "0" }
+                            );
                             assert_eq!(resolved.get("HAYT_METALFX_FG_SPACING"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_PRESENT_FILTER"), "metalfx");
                         }

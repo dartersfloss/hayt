@@ -451,7 +451,7 @@ static int native_lod_bias_on(void)
     if (v < 0) {
         if (@available(macOS 26.0, *)) {
             const char *e = getenv("HAYT_METAL_NATIVE_LOD_BIAS");
-            v = (e && e[0]) ? (strcmp(e, "0") != 0) : (gpu_family >= 1010 ? 1 : 0);
+            v = (e && e[0]) ? (strcmp(e, "0") != 0) : (gpu_family >= 1009 ? 1 : 0);
         } else {
             v = 0;
         }
