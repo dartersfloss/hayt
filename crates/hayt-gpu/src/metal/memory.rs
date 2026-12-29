@@ -221,12 +221,12 @@ pub(crate) fn lazy_sections() -> [u64; 4] {
     n
 }
 
-const LAZY_STEP: usize = 32 << 20;
+const LAZY_STEP: usize = 4 << 20;
 const LAZY_MIN: usize = 64 << 20;
 
 /// mac (`HAYT_METAL_LAZY_STEP_MB`): step size in bytes for splitting large
 /// title commits under `HAYT_METAL_LAZY_RESIDENCY`, clamped to `1..=64` MiB
-/// (default `32` MiB).
+/// (default `4` MiB across all RAM tiers and Apple GPU families 7–10).
 pub(crate) fn lazy_step() -> usize {
     static STEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *STEP.get_or_init(|| {

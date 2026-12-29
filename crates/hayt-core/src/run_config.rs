@@ -774,7 +774,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_RESIDENCY_QUEUE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_ASYNC_RESIDENCY", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_LAZY_RESIDENCY", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_METAL_LAZY_STEP_MB", category: SettingCategory::HardwarePolicy, default_value: "32", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_LAZY_STEP_MB", category: SettingCategory::HardwarePolicy, default_value: "4", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_CONCURRENT_RUN", category: SettingCategory::EngineBaseline, default_value: "128", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PACKET_WINDOW", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_BIND_REUSE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -1493,7 +1493,6 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METAL_BUF_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "32", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "320", ValueSource::HardwarePolicy("ram-16gb"));
-        set(&mut entries, "HAYT_METAL_LAZY_STEP_MB", "4", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "256", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "128", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "256", ValueSource::HardwarePolicy("ram-16gb"));
@@ -2079,10 +2078,8 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METAL_GOVERNOR"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_BUF_HEAP_MB"), "64");
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "320");
-                            assert_eq!(resolved.get("HAYT_METAL_LAZY_STEP_MB"), "4");
-                        } else {
-                            assert_eq!(resolved.get("HAYT_METAL_LAZY_STEP_MB"), "32");
                         }
+                        assert_eq!(resolved.get("HAYT_METAL_LAZY_STEP_MB"), "4");
                         // Invariant 7: 36+ GB Macs get 64 MiB texture heaps; 48+ GB get 4096 MiB memcache
                         if ram_gb >= 48 {
                             assert_eq!(resolved.get("HAYT_METAL_TEX_HEAP_MB"), "64");
