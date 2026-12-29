@@ -693,7 +693,7 @@ static NTSTATUS present(void *p)
         if (a->refit | atomic_exchange(&refit_now, 0)) fit_layer();
         u64 asked = now_ns();
         mfx_fg_init();
-        int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
+        int want_fg = (((mfx_fg_enabled && mfx_fg_ok) || mfx_redstone_enabled) && a->texture
                        && (atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                            || atomic_load_explicit(&fg_pass_ready, memory_order_acquire))
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
@@ -702,7 +702,7 @@ static NTSTATUS present(void *p)
             && !replay_request(a->frame) && !frame_levels_on();
         HaytFGPresent *job = nil;
         BOOL drop = NO;
-        if (use_mtl4 && mfx_fg_enabled && mfx_fg_ok && !spacing_enabled() && mtl4_fg_present_available())
+        if (use_mtl4 && ((mfx_fg_enabled && mfx_fg_ok) || mfx_redstone_enabled) && !spacing_enabled() && mtl4_fg_present_available())
             job = fg_present_acquire(layer, hdr_present_format(), a->frame, want_fg, before_fg != 0, &drop);
         // Let already-committed copies schedule their presents before any
         // inline frame on a different GPU queue can overtake them.
@@ -1406,7 +1406,7 @@ static NTSTATUS present(void *p)
                 (void)snap_w; (void)snap_h;
                 drawable_interp = nil;
 #endif
-            } else {
+            } else if (!rs_handled) {
                 // Frames without a temporal depth/MV snapshot (e.g. menus): reset history.
                 atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
                 fg_need_reset = 1;
