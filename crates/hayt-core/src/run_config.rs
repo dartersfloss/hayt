@@ -983,7 +983,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_FULL_REFLECTIONS", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_SERIES_S_POOLS", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_IDLE_TEXTURE_MEMORY", category: SettingCategory::HardwarePolicy, default_value: "60", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_DIRECT_TEXTURES", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_DIRECT_TEXTURES", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SKIP_LAUNCHER_BUILD", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DISPLAY_MODE", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DISPLAY_MODE_EXPLICIT", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -1494,6 +1494,14 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "128", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "256", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "30", ValueSource::HardwarePolicy("ram-16gb-idle"));
+        if h.gpu_family >= 10 {
+            set(
+                &mut entries,
+                "HAYT_DIRECT_TEXTURES",
+                "1",
+                ValueSource::HardwarePolicy("apple10-16gb-direct-textures"),
+            );
+        }
     } else if h.ram_gb >= 48 {
         set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "4096", ValueSource::HardwarePolicy("ram-48gb+"));
@@ -2144,9 +2152,13 @@ mod tests {
                             if ram_gb <= 24 { "30" } else { "60" }
                         );
                         assert_eq!(resolved.get("HAYT_SERIES_S_POOLS"), "fit");
+                        // Invariant 14b: Direct textures default on for Apple 10+ <=16 GB only
+                        assert_eq!(
+                            resolved.get("HAYT_DIRECT_TEXTURES"),
+                            if gpu_family >= 10 && ram_gb <= 16 { "1" } else { "0" }
+                        );
                         // Invariant 15: Opt-in experiments stay off by default
                         for key in [
-                            "HAYT_DIRECT_TEXTURES",
                             "HAYT_PRO_LOOK",
                             "HAYT_FULL_REFLECTIONS",
                             "HAYT_METALFX_FG_SHADOWS",
@@ -2194,6 +2206,32 @@ mod tests {
         });
         assert_eq!(ov.get("HAYT_SERIES_S_POOLS"), "0");
         assert_eq!(ov.get("HAYT_IDLE_TEXTURE_MEMORY"), "0");
+
+        // Direct textures default on for Apple 10 <=16 GB only, and respect explicit override
+        let a10_16 = resolve(&ResolveInput {
+            host: HostCaps { gpu_family: 10, ram_gb: 16, ..host.clone() },
+            ..Default::default()
+        });
+        assert_eq!(a10_16.get("HAYT_DIRECT_TEXTURES"), "1");
+        assert_eq!(
+            a10_16.entries["HAYT_DIRECT_TEXTURES"].source,
+            ValueSource::HardwarePolicy("apple10-16gb-direct-textures")
+        );
+
+        let mut dt_off = BTreeMap::new();
+        dt_off.insert("HAYT_DIRECT_TEXTURES".to_owned(), "0".to_owned());
+        let a10_16_off = resolve(&ResolveInput {
+            host: HostCaps { gpu_family: 10, ram_gb: 16, ..host.clone() },
+            explicit_env: dt_off,
+            ..Default::default()
+        });
+        assert_eq!(a10_16_off.get("HAYT_DIRECT_TEXTURES"), "0");
+
+        let a9_16 = resolve(&ResolveInput {
+            host: HostCaps { gpu_family: 9, ram_gb: 16, ..host },
+            ..Default::default()
+        });
+        assert_eq!(a9_16.get("HAYT_DIRECT_TEXTURES"), "0");
     }
 
     #[test]

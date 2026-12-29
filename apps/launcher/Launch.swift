@@ -22,9 +22,8 @@ struct Option: Identifiable {
         case "HAYT_WINE_RUNTIME": "Mast Framework (default)"
         case "HAYT_PROFILE": "Default (Series S 1080p)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
-        case "HAYT_DIRECT_TEXTURES",
-             "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY": "Off (default)"
-        case "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS": "Automatic (default)"
+        case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY": "Off (default)"
+        case "HAYT_DIRECT_TEXTURES", "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS": "Automatic (default)"
         default: "Default"
         }
     }
@@ -215,7 +214,7 @@ let memoryOptions = [
 // Curated optional, experimental, and auto-policy override switches shown on the Advanced page.
 let advancedExperimental = [
     Option("DIRECT_TEXTURES", "Direct textures in game memory", "1:On|0:Off",
-           "Off by default (experimental). Reads ~1,400 loaded block-compressed textures straight from game memory in Apple GPU tile order (~40 MB saved; verified on M4 Max & M5). Self-checks on startup and falls back safely if unsupported."),
+           "Automatic by default: On on 16 GB M5 (Apple 10) Macs, Off otherwise. Reads ~1,400 loaded block-compressed textures straight from game memory in Apple GPU tile order (self-checks on startup and falls back safely if unsupported)."),
     Option("METALFX_FG_SHADOWS", "Frame generation shadow check", "1:On|0:Off",
            "Off by default. Adds shadow-consistency checks to the Frame Generation settle pass. Only enable if you see shadow ghosting with Frame Generation on."),
     Option("FIRST_LEVEL", "Aggressive first-mip streaming", "1:On|0:Off",
