@@ -1498,17 +1498,20 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "30", ValueSource::HardwarePolicy("ram-16gb-idle"));
     } else if h.ram_gb >= 48 {
         set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-48gb+"));
+        set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "4096", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "4096", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "1024", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "60", ValueSource::HardwarePolicy("ram-36gb+-idle"));
     } else if h.ram_gb >= 36 {
         set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-36gb+"));
+        set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "2048", ValueSource::HardwarePolicy("ram-36gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "1024", ValueSource::HardwarePolicy("ram-36gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "512", ValueSource::HardwarePolicy("ram-36gb+"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-36gb+"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "60", ValueSource::HardwarePolicy("ram-36gb+-idle"));
     } else {
+        set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "1024", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "1024", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "256", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-24gb+"));
@@ -2078,15 +2081,19 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METAL_BUF_HEAP_MB"), "64");
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "320");
                         }
-                        // Invariant 7: 36+ GB Macs get 64 MiB texture heaps; 48+ GB get 4096 MiB memcache
+                        // Invariant 7: 36+ GB Macs get 64 MiB texture heaps; kept-mip ceiling scales by RAM tier
                         if ram_gb >= 48 {
                             assert_eq!(resolved.get("HAYT_METAL_TEX_HEAP_MB"), "64");
+                            assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "4096");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "4096");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "1024");
                         } else if ram_gb >= 36 {
                             assert_eq!(resolved.get("HAYT_METAL_TEX_HEAP_MB"), "64");
+                            assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "2048");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "1024");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "512");
+                        } else if ram_gb > 16 {
+                            assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "1024");
                         }
                         // Invariant 8: RAY_EMPTY_PROGRAMS is never enabled by default
                         assert_eq!(resolved.get("HAYT_RAY_EMPTY_PROGRAMS"), "");
