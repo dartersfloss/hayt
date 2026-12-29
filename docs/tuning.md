@@ -876,7 +876,11 @@ All switches below are shader-cache-neutral (no retranslation required).
     fast without triggering backend CFG bloat. On Apple 7/8
     (`HAYT_METAL_BOUNDS=1`), bounds checks stay enabled using a single
     `CondBr` diamond per `rawBufferLoad` (clamping partial-straddle OOB lanes
-    to the valid first lane and selecting zero) with full Direct-AIR coverage.
+    to the valid first lane and selecting zero) with full Direct-AIR coverage;
+    `effective_shader_clean` also masks out `clean::JOIN` (`512`) under
+    `HAYT_METAL_BOUNDS=1` to avoid an AGX LLVM backend crash when `JOIN` and
+    `NEED` combine with per-load bounds diamonds (default `HAYT_METAL_BOUNDS=0`
+    keeps `JOIN` enabled).
   - Emits standard LLVM VERSION=2 parameter attribute groups (`nounwind`,
     `convergent nounwind`, `nounwind memory(none)`,
     `nounwind memory(argmem: read)`, `convergent nounwind memory(argmem: read)`)

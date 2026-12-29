@@ -5820,7 +5820,6 @@ mod tests {
 
         let c0 = m.i32(0);
         let c1 = m.i32(1);
-        let c4 = m.i32(4);
         let c93 = m.i32(93);
         let c140 = m.i32(140);
         let c217 = m.i32(217);
