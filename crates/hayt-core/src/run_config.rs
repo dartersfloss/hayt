@@ -1771,6 +1771,24 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                 set(&mut entries, "HAYT_ALPHA_LIGHT", "", ValueSource::HardwarePolicy("rays-rt"));
             }
         }
+        "compute" => {
+            // Compute-mode rays: run the title's own BVH builder and ray
+            // programs as translated compute (no Metal ray queries, stand-ins off).
+            for (key, val) in [
+                ("HAYT_METAL_RT", "0"),
+                ("HAYT_RAY_QUERIES", "0"),
+                ("HAYT_BVH_BUILDER", "1"),
+                ("HAYT_STRUCTURE_VIEWS", "1"),
+                ("HAYT_BVH_BRANCH", "3"),
+                ("HAYT_RAY_SKIP", "0"),
+                ("HAYT_AMBIENT", ""),
+                ("HAYT_ALPHA_LIGHT", ""),
+            ] {
+                if not_explicit(&entries, key) {
+                    set(&mut entries, key, val, ValueSource::HardwarePolicy("rays-compute"));
+                }
+            }
+        }
         "0" | "off" | "" => {
             for (key, val) in [
                 ("HAYT_AMBIENT", "estimate"),
@@ -2463,6 +2481,34 @@ mod tests {
         assert_eq!(off.get("HAYT_RAY_SKIP"), "activate,shadow");
         assert_eq!(off.get("HAYT_METAL_AMBIENT_RECIP"), "1");
         assert_eq!(off.get("HAYT_METAL_RT_FREE"), "");
+
+        let mut compute_env = BTreeMap::new();
+        compute_env.insert("HAYT_RAYS".to_owned(), "compute".to_owned());
+        let compute = resolve(&ResolveInput {
+            host: HostCaps::default(),
+            explicit_env: compute_env,
+            ..Default::default()
+        });
+        assert_eq!(compute.get("HAYT_METAL_RT"), "0");
+        assert_eq!(compute.get("HAYT_RAY_QUERIES"), "0");
+        assert_eq!(compute.get("HAYT_BVH_BUILDER"), "1");
+        assert_eq!(compute.get("HAYT_STRUCTURE_VIEWS"), "1");
+        assert_eq!(compute.get("HAYT_BVH_BRANCH"), "3");
+        assert_eq!(compute.get("HAYT_RAY_SKIP"), "0");
+        assert_eq!(compute.get("HAYT_AMBIENT"), "");
+        assert_eq!(compute.get("HAYT_ALPHA_LIGHT"), "");
+
+        // Explicit override for HAYT_BVH_BRANCH is preserved.
+        let mut compute_override = BTreeMap::new();
+        compute_override.insert("HAYT_RAYS".to_owned(), "compute".to_owned());
+        compute_override.insert("HAYT_BVH_BRANCH".to_owned(), "2".to_owned());
+        let overridden = resolve(&ResolveInput {
+            host: HostCaps::default(),
+            explicit_env: compute_override,
+            ..Default::default()
+        });
+        assert_eq!(overridden.get("HAYT_BVH_BRANCH"), "2");
+        assert_eq!(overridden.get("HAYT_METAL_RT"), "0");
     }
 
     #[test]
