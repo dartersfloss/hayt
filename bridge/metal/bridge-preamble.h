@@ -249,8 +249,10 @@ static double pool_gib(NSMutableArray<id<MTLHeap>> *pool, int *n, double *used)
 }
 
 // GPU memory and residency summary, reported on GPU errors and refused wraps.
-// The alias pool's placement heaps alive now and their bytes (entry 21; HAYT_METAL_ALIAS_SHARE).
+// Placement heaps alive now by purpose: alias pool (entry 21; HAYT_METAL_ALIAS_SHARE)
+// and direct-texture slabs (direct-textures.h; HAYT_DIRECT_TEXTURES).
 static _Atomic long long placed_heaps, placed_heap_bytes;
+static _Atomic long long direct_tex_heaps, direct_tex_heap_bytes;
 static id<MTLBuffer> rt_diag_buf;
 static void say_memory(const char *when)
 {
@@ -266,6 +268,8 @@ static void say_memory(const char *when)
             mem_wrap / 1073741824.0, mem_buf / 1073741824.0, mem_tex / 1073741824.0, nt, gt, ut, nr, gr, ur, nb, gb, ub);
     if (atomic_load(&placed_heaps))
         fprintf(stderr, "hayt_metal: alias pool heaps %lld (%.2f GiB)\n", atomic_load(&placed_heaps), atomic_load(&placed_heap_bytes) / 1073741824.0);
+    if (atomic_load(&direct_tex_heaps))
+        fprintf(stderr, "hayt_metal: direct texture heaps %lld (%.2f GiB)\n", atomic_load(&direct_tex_heaps), atomic_load(&direct_tex_heap_bytes) / 1073741824.0);
     u64 resident = 0, count = 0;
     residency_totals(&resident, &count);
     fprintf(stderr, "hayt_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations\n",

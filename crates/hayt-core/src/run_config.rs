@@ -819,6 +819,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_PAGER_ARENA", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RESIDENCY_KEEP", category: SettingCategory::EngineBaseline, default_value: "250", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_ALIAS_SHARE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_ALIAS_LAZY", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_WRAP_FAST", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_VIEW_CACHE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_PLACED_CACHE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -3098,5 +3099,21 @@ mod tests {
             assert!(!resolved.has_conflicts());
             assert_eq!(resolved.shader_option_bitmask(), base.shader_option_bitmask());
         }
+    }
+
+    #[test]
+    fn alias_lazy_is_registered_and_does_not_affect_shader_cache() {
+        let base = resolve(&ResolveInput::default());
+        assert_eq!(base.get("HAYT_METAL_ALIAS_LAZY"), "0");
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_METAL_ALIAS_LAZY".to_owned(), "1".to_owned());
+        let resolved = resolve(&ResolveInput {
+            explicit_env: env,
+            ..Default::default()
+        });
+        assert_eq!(resolved.get("HAYT_METAL_ALIAS_LAZY"), "1");
+        assert_eq!(resolved.warning_count(), 0);
+        assert!(!resolved.has_conflicts());
+        assert_eq!(resolved.shader_option_bitmask(), base.shader_option_bitmask());
     }
 }
