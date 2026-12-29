@@ -821,7 +821,7 @@ static NTSTATUS present(void *p)
             fprintf(stderr, "pace32 projection frame=%llu enabled=%d failed=%d captured=%d split=%d overlay=%d\n",
                     a->frame, (int)fg_project_enabled, (int)fg_project_failed, fg_composite_target != nil, (int)split, !!a->overlay);
         BOOL layered = split && fg_scene_shown;
-        if (mfx_redstone_enabled) fg_scene_next(src, a->pq != 0);
+        if (mfx_redstone_enabled) rs_fg_scene_next(src, a->pq != 0);
         fg_composite_target = nil;
         if (mfx_fg_enabled) fg_ui_note_present(src, split || a->overlay);
         int fg_seeded_this_frame = 0;
