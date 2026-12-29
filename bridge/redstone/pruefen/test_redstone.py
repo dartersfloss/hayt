@@ -304,6 +304,10 @@ class Plan(unittest.TestCase):
             for name, text, std in (('net-m5', net_text.m5(), '4.1'), ('net-simd', net_text.simd(), '3.1')):
                 path = Path(d)/(name+'.metal')
                 path.write_text(text)
+                # Xcode before macOS 27 does not know Metal 4.1; the bridge does not take that way there either.
+                if subprocess.run(['xcrun', 'metal', '-std=metal'+std, '-x', 'metal', '-fsyntax-only', os.devnull], stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode:
+                    self.assertEqual(std, '4.1')
+                    continue
                 for display in layout.DISPLAYS:
                     call = ['xcrun', 'metal', '-std=metal'+std, '-fno-fast-math']+macros(display)+[str(path)]
                     r = subprocess.run(call+['-E', '-P'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)

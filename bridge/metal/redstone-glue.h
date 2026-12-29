@@ -300,7 +300,10 @@ std::atomic<uint64_t> g_mode{0};
 const char *way_asked()
 {
     switch ((g_mode.load(std::memory_order_relaxed) >> 8) & 0xffu) {
-    case 1: return "m5";
+    case 1:
+        // The neural-core kernels are Metal 4.1. Before macOS 27 an M5 takes the M3 and M4 way instead of none.
+        if (@available(macOS 27.0, *)) return "m5";
+        return "simd";
     case 2: return "simd";
     case 3: return "simd32";
     default: return nullptr;
