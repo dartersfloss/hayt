@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Der Umwandler fuer AMDs ML Frame Generation, ohne Grafikkarte und ohne AMDs Datei: mit einem kleinen eigenen SPIR-V-Programm, einem ausgedachten Modell und einer Attrappe
-fuer spirv-cross.   /usr/bin/python3 -I -B tools/macos/redstone/pruefen/test_redstone.py
+fuer spirv-cross.   /usr/bin/python3 -I -B bridge/redstone/pruefen/test_redstone.py
 REDSTONE_DLL=/pfad/amd_fidelityfx_framegeneration_vk.dll nimmt die echte Datei dazu (nur gelesen; REDSTONE_SPIRV_CROSS nennt ein anderes spirv-cross)."""
 from array import array
 import hashlib

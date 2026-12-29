@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The bridge's side of AMD's frame generation (redstone.h). Not a header: tools/macos/metal-bridge.sh compiles this one file as Objective-C++.
+// The bridge's side of AMD's frame generation (redstone.h). Not a header: tools/macos/build-metal-bridge.sh compiles this one file as Objective-C++.
 // It finds the camera and hands the wires over; redstone-net.h makes the picture.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -254,7 +254,7 @@ std::string reason, way;
 
 std::atomic<float> share{0};
 
-// What the plan has steps for (DISPLAYS in tools/macos/redstone/layout.py), rendered at any size from a third of it on.
+// What the plan has steps for (DISPLAYS in bridge/redstone/layout.py), rendered at any size from a third of it on.
 bool makes(uint64_t w, uint64_t h, uint64_t in_w, uint64_t in_h)
 {
     const bool shown = (w == 1920 && h == 1080) || (w == 2560 && h == 1440) || (w == 3840 && h == 2160);
