@@ -150,4 +150,105 @@ run sync-mast-in "$mast_sync" >/dev/null
 [ "$(cat "$folder/7952987A/saves/0009/slot8/0")" = rescued-after-crash ] || fail "sync-mast-in did not rescue newer Mast save after crash"
 [ ! -e "$folder/.hayt-synced-at" ] || fail "sync-mast-in leaked .hayt-synced-at into shared saves folder"
 
+# 11. Explicit import: handles other Mast apps, read-only --preview, saves roots without sibling junk,
+#     re-import of previously imported folders, single title folders, support folders with Saves/ (APFS safe),
+#     CrossOver bottles, deeply nested generic project folders, same-second multi-source collision safety,
+#     empty title dirs, older/identical saves, and rejects invalid folders.
+other_mast="$HOME/Library/Application Support/Mast/Containers/feedface00001111/otherapp/saves"
+save "$other_mast" slot8b other-mast-save 202612291800
+run prepare >/dev/null
+[ "$(cat "$folder/7952987A/saves/0009/slot8b/0")" = other-mast-save ] || fail "other Mast app container saves not imported"
+
+ext_root="$work/OtherLauncher Saves"
+save "$ext_root" slot9 from-saves-root 202612301000
+mkdir -p "$ext_root/logs"
+printf 'should-not-copy\n' > "$ext_root/logs/junk.txt"
+
+# --preview is strictly read-only and describes what would happen.
+backups_pre=$(find "$folder/Backups" -type f | wc -l)
+pmsg=$(run import --preview "$ext_root")
+printf '%s\n' "$pmsg" | grep -q 'Found newer saves for 7952987A' || fail "unexpected preview summary: $pmsg"
+[ ! -e "$folder/7952987A/saves/0009/slot9" ] || fail "import --preview wrote to destination"
+[ "$(find "$folder/Backups" -type f | wc -l)" = "$backups_pre" ] || fail "import --preview wrote to Backups/"
+
+msg=$(run import "$ext_root")
+printf '%s\n' "$msg" | grep -q 'Imported saves' || fail "unexpected import summary: $msg"
+printf '%s\n' "$msg" | grep -q 'Backups/' || fail "import summary did not mention Backups/: $msg"
+[ "$(cat "$folder/7952987A/saves/0009/slot9/0")" = from-saves-root ] || fail "import did not copy newer saves root"
+[ "$(cat "$ext_root/7952987A/saves/0009/slot9/0")" = from-saves-root ] || fail "import mutated source saves root"
+[ ! -e "$folder/logs" ] || fail "import copied unrelated sibling logs/ folder"
+
+# Re-importing a folder already listed in imported-prefixes brings in newer saves anyway.
+save "$winmac_default" slot10 winmac-reimported 202612301200
+msg=$(run import "$winmac_default")
+printf '%s\n' "$msg" | grep -q 'Imported saves' || fail "re-import summary unexpected: $msg"
+[ "$(cat "$folder/7952987A/saves/0009/slot10/0")" = winmac-reimported ] || fail "re-import did not pull newer WinMac saves"
+
+# Single title folder directly containing lowercase saves/.
+single_title="$work/single-wrap/7952987A"
+save "$work/single-wrap" slot11 single-title-save 202612301400
+msg=$(run import "$single_title")
+printf '%s\n' "$msg" | grep -q 'Imported saves' || fail "single title import summary unexpected: $msg"
+[ "$(cat "$folder/7952987A/saves/0009/slot11/0")" = single-title-save ] || fail "single title import failed"
+
+# Support folder containing a Saves/ subdirectory (case-insensitive APFS trap check).
+support_wrap="$work/SomeApp"
+save "$support_wrap/Saves" slot12 support-wrap-save 202612301600
+msg=$(run import "$support_wrap")
+printf '%s\n' "$msg" | grep -q 'Imported saves' || fail "support wrapper import summary unexpected: $msg"
+[ "$(cat "$folder/7952987A/saves/0009/slot12/0")" = support-wrap-save ] || fail "support wrapper import failed"
+
+# CrossOver-style Bottles/.../drive_c/... layout.
+bottle_wrap="$work/CrossOverLike"
+save "$bottle_wrap/Bottles/MyBottle/drive_c/users/player/AppData/Local/otherlauncher/data" slot13 bottle-save 202612301800
+msg=$(run import "$bottle_wrap")
+printf '%s\n' "$msg" | grep -q 'Imported saves' || fail "bottle import summary unexpected: $msg"
+[ "$(cat "$folder/7952987A/saves/0009/slot13/0")" = bottle-save ] || fail "bottle import failed"
+
+# Deeply nested generic project folder with 8-hex title ID.
+nested_wrap="$work/OtherProject"
+save "$nested_wrap/Sub/Nested" slot14 nested-project-save 202612302000
+msg=$(run import "$nested_wrap")
+printf '%s\n' "$msg" | grep -q 'Imported saves' || fail "nested project import summary unexpected: $msg"
+[ "$(cat "$folder/7952987A/saves/0009/slot14/0")" = nested-project-save ] || fail "nested project import failed"
+
+# Multi-source same-second collision: two different prefixes imported in one call preserve BOTH backups.
+multi_wrap="$work/MultiPrefixes"
+save "$multi_wrap/prefixA/drive_c/users/player/AppData/Local/projA/data" slot15a multi-old 202502020000
+save "$multi_wrap/prefixB/drive_c/users/player/AppData/Local/projB/data" slot15b multi-newest 202612310000
+msg=$(run import "$multi_wrap")
+printf '%s\n' "$msg" | grep -q 'Imported saves' || fail "multi-source import summary unexpected: $msg"
+[ "$(cat "$folder/7952987A/saves/0009/slot15b/0")" = multi-newest ] || fail "multi-source import did not keep newest save"
+find "$folder/Backups" -path '*import-MultiPrefixes*/7952987A/saves/0009/slot15a/0' -exec grep -l multi-old {} + | grep -q . \
+    || fail "multi-source import dropped older backup"
+find "$folder/Backups" -path '*before-import-MultiPrefixes*/7952987A/saves/0009/slot14/0' -exec grep -l nested-project-save {} + | grep -q . \
+    || fail "multi-source import dropped replaced backup"
+
+# Empty title saves/ dir never overwrites existing saves or creates junk.
+empty_title_wrap="$work/EmptyTitleWrap"
+mkdir -p "$empty_title_wrap/7952987A/saves"
+run import "$empty_title_wrap" >/dev/null 2>&1 && fail "import accepted empty saves/ directory"
+[ "$(cat "$folder/7952987A/saves/0009/slot15b/0")" = multi-newest ] || fail "empty title dir touched existing saves"
+
+# Older imported saves leave current saves active and keep the older copy in Backups/.
+older_src="$work/Older Backup"
+save "$older_src" slot_old very-old-save 202501010000
+msg=$(run import "$older_src")
+printf '%s\n' "$msg" | grep -q 'current saves are newer' || fail "older import summary unexpected: $msg"
+[ "$(cat "$folder/7952987A/saves/0009/slot15b/0")" = multi-newest ] || fail "older import replaced newer saves"
+find "$folder/Backups" -path '*import-Older_Backup*/7952987A/saves/0009/slot_old/0' -exec grep -l very-old-save {} + | grep -q . \
+    || fail "older import was not kept in Backups/"
+
+# Identical saves add zero backup files.
+backups_before=$(find "$folder/Backups" -type f | wc -l)
+msg=$(run import "$multi_wrap/prefixB")
+printf '%s\n' "$msg" | grep -q 'already match' || fail "identical import summary unexpected: $msg"
+[ "$(find "$folder/Backups" -type f | wc -l)" = "$backups_before" ] || fail "identical import created unexpected backup"
+
+# Empty/unrelated folder and self/subdirectory paths are refused.
+mkdir -p "$work/empty-dir"
+run import "$work/empty-dir" >/dev/null 2>&1 && fail "import accepted empty folder"
+run import "$folder" >/dev/null 2>&1 && fail "import accepted current saves folder"
+run import "$folder/7952987A" >/dev/null 2>&1 && fail "import accepted subdirectory of current saves folder"
+
 echo "saves folder: ok"

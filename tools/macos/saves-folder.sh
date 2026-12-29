@@ -10,6 +10,10 @@
 #                                                    the shared folder into <dir> (touches .hayt-synced-at)
 #   tools/macos/saves-folder.sh sync-mast-out <dir>  copies updated saves/settings/controls from Mast's <dir> back
 #                                                    into the shared folder (touches .hayt-synced-at)
+#   tools/macos/saves-folder.sh import [--preview] <folder>
+#                                                    non-destructively merges saves from a Saves folder, title folder,
+#                                                    support folder, Wine prefix, CrossOver bottle, or Mast container
+#                                                    (--preview is read-only and prints what would change)
 #   tools/macos/saves-folder.sh set <folder>         copies the current folder's contents into <folder>, then uses it
 #   tools/macos/saves-folder.sh reset                the same, back to the default folder
 #
@@ -111,9 +115,57 @@ mirror_to_mast() {
     touch "$mast_saves/.hayt-synced-at"
 }
 
-# Copies a title's saves, storage and settings to Backups/<stamp>-<label>/<title> (not its temp/ crash dumps).
+# Exact case-sensitive directory check (avoids APFS case-insensitive confusion between Saves/ and saves/).
+has_exact_dir() {
+    [ -d "$1" ] || return 1
+    ls -1 "$1" 2>/dev/null | grep -Fqx "$2" && [ -d "$1/$2" ]
+}
+
+# True when <name> is an 8-digit hex title ID.
+is_hex_title() {
+    case "$1" in
+        [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Returns <path> if unused, otherwise <path>-2, <path>-3, ... so same-second backups never collide.
+unique_path() {
+    cand=$1
+    if [ ! -e "$cand" ]; then
+        printf '%s\n' "$cand"
+        return 0
+    fi
+    n=2
+    while [ -e "$cand-$n" ]; do
+        n=$((n + 1))
+    done
+    printf '%s\n' "$cand-$n"
+}
+
+# Copies only valid title parts (saves, storage, settings.ini) into <dst_title> atomically, skipping temp/.
+copy_title_parts() {
+    src_t=$1 dst_t=$2
+    parent=$(dirname "$dst_t")
+    base=$(basename "$dst_t")
+    mkdir -p "$parent"
+    tmp="$parent/.copying-$$-$base"
+    rm -rf "$tmp"
+    mkdir -p "$tmp" || return 1
+    for part in saves storage settings.ini; do
+        if [ -e "$src_t/$part" ]; then
+            if ! cp -cRp "$src_t/$part" "$tmp/$part" 2>/dev/null; then
+                rm -rf "$tmp/$part"
+                cp -Rp "$src_t/$part" "$tmp/$part" || { rm -rf "$tmp"; return 1; }
+            fi
+        fi
+    done
+    mv "$tmp" "$dst_t" || { rm -rf "$tmp"; return 1; }
+}
+
+# Copies a title's saves, storage and settings to a unique path under Backups/<stamp>-<label>/<title> (not temp/).
 backup() {
-    dst="$dest/Backups/$stamp-$3/$2"
+    dst=$(unique_path "$dest/Backups/$stamp-$3/$2")
     mkdir -p "$dst"
     for part in saves storage settings.ini; do
         [ -e "$1/$part" ] && [ ! -e "$dst/$part" ] && { copy "$1/$part" "$dst/$part" || return 1; }
@@ -124,6 +176,101 @@ backup() {
 # True when controls.ini binds anything itself: the first run writes every line commented out.
 customized() { grep -q -v -E '^[[:space:]]*(;|$)' "$1" 2>/dev/null; }
 
+# Counters populated by merge_title / merge / merge_import_root (used by `import` for its summary line).
+import_applied=0
+import_replaced=0
+import_backed_up=0
+import_identical=0
+import_controls=0
+
+# Merges one title directory <src_title> into $dest/<title_name>.
+merge_title() {
+    item=$1 name=$2 label=$3
+    [ -d "$item/saves" ] || return 0
+    s=$(newest "$item")
+    [ "$s" -gt 0 ] || return 0
+    if [ ! -e "$dest/$name" ]; then
+        copy_title_parts "$item" "$dest/$name" || return 1
+        import_applied=$((import_applied + 1))
+        return 0
+    fi
+    if diff -rq "$item/saves" "$dest/$name/saves" >/dev/null 2>&1; then
+        import_identical=$((import_identical + 1))
+        return 0
+    fi
+    d=$(newest "$dest/$name")
+    if [ "$s" -gt "$d" ]; then
+        # The source has the newer saves: the folder's copy moves to a unique Backups/ path and the source's takes its place.
+        bak=$(unique_path "$dest/Backups/$stamp-before-$label/$name")
+        mkdir -p "$(dirname "$bak")"
+        mv "$dest/$name" "$bak"
+        if ! copy_title_parts "$item" "$dest/$name"; then
+            mv "$bak" "$dest/$name"
+            return 1
+        fi
+        import_applied=$((import_applied + 1))
+        if [ "$d" -gt 0 ]; then
+            import_replaced=$((import_replaced + 1))
+            say "$name: newer saves from $label; the older ones are in $bak"
+        fi
+    else
+        backup "$item" "$name" "$label" || return 1
+        import_backed_up=$((import_backed_up + 1))
+    fi
+}
+
+# True when <dir> looks like a saves root (contains a non-empty <title>/saves directory or a customized controls.ini).
+has_saves_root() {
+    cand=$1
+    [ -d "$cand" ] || return 1
+    if [ -f "$cand/controls.ini" ] && customized "$cand/controls.ini"; then
+        return 0
+    fi
+    for sub in "$cand"/*; do
+        [ -d "$sub" ] || continue
+        subname=$(basename "$sub")
+        case "$subname" in .copying-*|.old-*|Backups) continue ;; esac
+        if has_exact_dir "$sub" saves && [ "$(newest "$sub")" -gt 0 ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Safe merge used by explicit `import`: copies ONLY valid title parts (saves, storage, settings.ini) and customized controls.ini.
+merge_import_root() {
+    src=$1 label=$2
+    for item in "$src"/* "$src"/.[!.]*; do
+        [ -e "$item" ] || continue
+        name=$(basename "$item")
+        case "$name" in .copying-*|.old-*|Backups|.DS_Store|.hayt-synced-at) continue ;; esac
+        if [ "$name" = controls.ini ]; then
+            if [ ! -e "$dest/controls.ini" ]; then
+                customized "$item" || continue
+                copy "$item" "$dest/controls.ini" || return 1
+                import_controls=$((import_controls + 1))
+            elif customized "$item" && ! customized "$dest/controls.ini"; then
+                bak_dir=$(unique_path "$dest/Backups/$stamp-$label")
+                mkdir -p "$bak_dir"
+                mv "$dest/controls.ini" "$bak_dir/controls.ini.replaced"
+                copy "$item" "$dest/controls.ini" || return 1
+                import_controls=$((import_controls + 1))
+            elif customized "$item" && ! cmp -s "$item" "$dest/controls.ini"; then
+                bak_dir=$(unique_path "$dest/Backups/$stamp-$label")
+                mkdir -p "$bak_dir"
+                cp -p "$item" "$bak_dir/controls.ini"
+                import_controls=$((import_controls + 1))
+            fi
+            continue
+        fi
+        [ -d "$item" ] || continue
+        if has_exact_dir "$item" saves; then
+            merge_title "$item" "$name" "$label" || return 1
+        fi
+    done
+    return 0
+}
+
 # Brings the data folder <src> into $dest. <label> names it in Backups/.
 merge() {
     src=$1 label=$2
@@ -133,39 +280,95 @@ merge() {
         case "$name" in .copying-*|.old-*|Backups|.DS_Store|.hayt-synced-at) continue ;; esac
         if [ ! -e "$dest/$name" ]; then
             copy "$item" "$dest/$name" || return 1
+            if [ -d "$item/saves" ]; then
+                import_applied=$((import_applied + 1))
+            elif [ "$name" = controls.ini ] && customized "$item"; then
+                import_controls=$((import_controls + 1))
+            fi
             continue
         fi
         if [ "$name" = controls.ini ]; then
             # Keep the folder's own keys; take the source's only when the folder's are the untouched template.
             if customized "$item" && ! customized "$dest/$name"; then
-                mkdir -p "$dest/Backups/$stamp-$label"
-                mv "$dest/$name" "$dest/Backups/$stamp-$label/controls.ini.replaced"
+                bak_dir=$(unique_path "$dest/Backups/$stamp-$label")
+                mkdir -p "$bak_dir"
+                mv "$dest/$name" "$bak_dir/controls.ini.replaced"
                 copy "$item" "$dest/$name" || return 1
+                import_controls=$((import_controls + 1))
             elif customized "$item" && ! cmp -s "$item" "$dest/$name"; then
-                mkdir -p "$dest/Backups/$stamp-$label"
-                cp -p "$item" "$dest/Backups/$stamp-$label/controls.ini"
+                bak_dir=$(unique_path "$dest/Backups/$stamp-$label")
+                mkdir -p "$bak_dir"
+                cp -p "$item" "$bak_dir/controls.ini"
+                import_controls=$((import_controls + 1))
             fi
             continue
         fi
         [ -d "$item/saves" ] || continue  # A title's folder; anything else already there stays.
-        s=$(newest "$item")
-        [ "$s" -gt 0 ] || continue
-        diff -rq "$item/saves" "$dest/$name/saves" >/dev/null 2>&1 && continue
-        d=$(newest "$dest/$name")
-        if [ "$s" -gt "$d" ]; then
-            # The source has the newer saves: the folder's copy moves to Backups/ and the source's takes its place.
-            mkdir -p "$dest/Backups/$stamp-before-$label"
-            mv "$dest/$name" "$dest/Backups/$stamp-before-$label/$name"
-            if ! copy "$item" "$dest/$name"; then
-                mv "$dest/Backups/$stamp-before-$label/$name" "$dest/$name"
-                return 1
-            fi
-            [ "$d" -gt 0 ] && say "$name: newer saves from $label; the older ones are in $dest/Backups/$stamp-before-$label/$name"
-        else
-            backup "$item" "$name" "$label" || return 1
-        fi
+        merge_title "$item" "$name" "$label" || return 1
     done
     return 0
+}
+
+# Emits deduplicated import targets (`title:<path>` or `root:<path>`) inside <src_canon>, excluding <dest>.
+discover_import_targets() {
+    src_c=$1 dest_c=$2
+    src_b=$(basename "$src_c")
+    found_any=0
+    {
+        # 1. Direct single title folder containing lowercase saves/ (not itself named Saves/saves).
+        if has_exact_dir "$src_c" saves && [ "$(newest "$src_c")" -gt 0 ]; then
+            case "$src_b" in
+                [Ss][Aa][Vv][Ee][Ss]) ;;
+                *)
+                    if ! has_saves_root "$src_c/saves"; then
+                        printf 'title:%s\n' "$src_c"
+                        found_any=1
+                    fi
+                    ;;
+            esac
+        fi
+        # 2. Direct saves root.
+        if [ "$found_any" -eq 0 ] && has_saves_root "$src_c"; then
+            printf 'root:%s\n' "$src_c"
+            found_any=1
+        fi
+        # 3. Known sub-layouts (support folders, Mast containers, Wine prefixes, CrossOver bottles).
+        if [ "$found_any" -eq 0 ]; then
+            for cand in "$src_c"/Saves \
+                        "$src_c"/data \
+                        "$src_c"/Data \
+                        "$src_c"/*/saves \
+                        "$src_c"/Containers/*/*/saves \
+                        "$src_c"/drive_c/users/*/AppData/Local/*/data \
+                        "$src_c"/drive_c/users/*/AppData/Local/*/saves \
+                        "$src_c"/drive_c/users/*/AppData/Roaming/*/data \
+                        "$src_c"/Bottles/*/drive_c/users/*/AppData/Local/*/data \
+                        "$src_c"/target/wineprefix*/drive_c/users/*/AppData/Local/*/data; do
+                [ -d "$cand" ] || continue
+                case "$cand" in */users/Public/*) continue ;; esac
+                cand_c=$(cd "$cand" && pwd -P)
+                case "$cand_c/" in "$dest_c"/*) continue ;; esac
+                has_saves_root "$cand_c" || continue
+                printf 'root:%s\n' "$cand_c"
+                found_any=1
+            done
+        fi
+        # 4. Bounded generic fallback scan for nested 8-hex title folders with lowercase saves/.
+        if [ "$found_any" -eq 0 ]; then
+            find "$src_c" -maxdepth 12 \
+                \( -name .git -o -name Backups -o -name temp -o -name cache -o -name shaders -o -name 'metal-cache-*' -o -name node_modules \) -prune \
+                -o -type d -name saves -print 2>/dev/null | while IFS= read -r sdir; do
+                [ "$(basename "$sdir")" = "saves" ] || continue
+                tdir=$(dirname "$sdir")
+                tname=$(basename "$tdir")
+                is_hex_title "$tname" || continue
+                tdir_c=$(cd "$tdir" && pwd -P)
+                case "$tdir_c/" in "$dest_c"/*) continue ;; esac
+                [ "$(newest "$tdir_c")" -gt 0 ] || continue
+                printf 'title:%s\n' "$tdir_c"
+            done
+        fi
+    } | awk '!seen[$0]++'
 }
 
 # The hayt data folders of every Wine prefix this checkout or the shared ARM64 cache has, the current one too.
@@ -177,7 +380,8 @@ prefixes() {
                    "$HOME"/Library/Caches/hayt-macos-arm64/target/wineprefix-arm64-play \
                    "$HOME"/Library/Caches/hayt-macos-arm64/target/wineprefix-arm64-play-crossarch \
                    ${WINEPREFIX:+"$WINEPREFIX"}; do
-            for data in "$pfx"/drive_c/users/*/AppData/Local/hayt/data; do
+            for data in "$pfx"/drive_c/users/*/AppData/Local/hayt/data \
+                        "$pfx"/drive_c/users/*/AppData/Local/winmac/data; do
                 [ -d "$data" ] || continue
                 case "$data" in */users/Public/*) continue ;; esac
                 (cd "$data" && pwd -P)
@@ -190,8 +394,9 @@ prefixes() {
         if [ -d "$HOME/Library/Application Support/WinMac/Saves" ]; then
             (cd "$HOME/Library/Application Support/WinMac/Saves" && pwd -P)
         fi
-        for mast_data in "$HOME/Library/Application Support/Mast/Containers"/*/hayt/saves; do
+        for mast_data in "$HOME/Library/Application Support/Mast/Containers"/*/*/saves; do
             [ -d "$mast_data" ] || continue
+            has_saves_root "$mast_data" || continue
             (cd "$mast_data" && pwd -P)
         done
     } | awk '!seen[$0]++'
@@ -219,7 +424,7 @@ prepare() {
     while IFS= read -r data; do
         [ -n "$data" ] && [ "$data" != "$dest" ] || continue
         grep -Fxq "$data" "$imported" && continue
-        label=$(printf '%s' "$data" | sed -E 's#.*/(wineprefix[^/]*)/drive_c/users/([^/]*)/.*#\1-\2#; s#.*/Mast/Containers/([A-Za-z0-9]{8})[^/]*/hayt/saves$#mast-\1#; s#.*/WinMac/Saves$#winmac#; s#[^A-Za-z0-9._-]#_#g')
+        label=$(printf '%s' "$data" | sed -E 's#.*/(wineprefix[^/]*)/drive_c/users/([^/]*)/.*#\1-\2#; s#.*/Mast/Containers/([A-Za-z0-9]{8})[^/]*/([^/]+)/saves$#mast-\1-\2#; s#.*/WinMac/Saves$#winmac#; s#[^A-Za-z0-9._-]#_#g')
         if ! merge "$data" "$label"; then
             say "could not copy the saves of $data; left them there"
             return 1
@@ -248,9 +453,9 @@ case "${1:-}" in
         dest=$(cd "$dest" && pwd -P)
         if [ -d "$mast_saves" ] && has_newer_than_marker "$mast_saves" "$mast_saves/.hayt-synced-at"; then
             mast_canon=$(cd "$mast_saves" && pwd -P)
-            label=$(printf '%s' "$mast_canon" | sed -E 's#.*/Mast/Containers/([A-Za-z0-9]{8})[^/]*/hayt/saves$#mast-\1#; s#.*#mast#')
+            label=$(printf '%s' "$mast_canon" | sed -E 's#.*/Mast/Containers/([A-Za-z0-9]{8})[^/]*/([^/]+)/saves$#mast-\1-\2#; s#.*#mast#')
             case "$mast_canon" in
-                */Mast/Containers/*/hayt/saves) ;;
+                */Mast/Containers/*/*/saves) ;;
                 *) label="mast" ;;
             esac
             if ! merge "$mast_canon" "$label"; then
@@ -315,6 +520,139 @@ case "${1:-}" in
         done
         touch "$marker"
         folder
+        ;;
+    import)
+        preview=0
+        if [ "${2:-}" = "--preview" ]; then
+            [ $# -eq 3 ] || { echo "usage: $0 import [--preview] <folder>" >&2; exit 2; }
+            preview=1
+            src_arg=$3
+        else
+            [ $# -eq 2 ] || { echo "usage: $0 import [--preview] <folder>" >&2; exit 2; }
+            src_arg=$2
+        fi
+        [ -d "$src_arg" ] || { say "folder not found: $src_arg"; exit 1; }
+        src_canon=$(cd "$src_arg" && pwd -P)
+        if [ "$preview" -eq 1 ]; then
+            dest=$(folder)
+            if [ -d "$dest" ]; then
+                dest=$(cd "$dest" && pwd -P)
+            fi
+        else
+            lock
+            prepare
+            dest=$(folder)
+            mkdir -p "$dest"
+            dest=$(cd "$dest" && pwd -P)
+        fi
+        if [ "$src_canon" = "$dest" ]; then
+            say "that is already your current Hayt saves folder"
+            exit 1
+        fi
+        case "$src_canon/" in "$dest"/*) say "choose a folder outside the current Hayt saves folder"; exit 1 ;; esac
+        case "$dest/" in "$src_canon"/*) say "choose a folder that does not contain the current Hayt saves folder"; exit 1 ;; esac
+        src_name=$(basename "$src_canon")
+        label=$(printf 'import-%s' "$src_name" | sed -E 's#[^A-Za-z0-9._-]#_#g')
+        targets=$(discover_import_targets "$src_canon" "$dest")
+        if [ -z "$targets" ]; then
+            say "no saves found in $src_canon — choose a Saves folder, a title folder containing saves/, or a Wine prefix / container"
+            exit 1
+        fi
+        if [ "$preview" -eq 1 ]; then
+            will_add=0
+            will_update=0
+            will_backup_only=0
+            will_match=0
+            will_controls=0
+            titles=""
+            preview_title() {
+                pt_dir=$1 pt_name=$2
+                [ -d "$pt_dir/saves" ] || return 0
+                ps=$(newest "$pt_dir")
+                [ "$ps" -gt 0 ] || return 0
+                case " $titles " in *" $pt_name "*) ;; *) titles="${titles:+$titles }$pt_name" ;; esac
+                if [ ! -e "$dest/$pt_name" ]; then
+                    will_add=$((will_add + 1))
+                elif diff -rq "$pt_dir/saves" "$dest/$pt_name/saves" >/dev/null 2>&1; then
+                    will_match=$((will_match + 1))
+                else
+                    pd=$(newest "$dest/$pt_name")
+                    if [ "$ps" -gt "$pd" ]; then
+                        will_update=$((will_update + 1))
+                    else
+                        will_backup_only=$((will_backup_only + 1))
+                    fi
+                fi
+            }
+            while IFS= read -r entry; do
+                [ -n "$entry" ] || continue
+                kind=${entry%%:*}
+                tpath=${entry#*:}
+                if [ "$kind" = title ]; then
+                    preview_title "$tpath" "$(basename "$tpath")"
+                else
+                    for item in "$tpath"/*; do
+                        [ -e "$item" ] || continue
+                        iname=$(basename "$item")
+                        case "$iname" in .copying-*|.old-*|Backups|.DS_Store|.hayt-synced-at) continue ;; esac
+                        if [ "$iname" = controls.ini ]; then
+                            customized "$item" && will_controls=$((will_controls + 1))
+                        elif [ -d "$item" ] && has_exact_dir "$item" saves; then
+                            preview_title "$item" "$iname"
+                        fi
+                    done
+                fi
+            done <<EOF
+$targets
+EOF
+            title_label=${titles:-saves}
+            if [ "$will_update" -gt 0 ]; then
+                printf 'Found newer saves for %s from %s. Your current copy will be backed up to Backups/ before importing. Nothing in the source folder will be modified.\n' "$title_label" "$src_name"
+            elif [ "$will_add" -gt 0 ]; then
+                printf 'Found saves for %s from %s to add to your Hayt Saves folder. Nothing in the source folder will be modified.\n' "$title_label" "$src_name"
+            elif [ "$will_backup_only" -gt 0 ]; then
+                printf 'Your current saves for %s are newer. The copy from %s will be saved to Backups/ only. Nothing in the source folder will be modified.\n' "$title_label" "$src_name"
+            elif [ "$will_controls" -gt 0 ]; then
+                printf 'Found customized controls.ini in %s to merge safely. Nothing in the source folder will be modified.\n' "$src_name"
+            else
+                printf 'Saves for %s from %s already match your current Hayt Saves. Nothing in the source folder will be modified.\n' "$title_label" "$src_name"
+            fi
+            exit 0
+        fi
+        import_applied=0
+        import_replaced=0
+        import_backed_up=0
+        import_identical=0
+        import_controls=0
+        while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            kind=${entry%%:*}
+            tpath=${entry#*:}
+            if [ "$kind" = title ]; then
+                merge_title "$tpath" "$(basename "$tpath")" "$label" || { say "could not import saves from $tpath"; exit 1; }
+            else
+                merge_import_root "$tpath" "$label" || { say "could not import saves from $tpath"; exit 1; }
+            fi
+        done <<EOF
+$targets
+EOF
+        if [ "$import_applied" -gt 0 ]; then
+            msg="Imported saves from $src_name into Hayt Saves."
+            if [ "$import_replaced" -gt 0 ]; then
+                msg="$msg Previous saves were kept in Backups/."
+            elif [ "$import_backed_up" -gt 0 ]; then
+                msg="$msg Older copies were kept in Backups/."
+            fi
+            printf '%s\n' "$msg"
+        elif [ "$import_backed_up" -gt 0 ]; then
+            printf 'Your current saves are newer; kept the copy from %s in Backups/.\n' "$src_name"
+        elif [ "$import_controls" -gt 0 ]; then
+            printf 'Imported controls.ini from %s.\n' "$src_name"
+        elif [ "$import_identical" -gt 0 ]; then
+            printf 'Saves from %s already match your current Hayt Saves.\n' "$src_name"
+        else
+            printf 'No new saves found in %s.\n' "$src_name"
+        fi
         ;;
     set|reset)
         if [ "$1" = set ]; then
