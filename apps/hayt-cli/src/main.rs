@@ -2422,13 +2422,24 @@ mod tests {
 
     #[cfg(unix)]
     fn write_fake_mast_helper(fw: &Path, script: &str) {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write;
+        use std::process::Stdio;
         let helper = fw.join("Versions/Current/Helpers/mast");
         std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
-        std::fs::write(&helper, script).unwrap();
-        let mut perms = std::fs::metadata(&helper).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&helper, perms).unwrap();
+        // Write and chmod in a short-lived child so parallel test forks never
+        // inherit a writable fd to `helper` and trip Linux ETXTBSY on execve.
+        let mut child = Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 0755 \"$1\"", "_"])
+            .arg(&helper)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn sh to write fake mast helper");
+        {
+            let mut stdin = child.stdin.take().expect("piped stdin");
+            stdin.write_all(script.as_bytes()).expect("write fake mast script");
+        }
+        let status = child.wait().expect("wait for fake mast helper writer");
+        assert!(status.success(), "failed to write fake mast helper: {status}");
     }
 
     #[cfg(unix)]
