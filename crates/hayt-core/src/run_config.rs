@@ -176,6 +176,9 @@ pub struct HostCaps {
     /// Physical form factor (laptop vs desktop), when detectable.
     #[serde(default)]
     pub form_factor: FormFactor,
+    /// Whether this Mac uses passive (fanless) cooling (MacBook Air).
+    #[serde(default)]
+    pub fanless: bool,
 }
 
 impl Default for HostCaps {
@@ -187,6 +190,7 @@ impl Default for HostCaps {
             runtime: WineRuntime::Arm64CrossArch,
             fsr4_installed: false,
             form_factor: FormFactor::Unknown,
+            fanless: false,
         }
     }
 }
@@ -216,6 +220,7 @@ impl HostCaps {
         };
         let fsr4_installed = detect_fsr4_installed_in(repo_root);
         let form_factor = detect_form_factor();
+        let fanless = detect_fanless();
         Self {
             gpu_family,
             ram_gb,
@@ -223,6 +228,7 @@ impl HostCaps {
             runtime,
             fsr4_installed,
             form_factor,
+            fanless,
         }
     }
 
@@ -260,6 +266,9 @@ impl HostCaps {
                 "form" | "form_factor" => {
                     out.form_factor = FormFactor::parse(v)?;
                 }
+                "fanless" => {
+                    out.fanless = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+                }
                 other => bail!("unknown --host field '{other}'"),
             }
         }
@@ -277,7 +286,7 @@ impl HostCaps {
     }
 
     pub fn to_spec(&self) -> String {
-        let base = format!(
+        let mut out = format!(
             "gpu=apple{},ram={},macos={},runtime={},fsr4={}",
             self.gpu_family,
             self.ram_gb,
@@ -285,11 +294,13 @@ impl HostCaps {
             self.runtime.as_str(),
             if self.fsr4_installed { 1 } else { 0 },
         );
-        if self.form_factor == FormFactor::Unknown {
-            base
-        } else {
-            format!("{base},form={}", self.form_factor.as_str())
+        if self.form_factor != FormFactor::Unknown {
+            out.push_str(&format!(",form={}", self.form_factor.as_str()));
         }
+        if self.fanless {
+            out.push_str(",fanless=1");
+        }
+        out
     }
 }
 
@@ -420,6 +431,35 @@ fn detect_form_factor() -> FormFactor {
         Ok(out) => classify_battery_probe(out.status.success(), &String::from_utf8_lossy(&out.stdout)),
         Err(_) => FormFactor::Unknown,
     }
+}
+
+fn classify_fanless_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.contains("macbook air") || lower.contains("macbookair")
+}
+
+fn detect_fanless() -> bool {
+    let model = std::process::Command::new("sysctl")
+        .args(["-n", "hw.model"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok());
+    let Some(model) = model else {
+        return false;
+    };
+    if classify_fanless_name(&model) {
+        return true;
+    }
+    if !is_opaque_mac_model(&model) {
+        return false;
+    }
+    std::process::Command::new("ioreg")
+        .args(["-r", "-n", "product", "-l"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .is_some_and(|out| classify_fanless_name(&String::from_utf8_lossy(&out.stdout)))
 }
 
 fn entitlements_allow_disable_library_validation(xml: &str) -> bool {
@@ -1222,12 +1262,13 @@ impl ResolvedConfig {
         out.push_str(&format!("  \"effective_hash\": {},\n", json_str(&self.effective_hash)));
         out.push_str(&format!("  \"manifest\": {},\n", json_str(&self.manifest_line())));
         out.push_str(&format!(
-            "  \"host\": {{\"gpu_family\": {}, \"ram_gb\": {}, \"macos_major\": {}, \"runtime\": {}, \"fsr4_installed\": {}}},\n",
+            "  \"host\": {{\"gpu_family\": {}, \"ram_gb\": {}, \"macos_major\": {}, \"runtime\": {}, \"fsr4_installed\": {}, \"fanless\": {}}},\n",
             self.host.gpu_family,
             self.host.ram_gb,
             self.host.macos_major,
             json_str(self.host.runtime.as_str()),
             self.host.fsr4_installed,
+            self.host.fanless,
         ));
         out.push_str("  \"env\": {\n");
         let non_empty: Vec<(&String, &ResolvedEntry)> = self
@@ -1496,6 +1537,9 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "128", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "256", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "30", ValueSource::HardwarePolicy("ram-16gb-idle"));
+        if h.fanless {
+            set(&mut entries, "HAYT_OUTPUT", "1280x720", ValueSource::HardwarePolicy("ram-16gb-fanless"));
+        }
     } else if h.ram_gb >= 48 {
         set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "4096", ValueSource::HardwarePolicy("ram-48gb+"));
@@ -2026,6 +2070,7 @@ mod tests {
                                 runtime,
                                 fsr4_installed: false,
                                 form_factor: FormFactor::Unknown,
+                                fanless: false,
                             },
                             ..Default::default()
                         });
@@ -2174,6 +2219,7 @@ mod tests {
             runtime: WineRuntime::Arm64Mast,
             fsr4_installed: false,
             form_factor: FormFactor::Unknown,
+            fanless: false,
         };
         // Series X leaves HAYT_SERIES_S_POOLS empty and uses 60s idle reclaim on 64 GB
         let mut sx_env = BTreeMap::new();
@@ -2209,6 +2255,7 @@ mod tests {
             runtime: WineRuntime::Arm64CrossArch,
             fsr4_installed: true,
             form_factor: FormFactor::Laptop,
+            fanless: false,
         };
         let parsed = HostCaps::parse_override(&host.to_spec(), &HostCaps::default()).unwrap();
         assert_eq!(parsed, host);
@@ -2491,6 +2538,97 @@ mod tests {
         let parsed = HostCaps::parse_override("gpu=apple10,ram=24,macos=27,form=desktop", &HostCaps::default()).unwrap();
         assert_eq!(parsed.form_factor, FormFactor::Desktop);
         assert_eq!(HostCaps::parse_override(&parsed.to_spec(), &HostCaps::default()).unwrap(), parsed);
+    }
+
+    #[test]
+    fn fanless_detection_and_16gb_safe_output_policy() {
+        assert!(classify_fanless_name("MacBook Air (13-inch, M5)"));
+        assert!(classify_fanless_name("MacBookAir10,1"));
+        assert!(!classify_fanless_name("MacBook Pro (14-inch, M4)"));
+        assert!(!classify_fanless_name("Mac mini (2024)"));
+        assert!(!classify_fanless_name("Mac Studio (2025)"));
+        assert!(!classify_fanless_name("Mac17,3"));
+
+        let parsed = HostCaps::parse_override("gpu=apple10,ram=16,macos=27,fanless=1", &HostCaps::default()).unwrap();
+        assert!(parsed.fanless);
+        assert_eq!(HostCaps::parse_override(&parsed.to_spec(), &HostCaps::default()).unwrap(), parsed);
+
+        let safe_profile = ProfileFile {
+            name: "16gb-safe".to_owned(),
+            intent: UserIntentProfile {
+                console: Some("series-s".to_owned()),
+                upscaler: Some("metalfx".to_owned()),
+                upscaler_mode: Some("balanced".to_owned()),
+                frame_generation: Some(true),
+                lighting: Some("0".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Fanless 16 GB (MacBook Air) inherits 1280x720 from hardware policy.
+        let air = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 10,
+                ram_gb: 16,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                fsr4_installed: false,
+                form_factor: FormFactor::Laptop,
+                fanless: true,
+            },
+            profile_file: Some(safe_profile.clone()),
+            ..Default::default()
+        });
+        assert_eq!(air.get("HAYT_OUTPUT"), "1280x720");
+        assert_eq!(air.entries["HAYT_OUTPUT"].source, ValueSource::HardwarePolicy("ram-16gb-fanless"));
+
+        // Active-cooled 16 GB (Mac mini / MacBook Pro) keeps 1920x1080 default.
+        let active = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 10,
+                ram_gb: 16,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                fsr4_installed: false,
+                form_factor: FormFactor::Desktop,
+                fanless: false,
+            },
+            profile_file: Some(safe_profile.clone()),
+            ..Default::default()
+        });
+        assert_eq!(active.get("HAYT_OUTPUT"), "1920x1080");
+        assert_eq!(active.entries["HAYT_OUTPUT"].source, ValueSource::CompiledDefault);
+
+        // Explicit env override still wins on fanless 16 GB Macs.
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_OUTPUT".to_owned(), "1920x1080".to_owned());
+        let env_override = resolve(&ResolveInput {
+            host: parsed.clone(),
+            profile_file: Some(safe_profile),
+            explicit_env: env,
+            ..Default::default()
+        });
+        assert_eq!(env_override.get("HAYT_OUTPUT"), "1920x1080");
+        assert_eq!(env_override.entries["HAYT_OUTPUT"].source, ValueSource::ExplicitEnv);
+
+        // Explicit resolution profile still wins on fanless 16 GB Macs.
+        let s1080 = ProfileFile {
+            name: "series-s-1080p-rt".to_owned(),
+            intent: UserIntentProfile {
+                console: Some("series-s".to_owned()),
+                output: Some("1920x1080".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let prof_override = resolve(&ResolveInput {
+            host: parsed,
+            profile_file: Some(s1080),
+            ..Default::default()
+        });
+        assert_eq!(prof_override.get("HAYT_OUTPUT"), "1920x1080");
+        assert_eq!(prof_override.entries["HAYT_OUTPUT"].source, ValueSource::Profile("series-s-1080p-rt".to_owned()));
     }
 
     #[test]
