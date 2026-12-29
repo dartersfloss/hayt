@@ -1128,6 +1128,16 @@ pub(crate) fn host_shader_with(
     container: &[u8],
     options: hayt_shader::emit::Options,
 ) -> (Result<HostShader, String>, bool) {
+    let (res, hit, _) = host_shader_with_path(container, options);
+    (res, hit)
+}
+
+/// [`host_shader_with`] also returning the cache file path when the entry was
+/// read from or written to the on-disk shader cache (`HAYT_LEAN_SHADERS`).
+pub(crate) fn host_shader_with_path(
+    container: &[u8],
+    options: hayt_shader::emit::Options,
+) -> (Result<HostShader, String>, bool, Option<PathBuf>) {
     let edits = code_edits(container);
     let mut options = options;
     let hash16 = blake3::hash(container).to_hex()[..16].to_owned();
@@ -1242,7 +1252,7 @@ pub(crate) fn host_shader_with(
             let made = translate(container);
             let report = hayt_shader::emit::last_halves_report();
             tracing::info!(hash = %hash, ok = made.is_ok(), report = ?report, "halves report");
-            return (made, false);
+            return (made, false, None);
         }
     }
     let build = translation_build(options);
@@ -1310,8 +1320,8 @@ pub(crate) fn host_shader_with(
     });
     let build = filled.as_ref().unwrap_or(build);
     match CACHE.get() {
-        Some(cache) => cached(cache, build, container, translate),
-        None => (translate(container), false),
+        Some(cache) => cached_with_path(cache, build, container, translate),
+        None => (translate(container), false, None),
     }
 }
 
@@ -1500,12 +1510,44 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
 }
 
+/// Reads only the translated `dxil` payload bytes from a `VSH2` shader cache
+/// entry, without decoding the rest of [`HostShader`].
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn read_cached_dxil(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    const MAX_DXIL: usize = 64 * 1024 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+    if &header[..4] != MAGIC {
+        return None;
+    }
+    let len = u32::from_le_bytes(header[8..12].try_into().ok()?) as usize;
+    if len == 0 || len > MAX_DXIL {
+        return None;
+    }
+    let mut dxil = vec![0u8; len];
+    file.read_exact(&mut dxil).ok()?;
+    Some(dxil)
+}
+
+#[cfg(test)]
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> (Result<HostShader, String>, bool) {
+    let (res, hit, _) = cached_with_path(cache, build, container, translate);
+    (res, hit)
+}
+
+fn cached_with_path(
+    cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> (Result<HostShader, String>, bool, Option<PathBuf>) {
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
@@ -1530,7 +1572,7 @@ fn cached(
         if let Some(shader) = made() {
             MISSES.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader translated and cached");
-            return (shader, false);
+            return (shader, false, Some(path));
         }
         if let Some(shader) = crate::read_file(&path).ok().and_then(|b| decode(&b)) {
             let hit = !converter.ran.load(Ordering::Relaxed);
@@ -1541,7 +1583,7 @@ fn cached(
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader {what}");
-            return (shader, hit);
+            return (shader, hit, Some(path));
         }
         tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
         let _ = std::fs::remove_file(&path);
@@ -1551,6 +1593,7 @@ fn cached(
     (
         made().unwrap_or_else(|| (converter.translate)(container)),
         false,
+        None,
     )
 }
 
@@ -2394,6 +2437,21 @@ mod tests {
         let refusal = Err("GFX10 code at 0x10: x is not supported".to_owned());
         assert_eq!(decode(&encode(&refusal)), Some(refusal));
         assert_eq!(decode(&[b"VSHE".as_slice(), &[0xff]].concat()), None);
+    }
+
+    #[test]
+    fn read_cached_dxil_reads_only_payload() {
+        let s = shader();
+        let bytes = encode(&Ok(s.clone()));
+        let dir = std::env::temp_dir().join(format!("hayt-dxil-read-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("entry.bin");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(read_cached_dxil(&path).as_deref(), Some(s.dxil.as_slice()));
+        let refusal_path = dir.join("refusal.bin");
+        std::fs::write(&refusal_path, encode(&Err("bad".into()))).unwrap();
+        assert_eq!(read_cached_dxil(&refusal_path), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
