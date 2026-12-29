@@ -1371,6 +1371,7 @@ static NTSTATUS submit(void *p)
                         }
                     }
                 }
+#if HAYT_HAVE_MTL4FX // fg-scene.h comes with mtl4-fx.h
                 if (mfx_redstone_enabled && fg_scene_pass(o, w, at + len, a->words)) {
                     id<MTLTexture> scene = OBJ(o[0]), slayer = fg_scene_layer;
                     if (!cb_retain) cb_retain = [NSMutableArray new];
@@ -1396,6 +1397,7 @@ static NTSTATUS submit(void *p)
                     }
                     fg_scene_layer = nil;
                 }
+#endif
                 // HAYT_METAL_GPU_TIMES=3: what the first passes on targets 3000 texels wide or more are made of.
                 { static int big = -1; static _Atomic int said;
                   if (big < 0) { const char *e = getenv("HAYT_METAL_GPU_TIMES"); big = e && atoi(e) >= 3; }
