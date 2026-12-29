@@ -271,6 +271,13 @@ static void say_memory(const char *when)
     fprintf(stderr, "hayt_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
             resident / 1073741824.0, count);
+    if (ir_cache) {
+        os_unfair_lock_lock(&ir_cache_lock);
+        NSUInteger ir_n = ir_cache.count;
+        os_unfair_lock_unlock(&ir_cache_lock);
+        fprintf(stderr, "hayt_metal: ir_cache=%lu evicted=%llu\n",
+                (unsigned long)ir_n, (unsigned long long)atomic_load(&ir_cache_evicted));
+    }
     if (rt_diag_buf) {
         const uint32_t *rd = (const uint32_t *)rt_diag_buf.contents;
         if (rd[0] || rd[1] || rd[2] || rd[3] || rd[4] || rd[5]) {

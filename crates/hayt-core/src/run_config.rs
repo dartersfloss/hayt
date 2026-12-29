@@ -980,6 +980,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_SERIES_S_POOLS", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_IDLE_TEXTURE_MEMORY", category: SettingCategory::HardwarePolicy, default_value: "60", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DIRECT_TEXTURES", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_LEAN_SHADERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_SPILL_SHADERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SKIP_LAUNCHER_BUILD", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DISPLAY_MODE", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DISPLAY_MODE_EXPLICIT", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -1489,6 +1491,8 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "128", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "256", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "30", ValueSource::HardwarePolicy("ram-16gb-idle"));
+        set(&mut entries, "HAYT_LEAN_SHADERS", "1", ValueSource::HardwarePolicy("ram-16gb-lean-shaders"));
+        set(&mut entries, "HAYT_SPILL_SHADERS", "1", ValueSource::HardwarePolicy("ram-16gb-lean-shaders"));
     } else if h.ram_gb >= 48 {
         set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "4096", ValueSource::HardwarePolicy("ram-48gb+"));
@@ -2065,6 +2069,11 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METAL_GOVERNOR"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_BUF_HEAP_MB"), "64");
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "320");
+                            assert_eq!(resolved.get("HAYT_LEAN_SHADERS"), "1");
+                            assert_eq!(resolved.get("HAYT_SPILL_SHADERS"), "1");
+                        } else {
+                            assert_eq!(resolved.get("HAYT_LEAN_SHADERS"), "0");
+                            assert_eq!(resolved.get("HAYT_SPILL_SHADERS"), "0");
                         }
                         // Invariant 7: 36+ GB Macs get 64 MiB texture heaps; 48+ GB get 4096 MiB memcache
                         if ram_gb >= 48 {
