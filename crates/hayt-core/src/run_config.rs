@@ -1481,6 +1481,8 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METALFX_FG_SPACING", "1", ValueSource::HardwarePolicy("apple10-fg"));
         set(&mut entries, "HAYT_METAL_PRESENT_FILTER", "metalfx", ValueSource::HardwarePolicy("apple10-present"));
         set(&mut entries, "HAYT_METALFX_FG_SETTLE", "1", ValueSource::HardwarePolicy("apple10-settle"));
+        set(&mut entries, "HAYT_MTL4_CLAMP_BARRIER", "1", ValueSource::HardwarePolicy("apple10-clamp-barrier"));
+        set(&mut entries, "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "3", ValueSource::HardwarePolicy("apple10-direct-indirect"));
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "1", ValueSource::HardwarePolicy("apple10-evict"));
         set(&mut entries, "HAYT_WIRE_OVERLAY", "1", ValueSource::HardwarePolicy("apple10-wires"));
     }
@@ -2045,6 +2047,8 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METAL_IR_YIELD"), "1");
                             assert_eq!(resolved.get("HAYT_NATIVE_ATOMICS"), "0");
                             assert_eq!(resolved.get("HAYT_METAL_RT_TOP_REFIT"), "0");
+                            assert_eq!(resolved.get("HAYT_MTL4_CLAMP_BARRIER"), "0");
+                            assert_eq!(resolved.get("HAYT_METAL_DIRECT_INDIRECT_COMPUTE"), "0");
                             assert_eq!(resolved.get("HAYT_FSR4_KERNELS"), "port");
                         } else {
                             assert_eq!(resolved.get("HAYT_METAL_RT_TOP_REFIT"), "12");
@@ -2059,12 +2063,12 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METAL_DIRECT_INDIRECT_COMPUTE"), "3");
                             assert_eq!(resolved.get("HAYT_METAL_TARGET_EVICT_ANY"), "0");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY"), "0");
-                        } else {
-                            assert_eq!(resolved.get("HAYT_METAL_DIRECT_INDIRECT_COMPUTE"), "0");
                         }
                         // Invariant 5: Apple 10 gets Apple-10-proven defaults
                         if gpu_family >= 10 {
                             assert_eq!(resolved.get("HAYT_NATIVE_F16"), "1");
+                            assert_eq!(resolved.get("HAYT_MTL4_CLAMP_BARRIER"), "1");
+                            assert_eq!(resolved.get("HAYT_METAL_DIRECT_INDIRECT_COMPUTE"), "3");
                             assert_eq!(resolved.get("HAYT_METALFX_FG_SPACING"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_PRESENT_FILTER"), "metalfx");
                         }
