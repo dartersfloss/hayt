@@ -1773,6 +1773,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         }
         "0" | "off" | "" => {
             for (key, val) in [
+                ("HAYT_METAL_RT", "0"),
                 ("HAYT_AMBIENT", "estimate"),
                 ("HAYT_AMBIENT_FLOOR", "0.22"),
                 ("HAYT_AMBIENT_SETTLE", "800,12"),
@@ -2458,6 +2459,7 @@ mod tests {
             explicit_env: off_env,
             ..Default::default()
         });
+        assert_eq!(off.get("HAYT_METAL_RT"), "0");
         assert_eq!(off.get("HAYT_AMBIENT"), "estimate");
         assert_eq!(off.get("HAYT_ALPHA_LIGHT"), "0");
         assert_eq!(off.get("HAYT_RAY_SKIP"), "activate,shadow");
