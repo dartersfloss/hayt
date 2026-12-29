@@ -29,6 +29,12 @@ Adapted code
   programs that get the LDS order, and the per-program key for it, adapted
   from Silica (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed
   for Hayt.
+- crates/hayt-shader/src/emit/air/lower/graphics.rs,
+  crates/hayt-shader/src/emit/air/lower/tex.rs and bridge/metal/: TBDR
+  raster-order-group 0 ordering with per-texture fences for Apple GPU family
+  7/8 pixel-local 64-bit image atomics, informed by HybridMac
+  (https://github.com/TheHandsomeShr3k/HybridMac, commits 291b057f / PR #66)
+  and re-implemented natively in Direct-AIR 2.7 for Hayt.
 
 Included third-party material
 -----------------------------

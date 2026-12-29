@@ -691,6 +691,38 @@ fn hair_has_dual_source(hair: &[u8]) -> bool {
         .is_some_and(|s| s.contains("\"dual\":1"))
 }
 
+fn hair_uses_rog(hair: &[u8]) -> bool {
+    if hair.len() < 16 {
+        return false;
+    }
+    let elen = u32::from_le_bytes([hair[4], hair[5], hair[6], hair[7]]) as usize;
+    let jlen = u32::from_le_bytes([hair[8], hair[9], hair[10], hair[11]]) as usize;
+    hair.get(16 + elen..16 + elen + jlen)
+        .and_then(|j| std::str::from_utf8(j).ok())
+        .is_some_and(|s| s.contains("\"rog\":1"))
+}
+
+/// Returns `true` if a DXBC container's `OSG1` or `ISG1` signature declares
+/// `SV_RenderTargetArrayIndex` (system value kind `4`).
+fn dxil_has_rt_array_index(dxil: &[u8], part: hayt_shader::FourCC) -> bool {
+    let Ok(c) = hayt_shader::Container::parse(dxil) else {
+        return false;
+    };
+    let Some(d) = c.part(part).map(|p| p.data) else {
+        return false;
+    };
+    let word = |at: usize| d.get(at..at + 4).and_then(|s| s.try_into().ok()).map(u32::from_le_bytes);
+    let (Some(count), Some(base)) = (word(0), word(4)) else {
+        return false;
+    };
+    for i in 0..count as usize {
+        if word(base as usize + 32 * i + 12) == Some(4) {
+            return true;
+        }
+    }
+    false
+}
+
 fn parse_glass_limit(value: &str) -> Option<f32> {
     value.trim().parse::<f32>().ok().filter(|limit| (0.0001..=64.0).contains(limit))
 }
@@ -1088,6 +1120,14 @@ impl MetalPipeline {
         };
         let mut geometry_bytes = if fused_geom_hair.is_some() { Some(Vec::new()) } else { geometry.clone() };
         let geom_direct = !has_geometry || fused_geom_hair.is_some();
+        // TBDR raster order groups only serialize single-sample, non-layered
+        // fragments at the same pixel. Fall back to locked spinloops for MSAA
+        // or `SV_RenderTargetArrayIndex` pipelines.
+        let rog_unsafe = targets.samples > 1
+            || dxil_has_rt_array_index(&host[0].0.dxil, hayt_shader::FourCC::OSG1)
+            || host.get(1).is_some_and(|&(ps, _)| {
+                dxil_has_rt_array_index(&ps.dxil, hayt_shader::FourCC::ISG1)
+            });
         // When `dual_blend` is active under Direct-AIR, re-translate the pixel
         // shader with `dual_source: true` so its `HAIR` emits `(0, 1)` blend metadata
         // (unless a linked mesh+pixel pair already produced a `dual:1` `HAIR`).
@@ -1103,6 +1143,18 @@ impl MetalPipeline {
                 && let Some(tr) = rep.translated()
                 && direct_hair(&tr.host.dxil).is_some_and(hair_has_dual_source)
             {
+                stages[1].0 = rep;
+            }
+        }
+        if rog_unsafe
+            && let Some((ps_shader, _)) = stages.get(1)
+            && let Some(tr) = ps_shader.translated()
+            && direct_hair(&tr.host.dxil).is_some_and(hair_uses_rog)
+        {
+            let mut opts = ps_shader.options.unwrap_or_else(crate::shader_cache::runtime_options);
+            opts.hair_order = false;
+            if let Ok(rep) = ps_shader.retranslate_with(opts) {
+                tracing::debug!(?shaders, samples = targets.samples, "HAYT_HAIR_ORDER: falling back to atomic locks for MSAA/layered pipeline");
                 stages[1].0 = rep;
             }
         }

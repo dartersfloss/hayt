@@ -839,6 +839,11 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
         h.update(&key);
         h.update(b"native atomics");
         *h.finalize().as_bytes()
+    } else if options.hair_order && options.air_direct {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"hair order rog v1");
+        *h.finalize().as_bytes()
     } else {
         key
     };
@@ -985,6 +990,7 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         air_direct: crate::mac_switches::air_direct(),
         air_bounds_check: crate::mac_switches::air_bounds_check(),
         native_atomics: crate::mac_switches::native_atomics(),
+        hair_order: !crate::mac_switches::native_atomics() && crate::mac_switches::hair_order(),
         dual_source: false,
         reflection_limit: None,
         // mac (prep115): `HAYT_READ_MARKS`, `HAYT_WRITE_MARKS`.

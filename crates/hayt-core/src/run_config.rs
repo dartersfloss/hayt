@@ -660,6 +660,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_BOUNDS", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_METAL_IR_YIELD", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_NATIVE_ATOMICS", category: SettingCategory::HardwarePolicy, default_value: "1", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_HAIR_ORDER", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_NATIVE_F16", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_AGX_FAST_VALU", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_FSR4_KERNELS", category: SettingCategory::HardwarePolicy, default_value: "hayt", affects_shader_cache: false },
@@ -1457,12 +1458,14 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METAL_BOUNDS", "1", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_METAL_IR_YIELD", "1", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_NATIVE_ATOMICS", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
+        set(&mut entries, "HAYT_HAIR_ORDER", "1", ValueSource::HardwarePolicy("apple7-8-rog"));
         set(&mut entries, "HAYT_NATIVE_F16", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_AGX_FAST_VALU", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_METAL_RT_TOP_REFIT", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_FSR4_KERNELS", "port", ValueSource::HardwarePolicy("apple7-8-fsr4"));
     } else if h.gpu_family == 9 {
         set(&mut entries, "HAYT_NATIVE_ATOMICS", "1", ValueSource::HardwarePolicy("apple9-atomics"));
+        set(&mut entries, "HAYT_HAIR_ORDER", "0", ValueSource::HardwarePolicy("apple9-atomics"));
         set(&mut entries, "HAYT_NATIVE_F16", "1", ValueSource::HardwarePolicy("apple9-f16"));
         set(&mut entries, "HAYT_AGX_FAST_VALU", "1", ValueSource::HardwarePolicy("apple9-valu"));
         set(&mut entries, "HAYT_FSR4_KERNELS", "hayt", ValueSource::HardwarePolicy("apple9-fsr4-simd"));
@@ -1476,6 +1479,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
     } else {
         // Apple family 10+ (M5+)
         set(&mut entries, "HAYT_NATIVE_ATOMICS", "1", ValueSource::HardwarePolicy("apple10-atomics"));
+        set(&mut entries, "HAYT_HAIR_ORDER", "0", ValueSource::HardwarePolicy("apple10-atomics"));
         set(&mut entries, "HAYT_NATIVE_F16", "1", ValueSource::HardwarePolicy("apple10-f16"));
         set(&mut entries, "HAYT_AGX_FAST_VALU", "1", ValueSource::HardwarePolicy("apple10-valu"));
         set(&mut entries, "HAYT_METALFX_FG_SPACING", "1", ValueSource::HardwarePolicy("apple10-fg"));
@@ -2046,12 +2050,14 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METAL_BOUNDS"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_IR_YIELD"), "1");
                             assert_eq!(resolved.get("HAYT_NATIVE_ATOMICS"), "0");
+                            assert_eq!(resolved.get("HAYT_HAIR_ORDER"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_RT_TOP_REFIT"), "0");
                             assert_eq!(resolved.get("HAYT_MTL4_CLAMP_BARRIER"), "0");
                             assert_eq!(resolved.get("HAYT_METAL_DIRECT_INDIRECT_COMPUTE"), "0");
                             assert_eq!(resolved.get("HAYT_FSR4_KERNELS"), "port");
                         } else {
                             assert_eq!(resolved.get("HAYT_METAL_RT_TOP_REFIT"), "12");
+                            assert_eq!(resolved.get("HAYT_HAIR_ORDER"), "0");
                         }
                         // Invariant 4: Apple 9 keeps Apple-10-only switches off by default (#551)
                         if gpu_family == 9 {

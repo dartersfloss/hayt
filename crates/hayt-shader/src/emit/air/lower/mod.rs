@@ -47,6 +47,7 @@ pub(super) struct StageUsage {
     pub top_ab: bool,
     pub res_heap: bool,
     pub smp_heap: bool,
+    pub rog_anchor: bool,
 }
 
 impl StageUsage {
@@ -591,6 +592,9 @@ fn lower_module_impl(
                         }
                     }
                     n if n.starts_with("dx.op.deriv") => usage.quad = true,
+                    "dx.op.atomicBinOp.i64" if gfx_spec.is_some_and(|s| s.stage == StageKind::Fragment && s.hair_order) => {
+                        usage.rog_anchor = true;
+                    }
                     _ => {}
                 }
             }
@@ -1977,7 +1981,13 @@ pub(super) fn lower_one_inst(
                                 }
                                 let h = ctx.handle_of(*args.get(1)?)?;
                                 if matches!(h, Handle::Heap { kind: 1 | 2 | 4 | 6 | 7, uav: true, .. }) {
-                                    ctx.lower_tex_atomic_u64(ab, h, atom_op, args)?;
+                                    if ctx.gfx.as_ref().is_some_and(|g| g.stage == StageKind::Fragment && g.arg_rog_anchor.is_some())
+                                        && matches!(h, Handle::Heap { kind: 2, uav: true, .. })
+                                    {
+                                        ctx.lower_tex_atomic_u64_rog(&mut ab, h, atom_op, args)?;
+                                    } else {
+                                        ctx.lower_tex_atomic_u64(ab, h, atom_op, args)?;
+                                    }
                                     MappedVal::Val(ctx.air.c_i64(0))
                                 } else {
                                     if !matches!(h, Handle::RootBuf { .. } | Handle::Heap { kind: 11, .. }) {
@@ -3135,6 +3145,130 @@ mod tests {
         std::fs::write(dir.join("b1_view_ends.metallib"), super::super::metallib::build_mtlb(&b1_ve_bc, "main")).unwrap();
         let b1_ca_bc = build_b1_cube_array_module();
         std::fs::write(dir.join("b1_cube_array.metallib"), super::super::metallib::build_mtlb(&b1_ca_bc, "main")).unwrap();
+
+        // Apple 7/8 OIT TBDR raster-order-group 64-bit umax stress fixture.
+        let (rog_vs_bc, rog_ps_bc) = build_rog_64layer_modules();
+        std::fs::write(dir.join("rog_64layer_vs.metallib"), super::super::metallib::build_mtlb_for(&rog_vs_bc, "main", super::super::metallib::StageKind::Vertex)).unwrap();
+        std::fs::write(dir.join("rog_64layer_ps.metallib"), super::super::metallib::build_mtlb_for(&rog_ps_bc, "main", super::super::metallib::StageKind::Fragment)).unwrap();
+    }
+
+    fn build_rog_64layer_modules() -> (Vec<u8>, Vec<u8>) {
+        use crate::emit::container::SigElement;
+        use super::super::metallib::StageKind;
+        let mk_sig = |name: &str, index: u32, kind: u8, comp: u8, cols: u8, interp: u8| SigElement {
+            name: name.to_owned(), index, kind, comp, interp, row: Some(index), col: 0, cols, usage: (1u8 << cols) - 1, half: false,
+        };
+
+        // VS: fullscreen triangle from SV_VertexID, passing SV_InstanceID as flat uint user varying `layer`.
+        let mut vs = DxModule::default();
+        let i32t = vs.int(32);
+        let f32t = vs.float();
+        let i8t = vs.int(8);
+        let void_t = vs.void();
+        let bb = vs.new_block();
+        let li_ty = vs.func_ty(i32t, vec![i32t, i32t, i32t, i8t, i32t]);
+        let li_f = vs.function("dx.op.loadInput.i32", li_ty, Some(Attr::ReadNone), false);
+        let so_ty = vs.func_ty(void_t, vec![i32t, i32t, i32t, i8t, f32t]);
+        let so_f = vs.function("dx.op.storeOutput.f32", so_ty, Some(Attr::NoUnwind), false);
+        let soi_ty = vs.func_ty(void_t, vec![i32t, i32t, i32t, i8t, i32t]);
+        let soi_f = vs.function("dx.op.storeOutput.i32", soi_ty, Some(Attr::NoUnwind), false);
+        let c0 = vs.i32(0);
+        let c1 = vs.i32(1);
+        let c2 = vs.i32(2);
+        let c4 = vs.i32(4);
+        let c5 = vs.i32(5);
+        let b0 = vs.i8(0);
+        let b1 = vs.i8(1);
+        let b2 = vs.i8(2);
+        let b3 = vs.i8(3);
+        let iu = vs.undef(i32t);
+        let vid = vs.call(bb, li_f, vec![c4, c0, c0, b0, iu]);
+        let iid = vs.call(bb, li_f, vec![c4, c1, c0, b0, iu]);
+        // x = (vid == 2) ? 3.0 : -1.0, y = (vid == 1) ? 3.0 : -1.0
+        let is2 = vs.cmp(bb, 32, vid, c2);
+        let is1 = vs.cmp(bb, 32, vid, c1);
+        let fm1 = vs.f32((-1.0f32).to_bits());
+        let f3 = vs.f32(3.0f32.to_bits());
+        let f0 = vs.f32(0.0f32.to_bits());
+        let f1 = vs.f32(1.0f32.to_bits());
+        let px = vs.select(bb, is2, f3, fm1);
+        let py = vs.select(bb, is1, f3, fm1);
+        let _ = vs.call(bb, so_f, vec![c5, c0, c0, b0, px]);
+        let _ = vs.call(bb, so_f, vec![c5, c0, c0, b1, py]);
+        let _ = vs.call(bb, so_f, vec![c5, c0, c0, b2, f0]);
+        let _ = vs.call(bb, so_f, vec![c5, c0, c0, b3, f1]);
+        let _ = vs.call(bb, soi_f, vec![c5, c1, c0, b0, iid]);
+        vs.terminate(bb, Term::Ret);
+        let vs_in = [mk_sig("SV_VertexID", 0, 1, 5, 1, 0), mk_sig("SV_InstanceID", 0, 2, 5, 1, 0)];
+        let vs_out = [mk_sig("SV_Position", 0, 3, 9, 4, 0), mk_sig("TEXCOORD", 0, 0, 5, 1, 1)];
+        let vs_spec = GfxSpec { stage: StageKind::Vertex, inputs: &vs_in, outputs: &vs_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
+        let vs_bc = lower_graphics_module(&vs, &vs_spec, &[]).expect("lower rog vs").0;
+
+        // PS: computes deterministic non-monotonic 64-bit value from (x, y, layer) and writes RG32Uint UAV slot 0 via ROG umax.
+        let mut ps = DxModule::default();
+        let i32t = ps.int(32);
+        let i64t = ps.int(64);
+        let f32t = ps.float();
+        let i8t = ps.int(8);
+        let i1t = ps.int(1);
+        let i8p = ps.ptr(i8t);
+        let handle_t = ps.named_struct("dx.types.Handle", vec![i8p]);
+        let prop_t = ps.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let bb = ps.new_block();
+        let lif_ty = ps.func_ty(f32t, vec![i32t, i32t, i32t, i8t, i32t]);
+        let lif_f = ps.function("dx.op.loadInput.f32", lif_ty, Some(Attr::ReadNone), false);
+        let lii_ty = ps.func_ty(i32t, vec![i32t, i32t, i32t, i8t, i32t]);
+        let lii_f = ps.function("dx.op.loadInput.i32", lii_ty, Some(Attr::ReadNone), false);
+        let fh_ty = ps.func_ty(handle_t, vec![i32t, i32t, i1t, i1t]);
+        let fh_f = ps.function("dx.op.createHandleFromHeap", fh_ty, Some(Attr::ReadNone), false);
+        let ah_ty = ps.func_ty(handle_t, vec![i32t, handle_t, prop_t]);
+        let ah_f = ps.function("dx.op.annotateHandle", ah_ty, Some(Attr::ReadNone), false);
+        let ab64_ty = ps.func_ty(i64t, vec![i32t, handle_t, i32t, i32t, i32t, i32t, i64t]);
+        let ab64_f = ps.function("dx.op.atomicBinOp.i64", ab64_ty, Some(Attr::NoUnwind), false);
+        let c0 = ps.i32(0);
+        let c1 = ps.i32(1);
+        let c4 = ps.i32(4);
+        let c7 = ps.i32(7);
+        let c64 = ps.i32(64);
+        let c78 = ps.i32(78);
+        let c216 = ps.i32(216);
+        let c218 = ps.i32(218);
+        let b0 = ps.i8(0);
+        let b1 = ps.i8(1);
+        let f_false = ps.bool(false);
+        let iu = ps.undef(i32t);
+        let fx = ps.call(bb, lif_f, vec![c4, c0, c0, b0, iu]);
+        let fy = ps.call(bb, lif_f, vec![c4, c0, c0, b1, iu]);
+        let px = ps.cast(bb, Cast::FpToUi, fx, i32t);
+        let py = ps.cast(bb, Cast::FpToUi, fy, i32t);
+        let layer = ps.call(bb, lii_f, vec![c4, c1, c0, b0, iu]);
+        // Non-monotonic hash across layers so any race loses the true max.
+        let k_mul = ps.i32(0x45d9_f3bu32);
+        let k_add = ps.i32(17);
+        let k_phi = ps.i32(0x9e37_79b9u32);
+        let k32 = ps.int_const(i64t, 32);
+        let py64 = ps.bin(bb, Bin::Mul, py, c64);
+        let pxy = ps.bin(bb, Bin::Add, px, py64);
+        let mixed = ps.bin(bb, Bin::Xor, pxy, layer);
+        let mixed_add = ps.bin(bb, Bin::Add, mixed, k_add);
+        let hi32 = ps.bin(bb, Bin::Mul, mixed_add, k_mul);
+        let l_phi = ps.bin(bb, Bin::Mul, layer, k_phi);
+        let lo32 = ps.bin(bb, Bin::Xor, l_phi, pxy);
+        let hi_z = ps.cast(bb, Cast::ZExt, hi32, i64t);
+        let hi64 = ps.bin(bb, Bin::Shl, hi_z, k32);
+        let lo64 = ps.cast(bb, Cast::ZExt, lo32, i64t);
+        let cand = ps.bin(bb, Bin::Or, hi64, lo64);
+        let raw_h = ps.call(bb, fh_f, vec![c218, c0, f_false, f_false]);
+        let prop0 = ps.i32(2 | 0x1000);
+        let prop1 = ps.i32(0x409);
+        let props = ps.aggregate(prop_t, &[prop0, prop1]); // Texture2D UAV
+        let h = ps.call(bb, ah_f, vec![c216, raw_h, props]);
+        let _ = ps.call(bb, ab64_f, vec![c78, h, c7, px, py, iu, cand]);
+        ps.terminate(bb, Term::Ret);
+        let ps_in = [mk_sig("SV_Position", 0, 3, 9, 4, 0), mk_sig("TEXCOORD", 0, 0, 5, 1, 1)];
+        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &[], prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: true };
+        let ps_bc = lower_graphics_module(&ps, &ps_spec, &[]).expect("lower rog ps").0;
+        (vs_bc, ps_bc)
     }
 
     fn build_ps_ff_pad_module() -> Vec<u8> {
@@ -3168,7 +3302,7 @@ mod tests {
         // DXIL declares SV_IsFrontFace with comp=5 (uint) and 2-col SV_Target.
         let ps_in = [mk_sig("SV_IsFrontFace", 0, 13, 5, 1)];
         let ps_out = [mk_sig("SV_Target", 0, 16, 9, 2)];
-        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         lower_graphics_module(&ps, &ps_spec, &[]).expect("lower PS ff+pad").0
     }
 
@@ -3238,7 +3372,7 @@ mod tests {
             mk_sig("COLOR", 0, 0, 9, 4),
             mk_sig("TEXCOORD", 0, 0, 9, 2),
         ];
-        let vs_spec = GfxSpec { stage: StageKind::Vertex, inputs: &vs_in, outputs: &vs_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let vs_spec = GfxSpec { stage: StageKind::Vertex, inputs: &vs_in, outputs: &vs_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         let (vs_bc, _) = lower_graphics_module(&vs, &vs_spec, &[]).expect("lower VS");
 
         // PS: reads color0, texcoord0, and SV_Position.w (inverted from Metal's 1/w -> 2.0).
@@ -3278,7 +3412,7 @@ mod tests {
             mk_sig("SV_Position", 0, 3, 9, 4),
         ];
         let ps_out = [mk_sig("SV_Target", 0, 16, 9, 4)];
-        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: true, dual_source: false };
+        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: true, dual_source: false, hair_order: false };
         let (ps_bc, _) = lower_graphics_module(&ps, &ps_spec, &[]).expect("lower PS");
 
         // MS: 1 thread emits 3 vertices + 1 fullscreen triangle at clip w=2 with
@@ -3343,6 +3477,7 @@ mod tests {
             threads: Some([1, 1, 1]),
             early_depth: false,
             dual_source: false,
+            hair_order: false,
         };
         let (ms_bc, ms_json) = lower_graphics_module(&ms, &ms_spec, &[]).expect("lower MS");
         (vs_bc, ps_bc, ms_bc, ms_json)
@@ -3447,7 +3582,7 @@ mod tests {
             mk_sig("SV_Position", 0, 3, 9, 4, 0, false),
             mk_sig("SV_ClipDistance", 0, 6, 9, 2, 2, true),
         ];
-        let vs_spec = GfxSpec { stage: StageKind::Vertex, inputs: &[], outputs: &vs_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let vs_spec = GfxSpec { stage: StageKind::Vertex, inputs: &[], outputs: &vs_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         let (vs_bc, _) = lower_graphics_module(&vs, &vs_spec, &[]).expect("lower VS clip");
         if let Some(ll) = verify_and_dis("vs-clip", &vs_bc) {
             assert!(ll.contains("[2 x float]"), "VS clip missing [2 x float]:\n{ll}");
@@ -3493,7 +3628,7 @@ mod tests {
             mk_sig("SV_ClipDistance", 0, 6, 9, 1, 2, false),
         ];
         let ps_out = [mk_sig("SV_DepthLessEqual", 0, 19, 9, 1, 0, false)];
-        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         let (ps_bc, _) = lower_graphics_module(&ps, &ps_spec, &[]).expect("lower PS ext");
         if let Some(ll) = verify_and_dis("ps-ext", &ps_bc) {
             assert!(ll.contains("air.barycentric_coord"), "PS missing barycentric_coord:\n{ll}");
@@ -3514,7 +3649,7 @@ mod tests {
         let tr = ps_void.bool(true);
         let _ = ps_void.call(bb, d_f, vec![c82, tr]);
         ps_void.terminate(bb, Term::Ret);
-        let psv_spec = GfxSpec { stage: StageKind::Fragment, inputs: &[], outputs: &[], prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let psv_spec = GfxSpec { stage: StageKind::Fragment, inputs: &[], outputs: &[], prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         let (psv_bc, _) = lower_graphics_module(&ps_void, &psv_spec, &[]).expect("lower void PS");
         if let Some(ll) = verify_and_dis("ps-void", &psv_bc) {
             assert!(ll.contains("define void @main("), "void PS should return void:\n{ll}");
@@ -3567,6 +3702,7 @@ mod tests {
             threads: Some([1, 1, 1]),
             early_depth: false,
             dual_source: false,
+            hair_order: false,
         };
         let (ms_bc, _) = lower_graphics_module(&ms, &ms_spec, &[]).expect("lower MS ext");
         if let Some(ll) = verify_and_dis("ms-ext", &ms_bc) {
@@ -3610,7 +3746,7 @@ mod tests {
         ps_ff.terminate(bb, Term::Ret);
         let ps_ff_in = [mk_sig("SV_IsFrontFace", 0, 13, 5, 1, 0, false)];
         let ps_ff_out = [mk_sig("SV_Target", 0, 16, 9, 2, 0, false)];
-        let ps_ff_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_ff_in, outputs: &ps_ff_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let ps_ff_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_ff_in, outputs: &ps_ff_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         let (ps_ff_bc, _) = lower_graphics_module(&ps_ff, &ps_ff_spec, &[]).expect("lower PS ff+pad+bar");
         if let Some(ll) = verify_and_dis("ps-ff-pad-bar", &ps_ff_bc) {
             assert!(ll.contains("i1 %0"), "SV_IsFrontFace param should be i1:\n{ll}");
@@ -3637,6 +3773,7 @@ mod tests {
             threads: Some([128, 1, 1]),
             early_depth: false,
             dual_source: false,
+            hair_order: false,
         };
         assert!(lower_graphics_module(&ms, &big_ms_spec, &[]).is_none(), "oversized >32KB mesh should return None");
 
@@ -4015,6 +4152,7 @@ mod tests {
             threads: Some([1, 1, 1]),
             early_depth: false,
             dual_source: false,
+            hair_order: false,
         };
         lower_graphics_module(&ms, &ms_spec, &[]).expect("lower MS tid").0
     }
@@ -4201,7 +4339,7 @@ mod tests {
         ps.terminate(bb, Term::Ret);
 
         let ps_in = [SigElement { name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4, row: Some(0), col: 0, cols: 4, usage: 0xf, half: false }];
-        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &[], prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &[], prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         lower_graphics_module_opts(&ps, &ps_spec, &[], false).expect("lower m7 frag tex atomic64").0
     }
 
@@ -4835,7 +4973,7 @@ mod tests {
             mk_sig("SV_Target", 0, 16, 9, 4),
             mk_sig("SV_Target", 1, 16, 9, 4),
         ];
-        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: true };
+        let ps_spec = GfxSpec { stage: StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: true, hair_order: false };
         let slots = vec![TopAbSlot::StaticSamplersTable { byte_offset: 0 }];
         lower_graphics_module_opts(&ps, &ps_spec, &slots, false).expect("lower c2 frag lod+dual").0
     }
@@ -5249,7 +5387,7 @@ mod tests {
             SigElement { name: "COLOR".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(1), col: 0, cols: 4, usage: 15, half: true },
             SigElement { name: "TEXCOORD".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(2), col: 0, cols: 3, usage: 7, half: true },
         ];
-        let ms_spec = GfxSpec { stage: super::super::metallib::StageKind::Mesh, inputs: &[], outputs: &ms_out, prims: &[], mesh: Some(crate::emit::shader::Mesh { max_vertices: 3, max_primitives: 1, topology: 2 }), threads: Some([1, 1, 1]), early_depth: false, dual_source: false };
+        let ms_spec = GfxSpec { stage: super::super::metallib::StageKind::Mesh, inputs: &[], outputs: &ms_out, prims: &[], mesh: Some(crate::emit::shader::Mesh { max_vertices: 3, max_primitives: 1, topology: 2 }), threads: Some([1, 1, 1]), early_depth: false, dual_source: false, hair_order: false };
         let ms_bc = lower_graphics_module_opts(&ms, &ms_spec, &[], false).expect("d1 ms half").0;
 
         // PS: COLOR0 (half4) + TEXCOORD0 (half3) -> SV_Target0 (half4) = (col.r, uv.g, uv.b, col.a)
@@ -5285,7 +5423,7 @@ mod tests {
             SigElement { name: "TEXCOORD".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(1), col: 0, cols: 3, usage: 7, half: true },
         ];
         let ps_out = [SigElement { name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: true }];
-        let ps_spec = GfxSpec { stage: super::super::metallib::StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let ps_spec = GfxSpec { stage: super::super::metallib::StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         let ps_bc = lower_graphics_module_opts(&ps, &ps_spec, &[], false).expect("d1 ms ps half").0;
         (ms_bc, ps_bc)
     }
@@ -5342,7 +5480,7 @@ mod tests {
             SigElement { name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: false },
             SigElement { name: "COLOR".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(1), col: 0, cols: 4, usage: 15, half: true },
         ];
-        let vs_spec = GfxSpec { stage: super::super::metallib::StageKind::Vertex, inputs: &vs_in, outputs: &vs_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let vs_spec = GfxSpec { stage: super::super::metallib::StageKind::Vertex, inputs: &vs_in, outputs: &vs_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         let vs_bc = lower_graphics_module_opts(&vs, &vs_spec, &[], false).expect("d1 vs half").0;
 
         // PS: COLOR0 (half4) -> SV_Target0 (half4)
@@ -5368,7 +5506,7 @@ mod tests {
         ps.terminate(bbp, DxTerm::Ret);
         let ps_in = [SigElement { name: "COLOR".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(0), col: 0, cols: 4, usage: 15, half: true }];
         let ps_out = [SigElement { name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: true }];
-        let ps_spec = GfxSpec { stage: super::super::metallib::StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+        let ps_spec = GfxSpec { stage: super::super::metallib::StageKind::Fragment, inputs: &ps_in, outputs: &ps_out, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
         let ps_bc = lower_graphics_module_opts(&ps, &ps_spec, &[], false).expect("d1 ps half").0;
         (vs_bc, ps_bc)
     }
@@ -5683,7 +5821,7 @@ mod tests {
                     vec![SigElement { name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: false }],
                 )
             };
-            let spec = GfxSpec { stage, inputs: &inputs, outputs: &outputs, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+            let spec = GfxSpec { stage, inputs: &inputs, outputs: &outputs, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false, hair_order: false };
             lower_graphics_module_opts(&m, &spec, &[], false).expect("stage lowers").0
         };
 

@@ -501,6 +501,8 @@ pub(crate) fn lower_fused_geom_mesh(
         top_ab_idx,
         res_heap_idx,
         smp_heap_idx,
+        rog_anchor_idx: None,
+        arg_rog_anchor: None,
         vid_idx: None,
         iid_idx: None,
         bv_idx: None,

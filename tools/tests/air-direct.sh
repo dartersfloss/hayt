@@ -1416,6 +1416,81 @@ do {
                  "b1_cube_array got (s0=\(of[0]), s1=\(of[1]), w=\(oi[2]), h=\(oi[3]), arr=\(oi[4]), mips=\(oi[5])) exp (0.25, 0.75, 4, 4, 2, 3)")
     print("air-direct: b1_cube_array PASS (s0=0.25, s1=0.75, 4x4, arr=2, mips=3)")
 }
+
+// Apple 7/8 OIT TBDR raster-order-group 256-layer 64-bit umax stress test.
+do {
+    let vsData = try Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent("rog_64layer_vs.metallib"))
+    let psData = try Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent("rog_64layer_ps.metallib"))
+    let vsLib = try device.makeLibrary(data: vsData.withUnsafeBytes { DispatchData(bytes: $0) })
+    let psLib = try device.makeLibrary(data: psData.withUnsafeBytes { DispatchData(bytes: $0) })
+    let vsFn = vsLib.makeFunction(name: "main")!
+    let psFn = psLib.makeFunction(name: "main")!
+
+    let rpd = MTLRenderPipelineDescriptor()
+    rpd.vertexFunction = vsFn
+    rpd.fragmentFunction = psFn
+    let pso = try device.makeRenderPipelineState(descriptor: rpd)
+
+    let dim = 64
+    let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg32Uint, width: dim, height: dim, mipmapped: false)
+    td.usage = [.shaderRead, .shaderWrite]
+    td.storageMode = .shared
+    let uav = device.makeTexture(descriptor: td)!
+    let zeros = [UInt32](repeating: 0, count: dim * dim * 2)
+    uav.replace(region: MTLRegionMake2D(0, 0, dim, dim), mipmapLevel: 0, withBytes: zeros, bytesPerRow: dim * 8)
+
+    resetSplitHeap()
+    splitHeap.contents().storeBytes(of: uav.gpuResourceID._impl, toByteOffset: texHeapOff, as: UInt64.self)
+
+    let rogAnchor = device.makeBuffer(length: 16, options: .storageModeShared)!
+    memset(rogAnchor.contents(), 0, 16)
+
+    let layers = 256
+    let rp = MTLRenderPassDescriptor()
+    rp.renderTargetWidth = dim
+    rp.renderTargetHeight = dim
+    rp.defaultRasterSampleCount = 1
+
+    let cb = queue.makeCommandBuffer()!
+    let enc = cb.makeRenderCommandEncoder(descriptor: rp)!
+    enc.setRenderPipelineState(pso)
+    enc.setFragmentBuffer(splitHeap, offset: 0, index: 0)
+    enc.setFragmentBuffer(rogAnchor, offset: 0, index: 5)
+    enc.useResource(uav, usage: [.read, .write], stages: .fragment)
+    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3, instanceCount: layers)
+    enc.endEncoding()
+    cb.commit()
+    cb.waitUntilCompleted()
+    precondition(cb.status == .completed, "rog_64layer cb failed: \(String(describing: cb.error))")
+
+    var got = [UInt32](repeating: 0, count: dim * dim * 2)
+    uav.getBytes(&got, bytesPerRow: dim * 8, from: MTLRegionMake2D(0, 0, dim, dim), mipmapLevel: 0)
+
+    var mismatches = 0
+    for y in 0..<dim {
+        for x in 0..<dim {
+            let pxy = UInt32(x + y * 64)
+            var expected: UInt64 = 0
+            for layer in 0..<UInt32(layers) {
+                let mixed = pxy ^ layer
+                let hi32 = (mixed &+ 17) &* 0x45d9_f3b
+                let lo32 = (layer &* 0x9e37_79b9) ^ pxy
+                let cand = (UInt64(hi32) << 32) | UInt64(lo32)
+                if cand > expected { expected = cand }
+            }
+            let idx = (y * dim + x) * 2
+            let actual = UInt64(got[idx]) | (UInt64(got[idx + 1]) << 32)
+            if actual != expected {
+                if mismatches < 5 {
+                    print("rog_64layer mismatch (\(x),\(y)): got=0x\(String(actual, radix: 16)) exp=0x\(String(expected, radix: 16))")
+                }
+                mismatches += 1
+            }
+        }
+    }
+    precondition(mismatches == 0, "rog_64layer failed: \(mismatches)/\(dim * dim) pixels mismatched!")
+    print("air-direct: rog_256layer PASS (\(dim * dim)/\(dim * dim) bit-exact u64::max on RG32Uint via air.raster_order_group(0))")
+}
 SWIFT
 
 MTL_DEBUG_LAYER="${MTL_DEBUG_LAYER:-1}" swift "$tmp/check.swift" "$tmp"

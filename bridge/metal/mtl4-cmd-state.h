@@ -1065,6 +1065,10 @@ static void mtl4_cmd_init(void)
         mtl4_at_c = mtl4_make_arg_table(8, 9, 4, NO); // nine: the search of mfx-calm.h
         mtl4_at_r[0] = mtl4_make_arg_table(31, 0, 0, YES);
         mtl4_at_r[1] = mtl4_make_arg_table(8, 0, 0, NO);
+        if (mtl4_at_r[1]) {
+            id<MTLBuffer> rog = hayt_rog_anchor_get();
+            if (rog) [(id<MTL4ArgumentTable>)mtl4_at_r[1] setAddress:rog.gpuAddress atIndex:5];
+        }
         mtl4_at_r[2] = mtl4_make_arg_table(31, 0, 0, NO);
         mtl4_at_r[3] = mtl4_make_arg_table(31, 0, 0, NO);
         mtl4_at_clear = mtl4_make_arg_table(2, 0, 0, NO);

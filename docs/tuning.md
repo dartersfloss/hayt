@@ -877,6 +877,14 @@ All switches below are shader-cache-neutral (no retranslation required).
     (`HAYT_METAL_BOUNDS=1`), bounds checks stay enabled with a conservative
     fragment basic-block guard (`> 700` blocks falls back to
     `libmetalirconverter`).
+  - `HAYT_HAIR_ORDER` (`1` by default on Apple GPU families 7/8, `0` on Apple
+    9+ where hardware 64-bit texture atomics are active): replaces software
+    lock loops for pixel-local 64-bit `umax`/`umin` atomics on 2D `RG32Uint`
+    UAVs with TBDR `raster_order_group(0)` anchored at fragment `buffer(5)`
+    and `air.fence_texture_2d` before read and after write. Non-pixel-local
+    coordinates, `glc` returning atomics, compute stages, MSAA passes, and
+    layered (`SV_RenderTargetArrayIndex`) pipelines fall back cleanly to
+    software lock loops.
   - Emits standard LLVM VERSION=2 parameter attribute groups (`nounwind`,
     `convergent nounwind`, `nounwind memory(none)`,
     `nounwind memory(argmem: read)`, `convergent nounwind memory(argmem: read)`)

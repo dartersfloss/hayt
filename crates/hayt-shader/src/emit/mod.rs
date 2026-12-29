@@ -1152,6 +1152,10 @@ pub struct Options {
     /// `air_direct` is enabled instead of `locked_atomic64` spinloops (Apple 9+ only).
     /// Off by default; the shader cache keys on it when paired with `air_direct`.
     pub native_atomics: bool,
+    /// Use TBDR raster order group 0 with per-texture fences for pixel-local
+    /// 64-bit typed texture `umax`/`umin` atomics when `air_direct` is enabled
+    /// and `native_atomics` is off (Apple 7/8).
+    pub hair_order: bool,
     /// Emit dual-source fragment blend metadata (`air.render_target` `(0, 1)`)
     /// when `air_direct` is enabled.
     pub dual_source: bool,
@@ -1882,7 +1886,7 @@ fn emit_form_with_fused(
         }
         _ => 0,
     };
-    let parts = |st, res, native_atomics| lower::Parts {
+    let parts = |st, res, native_atomics, hair_order| lower::Parts {
         native,
         p,
         st,
@@ -1951,6 +1955,7 @@ fn emit_form_with_fused(
             air_direct: options.air_direct,
             air_bounds_check: options.air_bounds_check,
             native_atomics,
+            hair_order,
             dual_source: options.dual_source,
             fused_geom,
             reflection_limit: options.reflection_limit,
@@ -1961,14 +1966,14 @@ fn emit_form_with_fused(
         },
     };
     let mut killed: Option<(structure::Structured, resource::Resources)> = None;
-    let mut l = match lower::lower_with(&parts(st, res, options.native_atomics), keep, lockstep) {
+    let mut l = match lower::lower_with(&parts(st, res, options.native_atomics, options.hair_order), keep, lockstep) {
         // Discarded lanes kept on as helpers can read what no surviving
         // lane does (a register only killed lanes skipped writing); such a
         // program kills them as the console does (`structure::killing`).
         Err(_) if !st.discards.is_empty() => {
             let kst = structure::killing(p)?;
             let kres = resource::track(p, &native.layout, native.stage, Some(&kst))?;
-            let mut kp = parts(st, res, options.native_atomics);
+            let mut kp = parts(st, res, options.native_atomics, options.hair_order);
             kp.st = &kst;
             kp.res = &kres;
             let out = lower::lower_with(&kp, keep, lockstep)?;
@@ -1979,13 +1984,14 @@ fn emit_form_with_fused(
     };
     // Never hand a 64-bit typed texture atomic to MSC: if Direct-AIR
     // declined to emit `HAIR`, re-lower once with locked spinloops enabled.
-    if options.native_atomics
+    let needs_lock_fallback = (options.native_atomics && l.used_native_tex_atomic64)
+        || (!options.native_atomics && options.hair_order && l.used_hair_order);
+    if needs_lock_fallback
         && options.air_direct
         && options.atomic_locks
-        && l.used_native_tex_atomic64
         && air::extract_hair_part(&l.dxil).is_none()
     {
-        let mut fp = parts(st, res, false);
+        let mut fp = parts(st, res, false, false);
         if let Some((kst, kres)) = killed.as_ref() {
             fp.st = kst;
             fp.res = kres;
