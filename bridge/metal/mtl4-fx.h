@@ -988,6 +988,7 @@ static BOOL present_mtl4_body_impl(
     id<MTLTexture> fg_seed_dst = nil;
 
     int fg_disp_ready = 0;
+    int disp_fg_kind = HUD_FG_NONE;
     int fg_async_committed = 0;
     int disp_ip_slot = -1;
     id<MTLTexture> disp_cur_c = nil;
@@ -1031,6 +1032,7 @@ static BOOL present_mtl4_body_impl(
                 ? -1
                 : (!rs_hud_init(&rs_hud, device) ? -1
                    : redstone_ready(rs_net_fmt, out_w, out_h, in_w, in_h, rs_why, sizeof rs_why));
+            hud_note_rs_building(rs_st == 0);
             if (rs_st < 0) {
                 if (rs_net_fmt == MTLPixelFormatInvalid)
                     snprintf(rs_why, sizeof rs_why, "unsupported pixel format %lu", (unsigned long)src.pixelFormat);
@@ -1156,6 +1158,7 @@ static BOOL present_mtl4_body_impl(
                             if (made < 0) {
                                 fprintf(stderr, "hayt_metal: AMD Redstone failed (%s); falling back to MetalFX\n", make_why);
                                 mfx_redstone_enabled = 0;
+                                hud_note_rs_building(0);
                                 dispatch_semaphore_signal(mtl4_pres_sem[ip_slot]);
                                 made_target = nil;
                             } else {
@@ -1182,6 +1185,7 @@ static BOOL present_mtl4_body_impl(
                             hg_wait(q4, mtl4_xev, rs_done);
                             if (made > 0) {
                                 fg_disp_ready = 1;
+                                disp_fg_kind = HUD_FG_REDSTONE;
                                 disp_ip_slot = ip_slot;
                                 disp_cur_c = rs_cur;
                                 disp_out_c = rs_dst;
@@ -1658,6 +1662,7 @@ static BOOL present_mtl4_body_impl(
                             }
 
                             fg_disp_ready = 1;
+                            disp_fg_kind = HUD_FG_METALFX;
                             disp_ip_slot = ip_slot;
                             disp_cur_c = cur_c;
                             disp_out_c = out_c;
@@ -1986,7 +1991,7 @@ static BOOL present_mtl4_body_impl(
             if (in_turn) show_made = show_it;
             else show_it(dq4);
         }
-        fg_note_shown();
+        fg_note_shown_kind(disp_fg_kind ? disp_fg_kind : HUD_FG_METALFX);
     } else if (fg_disp_ready) {
         dispatch_semaphore_signal(mtl4_pres_sem[disp_ip_slot]);
     }
@@ -2090,7 +2095,9 @@ static BOOL present_mtl4_body_impl(
     }
     if (fps_overlay_enabled() && fps_hud_pipeline) {
         struct fps_hud_uniform hud;
-        id<MTLTexture> htex = update_fps_hud(&hud, (mfx_fg_enabled && mfx_fg_ok) || mfx_redstone_enabled,
+        int fg_hud_kind = mfx_redstone_enabled ? HUD_FG_REDSTONE
+            : ((mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok) ? HUD_FG_METALFX : HUD_FG_NONE);
+        id<MTLTexture> htex = update_fps_hud(&hud, fg_hud_kind, scaled != nil,
                                              target.width, viewport.width, viewport.height);
         if (htex) {
             [real_retain addObject:htex];

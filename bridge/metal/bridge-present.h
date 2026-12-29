@@ -852,6 +852,7 @@ static NTSTATUS present(void *p)
                     ? -1
                     : (!rs_hud_init(&rs_hud, device) ? -1
                        : redstone_ready(rs_net_fmt, out_w, out_h, in_w, in_h, rs_why, sizeof rs_why));
+                hud_note_rs_building(rs_st == 0);
                 if (rs_st < 0) {
                     if (rs_net_fmt == MTLPixelFormatInvalid)
                         snprintf(rs_why, sizeof rs_why, "unsupported pixel format %lu", (unsigned long)src.pixelFormat);
@@ -960,6 +961,7 @@ static NTSTATUS present(void *p)
                                 if (made < 0) {
                                     fprintf(stderr, "hayt_metal: AMD Redstone failed on Metal 3 (%s); falling back to MetalFX\n", make_why);
                                     mfx_redstone_enabled = 0;
+                                    hud_note_rs_building(0);
                                     drawable_interp = nil;
                                 } else {
                                     rs_need_history_reset = 0;
@@ -1004,7 +1006,7 @@ static NTSTATUS present(void *p)
                                 [ienc endEncoding];
                                 [cb_interp presentDrawable:drawable_interp];
                                 commit_timed(cb_interp);
-                                fg_note_shown();
+                                fg_note_shown_kind(HUD_FG_REDSTONE);
                                 ++fg_interp_count;
                                 static dispatch_once_t rs_m3_active_once;
                                 dispatch_once(&rs_m3_active_once, ^{
@@ -1368,7 +1370,7 @@ static NTSTATUS present(void *p)
                                 if (before_fg) pace_display(drawable_interp, a->frame, 1);
                                 [cb_interp presentDrawable:drawable_interp];
                                 commit_timed(cb_interp);
-                                fg_note_shown();
+                                fg_note_shown_kind(HUD_FG_METALFX);
 
                                 // Swap fg_prev_color <-> fg_curr_color for O(1) history handoff
                                 // and keep the original composite for the paced real frame.
@@ -1475,7 +1477,9 @@ static NTSTATUS present(void *p)
         }
         if (fps_overlay_enabled() && fps_hud_pipeline) {
             struct fps_hud_uniform hud;
-            id<MTLTexture> htex = update_fps_hud(&hud, mfx_fg_enabled && mfx_fg_ok,
+            int fg_hud_kind = mfx_redstone_enabled ? HUD_FG_REDSTONE
+                : ((mfx_fg_enabled && mfx_fg_ok) ? HUD_FG_METALFX : HUD_FG_NONE);
+            id<MTLTexture> htex = update_fps_hud(&hud, fg_hud_kind, scaled != nil,
                                                  target.width, viewport.width, viewport.height);
             if (htex) {
                 fg_hud_last = hud;

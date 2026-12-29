@@ -3473,6 +3473,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         ce4_stages_dirty |= MTLStageDispatch;
                                         compute_dirty = 0;
                                         did_mfx = 1;
+                                        hud_note_upscaler(HUD_UP_FSR4);
                                     }
                                 }
                             }
@@ -3664,6 +3665,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         did_mfx = 1;
                                     }
                                 }
+                                if (did_mfx) hud_note_upscaler(HUD_UP_MFX_TEMPORAL);
                             }
                         }
                     }
@@ -3849,6 +3851,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     ce4_stages_dirty |= MTLStageDispatch;
                                     compute_dirty = 0;
                                     did_mfx = 1;
+                                    hud_note_upscaler(encoded_fsr4 ? HUD_UP_FSR4 : HUD_UP_MFX_TEMPORAL);
                                 }
                             }
                         }
@@ -3856,7 +3859,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
                 // Snapshot depth & motion vectors for MetalFX Frame Generation natively on Metal 4.
                 mfx_fg_init();
-                if (mfx_fg_enabled && mfx_fg_ok && depth_tex && motion_tex
+                if (((mfx_fg_enabled && mfx_fg_ok) || mfx_redstone_enabled) && depth_tex && motion_tex
                     && depth_tex.width == motion_tex.width && depth_tex.height == motion_tex.height
                     && (depth_tex.usage & MTLTextureUsageShaderRead) != 0
                     && (motion_tex.usage & MTLTextureUsageShaderRead) != 0) {
@@ -4036,6 +4039,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         ce4_stages_dirty |= MTLStageDispatch;
                                         compute_dirty = 0;
                                         did_mfx = 1;
+                                        hud_note_upscaler(HUD_UP_MFX_SPATIAL);
                                     }
                                 }
                             }
@@ -4112,6 +4116,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     ce4_stages_dirty |= MTLStageDispatch;
                                     compute_dirty = 0;
                                     did_mfx = 1;
+                                    hud_note_upscaler(HUD_UP_MFX_SPATIAL);
                                 }
                             }
                         }
@@ -4138,6 +4143,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                  visibilityOptions:MTL4VisibilityOptionDevice];
                     ce4_stages_dirty |= MTLStageDispatch;
                     compute_dirty = 0;
+                    hud_note_upscaler(HUD_UP_BILINEAR);
                 }
                 break;
             }
