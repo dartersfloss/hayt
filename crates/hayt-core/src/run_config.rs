@@ -698,7 +698,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_SCOPED_BARRIERS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DEPTH_TWIN_GROUPS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_SWEEP_SPREAD", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", category: SettingCategory::EngineBaseline, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_SINGLE_CLAMP", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT", category: SettingCategory::EngineBaseline, default_value: "only", affects_shader_cache: true },
     SettingSpec { key: "HAYT_METAL_RT_TOP_REFIT", category: SettingCategory::EngineBaseline, default_value: "12", affects_shader_cache: false },
@@ -1468,6 +1468,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METALFX_FG_SETTLE", "1", ValueSource::HardwarePolicy("apple9-settle"));
         set(&mut entries, "HAYT_METALFX_FG_FLOW_DIV", "4", ValueSource::HardwarePolicy("apple9-settle"));
         set(&mut entries, "HAYT_MTL4_CLAMP_BARRIER", "1", ValueSource::HardwarePolicy("apple9-clamp-barrier"));
+        set(&mut entries, "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "3", ValueSource::HardwarePolicy("apple9-direct-indirect"));
         // #551: Apple-10-only defaults remain off on Apple family 9 unless profile/user opts in
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "0", ValueSource::HardwarePolicy("apple9-guard"));
         set(&mut entries, "HAYT_WIRE_OVERLAY", "0", ValueSource::HardwarePolicy("apple9-guard"));
@@ -2054,8 +2055,11 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METALFX_FG_SETTLE"), "1");
                             assert_eq!(resolved.get("HAYT_METALFX_FG_FLOW_DIV"), "4");
                             assert_eq!(resolved.get("HAYT_MTL4_CLAMP_BARRIER"), "1");
+                            assert_eq!(resolved.get("HAYT_METAL_DIRECT_INDIRECT_COMPUTE"), "3");
                             assert_eq!(resolved.get("HAYT_METAL_TARGET_EVICT_ANY"), "0");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY"), "0");
+                        } else {
+                            assert_eq!(resolved.get("HAYT_METAL_DIRECT_INDIRECT_COMPUTE"), "0");
                         }
                         // Invariant 5: Apple 10 gets Apple-10-proven defaults
                         if gpu_family >= 10 {
