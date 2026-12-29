@@ -251,4 +251,49 @@ run import "$work/empty-dir" >/dev/null 2>&1 && fail "import accepted empty fold
 run import "$folder" >/dev/null 2>&1 && fail "import accepted current saves folder"
 run import "$folder/7952987A" >/dev/null 2>&1 && fail "import accepted subdirectory of current saves folder"
 
+# 12. Format/XUID warnings, mis-nested top-level saves/ warning, and Mast crashes.log sync-out (never mirrored back in).
+xuid_mismatch="$work/WrongXuid/7952987A"
+mkdir -p "$xuid_mismatch/saves/0009000000000002/default/Slot~1234/v1"
+printf 'x' > "$xuid_mismatch/saves/0009000000000002/default/Slot~1234/v1/manifest"
+xw=$(run import --preview "$xuid_mismatch")
+printf '%s\n' "$xw" | grep -q '0009000000000002' || fail "preview did not warn on mismatched XUID: $xw"
+
+foreign_wrap="$work/ForeignSaves/7952987A"
+mkdir -p "$foreign_wrap/saves"
+printf 'idx' > "$foreign_wrap/saves/containers.index"
+printf 'dat' > "$foreign_wrap/saves/savegame.dat"
+fw=$(run import --preview "$foreign_wrap")
+printf '%s\n' "$fw" | grep -q 'XGameSave container format' || fail "preview did not warn on foreign saves layout: $fw"
+
+mkdir -p "$folder/saves"
+: > "$work/warn.err"
+sh "$root/tools/macos/saves-folder.sh" prepare >/dev/null 2>"$work/warn.err"
+grep -q "warning: found top-level 'saves/'" "$work/warn.err" || fail "prepare did not warn on mis-nested top-level saves/"
+rmdir "$folder/saves"
+
+# Mast crashes.log syncs out to shared saves folder without being mirrored back in on next sync-mast-in.
+printf 'Hayt: unhandled exception 0xc0000005\n' > "$mast_sync/7952987A/crashes.log"
+run sync-mast-out "$mast_sync" >/dev/null
+[ -s "$folder/7952987A/crashes.log" ] || fail "sync-mast-out did not copy crashes.log to shared saves folder"
+grep -q '0xc0000005' "$folder/7952987A/crashes.log" || fail "synced crashes.log content mismatch"
+rm -f "$mast_sync/7952987A/crashes.log"
+save "$folder" slot16 after-crash-save 202612311200
+run sync-mast-in "$mast_sync" >/dev/null
+[ ! -e "$mast_sync/7952987A/crashes.log" ] || fail "sync-mast-in mirrored stale crashes.log back into Mast"
+[ -s "$folder/7952987A/crashes.log" ] || fail "sync-mast-in deleted synced crashes.log in shared saves folder"
+
+# sync-mast-in removes stale crashes.log even when saves did NOT change since the previous sync.
+printf 'stale crash\n' > "$mast_sync/7952987A/crashes.log"
+run sync-mast-in "$mast_sync" >/dev/null
+[ ! -e "$mast_sync/7952987A/crashes.log" ] || fail "sync-mast-in left stale crashes.log when saves were unchanged"
+grep -q '0xc0000005' "$folder/7952987A/crashes.log" || fail "sync-mast-in altered shared crashes.log"
+
+# First-run sync-mast-out for a brand-new title ID with both saves/ and crashes.log copies BOTH.
+mkdir -p "$mast_sync/1234ABCD/saves/0009/slot1"
+printf 'brandnew' > "$mast_sync/1234ABCD/saves/0009/slot1/0"
+printf 'first-run crash\n' > "$mast_sync/1234ABCD/crashes.log"
+run sync-mast-out "$mast_sync" >/dev/null
+[ -f "$folder/1234ABCD/saves/0009/slot1/0" ] || fail "first-run sync-mast-out dropped saves/ when crashes.log was present"
+grep -q 'first-run crash' "$folder/1234ABCD/crashes.log" || fail "first-run sync-mast-out dropped crashes.log"
+
 echo "saves folder: ok"

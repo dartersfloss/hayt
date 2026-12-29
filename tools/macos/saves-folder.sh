@@ -84,11 +84,11 @@ replace_atomically() {
     fi
 }
 
-# True when <marker> is missing or any file under <dir> (excluding temp/, marker, .DS_Store) is newer than <marker>.
+# True when <marker> is missing or any file under <dir> (excluding temp/, marker, .DS_Store, crashes.log) is newer than <marker>.
 has_newer_than_marker() {
     dir=$1 marker=$2
     [ -f "$marker" ] || return 0
-    found=$(find "$dir" -path '*/temp' -prune -o -type f ! -name '.hayt-synced-at' ! -name '.DS_Store' ! -name '.copying-*' ! -name '.old-*' -newer "$marker" -print -quit 2>/dev/null || true)
+    found=$(find "$dir" -path '*/temp' -prune -o -type f ! -name '.hayt-synced-at' ! -name '.DS_Store' ! -name 'crashes.log' ! -name '.copying-*' ! -name '.old-*' -newer "$marker" -print -quit 2>/dev/null || true)
     [ -n "$found" ]
 }
 
@@ -101,10 +101,12 @@ mirror_to_mast() {
         name=$(basename "$item")
         case "$name" in .copying-*|.old-*|Backups|.DS_Store|.hayt-synced-at) continue ;; esac
         if [ -d "$item" ]; then
-            if [ -d "$mast_saves/$name" ] && diff -rq -x temp -x .DS_Store "$item" "$mast_saves/$name" >/dev/null 2>&1; then
+            if [ -d "$mast_saves/$name" ] && diff -rq -x temp -x .DS_Store -x crashes.log "$item" "$mast_saves/$name" >/dev/null 2>&1; then
+                rm -f "$mast_saves/$name/crashes.log"
                 continue
             fi
             replace_atomically "$item" "$mast_saves/$name" || return 1
+            rm -f "$mast_saves/$name/crashes.log"
         elif [ -f "$item" ]; then
             if [ -f "$mast_saves/$name" ] && cmp -s "$item" "$mast_saves/$name"; then
                 continue
@@ -113,6 +115,69 @@ mirror_to_mast() {
         fi
     done
     touch "$mast_saves/.hayt-synced-at"
+}
+
+# Validates whether a title's <saves_dir> matches Hayt's XGameSave layout under XUID 0009000000000001.
+# Outputs: "ok", "xuid:<other>", or "foreign". Shortened test fixtures (e.g. saves/0009/...) stay "ok".
+check_saves_layout() {
+    sdir=$1
+    [ -d "$sdir" ] || { printf 'ok\n'; return 0; }
+    if [ -d "$sdir/0009000000000001" ]; then
+        for scid in "$sdir/0009000000000001"/*; do
+            [ -d "$scid" ] || continue
+            for cont in "$scid"/*; do
+                [ -d "$cont" ] || continue
+                cname=$(basename "$cont")
+                case "$cname" in
+                    *~*)
+                        for ver in "$cont"/v*; do
+                            [ -f "$ver/manifest" ] && { printf 'ok\n'; return 0; }
+                        done
+                        ;;
+                    *.*) ;;
+                    *)
+                        if [ -n "$(find "$cont" -maxdepth 1 -type f ! -name '.*' ! -name '*.*' -print -quit 2>/dev/null || true)" ]; then
+                            printf 'ok\n'
+                            return 0
+                        fi
+                        ;;
+                esac
+            done
+        done
+    fi
+    other_xuid=""
+    for child in "$sdir"/*; do
+        [ -d "$child" ] || continue
+        chname=$(basename "$child")
+        case "$chname" in
+            [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f])
+                ch_upper=$(printf '%s' "$chname" | tr 'a-f' 'A-F')
+                if [ "$ch_upper" != "0009000000000001" ]; then
+                    other_xuid=$chname
+                    break
+                fi
+                ;;
+        esac
+    done
+    if [ -n "$other_xuid" ]; then
+        printf 'xuid:%s\n' "$other_xuid"
+        return 0
+    fi
+    if [ -n "$(find "$sdir" -maxdepth 1 -type f -name '*.*' ! -name '.DS_Store' -print -quit 2>/dev/null || true)" ]; then
+        printf 'foreign\n'
+        return 0
+    fi
+    printf 'ok\n'
+}
+
+# Warns if someone manually copied saves/ or data/ directly into the shared saves root instead of <TitleID>/saves/.
+warn_misnested() {
+    wd=$1
+    for bad in saves Saves data Data; do
+        if has_exact_dir "$wd" "$bad"; then
+            say "warning: found top-level '$bad/' inside $wd — title saves belong under $wd/<TitleID>/saves/ (for example, $wd/7952987A/saves/)"
+        fi
+    done
 }
 
 # Exact case-sensitive directory check (avoids APFS case-insensitive confusion between Saves/ and saves/).
@@ -434,6 +499,7 @@ prepare() {
     done <<EOF
 $list
 EOF
+    warn_misnested "$dest"
 }
 
 case "${1:-}" in
@@ -517,6 +583,12 @@ case "${1:-}" in
             elif [ ! -e "$dest/$name" ]; then
                 copy "$item" "$dest/$name" || exit 1
             fi
+            if [ -d "$item" ] && [ -s "$item/crashes.log" ]; then
+                if [ ! -f "$dest/$name/crashes.log" ] || { ! cmp -s "$item/crashes.log" "$dest/$name/crashes.log" && { [ "$item/crashes.log" -nt "$dest/$name/crashes.log" ] || [ ! -f "$marker" ] || [ "$item/crashes.log" -nt "$marker" ]; }; }; then
+                    mkdir -p "$dest/$name"
+                    replace_atomically "$item/crashes.log" "$dest/$name/crashes.log" || exit 1
+                fi
+            fi
         done
         touch "$marker"
         folder
@@ -558,6 +630,21 @@ case "${1:-}" in
             say "no saves found in $src_canon — choose a Saves folder, a title folder containing saves/, or a Wine prefix / container"
             exit 1
         fi
+        layout_warning=""
+        note_layout() {
+            nl_res=$(check_saves_layout "$1/saves")
+            case "$nl_res" in
+                xuid:*)
+                    nl_other=${nl_res#xuid:}
+                    nl_msg="Note: found XUID $nl_other instead of Hayt's 0009000000000001; the title will ignore saves from another XUID until under 0009000000000001."
+                    case "$layout_warning" in *"$nl_msg"*) ;; *) layout_warning="${layout_warning:+$layout_warning }$nl_msg" ;; esac
+                    ;;
+                foreign)
+                    nl_msg="Note: files in saves/ do not match Hayt's XGameSave container format (saves/0009000000000001/<scid>/<Container>~<hash>/v<N>/manifest); the title may not read them."
+                    case "$layout_warning" in *"$nl_msg"*) ;; *) layout_warning="${layout_warning:+$layout_warning }$nl_msg" ;; esac
+                    ;;
+            esac
+        }
         if [ "$preview" -eq 1 ]; then
             will_add=0
             will_update=0
@@ -570,6 +657,7 @@ case "${1:-}" in
                 [ -d "$pt_dir/saves" ] || return 0
                 ps=$(newest "$pt_dir")
                 [ "$ps" -gt 0 ] || return 0
+                note_layout "$pt_dir"
                 case " $titles " in *" $pt_name "*) ;; *) titles="${titles:+$titles }$pt_name" ;; esac
                 if [ ! -e "$dest/$pt_name" ]; then
                     will_add=$((will_add + 1))
@@ -607,16 +695,18 @@ $targets
 EOF
             title_label=${titles:-saves}
             if [ "$will_update" -gt 0 ]; then
-                printf 'Found newer saves for %s from %s. Your current copy will be backed up to Backups/ before importing. Nothing in the source folder will be modified.\n' "$title_label" "$src_name"
+                msg="Found newer saves for $title_label from $src_name. Your current copy will be backed up to Backups/ before importing. Nothing in the source folder will be modified."
             elif [ "$will_add" -gt 0 ]; then
-                printf 'Found saves for %s from %s to add to your Hayt Saves folder. Nothing in the source folder will be modified.\n' "$title_label" "$src_name"
+                msg="Found saves for $title_label from $src_name to add to your Hayt Saves folder. Nothing in the source folder will be modified."
             elif [ "$will_backup_only" -gt 0 ]; then
-                printf 'Your current saves for %s are newer. The copy from %s will be saved to Backups/ only. Nothing in the source folder will be modified.\n' "$title_label" "$src_name"
+                msg="Your current saves for $title_label are newer. The copy from $src_name will be saved to Backups/ only. Nothing in the source folder will be modified."
             elif [ "$will_controls" -gt 0 ]; then
-                printf 'Found customized controls.ini in %s to merge safely. Nothing in the source folder will be modified.\n' "$src_name"
+                msg="Found customized controls.ini in $src_name to merge safely. Nothing in the source folder will be modified."
             else
-                printf 'Saves for %s from %s already match your current Hayt Saves. Nothing in the source folder will be modified.\n' "$title_label" "$src_name"
+                msg="Saves for $title_label from $src_name already match your current Hayt Saves. Nothing in the source folder will be modified."
             fi
+            [ -n "$layout_warning" ] && msg="$msg $layout_warning"
+            printf '%s\n' "$msg"
             exit 0
         fi
         import_applied=0
@@ -629,8 +719,15 @@ EOF
             kind=${entry%%:*}
             tpath=${entry#*:}
             if [ "$kind" = title ]; then
+                note_layout "$tpath"
                 merge_title "$tpath" "$(basename "$tpath")" "$label" || { say "could not import saves from $tpath"; exit 1; }
             else
+                for nitem in "$tpath"/*; do
+                    [ -d "$nitem" ] || continue
+                    niname=$(basename "$nitem")
+                    case "$niname" in .copying-*|.old-*|Backups) continue ;; esac
+                    has_exact_dir "$nitem" saves && [ "$(newest "$nitem")" -gt 0 ] && note_layout "$nitem"
+                done
                 merge_import_root "$tpath" "$label" || { say "could not import saves from $tpath"; exit 1; }
             fi
         done <<EOF
@@ -643,16 +740,17 @@ EOF
             elif [ "$import_backed_up" -gt 0 ]; then
                 msg="$msg Older copies were kept in Backups/."
             fi
-            printf '%s\n' "$msg"
         elif [ "$import_backed_up" -gt 0 ]; then
-            printf 'Your current saves are newer; kept the copy from %s in Backups/.\n' "$src_name"
+            msg="Your current saves are newer; kept the copy from $src_name in Backups/."
         elif [ "$import_controls" -gt 0 ]; then
-            printf 'Imported controls.ini from %s.\n' "$src_name"
+            msg="Imported controls.ini from $src_name."
         elif [ "$import_identical" -gt 0 ]; then
-            printf 'Saves from %s already match your current Hayt Saves.\n' "$src_name"
+            msg="Saves from $src_name already match your current Hayt Saves."
         else
-            printf 'No new saves found in %s.\n' "$src_name"
+            msg="No new saves found in $src_name."
         fi
+        [ -n "$layout_warning" ] && msg="$msg $layout_warning"
+        printf '%s\n' "$msg"
         ;;
     set|reset)
         if [ "$1" = set ]; then
