@@ -401,6 +401,7 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     long iogpu = mtl4_iogpu_err_code(err, 0);
     // Innocent victim of an earlier fault does not count toward halt budget.
     if (iogpu == 5) return 0;
+    fg_present_stop(NO);
 
     u64 logged = atomic_fetch_add(&mtl4_fault_logged, 1);
     if (logged < 16) {
@@ -1014,6 +1015,7 @@ static void mtl4_fx_init(void);
 
 static void mtl4_atexit_cleanup(void)
 {
+    fg_present_stop(YES);
     atomic_store(&mtl4_gpu_halted, 1);
     mtl4_wake_all_waiters();
     mtl4_release_residency_on_halt();

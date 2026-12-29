@@ -271,6 +271,13 @@ static void say_memory(const char *when)
     fprintf(stderr, "hayt_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
             resident / 1073741824.0, count);
+    if (ir_cache) {
+        os_unfair_lock_lock(&ir_cache_lock);
+        NSUInteger ir_n = ir_cache.count;
+        os_unfair_lock_unlock(&ir_cache_lock);
+        fprintf(stderr, "hayt_metal: ir_cache=%lu evicted=%llu\n",
+                (unsigned long)ir_n, (unsigned long long)atomic_load(&ir_cache_evicted));
+    }
     if (rt_diag_buf) {
         const uint32_t *rd = (const uint32_t *)rt_diag_buf.contents;
         if (rd[0] || rd[1] || rd[2] || rd[3] || rd[4] || rd[5]) {
@@ -451,7 +458,7 @@ static int native_lod_bias_on(void)
     if (v < 0) {
         if (@available(macOS 26.0, *)) {
             const char *e = getenv("HAYT_METAL_NATIVE_LOD_BIAS");
-            v = (e && e[0]) ? (strcmp(e, "0") != 0) : (gpu_family >= 1010 ? 1 : 0);
+            v = (e && e[0]) ? (strcmp(e, "0") != 0) : (gpu_family >= 1009 ? 1 : 0);
         } else {
             v = 0;
         }
@@ -470,10 +477,12 @@ static void mtl4_fg_project_release(void);
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb);
 static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
 struct present_args;
+@class HaytFGPresent;
+static BOOL mtl4_fg_present_available(void);
 static BOOL present_mtl4_body(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
     id<MTLTexture> target, BOOL fit, MTLViewport viewport, id<MTLRenderPipelineState> pipeline,
-    u64 start, u64 before_fg, u64 before_real, u64 real_ns);
+    u64 start, u64 before_fg, u64 before_real, u64 real_ns, HaytFGPresent *job, BOOL want_fg);
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.

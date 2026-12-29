@@ -1491,6 +1491,63 @@ do {
     precondition(mismatches == 0, "rog_64layer failed: \(mismatches)/\(dim * dim) pixels mismatched!")
     print("air-direct: rog_256layer PASS (\(dim * dim)/\(dim * dim) bit-exact u64::max on RG32Uint via air.raster_order_group(0))")
 }
+
+// 32. Bounds-checked vec4 rawBufferLoad: in-bounds, partial straddle, OOB, and null descriptor.
+do {
+    let lib = try loadLib("bounds_vec4_load.metallib")
+    let pso = try device.makeComputePipelineState(function: lib.makeFunction(name: "main")!)
+    let b16 = device.makeBuffer(length: 16, options: .storageModeShared)!
+    let p16 = b16.contents().bindMemory(to: Float.self, capacity: 4)
+    p16[0] = 1.0; p16[1] = 2.0; p16[2] = 3.0; p16[3] = 4.0
+    let b12 = device.makeBuffer(length: 12, options: .storageModeShared)!
+    let p12 = b12.contents().bindMemory(to: Float.self, capacity: 3)
+    p12[0] = 5.0; p12[1] = 6.0; p12[2] = 7.0
+
+    resetSplitHeap()
+    // Slot 0: valid 16-byte buffer
+    splitHeap.contents().storeBytes(of: b16.gpuAddress, toByteOffset: 0, as: UInt64.self)
+    splitHeap.contents().storeBytes(of: UInt64(16), toByteOffset: 8, as: UInt64.self)
+    // Slot 1: valid 12-byte buffer (partial straddle at off=0)
+    splitHeap.contents().storeBytes(of: b12.gpuAddress, toByteOffset: 16, as: UInt64.self)
+    splitHeap.contents().storeBytes(of: UInt64(12), toByteOffset: 24, as: UInt64.self)
+    // Slot 2: valid 12-byte buffer (fully OOB at off=12)
+    splitHeap.contents().storeBytes(of: b12.gpuAddress, toByteOffset: 32, as: UInt64.self)
+    splitHeap.contents().storeBytes(of: UInt64(12), toByteOffset: 40, as: UInt64.self)
+    // Slot 3: null descriptor (gpu=0, size=0) already zeroed by resetSplitHeap()
+
+    let outB = device.makeBuffer(length: 64, options: .storageModeShared)!
+    memset(outB.contents(), 0xff, 64)
+    let topB = device.makeBuffer(length: 8, options: .storageModeShared)!
+    topB.contents().storeBytes(of: outB.gpuAddress, toByteOffset: 0, as: UInt64.self)
+
+    let cb = queue.makeCommandBuffer()!
+    let enc = cb.makeComputeCommandEncoder()!
+    enc.setComputePipelineState(pso)
+    enc.setBuffer(splitHeap, offset: 0, index: 0)
+    enc.setBuffer(smpHeap, offset: 0, index: 1)
+    enc.setBuffer(topB, offset: 0, index: 2)
+    enc.useResource(b16, usage: .read)
+    enc.useResource(b12, usage: .read)
+    enc.useResource(outB, usage: .write)
+    enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                             threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+    enc.endEncoding()
+    cb.commit()
+    cb.waitUntilCompleted()
+    precondition(cb.status == .completed, "bounds_vec4_load failed: \(String(describing: cb.error))")
+    let outF = outB.contents().bindMemory(to: UInt32.self, capacity: 16)
+    let expected: [Float] = [
+        1.0, 2.0, 3.0, 4.0,
+        5.0, 6.0, 7.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ]
+    for i in 0..<16 {
+        precondition(outF[i] == expected[i].bitPattern,
+                     "bounds_vec4_load[\(i)]: got bits \(String(format: "0x%08x", outF[i])), expected \(expected[i])")
+    }
+    print("air-direct: bounds_vec4_load PASS (16/16 bit-exact: valid, partial straddle, OOB, null)")
+}
 SWIFT
 
 MTL_DEBUG_LAYER="${MTL_DEBUG_LAYER:-1}" swift "$tmp/check.swift" "$tmp"

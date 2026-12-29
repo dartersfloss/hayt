@@ -263,6 +263,8 @@
 //!   console never exports them).
 
 pub mod air;
+pub mod cache;
+pub mod trace;
 mod bitcode;
 #[cfg(test)]
 mod census_tests;
@@ -1664,6 +1666,23 @@ fn set_halves_report(form: &str, reads: &[&'static str]) {
     HALVES_REPORT.with(|r| *r.borrow_mut() = Some(text));
 }
 
+/// Effective clean-up pass mask for `options`.
+///
+/// Apple's AGX LLVM backend (`MTLCompilerService`) crashes inside
+/// `DominatorTreeBase<MachineBasicBlock>::eraseNode` / `FPPassManager` when
+/// `clean::JOIN` (`split_joins`, bit 512) combines with `clean::NEED` (64)
+/// and Direct-AIR per-load bounds diamonds (`air_bounds_check`). Dropping
+/// `clean::JOIN` under `air_direct && air_bounds_check` avoids the backend
+/// crash while keeping `NEED`, `FLAT`, `SUPEROPT`, and default
+/// `HAYT_METAL_BOUNDS=0` paths unchanged.
+fn effective_shader_clean(options: Options) -> u32 {
+    if options.air_direct && options.air_bounds_check {
+        options.shader_clean & !clean::JOIN
+    } else {
+        options.shader_clean
+    }
+}
+
 fn emit_pruned(
     input: &EmitInput<'_>,
     options: Options,
@@ -1671,7 +1690,7 @@ fn emit_pruned(
 ) -> Result<HostShader, ShaderError> {
     // Mac (`Options::shader_clean`): the modules made from here on get the
     // clean-up passes.
-    let _clean = shader::CleanScope::new(options.shader_clean);
+    let _clean = shader::CleanScope::new(effective_shader_clean(options));
     let _counted_loops = shader::CountedLoopsScope::new(options.counted_loops);
     let _no_loop_discard = shader::NoLoopDiscardScope::new(options.no_loop_discard);
     let _meet_together = shader::MeetTogetherScope::new(options.meet_together);
@@ -1792,6 +1811,7 @@ pub fn translate_fused_geom(
         io: &prep.io,
         res: &prep.res,
     };
+    let _clean = shader::CleanScope::new(effective_shader_clean(options));
     let host = emit_form_with_fused(&input, options, None, None, Some(geom))?;
     air::extract_hair_part(&host.dxil)
         .map(|h| h.to_vec())
@@ -1808,6 +1828,11 @@ fn emit_form_with(
     lockstep: Option<&lockstep::Plan>,
 ) -> Result<HostShader, ShaderError> {
     emit_form_with_fused(input, options, keep, lockstep, None)
+}
+
+fn native_metal() -> bool {
+    static METAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *METAL.get_or_init(|| std::env::var("HAYT_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal")))
 }
 
 fn emit_form_with_fused(
@@ -1908,12 +1933,7 @@ fn emit_form_with_fused(
             lds: options.halves_shared_lds,
         },
         mac: lower::Mac {
-            native_metal: options.host_wave32 && {
-                static METAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                *METAL.get_or_init(|| {
-                    std::env::var("HAYT_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"))
-                })
-            },
+            native_metal: options.host_wave32 && native_metal(),
             early_depth: options.early_depth,
             lock_helpers: options.atomic_lock_helpers,
             lock_keys: options.atomic_lock_keys,
