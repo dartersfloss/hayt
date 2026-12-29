@@ -669,8 +669,9 @@ log_lines = [
                 encoding="utf-8",
             )
             cases = [
-                (["--visual-shots"], True, False),
-                (["--visual-shots", "--no-spawn-shot"], False, False),
+                (["--visual-shots"], False, False),
+                (["--visual-shots", "--spawn-shot"], True, False),
+                (["--visual-shots", "--spawn-shot", "--no-spawn-shot"], False, False),
                 (["--spawn-shot-only"], True, True),
             ]
             for extra, want_spawn, want_only in cases:
@@ -695,6 +696,112 @@ log_lines = [
                 payload = json.loads(buf.getvalue().split("\n\nCommand:", 1)[0])
                 self.assertEqual(payload["spawn_shot"], want_spawn, extra)
                 self.assertEqual(payload["spawn_shot_only"], want_only, extra)
+
+    def test_spawn_world_entry_and_scratch_profile_helpers(self) -> None:
+        self.assertTrue(
+            run_bench.parse_spawn_world_entered(
+                "\x1b[32mINFO\x1b[0m controls: map / menu state changed map=false playing=true"
+            )
+        )
+        self.assertTrue(
+            run_bench.parse_spawn_world_entered(
+                "HAYT_KEYS menu: Enter not pressed again in this run, from 32.0 s: frame 900 ran 512 draws, over 50: the world"
+            )
+        )
+        self.assertFalse(
+            run_bench.parse_spawn_world_entered(
+                "controls: map / menu state changed map=false playing=false"
+            )
+        )
+        self.assertFalse(
+            run_bench.parse_spawn_world_entered(
+                "metal frame summary frame=236 fps=30.0 gpu_ms=8.1 skipped=0"
+            )
+        )
+
+        with tempfile.TemporaryDirectory(prefix="hayt-spawn-saves-") as td:
+            root = Path(td)
+            support = root / "support"
+            support.mkdir()
+            self.assertEqual(run_bench.resolve_host_saves_dir(support), support / "Saves")
+            custom = root / "custom-saves"
+            (support / "saves-folder").write_text(f"{custom}\n", encoding="utf-8")
+            self.assertEqual(run_bench.resolve_host_saves_dir(support), custom)
+
+            saves = root / "saves"
+            self.assertFalse(run_bench.has_completed_first_run_profile(saves))
+            title_dir = saves / "TITLE001"
+            title_dir.mkdir(parents=True)
+            (title_dir / "settings.ini").write_text("ok=1\n", encoding="utf-8")
+            self.assertFalse(run_bench.has_completed_first_run_profile(saves))
+
+            xml = title_dir / "storage" / "settings" / "settings.xml"
+            xml.parent.mkdir(parents=True)
+            xml.write_text("<settings/>\n", encoding="utf-8")
+            self.assertTrue(run_bench.has_completed_first_run_profile(saves))
+
+            # Also verify profile-container detection independent of settings.xml.
+            saves_alt = root / "saves-alt"
+            prof = saves_alt / "TITLE001" / "saves" / "acct" / "user" / "SettingsProfileSettings~abc"
+            prof.parent.mkdir(parents=True)
+            prof.write_bytes(b"data")
+            self.assertTrue(run_bench.has_completed_first_run_profile(saves_alt))
+
+            # seed_scratch_saves copies real data and skips temp/, Backups/, and .hayt-synced-at.
+            (title_dir / "temp").mkdir()
+            (title_dir / "temp" / "telemetrycache.dat").write_bytes(b"tmp")
+            (saves / "Backups").mkdir()
+            (saves / "Backups" / "old.sav").write_bytes(b"old")
+            (saves / ".hayt-synced-at").write_text("", encoding="utf-8")
+            scratch = root / "scratch"
+            run_bench.seed_scratch_saves(saves, scratch)
+            self.assertTrue((scratch / "TITLE001" / "storage" / "settings" / "settings.xml").is_file())
+            self.assertTrue((scratch / "TITLE001" / "settings.ini").is_file())
+            self.assertFalse((scratch / "TITLE001" / "temp").exists())
+            self.assertFalse((scratch / "Backups").exists())
+            self.assertFalse((scratch / ".hayt-synced-at").exists())
+
+    def test_spawn_shot_fast_fails_without_first_run_profile(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="hayt-spawn-missing-") as td:
+            root = Path(td)
+            run_dir = root / "run"
+            empty_saves = root / "empty-saves"
+            empty_saves.mkdir()
+            old_data_dir = os.environ.pop("HAYT_DATA_DIR", None)
+            old_keys = os.environ.pop("HAYT_KEYS", None)
+            try:
+                with (
+                    mock.patch.object(run_bench.subprocess, "Popen") as popen_mock,
+                    redirect_stderr(io.StringIO()) as err_buf,
+                ):
+                    res = run_bench.run_spawn_visual_check(
+                        hayt_cmd=["hayt"],
+                        repo=root,
+                        game=root / "game.exe",
+                        profile="16gb-safe",
+                        runtime="arm64-crossarch",
+                        run_dir=run_dir,
+                        extra_env={},
+                        startup_timeout=60,
+                        host_saves_dir=empty_saves,
+                    )
+                popen_mock.assert_not_called()
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["abort_reason"], "spawn_profile_missing")
+                self.assertFalse(res["profile_seeded"])
+                self.assertFalse(res["world_entered"])
+                self.assertIn("no completed first-run profile", err_buf.getvalue())
+                manifest = json.loads(
+                    (run_dir / "visual-shots" / "spawn-shots-manifest.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(manifest["abort_reason"], "spawn_profile_missing")
+            finally:
+                if old_data_dir is not None:
+                    os.environ["HAYT_DATA_DIR"] = old_data_dir
+                if old_keys is not None:
+                    os.environ["HAYT_KEYS"] = old_keys
 
 
 if __name__ == "__main__":
