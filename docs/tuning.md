@@ -29,7 +29,7 @@ In the launcher’s **Advanced** tab, search for `HAYT_SKIP_CPU_CHECK`, enable i
 
 The launchers press Enter on the first screens (20, 30 and 40 s in) so a start reaches the menu by itself. `HAYT_KEYS=` (empty) turns that off.
 
-Intro movies: `HAYT_SKIP_MOVIES=all` tells the game its Bink movies are not there, so it goes on without them. A list of file names picks some (`HAYT_SKIP_MOVIES=intro*.bk2,logo.bk2`; `*` is any run of letters, case is ignored). Each movie the game opens is logged once with its name (`a Bink movie opened`), so a `play-logged.sh` log shows which to list. Off by default: a game may wait for a movie it cannot open. If a start hangs at a black screen with it on, unset it.
+Intro movies: `HAYT_SKIP_MOVIES=intro` skips movies opened before the 3D world starts rendering while keeping in-game movies. `HAYT_SKIP_MOVIES=all` skips every movie, and a comma-separated list selects names (`HAYT_SKIP_MOVIES=intro*.bk2,logo.bk2`; `*` matches any run of characters, case is ignored). `HAYT_SKIP_MOVIES=log` logs movie opens without skipping. By default, hooked `Bink2Scarlett.dll` movies use fast-finish mode (open muted, report ready immediately, and jump once to the final frame) so titles that wait for playback end do not hang on a black screen; loose `.bk2`/`.bik` files still skip as not found when Bink2 is not hooked. Prefix a rule with `fast:` (for example `fast:intro`) to disable loose-file skipping, or `fail:` (for example `fail:intro`) to opt into returning `NULL` from `BinkOpen*`. Off by default.
 
 ---
 

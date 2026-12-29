@@ -1048,6 +1048,25 @@ struct Settings: Codable {
         return true
     }
 
+    /// Checks `codesign -d --entitlements -` output (DER or XML) for `disable-library-validation = true`.
+    static func entitlementsAllowDisableLibraryValidation(_ text: String) -> Bool {
+        let key = "com.apple.security.cs.disable-library-validation"
+        guard let range = text.range(of: key) else { return false }
+        let lines = text[range.upperBound...].split(separator: "\n", omittingEmptySubsequences: false).prefix(4)
+        for (idx, line) in lines.enumerated() {
+            if idx > 0 && (line.contains("<key>") || line.contains("[Key]")) {
+                return false
+            }
+            if line.contains("<false/>") || line.contains("[Bool] false") {
+                return false
+            }
+            if line.contains("<true/>") || line.contains("[Bool] true") {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Whether Mast's host helper allows loading third-party bridges (either a locally signed
     /// `target/mast/mast.framework` or upstream `com.apple.security.cs.disable-library-validation`).
     static func mastSupportsExternalBridges(root: URL, systemFrameworkRoots: [String]? = nil) -> Bool {
@@ -1078,15 +1097,14 @@ struct Settings: Codable {
                 let p = Process()
                 let out = Pipe()
                 p.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-                p.arguments = ["-d", "--entitlements", ":-", helper]
+                p.arguments = ["-d", "--entitlements", "-", helper]
                 p.standardOutput = out
                 p.standardError = FileHandle.nullDevice
                 do { try p.run() } catch { continue }
                 let data = out.fileHandleForReading.readDataToEndOfFile()
                 p.waitUntilExit()
                 let text = String(decoding: data, as: UTF8.self)
-                guard let range = text.range(of: "com.apple.security.cs.disable-library-validation") else { continue }
-                if text[range.lowerBound...].split(separator: "\n").prefix(3).contains(where: { $0.contains("<true/>") }) {
+                if entitlementsAllowDisableLibraryValidation(text) {
                     return true
                 }
             }
