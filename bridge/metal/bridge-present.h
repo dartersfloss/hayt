@@ -1005,14 +1005,15 @@ static NTSTATUS present(void *p)
                                 [cb_interp presentDrawable:drawable_interp];
                                 commit_timed(cb_interp);
                                 fg_note_shown();
-                                u64 rs_seq = ++fg_interp_count;
-                                if (rs_seq == 1) {
+                                ++fg_interp_count;
+                                static dispatch_once_t rs_m3_active_once;
+                                dispatch_once(&rs_m3_active_once, ^{
                                     fprintf(stderr, "hayt_metal: AMD Redstone active (m3, %lux%lu -> %lux%lu, %s, hud=%s%s)\n",
                                             (unsigned long)in_w, (unsigned long)in_h,
                                             (unsigned long)out_w, (unsigned long)out_h, redstone_way(),
                                             rs_layered ? "layer" : (rs_learnt_ready ? "learnt" : "learning"),
                                             a->pq ? ", HDR10" : ", SDR");
-                                }
+                                });
                                 fg_need_reset = 0;
                                 rs_prev_layered = (int)rs_layered;
                                 fg_paced_real = 1;

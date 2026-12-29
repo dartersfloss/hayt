@@ -1195,14 +1195,15 @@ static BOOL present_mtl4_body_impl(
                                 disp_half_dt = fg_ema_dt > 0.0 ? fg_ema_dt * 0.5 : (1.0 / 60.0);
                                 fg_paced_real = 1;
                                 fg_pace_dt = disp_half_dt;
-                                u64 rs_seq = ++fg_interp_count;
-                                if (rs_seq == 1) {
+                                ++fg_interp_count;
+                                static dispatch_once_t rs_active_once;
+                                dispatch_once(&rs_active_once, ^{
                                     fprintf(stderr, "hayt_metal: AMD Redstone active (%lux%lu -> %lux%lu, %s, hud=%s%s)\n",
                                             (unsigned long)in_w, (unsigned long)in_h,
                                             (unsigned long)out_w, (unsigned long)out_h, redstone_way(),
                                             rs_layered ? "layer" : (rs_learnt_ready ? "learnt" : "learning"),
                                             a->pq ? ", HDR10" : ", SDR");
-                                }
+                                });
                             } else {
                                 dispatch_semaphore_signal(mtl4_pres_sem[ip_slot]);
                                 made_target = nil;
