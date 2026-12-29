@@ -70,9 +70,12 @@ struct Launcher: View {
     @ViewState private var showRawOverrides = false
     @ViewState private var copied = false
     @ViewState private var copiedManifest = false
+    @ViewState private var copiedReport = false
+    @ViewState private var showReportPreview = false
     @ViewState private var firstVisit = true
     static let radicleRID = "rad:zGeax8ekE8HBitQ4gYkBPx6ihY3P"
     static let radicleURL = URL(string: "https://radicle.network/nodes/radicle.blackprism.org/rad%3AzGeax8ekE8HBitQ4gYkBPx6ihY3P")!
+    static let fluxerURL = URL(string: "https://fluxer.gg/C15r386e")!
     static let switches = Bundle.main.url(forResource: "switches", withExtension: "txt")
         .flatMap { try? String(contentsOf: $0, encoding: .utf8) }?
         .split(separator: "\n").map(String.init) ?? []
@@ -181,6 +184,10 @@ struct Launcher: View {
             Button("Cancel", role: .cancel) {}
             Button("Reset", role: .destructive) { s.settings = s.profile.reset(s.settings) }
         } message: { Text("Restore launch defaults on the next start. Paths and saved F10 choices stay unchanged.") }
+        .alert("Import saves?", isPresented: Binding(get: { s.pendingSaveImport != nil }, set: { if !$0 { s.pendingSaveImport = nil } })) {
+            Button("Cancel", role: .cancel) { s.pendingSaveImport = nil }
+            Button("Import") { s.confirmImportSaves() }
+        } message: { Text(s.pendingSaveImport?.preview ?? "") }
     }
 
     var sidebar: some View {
@@ -378,6 +385,20 @@ struct Launcher: View {
                             .overlay(Capsule().stroke(ibad.opacity(0.35), lineWidth: 1))
                     }
                     Spacer()
+                    Link(destination: Self.fluxerURL) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "bubble.left.and.bubble.right")
+                            Text("FLUXER ↗")
+                        }
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(1.1)
+                        .foregroundStyle(.white.opacity(0.84))
+                        .padding(.horizontal, 9).padding(.vertical, 3)
+                        .background(obsidian.opacity(0.65), in: Capsule())
+                        .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Join the Hayt community on Fluxer")
                     Link(destination: Self.radicleURL) {
                         HStack(spacing: 5) {
                             Image(systemName: "network")
@@ -414,6 +435,19 @@ struct Launcher: View {
                         Label(s.running ? "View session" : s.needsSetup ? "Set up Hayt" : s.settings.exe.isEmpty ? "Choose .exe" : "Play game",
                               systemImage: s.running ? "waveform" : s.settings.exe.isEmpty ? "folder.fill" : "play.fill")
                     }.buttonStyle(Primary())
+                    if !s.running && !s.needsSetup && !s.settings.exe.isEmpty {
+                        Button {
+                            if let issue = s.settings.problem(root: root) { s.error = issue }
+                            else {
+                                s.startBenchmark()
+                                if s.running { page = .session }
+                            }
+                        } label: {
+                            Label("Benchmark (FG Off)", systemImage: "stopwatch")
+                        }
+                        .buttonStyle(SecondaryCapsule())
+                        .help("Launch with Frame Generation off and stats enabled for a text-only native FPS report.")
+                    }
                     if !s.settings.exe.isEmpty {
                         Button("Change game…") { s.choose("exe") }.buttonStyle(SecondaryCapsule())
                     }
@@ -530,11 +564,21 @@ struct Launcher: View {
                         try? fm.createDirectory(at: s.savesFolder, withIntermediateDirectories: true)
                         NSWorkspace.shared.open(s.savesFolder)
                     }
+                    Button("Import…") { s.importSavesFolder() }.disabled(s.running || !s.savesShared)
                     if !s.savesDefault { Button("Use default") { s.resetSavesFolder() }.disabled(s.running) }
                     Button("Change…") { s.chooseSavesFolder() }.disabled(s.running)
                 }
+                if let notice = s.savesNotice {
+                    HStack {
+                        Text(notice).font(.callout)
+                        Spacer()
+                        Button("OK") { s.savesNotice = nil }.buttonStyle(.link)
+                    }
+                    .padding(10)
+                    .background(spice.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                }
                 Text(s.savesShared
-                     ? "Saves, in-game settings and controls for Hayt, imported from Mast containers and Wine prefixes. Changing the folder copies everything into the new one and leaves the old one as it is; when two copies differ, the newest saves are used and the other copy goes to Backups in the folder."
+                     ? "Saves, in-game settings and controls for Hayt, auto-imported once from WinMac, Mast containers and Wine prefixes. Use Import… to pull saves anytime from other launchers, older prefixes or backups—nothing in the source folder is modified, and differing copies are kept in Backups."
                      : "HAYT_DATA_DIR, HAYT_SAVES_FOLDER=0 or data_dir in hayt.toml keeps saves elsewhere, so this folder is not used.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -545,8 +589,116 @@ struct Launcher: View {
         NSWorkspace.shared.open(root.appendingPathComponent(name))
     }
 
+    func saveReportText(_ text: String) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "hayt-benchmark-report.txt"
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            s.error = "Could not save benchmark report.\n\n" + error.localizedDescription
+        }
+    }
+
     var session: some View {
         Group {
+            if s.running, !s.settingUp, let live = s.liveBenchmark {
+                Panel {
+                    HStack(spacing: 8) {
+                        if live.benchmarkMode {
+                            TelemetryChip(text: "FG OFF BENCHMARK", icon: "stopwatch", tint: spiceGlow)
+                        }
+                        TelemetryChip(text: live.elapsedText, icon: "clock")
+                        if let fps = live.latestFPS {
+                            TelemetryChip(text: String(format: "%.1f FPS", fps), icon: "speedometer", tint: ibad)
+                        }
+                        TelemetryChip(text: String(format: "Peak RAM %.2f GB", live.peakRAMGB), icon: "memorychip")
+                        TelemetryChip(text: live.thermalLabel, icon: "thermometer.medium")
+                        TelemetryChip(text: "GPU errors: \(live.gpuErrors)", tint: live.gpuErrors == 0 ? ibad : .red)
+                        Spacer()
+                    }
+                }
+            }
+            if !s.running, !s.settingUp, let result = s.benchmarkReport {
+                switch result {
+                case .ready(let report):
+                    Panel {
+                        HStack {
+                            Label("Benchmark Report (Text Only · FG Off)", systemImage: "stopwatch")
+                                .font(.headline)
+                                .foregroundStyle(spiceGlow)
+                            Spacer()
+                            TelemetryChip(
+                                text: report.warmCache ? "WARM CACHE" : "COLD CACHE",
+                                icon: report.warmCache ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                                tint: report.warmCache ? ibad : spiceGlow
+                            )
+                        }
+                        HStack(spacing: 8) {
+                            TelemetryChip(text: String(format: "%.2f med / %.2f avg FPS", report.fpsMedian, report.fpsMean), tint: ibad)
+                            TelemetryChip(text: String(format: "p10 %.1f / min %.1f", report.fpsP10, report.fpsMin))
+                            TelemetryChip(text: String(format: "%.1f frame / %.1f GPU / %.1f gap ms", report.frameMsMedian, report.gpuMsMedian, report.cpuGapMsMedian))
+                        }
+                        HStack(spacing: 8) {
+                            TelemetryChip(text: BenchmarkReport.formatDuration(report.sessionDurationSeconds), icon: "clock")
+                            if report.telemetry.peakProcessTreeBytes > 0 {
+                                let gb = Double(report.telemetry.peakProcessTreeBytes) / 1_073_741_824.0
+                                TelemetryChip(text: String(format: "Peak RAM %.2f GB", gb), icon: "memorychip")
+                            }
+                            TelemetryChip(text: "Thermal \(report.telemetry.peakThermalLevel) (\(TelemetrySnapshot.thermalLabel(report.telemetry.peakThermalLevel)))", icon: "thermometer.medium")
+                            TelemetryChip(text: "GPU errors: \(report.gpuErrorsMax)", tint: report.gpuErrorsMax == 0 ? ibad : .red)
+                        }
+                        Text(report.hardware.oneLine)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        HStack(spacing: 10) {
+                            Button(copiedReport ? "Copied" : "Copy Text Report") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(report.markdown, forType: .string)
+                                copiedReport = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedReport = false }
+                            }.buttonStyle(.borderedProminent)
+                            if let url = report.submitURL() {
+                                Button {
+                                    NSWorkspace.shared.open(url)
+                                } label: {
+                                    Label("Submit Benchmark ↗", systemImage: "arrow.up.right.square")
+                                }.buttonStyle(.bordered)
+                            }
+                            Button("Save .txt…") {
+                                saveReportText(report.markdown)
+                            }.buttonStyle(.bordered)
+                        }
+                        DisclosureGroup("Preview text report", isExpanded: $showReportPreview) {
+                            Text(report.markdown)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 6)
+                        }
+                    }
+                case .frameGenEnabled:
+                    Panel {
+                        Label("Benchmark report skipped: Frame Generation was active", systemImage: "info.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(spiceGlow)
+                        Text("Use Benchmark (FG Off) on the Play page to capture a clean native FPS text report.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                case .insufficientData(let count):
+                    Panel {
+                        Label("Not enough gameplay windows for a benchmark report", systemImage: "info.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(spiceGlow)
+                        Text("Captured \(count) gameplay 5s window\(count == 1 ? "" : "s"). Play in-world for at least ~30 seconds to generate a text-only benchmark report.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
             Panel {
                 HStack {
                     Text(s.status).font(.title3.bold())
@@ -640,11 +792,12 @@ struct Launcher: View {
                     Button("View session") { page = .session }
                 }
             }
-            heading("Issues & Feedback")
+            heading("Community & Feedback")
             Panel {
-                Text("Report bugs, check known issues, or follow development on GitHub or the Radicle mirror.")
+                Text("Join the Hayt community on Fluxer, report bugs, or follow development on GitHub and the Radicle mirror.")
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 14) {
+                    Link("Join Fluxer community ↗", destination: Self.fluxerURL)
                     Link("Report an issue on GitHub ↗", destination: URL(string: "https://github.com/dartersfloss/hayt/issues")!)
                     Link("Browse mirror on Radicle ↗", destination: Self.radicleURL)
                 }

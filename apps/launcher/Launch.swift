@@ -10,7 +10,7 @@ struct Option: Identifiable {
         switch id {
         case "HAYT_CONSOLE": "Series S (default)"
         case "HAYT_METAL_ASPECT_16_9": "Fit 16:9 (default)"
-        case "HAYT_DISPLAY_MODE": "Last used in game (default)"
+        case "HAYT_DISPLAY_MODE": "Native fullscreen / last used in game (default)"
         case "HAYT_PREFERRED_DISPLAY": "Automatic — Prefer External (default)"
         case "HAYT_UPSCALER_MODE": "Balanced (58%)"
         case "HAYT_FIDELITYFX_METALFX": "FSR 4 Lite (default)"
@@ -22,9 +22,8 @@ struct Option: Identifiable {
         case "HAYT_WINE_RUNTIME": "Mast Framework (default)"
         case "HAYT_PROFILE": "Default (Series S 1080p)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
-        case "HAYT_DIRECT_TEXTURES",
-             "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY": "Off (default)"
-        case "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS": "Automatic (default)"
+        case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY": "Off (default)"
+        case "HAYT_DIRECT_TEXTURES", "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS": "Automatic (default)"
         default: "Default"
         }
     }
@@ -63,7 +62,7 @@ let upscaler = Option("FIDELITYFX_METALFX", "Upscaler",
 // Option-Enter, saved in settings.ini); a choice here wins over it for each launch.
 let displayMode = Option("DISPLAY_MODE", "Display mode",
     "windowed:Windowed|borderless:Borderless fullscreen|native:Native fullscreen (macOS)",
-    "Borderless covers the window's display and hides the menu bar and Dock. Option-Enter switches in game. The render and output sizes stay the same.")
+    "First launch starts in macOS native fullscreen for Game Mode and lower frame pacing overhead. Changes made in game (F10 or Option-Enter) persist in settings.ini. Borderless and Windowed remain selectable here; render and output sizes stay the same.")
 // The display the game goes on (crates/hayt-hle/src/display_target.rs). A display is saved by its macOS UUID, never
 // by its place in the list; its name is kept beside it for when it is not connected. Unset keeps the one chosen in
 // game (F10, settings.ini), automatic at first; a choice here wins over it for each launch.
@@ -215,7 +214,7 @@ let memoryOptions = [
 // Curated optional, experimental, and auto-policy override switches shown on the Advanced page.
 let advancedExperimental = [
     Option("DIRECT_TEXTURES", "Direct textures in game memory", "1:On|0:Off",
-           "Off by default (experimental). Reads ~1,400 loaded block-compressed textures straight from game memory in Apple GPU tile order (~40 MB saved; verified on M4 Max & M5). Self-checks on startup and falls back safely if unsupported."),
+           "Automatic by default: On on 16 GB M5 (Apple 10) Macs, Off otherwise. Reads ~1,400 loaded block-compressed textures straight from game memory in Apple GPU tile order (self-checks on startup and falls back safely if unsupported)."),
     Option("METALFX_FG_SHADOWS", "Frame generation shadow check", "1:On|0:Off",
            "Off by default. Adds shadow-consistency checks to the Frame Generation settle pass. Only enable if you see shadow ghosting with Frame Generation on."),
     Option("FIRST_LEVEL", "Aggressive first-mip streaming", "1:On|0:Off",
@@ -703,8 +702,6 @@ struct Settings: Codable {
         if let translator = arm64Translator {
             result["HAYT_WINE_ARM64"] = "1"
             result["HAYT_ARM64_TRANSLATOR"] = translator
-        } else if padActive("HAYT_DUALSENSE_SPEAKER"), padValue("HAYT_DUALSENSE_SPEAKER") == "1" {
-            result["BRIDGE_DIR"] = "metal-speaker-trial"
         }
         // FSR 4 takes MetalFX temporal's place on the same inputs, and frame generation works from them as before.
         if let mode = fsrMode {
@@ -770,13 +767,6 @@ struct Settings: Codable {
                 return "Choose a readable path for \(file)."
             }
         }
-        if environment["BRIDGE_DIR"] == "metal-speaker-trial" {
-            for file in ["aarch64-unix/hayt_metal.so", "aarch64-windows/hayt_metal.dll"] {
-                if !fm.isReadableFile(atPath: root.appendingPathComponent("target/metal-speaker-trial/" + file).path) {
-                    return "Wired speaker support is missing. Run Setup from System or turn off USB speaker trial in Controls → DualSense → Advanced."
-                }
-            }
-        }
         if RunConfigBridge.cliBinary(root: root) == nil {
             return "Build the native hayt CLI first (`cargo build -p hayt-cli --release`) or keep Hayt.app next to setup.sh."
         }
@@ -840,7 +830,7 @@ struct Settings: Codable {
         }
     }
 
-    func process(root: URL, prepareRecent: Bool = false, prewarmMode: String? = nil) -> Process {
+    func process(root: URL, prepareRecent: Bool = false, prewarmMode: String? = nil, benchmarkMode: Bool = false) -> Process {
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = RunConfigBridge.cliBinary(root: root) ?? root.appendingPathComponent("target/release/hayt")
@@ -855,6 +845,11 @@ struct Settings: Codable {
         for key in ignoredOverrides { base.removeValue(forKey: key) }
         let launchEnv = launchEnvironment(fsrInstalled: Self.fsrInstalled(root: root))
         var launch = base.merging(launchEnv) { _, new in new }
+        if benchmarkMode && prewarmMode == nil && !prepareRecent {
+            launch["HAYT_METALFX_FG"] = "0"
+            launch["HAYT_METAL_STATS"] = "1"
+            launch["HAYT_METAL_HITCH_MS"] = "100"
+        }
         launch["HAYT_ARM64_TRANSLATOR"] = effectiveTranslator(root: root)
         launch["HAYT_REPO_ROOT"] = root.path
         p.environment = launch
@@ -1003,16 +998,22 @@ struct Settings: Codable {
         return true
     }
 
+    static let defaultSystemMastFrameworkRoots: [String] = [
+        "/Applications/Mast.app/Contents/Frameworks/mast.framework",
+        NSHomeDirectory() + "/Applications/Mast.app/Contents/Frameworks/mast.framework",
+        "/Library/Frameworks/mast.framework",
+    ]
+
     /// Whether Mast Framework (`mast.framework`) is installed on this Mac or under `target/mast`.
-    static func mastInstalled(root: URL) -> Bool {
+    static func mastInstalled(root: URL, systemFrameworkRoots: [String]? = nil) -> Bool {
         let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser.path
-        let candidates = [
-            "/Applications/Mast.app/Contents/Frameworks/mast.framework/Versions/Current/Helpers/mast",
-            home + "/Applications/Mast.app/Contents/Frameworks/mast.framework/Versions/Current/Helpers/mast",
-            "/Library/Frameworks/mast.framework/Versions/Current/Helpers/mast",
-            root.appendingPathComponent("target/mast/mast.framework/Versions/Current/Helpers/mast").path,
-        ]
+        let sysRoots = systemFrameworkRoots ?? defaultSystemMastFrameworkRoots
+        let candidates = sysRoots.map { $0 + "/Versions/Current/Helpers/mast" }
+            + sysRoots.map { $0 + "/Helpers/mast" }
+            + [
+                root.appendingPathComponent("target/mast/mast.framework/Versions/Current/Helpers/mast").path,
+                root.appendingPathComponent("target/mast/mast.framework/Helpers/mast").path,
+            ]
         return candidates.contains { fm.isExecutableFile(atPath: $0) }
     }
 
@@ -1046,20 +1047,34 @@ struct Settings: Codable {
         return true
     }
 
+    /// Checks `codesign -d --entitlements -` output (DER or XML) for `disable-library-validation = true`.
+    static func entitlementsAllowDisableLibraryValidation(_ text: String) -> Bool {
+        let key = "com.apple.security.cs.disable-library-validation"
+        guard let range = text.range(of: key) else { return false }
+        let lines = text[range.upperBound...].split(separator: "\n", omittingEmptySubsequences: false).prefix(4)
+        for (idx, line) in lines.enumerated() {
+            if idx > 0 && (line.contains("<key>") || line.contains("[Key]")) {
+                return false
+            }
+            if line.contains("<false/>") || line.contains("[Bool] false") {
+                return false
+            }
+            if line.contains("<true/>") || line.contains("[Bool] true") {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Whether Mast's host helper allows loading third-party bridges (either a locally signed
     /// `target/mast/mast.framework` or upstream `com.apple.security.cs.disable-library-validation`).
-    static func mastSupportsExternalBridges(root: URL) -> Bool {
+    static func mastSupportsExternalBridges(root: URL, systemFrameworkRoots: [String]? = nil) -> Bool {
         let fm = FileManager.default
         if fm.isExecutableFile(atPath: root.appendingPathComponent("target/mast/mast.framework/Versions/Current/Helpers/mast").path)
             || fm.isExecutableFile(atPath: root.appendingPathComponent("target/mast/mast.framework/Helpers/mast").path) {
             return true
         }
-        let home = fm.homeDirectoryForCurrentUser.path
-        let frameworkRoots = [
-            "/Applications/Mast.app/Contents/Frameworks/mast.framework",
-            home + "/Applications/Mast.app/Contents/Frameworks/mast.framework",
-            "/Library/Frameworks/mast.framework",
-        ]
+        let frameworkRoots = systemFrameworkRoots ?? defaultSystemMastFrameworkRoots
         let helperRels = [
             "Versions/Current/Helpers/mast-host-own-game.app",
             "Versions/Current/Helpers/mast-host-own.app",
@@ -1081,15 +1096,14 @@ struct Settings: Codable {
                 let p = Process()
                 let out = Pipe()
                 p.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-                p.arguments = ["-d", "--entitlements", ":-", helper]
+                p.arguments = ["-d", "--entitlements", "-", helper]
                 p.standardOutput = out
                 p.standardError = FileHandle.nullDevice
                 do { try p.run() } catch { continue }
                 let data = out.fileHandleForReading.readDataToEndOfFile()
                 p.waitUntilExit()
                 let text = String(decoding: data, as: UTF8.self)
-                guard let range = text.range(of: "com.apple.security.cs.disable-library-validation") else { continue }
-                if text[range.lowerBound...].split(separator: "\n").prefix(3).contains(where: { $0.contains("<true/>") }) {
+                if entitlementsAllowDisableLibraryValidation(text) {
                     return true
                 }
             }
@@ -1154,14 +1168,20 @@ sys.exit(1)
         return p.terminationStatus == 0
     }
 
-    static func preferredDefaultTranslator(root: URL, cache: URL = arm64Cache, hasDevSigning: Bool? = nil) -> String {
-        if mastSupportsExternalBridges(root: root) || (hasDevSigning ?? hasLocalCrossArchSigning()) {
+    static func preferredDefaultTranslator(
+        root: URL,
+        cache: URL = arm64Cache,
+        hasDevSigning: Bool? = nil,
+        systemMastRoots: [String]? = nil
+    ) -> String {
+        _ = hasDevSigning
+        if mastSupportsExternalBridges(root: root, systemFrameworkRoots: systemMastRoots) {
             return "mast"
         }
-        if arm64WineDir(root: root, cache: cache) != nil && !arm64CrossArchInstalled(root: root, cache: cache) {
-            return "fex"
+        if arm64WineDir(root: root, cache: cache) != nil {
+            return arm64CrossArchInstalled(root: root, cache: cache) ? "crossarch" : "fex"
         }
-        return "crossarch"
+        return "mast"
     }
 
     func effectiveTranslator(root: URL) -> String {
@@ -1174,8 +1194,10 @@ sys.exit(1)
     }
 
     /// Whether Mast Framework and both of Hayt's Mast bridges are installed and ready.
-    static func mastReady(root: URL) -> Bool {
-        mastInstalled(root: root) && mastSupportsExternalBridges(root: root) && mastBridgesInstalled(root: root)
+    static func mastReady(root: URL, systemFrameworkRoots: [String]? = nil) -> Bool {
+        mastInstalled(root: root, systemFrameworkRoots: systemFrameworkRoots)
+            && mastSupportsExternalBridges(root: root, systemFrameworkRoots: systemFrameworkRoots)
+            && mastBridgesInstalled(root: root)
     }
 
     /// Whether Apple CrossArchitecture.framework is staged into the installed Native ARM64 Wine prefix.

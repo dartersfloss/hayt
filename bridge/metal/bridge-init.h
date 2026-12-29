@@ -160,6 +160,9 @@ static CGFloat window_scale(void)
     return scale >= 1 ? scale : layer.contentsScale;
 }
 
+#include "fg-presenter.h"
+static void disp_presenter_surface_main(void);
+
 static CGSize hud_window_points;
 #if defined(__aarch64__)
 static void sync_arm64_metal_view(void *mv_ptr);
@@ -186,8 +189,11 @@ static CGSize fit_layer_main(void)
     static int forced_w = -1, forced_h;
     if (forced_w < 0) { forced_w = 0; const char *e = getenv("HAYT_METAL_DRAWABLE"); int w, h; if (e && sscanf(e, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) { forced_w = w; forced_h = h; } }
     if (forced_w > 0) pixels = CGSizeMake(forced_w, forced_h);
-    if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize))
+    if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize)) {
+        fg_present_invalidate_surface();
         layer.drawableSize = pixels;
+    }
+    disp_presenter_surface_main();
     return layer.drawableSize;
 }
 
@@ -339,15 +345,31 @@ static void install_hud_key_monitor_main(void)
     }];
 }
 
+static NSWindow *disp_window_for_layer_main(void);
+static __weak NSWindow *mouse_observed_window;
+
+static void observe_mouse_window_main(NSWindow *win, int pressure)
+{
+    if (!win) return;
+    mouse_window = win;
+    if (mouse_observed_window == win) return;
+    mouse_observed_window = win;
+    if (pressure) set_pressure_config_main(win.contentView);
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidResignKeyNotification
+                                                      object:win
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(__unused NSNotification *note) {
+                                                      set_mouse_captured_main(0);
+                                                  }];
+}
+
 static void install_mouse_monitor_main(void)
 {
     if (mouse_monitor_installed || !mouse_pad_enabled()) return;
     mouse_monitor_installed = 1;
-    NSView *view = (__bridge NSView *)metal_view;
-    NSWindow *win = [view isKindOfClass:[NSView class]] ? view.window : nil;
-    mouse_window = win;
     int pressure = trackpad_pressure_enabled();
-    if (pressure && win) set_pressure_config_main(win.contentView);
+    NSWindow *win = disp_window_for_layer_main();
+    observe_mouse_window_main(win, pressure);
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     [nc addObserverForName:NSApplicationDidResignActiveNotification
                     object:nil
@@ -355,14 +377,6 @@ static void install_mouse_monitor_main(void)
                 usingBlock:^(__unused NSNotification *note) {
                     set_mouse_captured_main(0);
                 }];
-    if (win) {
-        [nc addObserverForName:NSWindowDidResignKeyNotification
-                        object:win
-                         queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(__unused NSNotification *note) {
-                        set_mouse_captured_main(0);
-                    }];
-    }
     NSEventMask mask = NSEventMaskMouseMoved
         | NSEventMaskLeftMouseDragged
         | NSEventMaskRightMouseDragged
@@ -379,13 +393,9 @@ static void install_mouse_monitor_main(void)
     fprintf(stderr, "hayt_metal: mouse look monitor on (window %s, pressure %d)\n", win ? "found" : "not yet", pressure);
     [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
         NSWindow *gw = mouse_window;
-        if (!gw && metal_view) {
-            NSView *v = (__bridge NSView *)metal_view;
-            if ([v isKindOfClass:[NSView class]]) {
-                gw = v.window;
-                mouse_window = gw;
-                if (gw && pressure) set_pressure_config_main(gw.contentView);
-            }
+        if (!gw) {
+            gw = disp_window_for_layer_main();
+            if (gw) observe_mouse_window_main(gw, pressure);
         }
         NSEventType type = event.type;
         if (type == NSEventTypePressure) {

@@ -195,6 +195,51 @@ pub(super) struct LowerCtx<'a> {
 }
 
 impl<'a> LowerCtx<'a> {
+    /// Float to 32-bit integer with D3D's saturation: NaN gives 0, values
+    /// past the range clamp to the largest float below the limit for the cast
+    /// (2^31 and 2^32 are not representable in f32, so those would be out of
+    /// range) and then select `0x7FFFFFFF` or `0xFFFFFFFF` after the cast.
+    /// A bare `fptosi`/`fptoui` out of range is poison in LLVM/AIR; the
+    /// hardware conversion is not something shaders can rely on, and D3D's
+    /// `v_cvt_*` depend on this saturating. The input is `float` (f16 is
+    /// widened to f32 first); a 16-bit destination truncates the i32.
+    pub(super) fn lower_float_to_int(&mut self, ab: usize, v: AirV, aty: AirTy, unsigned: bool) -> AirV {
+        let f32_ty = self.f32_ty;
+        let i32_ty = self.i32_ty;
+        let mut x = v;
+        if let Some(t) = self.air.value_ty(v)
+            && matches!(self.air.type_def(t), super::bitcode::TypeDef::Half)
+        {
+            x = self.air.emit(ab, f32_ty, AirOp::Cast { op: CastOp::FpExt, v });
+        }
+        let (lo_bits, hi_bits) = if unsigned {
+            (0.0f32.to_bits(), 4294967040.0f32.to_bits()) // 0x4F7FFFFF
+        } else {
+            ((-2147483648.0f32).to_bits(), 2147483520.0f32.to_bits()) // 0xCF000000, 0x4EFFFFFF
+        };
+        let lo = self.air.c_f32(lo_bits);
+        let hi = self.air.c_f32(hi_bits);
+        let z = self.air.c_i32(0);
+        // NaN first: comparisons against NaN would send it to the low clamp,
+        // which is 0 for unsigned but the signed minimum for signed.
+        let nan = self.air.emit(ab, self.i1_ty, AirOp::Cmp { pred: 8, a: x, b: x }); // FCMP_UNO
+        let below = self.air.emit(ab, self.i1_ty, AirOp::Cmp { pred: 4, a: x, b: lo }); // FCMP_OLT
+        let above = self.air.emit(ab, self.i1_ty, AirOp::Cmp { pred: 2, a: x, b: hi }); // FCMP_OGT
+        let lowv = self.air.emit(ab, f32_ty, AirOp::Select { cond: below, t: lo, f: x });
+        let clamped = self.air.emit(ab, f32_ty, AirOp::Select { cond: above, t: hi, f: lowv });
+        let conv = self.air.emit(ab, i32_ty, AirOp::Cast { op: if unsigned { CastOp::FpToUi } else { CastOp::FpToSi }, v: clamped });
+        // Past the top, D3D gives the largest integer of the destination,
+        // not the rounded float's value; select it after the cast.
+        let top = self.air.c_i32(if unsigned { u32::MAX as i32 } else { i32::MAX });
+        let sat = self.air.emit(ab, i32_ty, AirOp::Select { cond: above, t: top, f: conv });
+        let res = self.air.emit(ab, i32_ty, AirOp::Select { cond: nan, t: z, f: sat });
+        if self.air.value_ty(res) == Some(aty) {
+            return res;
+        }
+        // Narrowing conversion (i16): take the low bits.
+        self.air.emit(ab, aty, AirOp::Cast { op: CastOp::Trunc, v: res })
+    }
+
     pub(super) fn is_undef(&self, v: DxV) -> bool {
         matches!(v, DxV::Const(ci) if matches!(self.dx_consts[ci as usize].1, DxConst::Undef))
     }
@@ -712,7 +757,12 @@ fn lower_module_impl(
     }
     let entry_ab = bb_map[plan.layout[0]]?;
 
-    let fast_math = if dx.air_fast_math() != 0 { 0xf8 } else { 0 };
+    // Omit `contract`/`reassoc` binop flags (`0xf8`) on geometry stages so paired
+    // depth-prepass and color-pass position math remains invariant; Fragment/Compute
+    // keep full `0xf8`, and `air::opt` keeps `opt_fast_math` across all stages.
+    let is_geom_stage = gfx_spec.is_some_and(|s| matches!(s.stage, StageKind::Vertex | StageKind::Mesh));
+    let opt_fast_math = if dx.air_fast_math() != 0 { 0xf8 } else { 0 };
+    let fast_math = if is_geom_stage { 0 } else { opt_fast_math };
     air.fast_math = fast_math != 0;
     let mut ctx = LowerCtx {
         air,
@@ -941,7 +991,7 @@ fn lower_module_impl(
         ctx.air.set_phi_incoming(phi, pairs);
     }
     ctx.air.finalize_block_order();
-    super::opt::optimise(&mut ctx.air, ctx.fast_math);
+    super::opt::optimise(&mut ctx.air, opt_fast_math);
 
     if let Some(spec) = gfx_spec {
         if ctx.gfx.as_ref().is_some_and(|g| !g.mesh_pending.is_empty()) {
@@ -1181,6 +1231,33 @@ pub(super) fn classify_handle_phi(
     }
 }
 
+/// Whether a float operation on `a` and `b` may take fast flags: not beside
+/// a constant that is infinite or no number. Programs multiply by infinity
+/// for a hard limit (saturated: 1 above zero, else 0), and Metal's compiler
+/// takes a fast operation with infinity as undefined, so the limit is lost.
+fn fast_flags_ok(
+    dx_consts: &[(crate::emit::bitcode::Ty, DxConst)],
+    dx_types: &[DxTypeDef],
+    ty: crate::emit::bitcode::Ty,
+    a: DxV,
+    b: DxV,
+) -> bool {
+    let endless = |v: DxV| match v {
+        DxV::Const(ci) => match dx_consts[ci as usize].1 {
+            DxConst::Float(bits) => {
+                if matches!(dx_types[ty.0 as usize], DxTypeDef::Half) {
+                    bits as u16 & 0x7C00 == 0x7C00
+                } else {
+                    bits & 0x7F80_0000 == 0x7F80_0000
+                }
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    !endless(a) && !endless(b)
+}
+
 /// Recursively lowers a DXIL constant (including `Aggregate` lookup tables) into `air`.
 pub(super) fn lower_const_to_air(
     air: &mut AirModule,
@@ -1246,12 +1323,19 @@ pub(super) fn lower_one_inst(
                         Bin::Or => BinOp::Or,
                         Bin::Xor => BinOp::Xor,
                     };
-                    let fm = if matches!(dx_types[inst.ty.0 as usize], DxTypeDef::Float | DxTypeDef::Half) {
+                    let fm = if matches!(dx_types[inst.ty.0 as usize], DxTypeDef::Float | DxTypeDef::Half)
+                        && fast_flags_ok(ctx.dx_consts, ctx.dx_types, inst.ty, *a, *b_)
+                    {
                         ctx.fast_math
                     } else {
                         0
                     };
                     MappedVal::Val(ctx.air.emit(ab, aty, AirOp::Bin { op: aop, a: aa, b: bb, fast_math: fm }))
+                }
+                DxOp::Cast(op @ (Cast::FpToSi | Cast::FpToUi), v) => {
+                    let aty = ctx.ty_map[inst.ty.0 as usize]?;
+                    let av = ctx.val_of(*v)?;
+                    MappedVal::Val(ctx.lower_float_to_int(ab, av, aty, matches!(op, Cast::FpToUi)))
                 }
                 DxOp::Cast(op, v) => {
                     let aty = ctx.ty_map[inst.ty.0 as usize]?;
@@ -1260,13 +1344,12 @@ pub(super) fn lower_one_inst(
                         Cast::Trunc => CastOp::Trunc,
                         Cast::ZExt => CastOp::ZExt,
                         Cast::SExt => CastOp::SExt,
-                        Cast::FpToUi => CastOp::FpToUi,
-                        Cast::FpToSi => CastOp::FpToSi,
                         Cast::UiToFp => CastOp::UiToFp,
                         Cast::SiToFp => CastOp::SiToFp,
                         Cast::FpTrunc => CastOp::FpTrunc,
                         Cast::FpExt => CastOp::FpExt,
                         Cast::Bitcast => CastOp::Bitcast,
+                        Cast::FpToSi | Cast::FpToUi => unreachable!("lowered above"),
                     };
                     MappedVal::Val(ctx.air.emit(ab, aty, AirOp::Cast { op: aop, v: av }))
                 }
@@ -2253,6 +2336,64 @@ pub(super) fn lower_one_inst(
 mod tests {
     use super::*;
     use crate::emit::bitcode::{Attr, Bin, Term};
+
+    #[test]
+    fn a_fast_float_op_beside_infinity_is_not_fast() {
+        let mut m = DxModule::default();
+        m.fast_math_flags = 0x19;
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let bind_t = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let i8p = m.ptr(i8t);
+        let handle_t = m.named_struct("dx.types.Handle", vec![i8p]);
+        let res_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let void_t = m.void();
+        let bb = m.new_block();
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let tid_f = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let bh_ty = m.func_ty(handle_t, vec![i32t, bind_t, i32t, i1t]);
+        let bh_f = m.function("dx.op.createHandleFromBinding", bh_ty, Some(Attr::ReadNone), false);
+        let rbl_ty = m.func_ty(res_i32, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+        let rbl_f = m.function("dx.op.rawBufferLoad.i32", rbl_ty, Some(Attr::ReadOnly), false);
+        let rbs_ty = m.func_ty(void_t, vec![i32t, handle_t, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        let rbs_f = m.function("dx.op.rawBufferStore.i32", rbs_ty, Some(Attr::NoUnwind), false);
+        let l16_32_ty = m.func_ty(f32t, vec![i32t, i32t]);
+        let l16_32 = m.function("dx.op.legacyF16ToF32", l16_32_ty, Some(Attr::ReadNone), false);
+        let l32_16_ty = m.func_ty(i32t, vec![i32t, f32t]);
+        let l32_16 = m.function("dx.op.legacyF32ToF16", l32_16_ty, Some(Attr::ReadNone), false);
+        let (c0, c1, c4, c93, c130, c139, c140, c217) =
+            (m.i32(0), m.i32(1), m.i32(4), m.i32(93), m.i32(130), m.i32(139), m.i32(140), m.i32(217));
+        let c1_i8 = m.i8(1);
+        let fl = m.bool(false);
+        let iu = m.undef(i32t);
+        let uav_bind = m.aggregate(bind_t, &[c0, c0, c1, c1_i8]);
+        let h_uav = m.call(bb, bh_f, vec![c217, uav_bind, c0, fl]);
+        let tid = m.call(bb, tid_f, vec![c93, c0]);
+        let off = m.bin(bb, Bin::Mul, tid, c4);
+        let ld = m.call(bb, rbl_f, vec![c139, h_uav, off, iu, c1_i8, c4]);
+        let raw = m.extract(bb, ld, 0);
+        let f_in = m.call(bb, l16_32, vec![c130, raw]);
+        let one = m.f32(1.0f32.to_bits());
+        let inf = m.f32(f32::INFINITY.to_bits());
+        let doubled = m.bin(bb, Bin::Mul, f_in, one);
+        let capped = m.bin(bb, Bin::Mul, doubled, inf);
+        let back = m.call(bb, l32_16, vec![c130, capped]);
+        let _ = m.call(bb, rbs_f, vec![c140, h_uav, off, iu, back, iu, iu, iu, c1_i8, c4]);
+        m.terminate(bb, Term::Ret);
+        let slots = vec![TopAbSlot::RootPtr { kind: RootKind::Uav, space: 1, register: 0, byte_offset: 0 }];
+        let bc = lower_compute_module_opts(&m, [32, 1, 1], &slots, false);
+        // The finite product keeps fast flags; one beside infinity does not.
+        let ci = |v: crate::emit::bitcode::V| match v {
+            crate::emit::bitcode::V::Const(i) => DxV::Const(i),
+            _ => panic!("constant"),
+        };
+        let (dcs, dtys) = (m.air_consts(), m.air_types());
+        assert!(!fast_flags_ok(dcs, dtys, f32t, ci(inf), ci(one)));
+        assert!(fast_flags_ok(dcs, dtys, f32t, ci(one), ci(one)));
+        let _ = bc;
+    }
 
     #[test]
     fn lowers_tier1_compute_and_falls_back_on_unsupported() {
@@ -5498,5 +5639,258 @@ mod tests {
             assert!(ll.contains("air.sample_texture_cube_array.v4f32"), "missing cube array sample:\n{ll}");
             assert!(ll.contains("air.get_array_size_texture_cube_array"), "missing cube array size:\n{ll}");
         }
+    }
+
+    #[test]
+    fn geom_stage_omits_air_binop_fast_math_flags() {
+        use crate::emit::container::SigElement;
+        let build_stage = |stage: super::super::metallib::StageKind| -> Vec<u8> {
+            let mut m = DxModule::default();
+            m.fast_math_flags = 0x19;
+            let i32t = m.int(32);
+            let i8t = m.int(8);
+            let f32t = m.float();
+            let void_t = m.void();
+            let bb = m.new_block();
+            let li_ty = m.func_ty(f32t, vec![i32t, i32t, i32t, i8t, i32t]);
+            let li_f = m.function("dx.op.loadInput.f32", li_ty, Some(Attr::ReadNone), false);
+            let so_ty = m.func_ty(void_t, vec![i32t, i32t, i32t, i8t, f32t]);
+            let so_f = m.function("dx.op.storeOutput.f32", so_ty, Some(Attr::NoUnwind), false);
+            let c0 = m.i32(0);
+            let c4 = m.i32(4);
+            let c5 = m.i32(5);
+            let iu = m.undef(i32t);
+            let c0_i8 = m.i8(0);
+            let c1_i8 = m.i8(1);
+            let f1 = m.f32(1.0f32.to_bits());
+            let x = m.call(bb, li_f, vec![c4, c0, c0, c0_i8, iu]);
+            let y = m.call(bb, li_f, vec![c4, c0, c0, c1_i8, iu]);
+            let sum = m.bin(bb, crate::emit::bitcode::Bin::Add, x, y);
+            m.call(bb, so_f, vec![c5, c0, c0, c0_i8, sum]);
+            for ci in 1..4u8 {
+                let ci8 = m.i8(ci);
+                m.call(bb, so_f, vec![c5, c0, c0, ci8, f1]);
+            }
+            m.terminate(bb, DxTerm::Ret);
+            let (inputs, outputs) = if stage == super::super::metallib::StageKind::Vertex {
+                (
+                    vec![SigElement { name: "POSITION".into(), index: 0, kind: 0, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: false }],
+                    vec![SigElement { name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: false }],
+                )
+            } else {
+                (
+                    vec![SigElement { name: "COLOR".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(0), col: 0, cols: 4, usage: 15, half: false }],
+                    vec![SigElement { name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: false }],
+                )
+            };
+            let spec = GfxSpec { stage, inputs: &inputs, outputs: &outputs, prims: &[], mesh: None, threads: None, early_depth: false, dual_source: false };
+            lower_graphics_module_opts(&m, &spec, &[], false).expect("stage lowers").0
+        };
+
+        let vs_bc = build_stage(super::super::metallib::StageKind::Vertex);
+        let ps_bc = build_stage(super::super::metallib::StageKind::Fragment);
+        let dis = "/opt/homebrew/opt/llvm/bin/llvm-dis";
+        let opt = "/opt/homebrew/opt/llvm/bin/opt";
+        if std::path::Path::new(dis).exists() && std::path::Path::new(opt).exists() {
+            for (tag, bc, expect_fmf) in [("vs", &vs_bc, false), ("ps", &ps_bc, true)] {
+                let tmp = std::env::temp_dir().join(format!("hayt-air-fmf-{tag}.bc"));
+                std::fs::write(&tmp, bc).unwrap();
+                let v = std::process::Command::new(opt)
+                    .args(["-mtriple=aarch64-apple-macosx", "-passes=verify", "-disable-output"])
+                    .arg(&tmp)
+                    .output()
+                    .unwrap();
+                assert!(v.status.success(), "opt verify {tag} failed: {}", String::from_utf8_lossy(&v.stderr));
+                let d = std::process::Command::new(dis).arg(&tmp).arg("-o").arg("-").output().unwrap();
+                let _ = std::fs::remove_file(&tmp);
+                assert!(d.status.success());
+                let ll = String::from_utf8_lossy(&d.stdout);
+                if expect_fmf {
+                    assert!(ll.contains("fadd reassoc nsz arcp contract afn float"), "PS should keep 0xf8 FMF:\n{ll}");
+                } else {
+                    assert!(ll.contains("fadd float "), "VS must emit strict fadd without FMF:\n{ll}");
+                    assert!(!ll.contains("contract"), "VS must omit contract flag:\n{ll}");
+                    assert!(!ll.contains("reassoc"), "VS must omit reassoc flag:\n{ll}");
+                }
+            }
+        }
+    }
+
+    /// Float-to-int casts clamp like D3D: NaN gives 0 and values past the
+    /// range saturate at the largest f32 below the integer limit, for signed
+    /// and unsigned, constants and values alike.
+    #[test]
+    fn float_to_int_casts_clamp_and_keep_nan_at_zero() {
+        let mut m = DxModule::default();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let i1t = m.int(1);
+        let f32t = m.float();
+        let bind_t = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let i8p = m.ptr(i8t);
+        let handle_t = m.named_struct("dx.types.Handle", vec![i8p]);
+        let void_t = m.void();
+        let bb = m.new_block();
+        let mk_h_ty = m.func_ty(handle_t, vec![i32t, bind_t, i32t, i1t]);
+        let mk_h = m.function("dx.op.createHandleFromBinding", mk_h_ty, Some(Attr::ReadNone), false);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let tid_f = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let st_ty = m.func_ty(void_t, vec![i32t, handle_t, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        let st_f = m.function("dx.op.rawBufferStore.i32", st_ty, Some(Attr::NoUnwind), false);
+
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c4 = m.i32(4);
+        let c93 = m.i32(93);
+        let c140 = m.i32(140);
+        let c217 = m.i32(217);
+        let c1_i8 = m.i8(1);
+        let c15_i8 = m.i8(15);
+        let off = m.i32(4);
+        let f = m.bool(false);
+        let iu = m.undef(i32t);
+        let f_big = m.f32(3.0e9f32.to_bits());
+        let f_neg = m.f32((-5.0f32).to_bits());
+        let f_nan = m.f32(0x7fc0_0000);
+
+        let uav_bind = m.aggregate(bind_t, &[c0, c0, c1, c1_i8]);
+        let h_uav = m.call(bb, mk_h, vec![c217, uav_bind, c0, f]);
+        let tid = m.call(bb, tid_f, vec![c93, c0]);
+        let tid_f32 = m.cast(bb, Cast::UiToFp, tid, f32t);
+        let s_var = m.cast(bb, Cast::FpToSi, tid_f32, i32t);
+        let u_var = m.cast(bb, Cast::FpToUi, tid_f32, i32t);
+        let s_neg = m.cast(bb, Cast::FpToSi, f_neg, i32t);
+        let u_neg = m.cast(bb, Cast::FpToUi, f_neg, i32t);
+        let s_big = m.cast(bb, Cast::FpToSi, f_big, i32t);
+        let u_big = m.cast(bb, Cast::FpToUi, f_big, i32t);
+        let s_nan = m.cast(bb, Cast::FpToSi, f_nan, i32t);
+        let u_nan = m.cast(bb, Cast::FpToUi, f_nan, i32t);
+        let s0 = m.bin(bb, Bin::Add, s_var, u_var);
+        let s1 = m.bin(bb, Bin::Add, s_neg, u_neg);
+        let s2 = m.bin(bb, Bin::Add, s_big, u_big);
+        let s3 = m.bin(bb, Bin::Add, s_nan, u_nan);
+        let a01 = m.bin(bb, Bin::Add, s0, s1);
+        let a23 = m.bin(bb, Bin::Add, s2, s3);
+        let sum = m.bin(bb, Bin::Add, a01, a23);
+        let _ = m.call(bb, st_f, vec![c140, h_uav, c0, iu, sum, iu, iu, iu, c15_i8, off]);
+        m.terminate(bb, Term::Ret);
+
+        let slots = vec![TopAbSlot::RootPtr { kind: RootKind::Uav, space: 1, register: 0, byte_offset: 0 }];
+        let bc = lower_compute_module(&m, [32, 1, 1], &slots)
+            .unwrap_or_else(|| panic!("lower float-to-int fixture: {:?}", crate::emit::queries::last_why()));
+        let dis = "/opt/homebrew/opt/llvm/bin/llvm-dis";
+        if !std::path::Path::new(dis).exists() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join("hayt-air-float-to-int.bc");
+        std::fs::write(&tmp, &bc).unwrap();
+        let out = std::process::Command::new(dis).arg(&tmp).arg("-o").arg("-").output().unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(out.status.success(), "llvm-dis failed: {}", String::from_utf8_lossy(&out.stderr));
+        let txt = String::from_utf8_lossy(&out.stdout);
+        // Both limits and the zero fallback are present, and the fptosi/fptoui
+        // take a selected value rather than the original float.
+        assert!(txt.contains("fptosi float %") && txt.contains("fptoui float %"), "expected fptosi/fptoui after clamps:\n{txt}");
+        assert_eq!(txt.matches("fptosi float").count(), 4, "expected 4 signed casts:\n{txt}");
+        assert_eq!(txt.matches("fptoui float").count(), 4, "expected 4 unsigned casts:\n{txt}");
+        assert!(txt.contains("2147483520") || txt.contains("0x4EFFFFFF") || txt.contains("2.1474835e+09"), "missing signed high clamp:\n{txt}");
+        assert!(txt.contains("4294967040") || txt.contains("0x4F7FFFFF") || txt.contains("4.2949670e+09"), "missing unsigned high clamp:\n{txt}");
+        assert!(txt.contains("2147483647"), "missing signed integer saturation:\n{txt}");
+        assert!(txt.contains("-1") || txt.contains("4294967295"), "missing unsigned integer saturation:\n{txt}");
+        assert!(txt.contains("fcmp uno float"), "missing NaN test:\n{txt}");
+    }
+
+    /// `waveReadLaneAt` and `quadReadLaneAt` mask the lane they shuffle with
+    /// to the wave (0..31) and the quad (0..3), constant or computed.
+    #[test]
+    fn shuffle_lanes_are_masked_to_wave_and_quad() {
+        let mut m = DxModule::default();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let i1t = m.int(1);
+        let f32t = m.float();
+        let bind_t = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let i8p = m.ptr(i8t);
+        let handle_t = m.named_struct("dx.types.Handle", vec![i8p]);
+        let void_t = m.void();
+        let bb = m.new_block();
+        let mk_h_ty = m.func_ty(handle_t, vec![i32t, bind_t, i32t, i1t]);
+        let mk_h = m.function("dx.op.createHandleFromBinding", mk_h_ty, Some(Attr::ReadNone), false);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let tid_f = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let rli_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let rli_f = m.function("dx.op.waveReadLaneAt.i32", rli_ty, Some(Attr::NoUnwind), false);
+        let rlf_ty = m.func_ty(f32t, vec![i32t, f32t, i32t]);
+        let rlf_f = m.function("dx.op.waveReadLaneAt.f32", rlf_ty, Some(Attr::NoUnwind), false);
+        let qli_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let qli_f = m.function("dx.op.quadReadLaneAt.i32", qli_ty, Some(Attr::NoUnwind), false);
+        let st_ty = m.func_ty(void_t, vec![i32t, handle_t, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        let st_f = m.function("dx.op.rawBufferStore.i32", st_ty, Some(Attr::NoUnwind), false);
+
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c4 = m.i32(4);
+        let c93 = m.i32(93);
+        let c117 = m.i32(117);
+        let c122 = m.i32(122);
+        let c140 = m.i32(140);
+        let c217 = m.i32(217);
+        let c32 = m.i32(32);
+        let c34 = m.i32(34);
+        let c37 = m.i32(37);
+        let c9 = m.i32(9);
+        let c7 = m.i32(7);
+        let c0_i8 = m.i8(0);
+        let c1_i8 = m.i8(1);
+        let f = m.bool(false);
+        let iu = m.undef(i32t);
+
+        let uav_bind = m.aggregate(bind_t, &[c0, c0, c1, c1_i8]);
+        let h_uav = m.call(bb, mk_h, vec![c217, uav_bind, c0, f]);
+        let tid = m.call(bb, tid_f, vec![c93, c0]);
+        // Constant lanes outside the wave/quad, a constant lane inside, and
+        // computed lanes (tid + 32, tid + 7).
+        let k32 = m.call(bb, rli_f, vec![c117, tid, c32]);
+        let k37 = m.call(bb, rli_f, vec![c117, tid, c37]);
+        let k9 = m.call(bb, rli_f, vec![c117, tid, c9]);
+        let dyn_wave = m.bin(bb, Bin::Add, tid, c34);
+        let d32 = m.call(bb, rli_f, vec![c117, tid, dyn_wave]);
+        let kf = m.cast(bb, Cast::UiToFp, tid, f32t);
+        let cf = m.call(bb, rlf_f, vec![c117, kf, c34]);
+        let cf_bits = m.cast(bb, Cast::Bitcast, cf, i32t);
+        let qconst = m.call(bb, qli_f, vec![c122, tid, c7]);
+        let dyn_quad = m.bin(bb, Bin::Add, tid, c9);
+        let qdyn = m.call(bb, qli_f, vec![c122, tid, dyn_quad]);
+        let sum0 = m.bin(bb, Bin::Add, k32, k37);
+        let sum1 = m.bin(bb, Bin::Add, k9, d32);
+        let sum2 = m.bin(bb, Bin::Add, sum0, sum1);
+        let sum3 = m.bin(bb, Bin::Add, cf_bits, qconst);
+        let sum = m.bin(bb, Bin::Add, sum2, sum3);
+        let sum = m.bin(bb, Bin::Add, sum, qdyn);
+        let _ = m.call(bb, st_f, vec![c140, h_uav, c0, iu, sum, iu, iu, iu, c0_i8, c4]);
+        m.terminate(bb, Term::Ret);
+
+        let slots = vec![TopAbSlot::RootPtr { kind: RootKind::Uav, space: 1, register: 0, byte_offset: 0 }];
+        let bc = lower_compute_module(&m, [32, 1, 1], &slots).expect("lower shuffle fixture");
+        let dis = "/opt/homebrew/opt/llvm/bin/llvm-dis";
+        if !std::path::Path::new(dis).exists() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join("hayt-air-shuffle-lanes.bc");
+        std::fs::write(&tmp, &bc).unwrap();
+        let out = std::process::Command::new(dis).arg(&tmp).arg("-o").arg("-").output().unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(out.status.success(), "llvm-dis failed: {}", String::from_utf8_lossy(&out.stderr));
+        let txt = String::from_utf8_lossy(&out.stdout);
+        // Masked wave lanes: constants 32 -> 0, 37 -> 5, 9 -> 9; computed `and i32 %.., 31`.
+        assert!(txt.contains("@air.simd_shuffle.u.i32(i32 %") && txt.contains(", i16 0)"), "constant wave lane 32 should mask to 0:\n{txt}");
+        assert!(txt.contains(", i16 5)"), "constant wave lane 37 should mask to 5:\n{txt}");
+        assert!(txt.contains(", i16 9)"), "constant wave lane 9 should stay 9:\n{txt}");
+        assert!(txt.contains("@air.simd_shuffle.f32(float %") && txt.contains(", i16 2)"), "constant float wave lane 34 should mask to 2:\n{txt}");
+        assert!(txt.contains("and i32 %") && txt.contains(", 31"), "computed wave lane mask should be 31:\n{txt}");
+        // Masked quad lanes: constant 7 -> 3; computed mask 3.
+        assert!(txt.contains("@air.quad_shuffle.u.i32(i32 %") && txt.contains(", i16 3)"), "constant quad lane should fold to 3:\n{txt}");
+        assert!(txt.contains("and i32 %") && txt.contains(", 3\n"), "quad lane mask should be 3:\n{txt}");
+        assert!(txt.contains("trunc i32") && txt.contains("to i16"), "masked lane should narrow to i16:\n{txt}");
     }
 }

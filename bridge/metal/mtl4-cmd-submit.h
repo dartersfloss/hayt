@@ -18,6 +18,8 @@
 #define M4_CE_ALL3 (MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure)
 #define M4_ALL_RENDER (MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh)
 
+#include "barrier-chains.h"
+
 static void mtl4_dispatch_clamp_batch(
     id<MTL4ComputeCommandEncoder> ce4, id<MTL4ArgumentTable> at_c,
     id<MTLBuffer> scratch, u64 jobs_off, u64 n_jobs) API_AVAILABLE(macos(26.0))
@@ -323,6 +325,7 @@ static int mtl4_shadow_encode(
     *ce4_io = ce4;
     if (!ce4) return 0;
     [ce4 waitForFence:mtl4_fence beforeEncoderStages:ce_all];
+    barrier_chains_reset();
     [ce4 setArgumentTable:at_c];
     [ce4 setComputePipelineState:original];
     [ce4 dispatchThreadgroupsWithIndirectBuffer:route.gpuAddress
@@ -723,6 +726,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         } else { gt_cur = NULL; } \
         ce4 = [cb4 computeCommandEncoder]; \
         if (!ce4) { ok = 0; break; } \
+        barrier_chains_reset(); \
         [ce4 setArgumentTable:at_c]; \
         [ce4 waitForFence:mtl4_fence beforeEncoderStages:M4_CE_ALL3]; \
         if (mtl4_rfence_armed) [ce4 waitForFence:mtl4_rfence beforeEncoderStages:M4_CE_ALL3]; \
@@ -855,24 +859,24 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     atomic_store(&cb_last_commit_ns, now_ns()); \
     if (cb_wrote_fg_snap && mtl4_fg_done_val > 0 && mtl4_fg_ev) { \
         if (mtl4_fg_ev.signaledValue < mtl4_fg_done_val) { \
-            [q4 waitForEvent:mtl4_fg_ev value:mtl4_fg_done_val]; \
+            hg_wait(q4, mtl4_fg_ev, mtl4_fg_done_val); \
         } \
         mtl4_fg_done_val = 0; \
     } \
     if (cb_wrote_fg_snap && mtl4_disp_done_val > 0 && mtl4_disp_ev) { \
         if (mtl4_disp_ev.signaledValue < mtl4_disp_done_val) { \
-            [q4 waitForEvent:mtl4_disp_ev value:mtl4_disp_done_val]; \
+            hg_wait(q4, mtl4_disp_ev, mtl4_disp_done_val); \
         } \
         mtl4_disp_done_val = 0; \
     } \
     cb_wrote_fg_snap = 0; \
-    [q4 commit:&cb4 count:1 options:_mopts]; \
+    hg_hand(q4, cb4, _mopts); \
     mid_committed = 1; \
     mtl4_last_on_m3 = 0; \
     if (wait_cpu) { \
         u64 _wv = ++mtl4_xval; \
-        [q4 signalEvent:mtl4_xev value:_wv]; \
-        [mtl4_xev waitUntilSignaledValue:_wv timeoutMS:(u64)mtl4_wait_secs() * 1000ull]; \
+        hg_tell(q4, mtl4_xev, _wv); \
+        hg_reached(mtl4_xev, _wv, (u64)mtl4_wait_secs() * 1000000000ull); \
     } \
     slot = (int)(mtl4_ring_idx++ & (MTL4_CMD_RING - 1)); \
     if (!mtl4_wait_sem(mtl4_sem[slot], "mid_cb")) { ok = 0; break; } \
@@ -1027,6 +1031,19 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                     mtl4_need_queue_bar = 1;
                     break;
+                }
+                if (len == 2 && (bflags & (1ULL << 10))) {
+                    // Read-to-read tracking record from list/metal.rs: it never needs a barrier
+                    // of its own. barrier_chains() updates the chain state and returns only the
+                    // stages a barrier must wait for (bits 0..3, bit 8 for visibility), or 0
+                    // when the transition is pure read-to-read and nothing is added: then no
+                    // barrier is inserted. Outside an open compute encoder there is no chain.
+                    if (!ce4) break;
+                    u64 need = barrier_chains(bflags);
+                    if (!need) break;
+                    bflags = need;
+                } else if (ce4) {
+                    bflags = barrier_chains(bflags);
                 }
                 MTLStages b_ce = 0, a_ce = 0;
                 if (bflags & 1ULL) b_ce |= MTLStageDispatch;
@@ -1352,8 +1369,6 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 u64 off = ~0ull;
                 if (o[0] == 2) {
                     M4_GT_OWN(o[8]);
-                    M4_PREP_DISPATCH();
-                    if (!ok) break;
                     int direct = direct_dispatch(o, direct_ind_c);
                     u64 ind_addr = 0;
                     if (direct) {
@@ -1361,19 +1376,33 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         ind_addr = ind_buf ? (ind_buf.gpuAddress + o[2]) : o[1];
                         enum indirect_fence reason = indirect_fence_for(direct_ind_c, ind_c_saw_barrier,
                             cur_cpipe && cur_cpipe != o[8], previous_indirect_buffer, ind_addr);
-                        if (compute_wrote_since_enc && reason != IND_NONE) {
-                            M4_END_CE4();
-                            M4_PREP_DISPATCH();
-                            if (!ok) break;
-                            if (profile_cpu) {
-                                atomic_fetch_add(&ind_direct_splits, 1);
-                                if (reason == IND_SWITCH) atomic_fetch_add(&ind_switch_splits, 1);
+                        if (ce4 && compute_wrote_since_enc && reason != IND_NONE) {
+                            if (clamp_barrier) {
+                                // Coalesce a device-visible dispatch barrier into M4_PREP_DISPATCH()
+                                // instead of closing and reopening the compute encoder.
+                                ce4_bar_disp |= MTLStageDispatch;
+                                ce4_vis_disp = 1;
+                                compute_dirty = 0;
+                                compute_wrote_since_enc = 0;
+                                ind_c_saw_barrier = 0;
+                            } else {
+                                M4_END_CE4();
+                                if (profile_cpu) {
+                                    atomic_fetch_add(&ind_direct_splits, 1);
+                                    if (reason == IND_SWITCH) atomic_fetch_add(&ind_switch_splits, 1);
+                                }
                             }
                         }
+                        M4_PREP_DISPATCH();
+                        if (!ok) break;
                         off = 0;
-                    } else if (clamped_at && clamped_at[k]) {
+                    } else {
+                        M4_PREP_DISPATCH();
+                        if (!ok) break;
+                    }
+                    if (!direct && clamped_at && clamped_at[k]) {
                         off = clamped_at[k];
-                    } else if (scratch && clamped_at) {
+                    } else if (!direct && scratch && clamped_at) {
                         u64 n_jobs = 0, crossed_merged = 0;
                         int crossed_bar = 0;
                         for (u64 si = at, sk = k; si < a->words;) {
@@ -4067,8 +4096,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (!ok) break;
                 if (!o[0] && drain_gpu_shared_enabled() && drain_shared_ev) {
                     u64 _dv = atomic_fetch_add_explicit(&drain_ev_seq, 1, memory_order_acq_rel) + 1;
-                    [q4 signalEvent:drain_shared_ev value:_dv];
-                    [q4 waitForEvent:drain_shared_ev value:_dv];
+                    hg_tell(q4, drain_shared_ev, _dv);
+                    hg_wait_own(q4, drain_shared_ev, _dv);
                     mtl4_need_queue_bar = 1;
                 }
                 break;
@@ -4109,7 +4138,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 u64 err_serial = ++last_serial;
                 if (scratch_used_slot >= 0) m4_scratch_serial[scratch_used_slot] = err_serial;
                 if (rt_used_slot >= 0) m4_rt_serial[rt_used_slot] = err_serial;
-                if (event) [q4 signalEvent:event value:err_serial];
+                if (event) hg_tell(q4, event, err_serial);
             }
             if (gt4_heap) mtl4_gt_release(gt4_heap);
             if (unres_list) { for (id<MTLAllocation> al in unres_list) unresident(al); }
@@ -4167,18 +4196,18 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         atomic_store(&cb_last_commit_ns, now_ns());
         if (cb_wrote_fg_snap && mtl4_fg_done_val > 0 && mtl4_fg_ev) {
             if (mtl4_fg_ev.signaledValue < mtl4_fg_done_val) {
-                [q4 waitForEvent:mtl4_fg_ev value:mtl4_fg_done_val];
+                hg_wait(q4, mtl4_fg_ev, mtl4_fg_done_val);
             }
             mtl4_fg_done_val = 0;
         }
         if (cb_wrote_fg_snap && mtl4_disp_done_val > 0 && mtl4_disp_ev) {
             if (mtl4_disp_ev.signaledValue < mtl4_disp_done_val) {
-                [q4 waitForEvent:mtl4_disp_ev value:mtl4_disp_done_val];
+                hg_wait(q4, mtl4_disp_ev, mtl4_disp_done_val);
             }
             mtl4_disp_done_val = 0;
         }
-        [q4 commit:&cb4 count:1 options:opts];
-        [q4 signalEvent:event value:serial];
+        hg_hand(q4, cb4, opts);
+        hg_tell(q4, event, serial);
         if (stamped_mark) mtl4_mark_expected = serial;
         mtl4_last_on_m3 = 0;
 

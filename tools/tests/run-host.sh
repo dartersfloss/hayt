@@ -33,13 +33,28 @@ sh tools/tests/bridge-abi-parity.sh
 step "CLI config resolver & doctor --json"
 sh tools/tests/config-resolver.sh
 
+PYTHON_BIN=python3
+for py in \
+    python3 \
+    /opt/homebrew/bin/python3.13 \
+    /opt/homebrew/bin/python3.12 \
+    /opt/homebrew/bin/python3.11 \
+    /usr/local/bin/python3.13 \
+    /usr/local/bin/python3.12 \
+    /usr/local/bin/python3.11; do
+    if command -v "$py" >/dev/null 2>&1 && "$py" -c "import tomllib" >/dev/null 2>&1; then
+        PYTHON_BIN="$py"
+        break
+    fi
+done
+
 step "Clean-room benchmark suite unit tests"
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/bench -p "test_*.py" -v
+PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" -m unittest discover -s tools/bench -p "test_*.py" -v
 
 step "Bailout-safe live smoke harness self-tests"
-PYTHONDONTWRITEBYTECODE=1 python3 tools/tests/live-smoke.py --self-test
+PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" tools/tests/live-smoke.py --self-test
 
-step "Swift launcher unit test suites (BindingTests, Updates, CommunityTests, Launcher)"
+step "Swift launcher unit test suites (BindingTests, Updates, CommunityTests, Launcher, BenchmarkReportTests)"
 swiftc apps/launcher/Bindings.swift tools/tests/BindingTests.swift -o "$TMP/binding-tests"
 "$TMP/binding-tests"
 swiftc apps/launcher/Update.swift tools/tests/Updates.swift -o "$TMP/update-tests"
@@ -50,8 +65,11 @@ swiftc apps/launcher/Bindings.swift apps/launcher/Launch.swift apps/launcher/Run
 swiftc apps/launcher/Bindings.swift apps/launcher/Launch.swift apps/launcher/RunConfig.swift \
     tools/tests/Launcher.swift -o "$TMP/launcher-tests"
 "$TMP/launcher-tests"
+swiftc apps/launcher/Bindings.swift apps/launcher/Launch.swift apps/launcher/RunConfig.swift \
+    apps/launcher/BenchmarkReport.swift tools/tests/BenchmarkReportTests.swift -o "$TMP/benchmark-report-tests"
+"$TMP/benchmark-report-tests"
 
-step "Full 13-file SwiftUI launcher type-check"
+step "Full 14-file SwiftUI launcher type-check"
 if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
     SWIFTC_CHECK="env DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swiftc"
 else
@@ -71,7 +89,8 @@ $SWIFTC_CHECK \
     apps/launcher/Displays.swift \
     apps/launcher/App.swift \
     apps/launcher/CommunityModel.swift \
-    apps/launcher/Community.swift
+    apps/launcher/Community.swift \
+    apps/launcher/BenchmarkReport.swift
 
 for test_script in \
     tools/tests/bridge-config-apply.sh \
@@ -80,6 +99,7 @@ for test_script in \
     tools/tests/residency-teardown.sh \
     tools/tests/visual-shot-roundtrip.sh \
     tools/tests/present-in-turn.sh \
+    tools/tests/fg-presenter.sh \
     tools/tests/mtl4-cmd.sh \
     tools/tests/fg-settle.sh \
     tools/tests/fg-settle-hud.sh \
@@ -118,7 +138,8 @@ for test_script in \
     tools/tests/tile-kinds.sh \
     tools/tests/metal-occlusion.sh \
     tools/tests/character-graph.sh \
-    tools/tests/direct-textures.sh
+    tools/tests/direct-textures.sh \
+    tools/tests/barrier-chains.sh
 do
     step "$test_script"
     sh "$test_script"

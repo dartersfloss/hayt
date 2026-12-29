@@ -110,7 +110,7 @@ In everything you write for this repository (code, comments, docs, tests, commit
 
 - **Never include** a hash of a title executable (whole or shortened).
 - **Never include** a retail build or version number of a title (`1.0...` style). Write "the supported build".
-- **Never name or link** another GitHub repository or project except dependencies downloaded by scripts here and license entries in `NOTICE`. Credit for adapted code reads `"earlier GPL-3.0-or-later projects (see NOTICE)"`.
+- **Never name or link** another GitHub repository or project except dependencies downloaded by scripts here, license entries in `NOTICE`, and public text-only benchmark tracker links (zero game assets, binaries, hashes, or screenshots). Credit for adapted code reads `"earlier GPL-3.0-or-later projects (see NOTICE)"`.
 - Code patches identify builds by comparing the bytes they replace, never by hash or version.
 - **Mark every hardware-specific fix or tuning by Apple GPU family** (Apple 7–10), gate defaults to the families it applies to, and note plainly when something was measured on a single chip only.
 - **Never commit** title files, assets, executables, DLLs, shader bytecode, textures, saves, dumps, screenshots, logs, `hayt.toml`, or local user paths. Always run `cargo xtask policy` before committing.

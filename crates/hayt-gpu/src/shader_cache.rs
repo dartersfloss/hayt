@@ -214,10 +214,17 @@ pub fn halves_shared_lds() -> bool {
 }
 
 /// Whether one-wave groups that share LDS get the exact order of
-/// `hayt_shader::emit::Options::lds_order` where there is one
+/// `hayt_shader::emit::Options::lds_order` in every program
 /// (`HAYT_HALVES_LDS_ORDER=1`; the rule is in `mac_switches`).
 pub fn halves_lds_order() -> bool {
     crate::mac_switches::lds_order()
+}
+
+/// Whether the program in `container` gets that order: with
+/// `HAYT_HALVES_LDS_ORDER=1`, or when the switch (or its default list)
+/// names the program's hash. What `run` applies per program.
+pub fn halves_lds_order_for(container: &[u8]) -> bool {
+    crate::mac_switches::lds_order_for(container)
 }
 
 /// Whether lane reads across 32-lane halves are handed over through
@@ -750,7 +757,7 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     let key = if options.dxil_fast_math {
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        h.update(b"dxil fast math");
+        h.update(b"dxil fast math 2");
         *h.finalize().as_bytes()
     } else {
         key
@@ -1023,7 +1030,7 @@ fn ray_queries_key(key: [u8; 32], positions_pool: bool, ray_own_lanes: bool) -> 
     *h.finalize().as_bytes()
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn positions_pool_setting(metal_rt: bool, raw_mb: Option<&str>) -> bool {
     metal_rt
         && raw_mb
@@ -1036,7 +1043,21 @@ fn positions_pool_setting(metal_rt: bool, raw_mb: Option<&str>) -> bool {
 /// env rule as runtime so prewarmed shader cache keys match `hayt-rt.exe` when `HAYT_RAY_QUERIES=1`.
 fn positions_pool() -> bool {
     #[cfg(windows)]
-    return crate::metal::rt::positions_on();
+    {
+        let active = crate::metal::rt::positions_on();
+        if !active {
+            static WARNED: OnceLock<()> = OnceLock::new();
+            let raw = std::env::var("HAYT_METAL_RT_POSITIONS_MB").ok();
+            if positions_pool_setting(crate::mac_switches::metal_rt(), raw.as_deref()) {
+                WARNED.get_or_init(|| {
+                    tracing::warn!(
+                        "ray queries: HAYT_METAL_RT_POSITIONS_MB is configured but the RT positions pool is unavailable; hashing \"no positions\" into shader cache keys (expect shader cache misses)"
+                    );
+                });
+            }
+        }
+        return active;
+    }
     #[cfg(target_os = "macos")]
     {
         static ON: OnceLock<bool> = OnceLock::new();
@@ -1107,6 +1128,16 @@ pub(crate) fn host_shader_with(
     container: &[u8],
     options: hayt_shader::emit::Options,
 ) -> (Result<HostShader, String>, bool) {
+    let (res, hit, _) = host_shader_with_path(container, options);
+    (res, hit)
+}
+
+/// [`host_shader_with`] also returning the cache file path when the entry was
+/// read from or written to the on-disk shader cache (`HAYT_LEAN_SHADERS`).
+pub(crate) fn host_shader_with_path(
+    container: &[u8],
+    options: hayt_shader::emit::Options,
+) -> (Result<HostShader, String>, bool, Option<PathBuf>) {
     let edits = code_edits(container);
     let mut options = options;
     let hash16 = blake3::hash(container).to_hex()[..16].to_owned();
@@ -1221,7 +1252,7 @@ pub(crate) fn host_shader_with(
             let made = translate(container);
             let report = hayt_shader::emit::last_halves_report();
             tracing::info!(hash = %hash, ok = made.is_ok(), report = ?report, "halves report");
-            return (made, false);
+            return (made, false, None);
         }
     }
     let build = translation_build(options);
@@ -1289,8 +1320,8 @@ pub(crate) fn host_shader_with(
     });
     let build = filled.as_ref().unwrap_or(build);
     match CACHE.get() {
-        Some(cache) => cached(cache, build, container, translate),
-        None => (translate(container), false),
+        Some(cache) => cached_with_path(cache, build, container, translate),
+        None => (translate(container), false, None),
     }
 }
 
@@ -1479,12 +1510,44 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
 }
 
+/// Reads only the translated `dxil` payload bytes from a `VSH2` shader cache
+/// entry, without decoding the rest of [`HostShader`].
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn read_cached_dxil(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    const MAX_DXIL: usize = 64 * 1024 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+    if &header[..4] != MAGIC {
+        return None;
+    }
+    let len = u32::from_le_bytes(header[8..12].try_into().ok()?) as usize;
+    if len == 0 || len > MAX_DXIL {
+        return None;
+    }
+    let mut dxil = vec![0u8; len];
+    file.read_exact(&mut dxil).ok()?;
+    Some(dxil)
+}
+
+#[cfg(test)]
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> (Result<HostShader, String>, bool) {
+    let (res, hit, _) = cached_with_path(cache, build, container, translate);
+    (res, hit)
+}
+
+fn cached_with_path(
+    cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> (Result<HostShader, String>, bool, Option<PathBuf>) {
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
@@ -1509,7 +1572,7 @@ fn cached(
         if let Some(shader) = made() {
             MISSES.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader translated and cached");
-            return (shader, false);
+            return (shader, false, Some(path));
         }
         if let Some(shader) = crate::read_file(&path).ok().and_then(|b| decode(&b)) {
             let hit = !converter.ran.load(Ordering::Relaxed);
@@ -1520,7 +1583,7 @@ fn cached(
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader {what}");
-            return (shader, hit);
+            return (shader, hit, Some(path));
         }
         tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
         let _ = std::fs::remove_file(&path);
@@ -1530,6 +1593,7 @@ fn cached(
     (
         made().unwrap_or_else(|| (converter.translate)(container)),
         false,
+        None,
     )
 }
 
@@ -2023,6 +2087,17 @@ mod tests {
         assert_eq!(translation_build(off), translation_build(hayt_shader::emit::Options { frame_seconds_at: None, ..off }));
     }
 
+    /// The LDS order (`Options::lds_order`) changes the translation, so the
+    /// cache keys on it; off, the key is the one without it, so only the
+    /// programs it is on for get new entries.
+    #[test]
+    fn the_cache_keys_on_lds_order() {
+        let off = hayt_shader::emit::Options::default();
+        let on = hayt_shader::emit::Options { lds_order: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(translation_build(off), translation_build(hayt_shader::emit::Options { lds_order: false, ..off }));
+    }
+
     /// Lane-dependent inputs kept out of the values one per console wave
     /// (`Options::halves_uniform_strict`) change translations, so the cache
     /// keys on it; off, the key is the one without it.
@@ -2362,6 +2437,21 @@ mod tests {
         let refusal = Err("GFX10 code at 0x10: x is not supported".to_owned());
         assert_eq!(decode(&encode(&refusal)), Some(refusal));
         assert_eq!(decode(&[b"VSHE".as_slice(), &[0xff]].concat()), None);
+    }
+
+    #[test]
+    fn read_cached_dxil_reads_only_payload() {
+        let s = shader();
+        let bytes = encode(&Ok(s.clone()));
+        let dir = std::env::temp_dir().join(format!("hayt-dxil-read-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("entry.bin");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(read_cached_dxil(&path).as_deref(), Some(s.dxil.as_slice()));
+        let refusal_path = dir.join("refusal.bin");
+        std::fs::write(&refusal_path, encode(&Err("bad".into()))).unwrap();
+        assert_eq!(read_cached_dxil(&refusal_path), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
