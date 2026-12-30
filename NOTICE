@@ -19,6 +19,10 @@ parts derived from them is preserved; this release carries no change to their
 licence.
 
 Adapted code
+- crates/hayt-gpu/src/metal/memory.rs and crates/hayt-gpu/src/watch.rs: the
+  write watch keeps its blocks open while a Metal buffer is made over them,
+  adapted from Silica (https://github.com/Silica01/Silica, commit 510df82,
+  GPL-3.0-or-later), changed for Hayt.
 ------------
 - bridge/metal/fg-presenter.h: deferred drawable acquisition architecture
   adapted from munder6's WinMac contribution
