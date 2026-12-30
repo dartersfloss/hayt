@@ -19,6 +19,11 @@ parts derived from them is preserved; this release carries no change to their
 licence.
 
 Adapted code
+- crates/hayt-shader/src/emit/lower.rs and lower/ds.rs: the barriers that
+  order buffer and texture accesses across the halves of a console wave fence
+  those too, adapted from ZverDVD by Animacustoms
+  (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
+  GPL-3.0-or-later), changed for Hayt.
 ------------
 - bridge/metal/fg-presenter.h: deferred drawable acquisition architecture
   adapted from munder6's WinMac contribution
