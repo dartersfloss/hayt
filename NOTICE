@@ -19,6 +19,8 @@ parts derived from them is preserved; this release carries no change to their
 licence.
 
 Adapted code
+- bridge/metal/mtl4-cmd-state.h (rt_bottom4): a ray tracing geometry without a
+  triangle has an address (commit 370b36a).
 ------------
 - bridge/metal/fg-presenter.h: deferred drawable acquisition architecture
   adapted from munder6's WinMac contribution
