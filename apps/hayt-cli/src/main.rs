@@ -758,9 +758,49 @@ fn find_mast_container_dir(
     rt_exe: Option<&Path>,
     allow_bootstrap: bool,
 ) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    let containers_root = PathBuf::from(home).join("Library/Application Support/Mast/Containers");
+    let containers_root = mast_containers_root()?;
     find_mast_container_dir_in(mast_fw, rt_exe, allow_bootstrap, &containers_root)
+}
+
+fn mast_containers_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(home).join("Library/Application Support/Mast/Containers"))
+}
+
+fn inspect_mast_container_dir(
+    mast_bin: &Path,
+    rt_exe: &Path,
+    allow_bootstrap: bool,
+    containers_root: &Path,
+) -> Result<Option<PathBuf>> {
+    let inspect = || -> Result<Option<String>> {
+        let out = Command::new(mast_bin).arg("inspect").arg(rt_exe).output()?;
+        if !out.status.success() {
+            bail!("mast inspect exited with {}", out.status);
+        }
+        Ok(parse_mast_inspect_container_id(&String::from_utf8_lossy(
+            &out.stdout,
+        )))
+    };
+    let mut cid = inspect()?;
+    if cid.is_none() && allow_bootstrap {
+        bootstrap_mast_container(mast_bin, rt_exe);
+        cid = inspect().ok().flatten();
+    }
+    let Some(cid) = cid else {
+        return Ok(None);
+    };
+    if let Ok(out) = Command::new(mast_bin)
+        .args(["containers", "path", &cid])
+        .output()
+        && out.status.success()
+    {
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if path.starts_with('/') {
+            return Ok(Some(PathBuf::from(path)));
+        }
+    }
+    Ok(Some(containers_root.join(cid)))
 }
 
 fn find_mast_container_dir_in(
@@ -773,38 +813,12 @@ fn find_mast_container_dir_in(
     if !mast_bin.is_file() {
         return None;
     }
-    if let Some(exe) = rt_exe.filter(|p| p.is_file()) {
-        let inspect = |bin: &Path, target: &Path| {
-            Command::new(bin)
-                .arg("inspect")
-                .arg(target)
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| parse_mast_inspect_container_id(&String::from_utf8_lossy(&o.stdout)))
-        };
-        if let Some(mut cid) = inspect(&mast_bin, exe) {
-            if cid.is_none() && allow_bootstrap {
-                bootstrap_mast_container(&mast_bin, exe);
-                cid = inspect(&mast_bin, exe).flatten();
-            }
-            if let Some(cid) = cid {
-                if let Ok(out) = Command::new(&mast_bin)
-                    .args(["containers", "path", &cid])
-                    .output()
-                    && out.status.success()
-                {
-                    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                    if path.starts_with('/') {
-                        return Some(PathBuf::from(path));
-                    }
-                }
-                return Some(containers_root.join(cid));
-            }
-            // `mast inspect` succeeded and confirmed this executable has no container yet;
-            // do not fall back to `mast containers` and grab an unrelated hayt-rt.exe container.
-            return None;
-        }
+    if let Some(exe) = rt_exe.filter(|p| p.is_file())
+        && let Ok(container) =
+            inspect_mast_container_dir(&mast_bin, exe, allow_bootstrap, containers_root)
+    {
+        // A successful inspect can also confirm this executable has no container yet.
+        return container;
     }
     let out = Command::new(&mast_bin).arg("containers").output().ok()?;
     if !out.status.success() {
@@ -1092,6 +1106,110 @@ fn parse_run_prewarm_action(raw: &str) -> Option<(&'static str, bool)> {
     }
 }
 
+fn mast_c_drive_cache_path(path: &str) -> Option<PathBuf> {
+    let [b'C' | b'c', b':', b'\\' | b'/', ..] = path.as_bytes() else {
+        return None;
+    };
+    let mut relative = PathBuf::new();
+    for part in path[3..].split(['\\', '/']) {
+        match part {
+            "" | "." => {}
+            // Keep a rooted guest path on its drive when resolving `..`.
+            ".." => {
+                relative.pop();
+            }
+            _ => relative.push(part),
+        }
+    }
+    Some(relative)
+}
+
+fn configure_mast_native_prewarm_cache(
+    cmd: &mut Command,
+    repo_root: &Path,
+    resolved: &ResolvedConfig,
+    check: bool,
+    no_build: bool,
+) -> Result<Option<&'static str>> {
+    if resolved.host.runtime != WineRuntime::Arm64Mast {
+        return Ok(None);
+    }
+    let cache = resolved.get("HAYT_CACHE_DIR");
+    let is_default = cache.is_empty();
+    let relative = if is_default {
+        PathBuf::from("hayt/cache")
+    } else if let Some(path) = mast_c_drive_cache_path(cache) {
+        path
+    } else {
+        return Ok(None);
+    };
+
+    if (is_default || resolved.get("HAYT_METAL_CACHE").is_empty())
+        && let Some(metal_cache) = default_host_cache_dir()
+    {
+        if !is_default {
+            // Match the Mast host's archive root without letting the bridge
+            // create a cache inside the checkout.
+            hayt_core::policy::ensure_outside_repo(&repo_root.join(&metal_cache))?;
+        } else if !check {
+            let _ = std::fs::create_dir_all(&metal_cache);
+        }
+        cmd.env("HAYT_METAL_CACHE", metal_cache);
+    }
+
+    let Some(fw) = find_mast_framework(repo_root) else {
+        if check {
+            return Ok(Some("mast-not-found"));
+        }
+        if is_default {
+            return Ok(None);
+        }
+        bail!("Mast framework not found while resolving prewarm cache {cache}");
+    };
+    let rt_exe = repo_root.join("target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe");
+    if !check && !no_build && !rt_exe.is_file() {
+        ensure_x86_64_runtime(repo_root, &rt_exe)?;
+    }
+    let container = if is_default {
+        find_mast_container_dir(&fw, Some(&rt_exe), !check)
+    } else if rt_exe.is_file()
+        && let Some(containers_root) = mast_containers_root()
+    {
+        // A named cache belongs to this guest, so require its inspected container ID.
+        inspect_mast_container_dir(&mast_cli_bin(&fw), &rt_exe, !check, &containers_root)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let Some(container) = container else {
+        if check {
+            return Ok(Some("mast-cache-not-initialized"));
+        }
+        if !is_default {
+            bail!(
+                "could not resolve Mast container for {} to prewarm cache {cache}",
+                rt_exe.display()
+            );
+        }
+        eprintln!(
+            "hayt: warning: could not resolve Mast container for {}; prewarmed shaders will use the default host cache instead of Mast's C:\\hayt\\cache",
+            rt_exe.display()
+        );
+        return Ok(None);
+    };
+    let host_cache = container.join(relative);
+    if !check {
+        eprintln!(
+            "hayt: prewarming Mast shader cache -> {}",
+            host_cache.display()
+        );
+    }
+    // `translate --cache` checks the asset policy before creating cache directories.
+    cmd.env("HAYT_CACHE_DIR", host_cache);
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_native_prewarm(
     repo_root: &Path,
@@ -1147,22 +1265,13 @@ fn run_native_prewarm(
             .env("HAYT_HOST_CAPS", resolved.host.to_spec())
             .envs(resolved.env_map())
             .env("HAYT_PREWARM", "auto");
-        if resolved.get("HAYT_CACHE_DIR").is_empty()
-            && resolved.host.runtime == WineRuntime::Arm64Mast
+        if let Some(reason) =
+            configure_mast_native_prewarm_cache(&mut cmd, repo_root, resolved, true, no_build)?
         {
-            if let Some(mc) = default_host_cache_dir() {
-                cmd.env("HAYT_METAL_CACHE", &mc);
-            }
-            let rt_exe = repo_root.join("target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe");
-            let Some(fw) = find_mast_framework(repo_root) else {
-                println!("{{\"warm\":false,\"mode\":\"auto\",\"reason\":\"mast-not-found\",\"has_early_pipelines\":false}}");
-                return Ok(ExitCode::from(3));
-            };
-            let Some(container) = find_mast_container_dir(&fw, Some(&rt_exe), false) else {
-                println!("{{\"warm\":false,\"mode\":\"auto\",\"reason\":\"mast-cache-not-initialized\",\"has_early_pipelines\":false}}");
-                return Ok(ExitCode::from(3));
-            };
-            cmd.env("HAYT_CACHE_DIR", container.join("hayt/cache"));
+            println!(
+                "{{\"warm\":false,\"mode\":\"auto\",\"reason\":\"{reason}\",\"has_early_pipelines\":false}}"
+            );
+            return Ok(ExitCode::from(3));
         }
         let status = cmd.status().context("checking native shader cache warmness")?;
         return Ok(ExitCode::from(status.code().unwrap_or(3) as u8));
@@ -1206,34 +1315,7 @@ fn run_native_prewarm(
     if std::env::var_os("PTHREAD_YIELD_TO_ZERO").is_none() {
         cmd.env("PTHREAD_YIELD_TO_ZERO", "0");
     }
-    if resolved.get("HAYT_CACHE_DIR").is_empty()
-        && resolved.host.runtime == WineRuntime::Arm64Mast
-    {
-        if let Some(mc) = default_host_cache_dir() {
-            let _ = std::fs::create_dir_all(&mc);
-            cmd.env("HAYT_METAL_CACHE", &mc);
-        }
-        let rt_exe = repo_root.join("target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe");
-        if let Some(fw) = find_mast_framework(repo_root) {
-            if !no_build && !rt_exe.is_file() {
-                ensure_x86_64_runtime(repo_root, &rt_exe)?;
-            }
-            if let Some(container) = find_mast_container_dir(&fw, Some(&rt_exe), true) {
-                let mast_cache = container.join("hayt/cache");
-                let _ = std::fs::create_dir_all(&mast_cache);
-                eprintln!(
-                    "hayt: prewarming Mast shader cache -> {}",
-                    mast_cache.display()
-                );
-                cmd.env("HAYT_CACHE_DIR", &mast_cache);
-            } else {
-                eprintln!(
-                    "hayt: warning: could not resolve Mast container for {}; prewarmed shaders will use the default host cache instead of Mast's C:\\hayt\\cache",
-                    rt_exe.display()
-                );
-            }
-        }
-    }
+    configure_mast_native_prewarm_cache(&mut cmd, repo_root, resolved, false, no_build)?;
     let status = cmd.status().context("running native offline prewarm")?;
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
