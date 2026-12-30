@@ -32,7 +32,7 @@ struct CommunityPresets: View {
     @ObservedObject var s: Session
     @StateObject private var store = CommunityStore()
     @ViewState private var copiedID: String?
-    @ViewState private var restoring: SavedConfig?
+    @ViewState private var undoSettings: Settings?
     @ViewState private var renaming: SavedConfig?
     @ViewState private var newName = ""
     @ViewState private var saveName = ""
@@ -53,10 +53,20 @@ struct CommunityPresets: View {
                 }
             }
             if let message = store.message {
-                HStack {
+                HStack(spacing: 12) {
                     Text(message)
                     Spacer()
-                    Button("OK") { store.message = nil }.buttonStyle(.link)
+                    if let previous = undoSettings, !s.running {
+                        Button("Undo") {
+                            s.settings = previous
+                            undoSettings = nil
+                            store.message = "Previous launch options restored."
+                        }.buttonStyle(.link)
+                    }
+                    Button("OK") {
+                        store.message = nil
+                        undoSettings = nil
+                    }.buttonStyle(.link)
                 }.padding(12).background(spice.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
             }
             mine
@@ -79,19 +89,18 @@ struct CommunityPresets: View {
                 }
                 Divider()
                 Text("Or paste a line of switches").font(.headline)
-                HStack(alignment: .top) {
-                    TextField("RAYS='1' HAYT_OUTPUT='1920x1080' …", text: $importText, axis: .vertical)
-                        .lineLimit(1...4).textFieldStyle(.roundedBorder).font(.system(.caption, design: .monospaced))
-                    Button("Import") {
-                        let switches = SwitchLine.parse(importText)
-                        guard !switches.isEmpty else {
-                            store.message = "No switches found. Paste KEY='value' pairs such as RAYS='1'."
-                            return
-                        }
-                        let name = "Imported " + Date().formatted(date: .abbreviated, time: .shortened)
-                        store.save(SavedConfig(name: name, switches: switches))
-                        importText = ""
-                    }.disabled(importText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Text("Accepts HAYT_* switches as well as prefixed switches from other launchers (remapped automatically).")
+                    .font(.caption).foregroundStyle(.secondary)
+                TextField("RAYS='1' HAYT_OUTPUT='1920x1080' …", text: $importText, axis: .vertical)
+                    .lineLimit(1...4).textFieldStyle(.roundedBorder).font(.system(.caption, design: .monospaced))
+                let importEmpty = importText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                HStack(spacing: 8) {
+                    Button("Import & Apply") { importSwitchLine(applyNow: true) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(spice)
+                        .disabled(importEmpty || s.running)
+                    Button("Save") { importSwitchLine(applyNow: false) }
+                        .disabled(importEmpty)
                 }
             }
             if store.saved.isEmpty {
@@ -99,6 +108,43 @@ struct CommunityPresets: View {
             }
             ForEach(store.saved) { savedCard($0) }
         }
+    }
+
+    private func importSwitchLine(applyNow: Bool) {
+        let parsed = SwitchLine.parseDetailed(importText)
+        guard !parsed.switches.isEmpty else {
+            undoSettings = nil
+            if !parsed.skipped.isEmpty {
+                store.message = "No matching Hayt switches found. Skipped unrecognized: \(parsed.skippedSummary)."
+            } else {
+                store.message = "No switches found. Paste KEY='value' pairs such as RAYS='1'."
+            }
+            return
+        }
+        let name = "Imported " + Date().formatted(date: .abbreviated, time: .shortened)
+        let preset = SavedConfig(name: name, switches: parsed.switches)
+        var notes: [String] = []
+        if !parsed.remapped.isEmpty {
+            let n = parsed.remapped.count
+            notes.append("remapped \(n) \(n == 1 ? "switch" : "switches") to HAYT_*")
+        }
+        if !parsed.skipped.isEmpty {
+            notes.append("skipped unrecognized: \(parsed.skippedSummary)")
+        }
+        let suffix = notes.isEmpty ? "" : " (\(notes.joined(separator: "; ")))"
+        if applyNow {
+            let previous = s.settings
+            store.save(SavedConfig(name: "Before \(name)", from: previous, backup: true))
+            store.save(preset)
+            s.settings = preset.apply(to: previous)
+            undoSettings = previous
+            store.message = "Applied \(parsed.switches.count) switches\(suffix). Your previous settings were backed up below."
+        } else {
+            undoSettings = nil
+            store.save(preset)
+            store.message = "Saved \(parsed.switches.count) switches\(suffix)."
+        }
+        importText = ""
     }
 
     private func savedCard(_ c: SavedConfig) -> some View {
@@ -112,39 +158,24 @@ struct CommunityPresets: View {
             }
             lineBox(line.isEmpty ? "Launcher defaults" : line)
             HStack(spacing: 10) {
-                Button("Apply…") {
+                Button("Apply") {
                     renaming = nil
-                    restoring = c
-                }.disabled(s.running || restoring?.id == c.id)
+                    let previous = s.settings
+                    store.save(SavedConfig(name: "Before \(c.name)", from: previous, backup: true))
+                    s.settings = c.apply(to: previous)
+                    undoSettings = previous
+                    store.message = "Applied “\(c.name)”. Your previous settings were backed up below."
+                }.disabled(s.running)
                 copyButton(id: c.id.uuidString, text: line).disabled(line.isEmpty)
                 Spacer()
                 Menu {
                     Button("Rename…") {
-                        restoring = nil
                         newName = c.name
                         renaming = c
                     }
                     Button("Delete", role: .destructive) { store.remove(c) }
                 } label: { Image(systemName: "ellipsis.circle") }
                     .menuStyle(.borderlessButton).fixedSize()
-            }
-            if restoring?.id == c.id {
-                InlineBanner(
-                    title: "Restore “\(c.name)”?",
-                    message: "This replaces your launch options. Your current settings are kept as a backup on this page.",
-                    icon: "arrow.uturn.backward.circle.fill",
-                    tint: spice
-                ) {
-                    Button("Restore") {
-                        restoring = nil
-                        store.save(SavedConfig(name: "Before \(c.name)", from: s.settings, backup: true))
-                        s.settings = c.apply(to: s.settings)
-                        store.message = "“\(c.name)” is now your launch options."
-                    }
-                    .buttonStyle(Primary())
-                    Button("Cancel") { restoring = nil }
-                        .buttonStyle(SecondaryCapsule())
-                }
             }
             if renaming?.id == c.id {
                 HStack(spacing: 8) {

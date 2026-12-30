@@ -26,6 +26,11 @@ struct LauncherTests {
     static func main() throws {
         // 1. Custom key validation
         precondition(Settings.validCustomKey("HAYT_OVERRIDE_2"))
+        precondition(Settings.validCustomKey("HAYT_FG"))
+        precondition(Settings.validCustomKey("HAYT_X"))
+        precondition(!Settings.validCustomKey("HAYT_"))
+        precondition(!Settings.validCustomKey("HAYT_a"))
+        precondition(!Settings.validCustomKey("HAYT_!!X"))
         precondition(!Settings.validCustomKey("HAYT_BAD; echo"))
         precondition(!Settings.validCustomKey("PATH"))
 

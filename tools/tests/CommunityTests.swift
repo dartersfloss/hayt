@@ -132,6 +132,49 @@ struct CommunityTests {
         precondition(!SwitchLine.safeValue("$(id)") && !SwitchLine.safeValue("a b") && !SwitchLine.safeValue("x'y"))
         precondition(SwitchLine.safeValue("0.5") && SwitchLine.safeValue("55%") && SwitchLine.safeValue("1920x1080"))
 
+        // Foreign-prefixed switch lines remap known shareable keys to HAYT_* and report unrecognized keys.
+        let foreignLine = """
+            export RAYS='0' ALT_AUDIO_CUSHION_MS='20' ALT_CROWD_DENSITY='0.3' ALT_DARK_EDGES='0'
+            ALT_DEPTH_OF_FIELD='0' ALT_DRAW_SCALE='0.3' ALT_DSTORAGE_BATCH='1'
+            ALT_FIDELITYFX_METALFX='temporal' ALT_FRAME_RATE='15' ALT_HEAT_HAZE='0'
+            ALT_METALFX_FG_PROJECT='0' ALT_METALFX_SHARPNESS='0' ALT_METAL_F16_RNE='1'
+            ALT_METAL_GOVERNOR='1' ALT_METAL_RETINA='0' ALT_METAL_SINGLE_CLAMP='1'
+            ALT_METAL_TEX_MIP_DROP='1' ALT_OUTPUT='1280x720' ALT_SET='16gb' ALT_SHADOW_26='1'
+            ALT_TRAFFIC_DENSITY='0.3' ALT_UPSCALER_MODE='44%' ALT_VIGNETTE='0' hayt run game.exe
+            """
+        let foreign = SwitchLine.parseDetailed(foreignLine)
+        precondition(foreign.switches.count == 22, "expected 22 switches, got \(foreign.switches.count): \(foreign.switches.keys.sorted())")
+        precondition(foreign.remapped.count == 21, "expected 21 remapped, got \(foreign.remapped.count): \(foreign.remapped)")
+        precondition(foreign.switches["RAYS"] == "0" && foreign.switches["HAYT_OUTPUT"] == "1280x720")
+        precondition(foreign.switches["HAYT_UPSCALER_MODE"] == "44%" && foreign.switches["HAYT_FRAME_RATE"] == "15")
+        precondition(foreign.switches["HAYT_METAL_TEX_MIP_DROP"] == "1" && foreign.switches["HAYT_DRAW_SCALE"] == "0.3")
+        precondition(foreign.remapped["ALT_OUTPUT"] == "HAYT_OUTPUT")
+        precondition(foreign.skipped == ["ALT_SET"], "expected [ALT_SET] skipped, got \(foreign.skipped)")
+
+        let raysRemap = SwitchLine.parseDetailed("ALT_RAYS='1'")
+        precondition(raysRemap.switches == ["RAYS": "1"] && raysRemap.remapped == ["ALT_RAYS": "RAYS"] && raysRemap.skipped.isEmpty)
+
+        // Two-word prefixes only remap multi-word suffixes to avoid accidental collisions.
+        let twoWord = SwitchLine.parseDetailed("MY_PORT_METAL_TEX_MIP_DROP='1' MY_PORT_OUTPUT='1280x720'")
+        precondition(twoWord.switches == ["HAYT_METAL_TEX_MIP_DROP": "1"], "unexpected two-word switches: \(twoWord.switches)")
+        precondition(twoWord.remapped == ["MY_PORT_METAL_TEX_MIP_DROP": "HAYT_METAL_TEX_MIP_DROP"])
+        precondition(twoWord.skipped == ["MY_PORT_OUTPUT"])
+
+        // System/toolchain env vars are never remapped into HAYT_*.
+        let sysVars = SwitchLine.parseDetailed("RUST_LOG=debug CARGO_PROFILE=release WINE_PREFIX=/tmp SSH_CONFIG=/etc/ssh")
+        precondition(sysVars.switches.isEmpty && sysVars.remapped.isEmpty)
+        precondition(sysVars.skipped == ["RUST_LOG", "CARGO_PROFILE", "WINE_PREFIX", "SSH_CONFIG"])
+
+        // Native HAYT_* always wins over foreign-prefixed equivalents regardless of order.
+        let nativeLast = SwitchLine.parseDetailed("ALT_OUTPUT='1280x720' HAYT_OUTPUT='1920x1080'")
+        let nativeFirst = SwitchLine.parseDetailed("HAYT_OUTPUT='1920x1080' ALT_OUTPUT='1280x720'")
+        precondition(nativeLast.switches == ["HAYT_OUTPUT": "1920x1080"] && nativeLast.remapped.isEmpty && nativeLast.skipped.isEmpty)
+        precondition(nativeFirst.switches == ["HAYT_OUTPUT": "1920x1080"] && nativeFirst.remapped.isEmpty && nativeFirst.skipped.isEmpty)
+
+        // Non-assignment tokens are ignored rather than reported as skipped.
+        let shellTokens = SwitchLine.parseDetailed("export HAYT_OUTPUT='1280x720' hayt run game.exe")
+        precondition(shellTokens.switches == ["HAYT_OUTPUT": "1280x720"] && shellTokens.skipped.isEmpty)
+
         // GPU families follow Apple's: M1 = 7, M2 = 8, M3/M4 = 9, M5 = 10.
         precondition(MacHardware.family(of: "M1 Max") == 7 && MacHardware.family(of: "M2") == 8)
         precondition(MacHardware.family(of: "M3 Pro") == 9 && MacHardware.family(of: "M4") == 9)

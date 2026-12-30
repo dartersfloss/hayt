@@ -706,7 +706,7 @@ struct Settings: Codable {
     }
 
     static func validCustomKey(_ name: String) -> Bool {
-        name.hasPrefix("HAYT_") && name.utf8.count > 7 && name.utf8.dropFirst(7).allSatisfy {
+        name.hasPrefix("HAYT_") && name.utf8.count > 5 && name.utf8.dropFirst(5).allSatisfy {
             (65...90).contains($0) || (48...57).contains($0) || $0 == 95
         }
     }
