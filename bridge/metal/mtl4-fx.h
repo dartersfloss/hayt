@@ -1071,6 +1071,31 @@ static BOOL present_mtl4_body_impl(
                     }
                     made_target = nil;
                 } else {
+                    u64 now_fg = now_ns();
+                    double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
+                        ? (double)(now_fg - fg_prev_time_ns) * 1e-9 : (1.0 / 30.0);
+                    double prev_ema = fg_ema_dt > 0.0 ? fg_ema_dt : (1.0 / 30.0);
+                    fg_prev_time_ns = now_fg;
+                    if (elapsed_s > 0.25) {
+                        fg_need_reset = 1;
+                        rs_reset = 1;
+                        fg_ema_dt = 1.0 / 30.0;
+                    } else {
+                        double clamped_e = elapsed_s < 0.008 ? 0.008 : (elapsed_s > 0.125 ? 0.125 : elapsed_s);
+                        fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * clamped_e;
+                    }
+                    int hitch_skip = fg_hitch_skip_on();
+                    int skip_interp = hitch_skip && elapsed_s > prev_ema * 2.0 && elapsed_s > 0.080;
+                    int bail_hold = hitch_skip && elapsed_s > prev_ema * 1.35 && elapsed_s > 0.050;
+                    if (skip_interp) {
+                        fg_seed_dst = fg_prev_color;
+                        fg_seeded_this_frame = 1;
+                        fg_need_reset = 1;
+                        rs_need_history_reset = 1;
+                        rs_work_prev_valid = 0;
+                        rs_prev_layered = (int)rs_layered;
+                        made_target = nil;
+                    } else {
                     NSMutableArray *rs_retain = [NSMutableArray new];
                     id<MTLTexture> rs_cur = mfx_ensure_private_tex(
                         &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
@@ -1196,9 +1221,13 @@ static BOOL present_mtl4_body_impl(
                                 disp_risky = NO;
                                 disp_projected = NO;
                                 disp_settled = rs_layered || rs_learnt_ready || rs_show_real;
-                                disp_half_dt = fg_ema_dt > 0.0 ? fg_ema_dt * 0.5 : (1.0 / 60.0);
-                                fg_paced_real = 1;
-                                fg_pace_dt = disp_half_dt;
+                                double half_dt = fg_ema_dt * 0.35;
+                                if (half_dt < 0.004) half_dt = 0.004;
+                                if (half_dt > 0.014) half_dt = 0.014;
+                                disp_half_dt = half_dt;
+                                disp_bail_hold = bail_hold;
+                                fg_paced_real = bail_hold ? 0 : 1;
+                                fg_pace_dt = bail_hold ? 0.0 : half_dt;
                                 ++fg_interp_count;
                                 static dispatch_once_t rs_active_once;
                                 dispatch_once(&rs_active_once, ^{
@@ -1230,6 +1259,7 @@ static BOOL present_mtl4_body_impl(
                         }
                     } else {
                         made_target = nil;
+                    }
                     }
                 }
             }

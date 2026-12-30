@@ -891,6 +891,31 @@ static NTSTATUS present(void *p)
                         }
                         drawable_interp = nil;
                     } else {
+                        u64 now_fg = now_ns();
+                        double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
+                            ? (double)(now_fg - fg_prev_time_ns) * 1e-9 : (1.0 / 30.0);
+                        double prev_ema = fg_ema_dt > 0.0 ? fg_ema_dt : (1.0 / 30.0);
+                        fg_prev_time_ns = now_fg;
+                        if (elapsed_s > 0.25) {
+                            fg_need_reset = 1;
+                            rs_reset = 1;
+                            fg_ema_dt = 1.0 / 30.0;
+                        } else {
+                            double clamped_e = elapsed_s < 0.008 ? 0.008 : (elapsed_s > 0.125 ? 0.125 : elapsed_s);
+                            fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * clamped_e;
+                        }
+                        int hitch_skip = fg_hitch_skip_on();
+                        int skip_interp = hitch_skip && elapsed_s > prev_ema * 2.0 && elapsed_s > 0.080;
+                        int bail_hold = hitch_skip && elapsed_s > prev_ema * 1.35 && elapsed_s > 0.050;
+                        if (skip_interp) {
+                            fg_seed_dst = fg_prev_color;
+                            fg_seeded_this_frame = 1;
+                            fg_need_reset = 1;
+                            rs_need_history_reset = 1;
+                            rs_work_prev_valid = 0;
+                            rs_prev_layered = (int)rs_layered;
+                            drawable_interp = nil;
+                        } else {
                         NSMutableArray *rs_retain = [NSMutableArray new];
                         id<MTLTexture> rs_cur = mfx_ensure_private_tex(
                             &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
@@ -1018,8 +1043,11 @@ static NTSTATUS present(void *p)
                                 });
                                 fg_need_reset = 0;
                                 rs_prev_layered = (int)rs_layered;
-                                fg_paced_real = 1;
-                                fg_pace_dt = fg_ema_dt > 0.0 ? fg_ema_dt * 0.5 : (1.0 / 60.0);
+                                double half_dt = fg_ema_dt * 0.35;
+                                if (half_dt < 0.004) half_dt = 0.004;
+                                if (half_dt > 0.014) half_dt = 0.014;
+                                fg_paced_real = bail_hold ? 0 : 1;
+                                fg_pace_dt = bail_hold ? 0.0 : half_dt;
                                 present_src = split ? src : rs_cur;
                                 id<MTLTexture> tmp_t = fg_prev_color; fg_prev_color = fg_curr_color; fg_curr_color = tmp_t;
                                 u64 tmp_u;
@@ -1044,6 +1072,7 @@ static NTSTATUS present(void *p)
                             }
                         } else {
                             drawable_interp = nil;
+                        }
                         }
                     }
                 }
