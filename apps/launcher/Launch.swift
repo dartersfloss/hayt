@@ -1159,6 +1159,10 @@ struct Settings: Codable {
             launch["HAYT_METALFX_FG"] = "0"
             launch["HAYT_METAL_STATS"] = "1"
             launch["HAYT_METAL_HITCH_MS"] = "100"
+            let curRate = (launch["HAYT_FRAME_RATE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if curRate.isEmpty || curRate == "0" {
+                launch["HAYT_FRAME_RATE"] = "120"
+            }
         }
         launch["HAYT_ARM64_TRANSLATOR"] = effectiveTranslator(root: root)
         launch["HAYT_REPO_ROOT"] = root.path

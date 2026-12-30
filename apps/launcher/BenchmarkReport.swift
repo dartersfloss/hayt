@@ -267,11 +267,11 @@ final class LiveTelemetrySampler {
             idx += 1
             total &+= processFootprintBytes(pid: pid)
 
-            let copiedBytes = childBuf.withUnsafeMutableBytes { raw -> Int32 in
+            // proc_listchildpids returns the number of pid_t entries written (not bytes).
+            let count = Int(childBuf.withUnsafeMutableBytes { raw -> Int32 in
                 hayt_proc_listchildpids(pid, raw.baseAddress, bufBytes)
-            }
-            if copiedBytes > 0 {
-                let count = Int(copiedBytes) / MemoryLayout<Int32>.stride
+            })
+            if count > 0 {
                 for i in 0..<min(count, childBuf.count) {
                     let child = childBuf[i]
                     if child > 0 && visited.count < maxPids && visited.insert(child).inserted {
@@ -714,10 +714,11 @@ struct BenchmarkReport: Equatable {
 
         let steadyMisses = irMissesDelta ?? 0
         let totalMisses = irMisses ?? 0
+        let maxWarmSkipped = max(50, measured.count * 6)
         let warmCache = (metalShardsRead ?? 0) > 0
             && steadyMisses <= 15
             && totalMisses <= 50
-            && skippedTotal <= 50
+            && skippedTotal <= maxWarmSkipped
 
         let durationSeconds: Double
         if telemetry.durationSeconds > 0 {
@@ -942,6 +943,11 @@ struct BenchmarkReport: Equatable {
             URLQueryItem(name: "visuals", value: visualsLine),
             URLQueryItem(name: "notes", value: notesText),
         ]
+        // URLComponents leaves literal '+' unescaped in query values, which GitHub form
+        // prefill decodes as a space (e.g. "delta=+1" -> "delta= 1").
+        if let encoded = components.percentEncodedQuery {
+            components.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
+        }
         return components.url
     }
 }

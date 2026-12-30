@@ -928,6 +928,45 @@ class BenchReportTests(unittest.TestCase):
             self.assertIn("measured /", q["stability"])
             self.assertIn("Frame Generation OFF", q["fg_mode"])
 
+    def test_standalone_warm_cache_scales_skipped_draws_by_windows(self) -> None:
+        def _run_with_skipped(per_window: int) -> dict[str, object]:
+            with tempfile.TemporaryDirectory(prefix="hayt-report-warm-") as td:
+                log = Path(td) / "hayt.log"
+                lines = [
+                    "hayt-run: profile=default intent=aaaa1111 effective=bbbb2222 | console=series-s out=1920x1080 up=metalfx/balanced rays=0 fg=0 hdr=0 | host=apple7/32g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                    "hayt_metal: shader cache /tmp/cache (compiler=metal4, 119 shards read, req_tpg=1)",
+                    "2026-12-28T06:00:01.000Z INFO shaders from the cache and translated so far hits=3600 misses=1",
+                ]
+                for i in range(52):
+                    lines.append(
+                        _synthetic_summary(
+                            5 + i * 5,
+                            12.0,
+                            83.3,
+                            80.0,
+                            skipped=per_window,
+                        )
+                    )
+                log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                return report_bench.generate_report(
+                    log,
+                    chip_override="Apple M1 Max",
+                    ram_gb_override=32,
+                    sha_override="abcdef0",
+                    dirty_override=False,
+                )
+
+        warm_res = _run_with_skipped(5)
+        self.assertEqual(warm_res["overall"]["windows"], 40)
+        self.assertEqual(warm_res["overall"]["skipped_draws"], 200)
+        self.assertTrue(warm_res["warm_cache"])
+
+        cold_res = _run_with_skipped(10)
+        self.assertEqual(cold_res["overall"]["windows"], 40)
+        self.assertEqual(cold_res["overall"]["skipped_draws"], 400)
+        self.assertFalse(cold_res["warm_cache"])
+        self.assertIn("flight_skipped_draws=400>240", cold_res["cache"]["cold_reasons"])
+
     def test_long_standalone_log_trims_12_warmup_windows(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             log = Path(td) / "hayt.log"
