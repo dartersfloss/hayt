@@ -577,33 +577,48 @@ fn wine_has_crossarch(wine_dir: &Path) -> bool {
         && wine_dir.join("lib/wine/aarch64-windows/libcrossarchitecture.dll").is_file()
 }
 
-fn is_fsr4_v53_dir(dir: &Path) -> bool {
+pub fn is_fsr4_v53_dir(dir: &Path) -> bool {
     dir.join("src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal").is_file()
         && dir.join("build/fsr412_native_1080").is_dir()
         && dir.file_name().and_then(|s| s.to_str()) != Some("fsr4-native-macos-v4.7")
 }
 
-fn detect_fsr4_installed_in(repo_root: &Path) -> bool {
-    if let Ok(root) = std::env::var("HAYT_FSR4_ROOT")
-        && !root.trim().is_empty()
-    {
-        return is_fsr4_v53_dir(Path::new(root.trim()));
+fn resolve_fsr4_v53_root_with(
+    repo_root: &Path,
+    env_root: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(root) = env_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = PathBuf::from(root);
+        return is_fsr4_v53_dir(&path).then_some(path);
     }
     let noted = repo_root.join("target/metal-arm64-fsr4/fsr4-root");
     if let Ok(text) = std::fs::read_to_string(noted)
         && let Some(line) = text.lines().next()
         && !line.trim().is_empty()
-        && is_fsr4_v53_dir(Path::new(line.trim()))
     {
-        return true;
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let v53 = Path::new(&home).join("Library/Application Support/Hayt/fsr4-native-macos-v5.3");
-        if is_fsr4_v53_dir(&v53) {
-            return true;
+        let path = PathBuf::from(line.trim());
+        if is_fsr4_v53_dir(&path) {
+            return Some(path);
         }
     }
-    false
+    if let Some(home) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        let v53 = Path::new(home).join("Library/Application Support/Hayt/fsr4-native-macos-v5.3");
+        if is_fsr4_v53_dir(&v53) {
+            return Some(v53);
+        }
+    }
+    None
+}
+
+pub fn resolve_fsr4_v53_root_in(repo_root: &Path) -> Option<PathBuf> {
+    let env_root = std::env::var("HAYT_FSR4_ROOT").ok();
+    let home = std::env::var("HOME").ok();
+    resolve_fsr4_v53_root_with(repo_root, env_root.as_deref(), home.as_deref())
+}
+
+fn detect_fsr4_installed_in(repo_root: &Path) -> bool {
+    resolve_fsr4_v53_root_in(repo_root).is_some()
 }
 
 fn detect_redstone_installed() -> bool {
@@ -3336,6 +3351,51 @@ mod tests {
         std::fs::create_dir_all(v53.join("src/fsr41x/shaders")).unwrap();
         std::fs::write(v53.join("src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal"), b"").unwrap();
         assert!(is_fsr4_v53_dir(&v53));
+    }
+
+    #[test]
+    fn resolve_fsr4_v53_root_precedence_and_v47_rejection() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let home = tmp.path().join("home");
+        let default_v53 = home.join("Library/Application Support/Hayt/fsr4-native-macos-v5.3");
+        let marker_v53 = tmp.path().join("custom-v53");
+        let env_v53 = tmp.path().join("env-v53");
+        let v47 = tmp.path().join("fsr4-native-macos-v4.7");
+
+        for dir in [&default_v53, &marker_v53, &env_v53] {
+            std::fs::create_dir_all(dir.join("build/fsr412_native_1080")).unwrap();
+            std::fs::create_dir_all(dir.join("src/fsr41x/shaders")).unwrap();
+            std::fs::write(dir.join("src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal"), b"").unwrap();
+        }
+        std::fs::create_dir_all(v47.join("build/fsr412_native_1080")).unwrap();
+        std::fs::create_dir_all(v47.join("src/fsr41x/shaders")).unwrap();
+
+        let home_str = home.to_str().unwrap();
+        // Default HOME v5.3 path resolves when no env or marker is present.
+        assert_eq!(
+            resolve_fsr4_v53_root_with(&repo, None, Some(home_str)),
+            Some(default_v53.clone())
+        );
+
+        // target/metal-arm64-fsr4/fsr4-root marker overrides HOME default.
+        let marker = repo.join("target/metal-arm64-fsr4/fsr4-root");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, format!("{}\n", marker_v53.display())).unwrap();
+        assert_eq!(
+            resolve_fsr4_v53_root_with(&repo, None, Some(home_str)),
+            Some(marker_v53.clone())
+        );
+
+        // Explicit HAYT_FSR4_ROOT overrides marker and rejects legacy v4.7.
+        assert_eq!(
+            resolve_fsr4_v53_root_with(&repo, Some(env_v53.to_str().unwrap()), Some(home_str)),
+            Some(env_v53)
+        );
+        assert_eq!(
+            resolve_fsr4_v53_root_with(&repo, Some(v47.to_str().unwrap()), Some(home_str)),
+            None
+        );
     }
 
     #[test]

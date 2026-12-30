@@ -1118,6 +1118,30 @@ fn select_bridge_dir(repo_root: &Path, resolved: &ResolvedConfig, bridge_overrid
     (repo_root.join("target/metal-arm64"), false)
 }
 
+fn resolve_fsr4_root_for_bridge_with(
+    repo_root: &Path,
+    bridge_dir: &Path,
+    env_root: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(raw) = env_root.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(raw));
+    }
+    if let Ok(text) = std::fs::read_to_string(bridge_dir.join("fsr4-root"))
+        && let Some(line) = text.lines().next()
+    {
+        let trimmed = line.trim();
+        if trimmed.starts_with('/') && hayt_core::run_config::is_fsr4_v53_dir(Path::new(trimmed)) {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    hayt_core::run_config::resolve_fsr4_v53_root_in(repo_root)
+}
+
+fn resolve_fsr4_root_for_bridge(repo_root: &Path, bridge_dir: &Path) -> Option<PathBuf> {
+    let env_root = std::env::var("HAYT_FSR4_ROOT").ok();
+    resolve_fsr4_root_for_bridge_with(repo_root, bridge_dir, env_root.as_deref())
+}
+
 fn mtime(path: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).ok()?.modified().ok()
 }
@@ -1190,6 +1214,9 @@ fn ensure_metal_bridge(
         .current_dir(repo_root);
     if is_fsr4 {
         cmd.env("HAYT_BUILD_FSR4", "1");
+        if let Some(fsr4_root) = resolve_fsr4_root_for_bridge(repo_root, bridge_dir) {
+            cmd.env("HAYT_FSR4_ROOT", &fsr4_root);
+        }
     }
     let status = cmd.status().context("building ARM64 Metal bridge")?;
     if !status.success() {
@@ -1917,6 +1944,14 @@ fn main() -> Result<ExitCode> {
                     .envs(resolved.env_map())
                     .env("HAYT_MAST", "1")
                     .env("MAST_BRIDGE_FOLDER", &merged_bridges);
+                if is_fsr4
+                    && std::env::var("HAYT_FSR4_ROOT")
+                        .map(|v| v.trim().is_empty())
+                        .unwrap_or(true)
+                    && let Some(fsr4_root) = resolve_fsr4_root_for_bridge(&repo_root, &bridge_dir)
+                {
+                    cmd.env("HAYT_FSR4_ROOT", &fsr4_root);
+                }
                 if std::env::var_os("PTHREAD_YIELD_TO_ZERO").is_none() {
                     cmd.env("PTHREAD_YIELD_TO_ZERO", "0");
                 }
@@ -2031,6 +2066,14 @@ fn main() -> Result<ExitCode> {
                 )
                 .env("HAYT_HOST_CAPS", resolved.host.to_spec())
                 .envs(resolved.env_map());
+            if is_fsr4
+                && std::env::var("HAYT_FSR4_ROOT")
+                    .map(|v| v.trim().is_empty())
+                    .unwrap_or(true)
+                && let Some(fsr4_root) = resolve_fsr4_root_for_bridge(&repo_root, &bridge_dir)
+            {
+                cmd.env("HAYT_FSR4_ROOT", &fsr4_root);
+            }
             if std::env::var_os("PTHREAD_YIELD_TO_ZERO").is_none() {
                 cmd.env("PTHREAD_YIELD_TO_ZERO", "0");
             }
@@ -2308,6 +2351,28 @@ mod tests {
         let (ov_dir, ov_fsr4) = select_bridge_dir(&root, &resolved_fsr, Some("metal-custom"));
         assert!(!ov_fsr4);
         assert!(ov_dir.ends_with("target/metal-custom"));
+    }
+
+    #[test]
+    fn resolve_fsr4_root_for_bridge_reads_marker_and_respects_env() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let bridge_dir = repo.join("target/metal-custom-fsr4");
+        let v53 = tmp.path().join("fsr4-v53-custom");
+        std::fs::create_dir_all(v53.join("build/fsr412_native_1080")).unwrap();
+        std::fs::create_dir_all(v53.join("src/fsr41x/shaders")).unwrap();
+        std::fs::write(v53.join("src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal"), b"").unwrap();
+        std::fs::create_dir_all(&bridge_dir).unwrap();
+        std::fs::write(bridge_dir.join("fsr4-root"), format!("{}\n", v53.display())).unwrap();
+
+        assert_eq!(
+            resolve_fsr4_root_for_bridge_with(&repo, &bridge_dir, None),
+            Some(v53)
+        );
+        assert_eq!(
+            resolve_fsr4_root_for_bridge_with(&repo, &bridge_dir, Some("/explicit/fsr4")),
+            Some(PathBuf::from("/explicit/fsr4"))
+        );
     }
 
     #[test]
