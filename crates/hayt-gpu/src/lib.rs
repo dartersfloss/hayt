@@ -140,6 +140,13 @@ mod native_format_reads;
 mod native_write_dests;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod metal;
+#[cfg(any(windows, test))]
+#[path = "metal/queue/completion.rs"]
+mod metal_completion;
+#[cfg(any(windows, target_os = "macos"))]
+pub use metal::has_archive_files as metal_has_archive_files;
+#[cfg(any(windows, target_os = "macos"))]
+pub use metal::macos_os_build;
 #[cfg(any(windows, target_os = "macos"))]
 pub use metal::use_cache as use_metal_cache;
 #[cfg(any(windows, test))]

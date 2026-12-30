@@ -72,11 +72,11 @@ struct BenchmarkReportTests {
         precondition(!cleaned.contains("Z:\\"), "wine Z: path leaked: \(cleaned)")
         precondition(!cleaned.contains(".exe"), "exe name leaked: \(cleaned)")
 
-        // 2. Reject Frame Generation enabled logs
+        // 2a. Normal interactive play session with MetalFX FG ON -> .ready with FG-ON rendered-only MetalWatch option
         let fgLog = """
         hayt-run: profile=seriesx-1440p-rt intent=11112222 effective=33334444 | console=series-x out=2560x1440 up=metalfx/balanced rays=1 fg=1 hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0
         \(summaryLine(sec: 10, fps: 40.0, frameMs: 25.0, gpuMs: 24.0))
-        \(summaryLine(sec: 15, fps: 40.0, frameMs: 25.0, gpuMs: 24.0))
+        \(summaryLine(sec: 15, fps: 42.0, frameMs: 23.8, gpuMs: 23.0))
         """
         let fgResult = BenchmarkReport.parse(
             logText: fgLog,
@@ -85,7 +85,39 @@ struct BenchmarkReportTests {
             build: sampleBuild(),
             benchmarkModeLaunch: false
         )
-        precondition(fgResult == .frameGenEnabled, "expected frameGenEnabled, got \(fgResult)")
+        guard case .ready(let fgReport) = fgResult else {
+            fatalError("expected .ready for MetalFX FG session, got \(fgResult)")
+        }
+        precondition(fgReport.frameGenMode == .metalfx, "expected .metalfx, got \(fgReport.frameGenMode)")
+        precondition(fgReport.markdown.contains("MetalFX FG ON"), "markdown missing MetalFX FG note: \(fgReport.markdown)")
+        let fgSubmit = fgReport.submitURL(overrideBase: nil)
+        precondition(fgSubmit != nil)
+        let fgItems = URLComponents(url: fgSubmit!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func fq(_ name: String) -> String? { fgItems.first(where: { $0.name == name })?.value }
+        precondition(fq("fg_mode") == "FG ON during run, reporting rendered-only native FPS (includes FG GPU cost)")
+        precondition(fq("title")?.contains("(FG on)") == true)
+        precondition(fq("track") == nil, "track must remain un-prefilled under clean-room policy")
+
+        // 2b. Normal interactive play session with AMD Redstone FG ON -> .ready with FG-ON rendered-only MetalWatch option
+        let rsLog = """
+        hayt-run: profile=seriesx-1440p-rt intent=11112222 effective=33334444 | console=series-x out=2560x1440 up=fsr4/balanced rays=1 fg=redstone hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0
+        \(summaryLine(sec: 10, fps: 38.0, frameMs: 26.3, gpuMs: 25.0))
+        \(summaryLine(sec: 15, fps: 40.0, frameMs: 25.0, gpuMs: 24.0))
+        """
+        let rsResult = BenchmarkReport.parse(
+            logText: rsLog,
+            telemetry: sampleTelemetry(),
+            hardware: sampleHardware(),
+            build: sampleBuild(),
+            benchmarkModeLaunch: false
+        )
+        guard case .ready(let rsReport) = rsResult else {
+            fatalError("expected .ready for Redstone FG session, got \(rsResult)")
+        }
+        precondition(rsReport.frameGenMode == .redstone, "expected .redstone, got \(rsReport.frameGenMode)")
+        precondition(rsReport.markdown.contains("AMD Redstone FG ON"), "markdown missing Redstone FG note: \(rsReport.markdown)")
+        let rsItems = URLComponents(url: rsReport.submitURL(overrideBase: nil)!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        precondition(rsItems.first(where: { $0.name == "fg_mode" })?.value == "FG ON during run, reporting rendered-only native FPS (includes FG GPU cost)")
 
         // 3. Insufficient data when only menu/loading windows are present
         let menuLog = """
@@ -144,6 +176,7 @@ struct BenchmarkReportTests {
         guard case .ready(let report) = parsedMed else {
             fatalError("expected .ready report, got \(parsedMed)")
         }
+        precondition(report.frameGenMode == .off)
         precondition(report.totalGameplayWindows == 8)
         precondition(report.trimmedWarmupWindows == 2)
         precondition(report.measuredWindows == 6)
@@ -209,11 +242,13 @@ struct BenchmarkReportTests {
         precondition(q("template") == "benchmark_report.yml")
         precondition(q("project") == "Hayt")
         precondition(q("track") == nil, "track must remain un-prefilled under clean-room policy")
-        precondition(q("fg_mode")?.contains("Frame Generation OFF") == true)
+        precondition(q("fg_mode") == "Frame Generation OFF (preferred - pure native FPS)")
         precondition(q("metrics")?.contains("1 frames >100 ms") == true)
         precondition(q("stability")?.contains("measured /") == true)
         precondition(q("stability")?.contains("1 frames >100 ms") == true)
         precondition(q("notes")?.contains("/Users/") != true)
+        precondition(submit!.absoluteString.contains("delta%3D%2B2"), "expected '+' encoded as %2B in submitURL: \(submit!.absoluteString)")
+        precondition(URLComponents(url: submit!, resolvingAgainstBaseURL: false)?.percentEncodedQuery?.contains("+") == false, "raw '+' left unescaped in submitURL query")
 
         let customSubmit = report.submitURL(overrideBase: "https://example.org/issues/new")
         precondition(customSubmit?.absoluteString.hasPrefix("https://example.org/issues/new?") == true)
@@ -236,7 +271,81 @@ struct BenchmarkReportTests {
         precondition(benchProc.environment?["HAYT_METALFX_FG"] == "0")
         precondition(benchProc.environment?["HAYT_METAL_STATS"] == "1")
         precondition(benchProc.environment?["HAYT_METAL_HITCH_MS"] == "100")
+        precondition(benchProc.environment?["HAYT_FRAME_RATE"] == "120", "benchmarkMode must lift default 30 FPS cap to 120")
         precondition(settings.values["HAYT_METALFX_FG"] == "1", "benchmarkMode must not mutate saved settings")
+        precondition(settings.extra["HAYT_FRAME_RATE"] == nil, "benchmarkMode must not mutate saved HAYT_FRAME_RATE")
+
+        settings.extra["HAYT_FRAME_RATE"] = "0"
+        let benchProcZero = settings.process(root: repo, benchmarkMode: true)
+        precondition(benchProcZero.environment?["HAYT_FRAME_RATE"] == "120", "benchmarkMode must lift HAYT_FRAME_RATE=0 to 120")
+
+        settings.extra["HAYT_FRAME_RATE"] = "60"
+        let benchProcExplicit = settings.process(root: repo, benchmarkMode: true)
+        precondition(benchProcExplicit.environment?["HAYT_FRAME_RATE"] == "60", "benchmarkMode must preserve explicit HAYT_FRAME_RATE")
+
+        // 9. submissionKey tracks build + profile and falls back to appVersion when gitShortSHA is nil
+        let keyA = BenchmarkReport.submissionKey(build: sampleBuild(), profile: "seriesx-1440p-rt")
+        let keyB = BenchmarkReport.submissionKey(build: BuildMeta(appVersion: "0.1.0", gitShortSHA: "deadbeef", gitDirty: false), profile: "seriesx-1440p-rt")
+        let keyC = BenchmarkReport.submissionKey(build: sampleBuild(), profile: "16gb-safe")
+        let keyNoGit = BenchmarkReport.submissionKey(build: BuildMeta(appVersion: "0.2.0", gitShortSHA: nil, gitDirty: false), profile: "")
+        precondition(keyA == "9dd285d0::seriesx-1440p-rt", "keyA=\(keyA)")
+        precondition(keyA != keyB && keyA != keyC)
+        precondition(keyNoGit == "0.2.0::default", "keyNoGit=\(keyNoGit)")
+        precondition(fgReport.submissionKey == keyA, "fgReport.submissionKey=\(fgReport.submissionKey)")
+
+        // 10. Long warm session scales allowed skipped draws per window (52 total -> 12 warmup, 40 measured -> max 240)
+        func longSession(skippedPerWindow: Int) -> BenchmarkReport {
+            var lines: [String] = [
+                "hayt-run: profile=default intent=aaaa1111 effective=bbbb2222 | console=series-s out=1920x1080 up=metalfx/balanced rays=0 fg=0 hdr=0 | host=apple7/32g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                "hayt_metal: shader cache /tmp/cache (compiler=metal4, 119 shards read, req_tpg=1)",
+                "2026-12-28T06:00:01.000Z INFO shaders from the cache and translated so far hits=3600 misses=1",
+            ]
+            for i in 0..<52 {
+                lines.append(summaryLine(sec: 5 + i * 5, fps: 12.0, frameMs: 83.3, gpuMs: 80.0, skipped: skippedPerWindow))
+            }
+            let parsed = BenchmarkReport.parse(
+                logText: lines.joined(separator: "\n"),
+                telemetry: sampleTelemetry(duration: 270),
+                hardware: sampleHardware(),
+                build: sampleBuild(),
+                benchmarkModeLaunch: true
+            )
+            guard case .ready(let r) = parsed else {
+                fatalError("expected .ready long session, got \(parsed)")
+            }
+            return r
+        }
+        let longWarm = longSession(skippedPerWindow: 5)
+        precondition(longWarm.measuredWindows == 40 && longWarm.skippedTotal == 200)
+        precondition(longWarm.warmCache, "long warm session (200 skips <= 240 ceiling) must be WARM")
+        let longStorm = longSession(skippedPerWindow: 10)
+        precondition(longStorm.measuredWindows == 40 && longStorm.skippedTotal == 400)
+        precondition(!longStorm.warmCache, "heavy skip storm (400 skips > 240 ceiling) must be COLD")
+
+        // 11. processTreeBytes traverses single-child multi-level process trees (matching hayt -> mast -> mast-host)
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shell.arguments = [
+            "-c",
+            #"/usr/bin/perl -e 'my $x = "a" x (24*1024*1024); select(undef,undef,undef,10)' & child=$!; trap 'kill $child 2>/dev/null; exit 0' TERM INT; wait $child"#,
+        ]
+        shell.standardOutput = FileHandle.nullDevice
+        shell.standardError = FileHandle.nullDevice
+        try shell.run()
+        defer {
+            if shell.isRunning {
+                shell.terminate()
+                shell.waitUntilExit()
+            }
+        }
+        var peakTree: UInt64 = 0
+        for _ in 0..<40 {
+            let bytes = LiveTelemetrySampler.processTreeBytes(rootPid: shell.processIdentifier)
+            if bytes > peakTree { peakTree = bytes }
+            if peakTree >= 16 * 1024 * 1024 { break }
+            usleep(50_000)
+        }
+        precondition(peakTree >= 16 * 1024 * 1024, "expected grandchild footprint >= 16 MiB, got \(peakTree) bytes")
 
         print("BenchmarkReport tests passed")
     }

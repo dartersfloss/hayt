@@ -50,12 +50,24 @@ dll_tmp="$tmp_dir/hayt_metal.dll"
 trap 'rm -rf "$tmp_dir"' EXIT
 
 set -- -mmacosx-version-min=15.0
+redstone_obj="$tmp_dir/redstone-arm64.o"
+/usr/bin/clang++ -arch arm64 -std=c++17 -O2 -fobjc-arc -mmacosx-version-min=15.0 \
+    -I"$bridge" -x objective-c++ -c "$bridge/redstone-glue.h" -o "$redstone_obj"
+set -- "$@" -x none "$redstone_obj" -lc++
 if [ "${HAYT_BUILD_FSR4:-0}" = 1 ]; then
     fsr_src="$root/bridge/fsr4"
     fsr_dir="$out/fsr4"
     mkdir -p "$fsr_dir"
-    HAYT_BRIDGE_ARCH=arm64 sh "$fsr_src/build.sh" "${HAYT_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}" "$fsr_dir/hayt_fsr4.o"
-    set -- -mmacosx-version-min=26.0 -DHAYT_HAVE_FSR4=1 -I"$fsr_dir" -x none "$fsr_dir/hayt_fsr4.o" -lc++
+    fsr_root="${HAYT_FSR4_ROOT:-}"
+    if [ -z "$fsr_root" ] && [ -f "$out/fsr4-root" ]; then
+        fsr_root="$(cat "$out/fsr4-root" 2>/dev/null || true)"
+    fi
+    if [ -z "$fsr_root" ]; then
+        fsr_root="$HOME/Library/Application Support/Hayt/fsr4-native-macos-v5.3"
+    fi
+    HAYT_BRIDGE_ARCH=arm64 sh "$fsr_src/build.sh" "$fsr_root" "$fsr_dir/hayt_fsr4.o"
+    printf '%s\n' "$fsr_root" > "$out/fsr4-root"
+    set -- -mmacosx-version-min=26.0 -DHAYT_HAVE_FSR4=1 -I"$fsr_dir" -x none "$fsr_dir/hayt_fsr4.o" "$redstone_obj" -lc++
 fi
 
 # Compile standalone Apple GPU family probe.

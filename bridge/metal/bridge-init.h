@@ -135,6 +135,8 @@ static void hayt_on_main_thread(dispatch_block_t block)
 }
 #define HAYT_HAVE_ON_MAIN_THREAD 1
 
+static NSWindow *disp_window_for_layer_main(void);
+
 // HAYT_METAL_RETINA=1 (off unless set). The backing scale of the screen the layer's window
 // is on (2 on Retina displays). winemac leaves the Metal layer at its default scale of 1, so on a 2x display the drawable
 // had half the window's pixels in each direction and the system scaled the presented picture up a second time, which
@@ -147,12 +149,20 @@ static CGFloat window_scale(void)
         retina = v && *v && strcmp(v, "0");
     }
     if (!retina) return layer.contentsScale;
-    if (g_mast_host && g_mast_hwnd && !metal_view && g_mast_host->window_info) {
-        hayt_mbi_window w;
-        memset(&w, 0, sizeof(w));
-        w.size = (uint32_t)sizeof(w);
-        if (g_mast_host->window_info(g_mast_hwnd, &w) == HAYT_MBI_OK && w.backing_scale >= 1.0)
-            return (CGFloat)w.backing_scale;
+    if (g_mast_host && g_mast_hwnd && !metal_view) {
+        // Prefer the NSWindow's native backingScaleFactor over Mast's window_info.backing_scale:
+        // on notched MacBooks in fullscreen, Mast aspect-fits the Win32 client height below the
+        // notch and reports the shrunk pixel-per-point ratio (e.g. 1.93 instead of 2.0).
+        NSWindow *mw = disp_window_for_layer_main();
+        if (mw && mw.backingScaleFactor >= 1.0)
+            return mw.backingScaleFactor;
+        if (g_mast_host->window_info) {
+            hayt_mbi_window w;
+            memset(&w, 0, sizeof(w));
+            w.size = (uint32_t)sizeof(w);
+            if (g_mast_host->window_info(g_mast_hwnd, &w) == HAYT_MBI_OK && w.backing_scale >= 1.0)
+                return (CGFloat)w.backing_scale;
+        }
     }
     NSView *view = (__bridge NSView *)metal_view;
     NSWindow *window = [view isKindOfClass:[NSView class]] ? view.window : nil;
@@ -168,6 +178,27 @@ static CGSize hud_window_points;
 static void sync_arm64_metal_view(void *mv_ptr);
 #endif
 
+// On Mast, MastWindowView insets MastLayer horizontally to keep the Win32 client aspect ratio
+// (e.g. 1470x956) inside a shorter fullscreen content area below a MacBook display notch
+// (1470x923), windowboxing a 16:9 picture with side bars. Hayt's own present pass fits the
+// picture aspect ratio into the drawable, so expand MastLayer to fill its superlayer.
+static void sync_mast_metal_layer_main(void)
+{
+    if (!g_mast_host || !layer) return;
+    CALayer *sup = layer.superlayer;
+    if (!sup) return;
+    CGRect sb = sup.bounds;
+    if (sb.size.width < 1.0 || sb.size.height < 1.0) return;
+    unsigned int mask = kCALayerWidthSizable | kCALayerHeightSizable;
+    if (layer.autoresizingMask != mask) layer.autoresizingMask = mask;
+    if (!CGRectEqualToRect(layer.frame, sb)) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        layer.frame = sb;
+        [CATransaction commit];
+    }
+}
+
 // The layer's size in pixels from its bounds and its window's scale, on the main thread; set as its drawable size when
 // it differs (the window was resized, or moved to a screen of another scale).
 static CGSize fit_layer_main(void)
@@ -179,6 +210,7 @@ static CGSize fit_layer_main(void)
 #if defined(__aarch64__)
     sync_arm64_metal_view(metal_view);
 #endif
+    sync_mast_metal_layer_main();
     CGSize points = layer.bounds.size;
     hud_window_points = points;
     CGFloat scale = window_scale();
@@ -654,6 +686,61 @@ static float fg_snap_mv_sx = 1.0f, fg_snap_mv_sy = 1.0f;
 static float fg_snap_near = 0.1f, fg_snap_far = 1000.0f, fg_snap_fov = 60.0f, fg_snap_dt = 0.0f;
 static int fg_snap_depth_rev = 1;
 static int fg_snap_reset = 0;
+// AMD Redstone snapshots (R32Float linear depth + RG16Float pixel motion), HUD state, and working textures.
+#include "redstone-hud.h"
+static RsHudState rs_hud;
+static id<MTLTexture> rs_depth[2];
+static u64 rs_depth_w[2], rs_depth_h[2], rs_depth_fmt[2], rs_depth_usage[2];
+static u64 rs_depth_no[2], rs_depth_count, rs_depth_used;
+static int rs_turn;
+static id<MTLTexture> rs_motion;
+static u64 rs_motion_w, rs_motion_h, rs_motion_fmt, rs_motion_usage;
+static id<MTLBuffer> rs_wires;
+static int rs_wires_valid;
+static u64 rs_wires_w, rs_wires_h;
+static id<MTLBuffer> rs_ensure_wires(void)
+{
+    if (rs_wires) return rs_wires;
+    rs_wires = [device newBufferWithLength:REDSTONE_WIRES_BYTES
+                                   options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+    if (rs_wires) make_resident(rs_wires);
+    return rs_wires;
+}
+static id<MTLTexture> rs_out;
+static u64 rs_out_w, rs_out_h, rs_out_fmt, rs_out_usage;
+static id<MTLTexture> rs_out_extra[2];
+static u64 rs_out_extra_w[2], rs_out_extra_h[2], rs_out_extra_fmt[2], rs_out_extra_usage[2];
+static id<MTLTexture> rs_between_net[3];
+static u64 rs_between_w[3], rs_between_h[3], rs_between_fmt[3], rs_between_usage[3];
+static FGPlan rs_fg_plan;
+static os_unfair_lock rs_fg_plan_lock = OS_UNFAIR_LOCK_INIT;
+static id<MTLTexture> rs_work_cur, rs_work_prev, rs_work_out;
+static u64 rs_work_cw, rs_work_ch, rs_work_cfmt, rs_work_cusage;
+static u64 rs_work_pw, rs_work_ph, rs_work_pfmt, rs_work_pusage;
+static u64 rs_work_ow, rs_work_oh, rs_work_ofmt, rs_work_ousage;
+static int rs_work_prev_valid;
+static int rs_prev_layered = -1;
+static int rs_need_history_reset = 1;
+// Shared fg-scene.h state (used by both Metal 3 and Metal 4 presenters).
+static id<MTLTexture> fg_scene_cover;
+static u64 fg_scene_cw, fg_scene_ch, fg_scene_cfmt, fg_scene_cusage;
+static const void *fg_scene_target;
+static id<MTLTexture> fg_scene_layer;
+static BOOL fg_scene_taken, fg_scene_shown;
+static struct { NSUInteger w, h; MTLPixelFormat format; BOOL pq; } fg_scene_out;
+static id<MTLComputePipelineState> fg_scene_pso;
+static BOOL fg_scene_failed;
+static void rs_fg_scene_next(id<MTLTexture> src, BOOL pq)
+{
+    fg_scene_target = NULL;
+    fg_scene_layer = nil;
+    fg_scene_taken = fg_scene_shown = NO;
+    if (!src) return;
+    fg_scene_out.w = src.width;
+    fg_scene_out.h = src.height;
+    fg_scene_out.format = src.pixelFormat;
+    fg_scene_out.pq = pq && (src.pixelFormat == MTLPixelFormatRGB10A2Unorm || src.pixelFormat == MTLPixelFormatBGR10A2Unorm);
+}
 // With UI split on, fg_curr_color is filled just before a final UI draw.
 // Keep the target alive until present verifies that it really was displayed.
 static id<MTLTexture> fg_composite_target;
@@ -679,6 +766,34 @@ static void fg_drop_projection(void)
 }
 static u64 fg_prev_time_ns;
 static double fg_ema_dt = 1.0 / 30.0;
+static u64 fg_prev_gpu_ns;
+static int fg_prev_gpu_valid;
+static FGSpacingLoad fg_spacing_load;
+
+static void fg_timing_seed(void)
+{
+    fg_prev_time_ns = now_ns();
+    if (gpu_word) {
+        fg_prev_gpu_ns = atomic_load_explicit(gpu_word, memory_order_relaxed);
+        fg_prev_gpu_valid = 1;
+    } else {
+        fg_prev_gpu_ns = 0;
+        fg_prev_gpu_valid = 0;
+    }
+    fg_ema_dt = 1.0 / 30.0;
+    spacing_load_reset(&fg_spacing_load);
+}
+
+static double fg_sample_gpu_s(void)
+{
+    if (!gpu_word) return -1.0;
+    u64 now_gpu = atomic_load_explicit(gpu_word, memory_order_relaxed);
+    double gpu_s = (fg_prev_gpu_valid && now_gpu >= fg_prev_gpu_ns)
+        ? (double)(now_gpu - fg_prev_gpu_ns) * 1e-9 : (1.0 / 30.0);
+    fg_prev_gpu_ns = now_gpu;
+    fg_prev_gpu_valid = 1;
+    return gpu_s;
+}
 static int fg_need_reset = 1;
 static u64 fg_interp_count;
 static id<MTLComputePipelineState> fg_snap_pso[2]; // 0 = depth2d, 1 = r32f
@@ -707,11 +822,28 @@ static void mfx_fg_init_once(void)
     if (mfx_fg_ok && fg_project_enabled) fg_project_compile(device);
     const char *fg = getenv("HAYT_METALFX_FG");
     int fg_requested = (fg && fg[0] && strcmp(fg, "0") != 0 && strcasecmp(fg, "false") != 0 && strcasecmp(fg, "off") != 0);
+    int want_redstone = (fg && (strcasecmp(fg, "redstone") == 0 || strcasecmp(fg, "amd-redstone") == 0 || strcmp(fg, "2") == 0));
 #ifdef HAYT_BRIDGE_CONFIG_VERSION
     if (g_bridge_cfg_set) {
         fg_requested = g_bridge_cfg.fg_enabled != 0;
+        redstone_configure(g_bridge_cfg.reserved[0]);
+        want_redstone = redstone_asked();
     }
 #endif
+    if (want_redstone) {
+        char rs_why[256] = "";
+        if (redstone_there(device, rs_why, sizeof rs_why)) {
+            mfx_redstone_enabled = 1;
+            mfx_fg_enabled = 1;
+            mfx_fg_env = 2;
+            fprintf(stderr, "hayt_metal: AMD Redstone frame generation enabled (multiplier=%dx, pacing=%s)\n",
+                    redstone_multiplier(), redstone_pacing_enabled() ? "even" : "legacy");
+            return;
+        }
+        fprintf(stderr, "hayt_metal: AMD Redstone unavailable (%s); falling back to MetalFX\n", rs_why);
+        mfx_redstone_enabled = 0;
+        fg_requested = 1;
+    }
     if (fg_requested) {
         mfx_fg_env = 1;
         if (mfx_fg_ok) {
