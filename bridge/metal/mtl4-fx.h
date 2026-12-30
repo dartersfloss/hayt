@@ -884,10 +884,19 @@ static BOOL fg_project_encode_mtl4(
         [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
                     visibilityOptions:MTL4VisibilityOptionDevice];
     }
+    BOOL has_prev_ui = NO;
+    id<MTLTexture> prev_ui_tex = nil;
+    if (settle && !layered && !unsplit && ui) {
+        prev_ui_tex = fg_prev_ui_ensure(outW, outH, fmt);
+        has_prev_ui = valid && fg_prev_ui_valid && prev_ui_tex != nil
+            && fg_ui_track_pso != nil && fg_ui_splat_pso != nil && fg_ui_vel != nil && fg_hud_tiles != nil;
+    } else if (settle) {
+        fg_prev_ui_valid = NO;
+    }
     if (settle) {
         // Flow blocks across and down, luma's scale, and what is on: the flow, the scene check, the swap mode's dot, the
-        // HUD being in the picture, the HUD's cover beside a scene without it (fg-scene.h).
-        int32_t flow[4] = { (int32_t)fg_flow_vec[0][0].width, (int32_t)fg_flow_vec[0][0].height, (int32_t)fg_flow_div(), (fg_settle_mode() == 2 ? 7 : 3) | (unsplit ? 8 : 0) | (layered ? 16 : fg_shadow_checks() ? 32 : 0) };
+        // HUD being in the picture, the HUD's cover beside a scene without it (fg-scene.h), or prev_ui for moving world icons.
+        int32_t flow[4] = { (int32_t)fg_flow_vec[0][0].width, (int32_t)fg_flow_vec[0][0].height, (int32_t)fg_flow_div(), (fg_settle_mode() == 2 ? 7 : 3) | (unsplit ? 8 : 0) | (layered ? 16 : fg_shadow_checks() ? 32 : 0) | (has_prev_ui ? 64 : 0) };
         [at_c setAddress:fg_flow_field.gpuAddress atIndex:3];
         [at_c setAddress:fg_flow_scene.gpuAddress atIndex:4];
         [at_c setAddress:mtl4_pres_push(ubuf, uused, flow, sizeof(flow), fg_retain, NULL) atIndex:5];
@@ -896,19 +905,41 @@ static BOOL fg_project_encode_mtl4(
     [at_c setTexture:previous.gpuResourceID atIndex:3];
     if (settle) {
         [at_c setAddress:fg_hud_tiles.gpuAddress atIndex:6];
-        [at_c setTexture:(layered ? fg_scene_cover : ui).gpuResourceID atIndex:8];
+        [at_c setTexture:(layered ? fg_scene_cover : has_prev_ui ? prev_ui_tex : ui).gpuResourceID atIndex:8];
         if (layered && fg_retain) [fg_retain addObject:fg_scene_cover];
+        if (prev_ui_tex && fg_retain) [fg_retain addObject:prev_ui_tex];
     }
-    if (unsplit) fg_hud_encode(ce, at_c, outW, outH);
-    [ce setComputePipelineState:settle ? fg_settle_pso : fg_synthesize_pso];
     [at_c setTexture:ui.gpuResourceID atIndex:4];
     [at_c setTexture:dst.gpuResourceID atIndex:5];
+    if (unsplit) fg_hud_encode(ce, at_c, outW, outH);
+    if (has_prev_ui) {
+        MTLSize ui_tiles = MTLSizeMake((outW + 7) / 8, (outH + 7) / 8, 1), eight = MTLSizeMake(8, 8, 1);
+        [ce fillBuffer:fg_hud_tiles range:NSMakeRange(0, fg_hud_tiles.length) value:0];
+        fg_hud_fresh = YES;
+        [ce setComputePipelineState:fg_ui_track_pso];
+        [at_c setAddress:fg_ui_vel.gpuAddress atIndex:6];
+        [ce dispatchThreads:ui_tiles threadsPerThreadgroup:eight];
+        [ce barrierAfterEncoderStages:(MTLStageBlit | MTLStageDispatch) beforeEncoderStages:MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+        [ce setComputePipelineState:fg_ui_splat_pso];
+        [at_c setAddress:fg_ui_vel.gpuAddress atIndex:0];
+        [at_c setAddress:fg_hud_tiles.gpuAddress atIndex:6];
+        [ce dispatchThreads:ui_tiles threadsPerThreadgroup:eight];
+        [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+        [at_c setAddress:fg_flow_around.gpuAddress atIndex:0];
+    }
+    [ce setComputePipelineState:settle ? fg_settle_pso : fg_synthesize_pso];
     [ce dispatchThreads:MTLSizeMake(outW, outH, 1) threadsPerThreadgroup:shape];
     [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit
                 visibilityOptions:MTL4VisibilityOptionDevice];
     fg_project_no_depth = NO;
     [ce copyFromTexture:depth toTexture:fg_project_depth];
     [ce copyFromTexture:mv toTexture:fg_project_motion];
+    if (settle && !layered && !unsplit && prev_ui_tex && ui) {
+        [ce copyFromTexture:ui toTexture:prev_ui_tex];
+        fg_prev_ui_valid = YES;
+    }
     if (!fg_async) {
         [ce updateFence:mtl4_fence afterEncoderStages:(MTLStageBlit | MTLStageDispatch)];
     }
@@ -928,6 +959,7 @@ static BOOL fg_project_encode_mtl4(
             [fg_retain addObject:fg_flow_scene];
             [fg_retain addObject:fg_flow_bins];
             [fg_retain addObject:fg_hud_tiles];
+            if (fg_ui_vel) [fg_retain addObject:fg_ui_vel];
             [fg_retain addObject:fg_flow_around];
         }
     }
@@ -1339,6 +1371,7 @@ static BOOL present_mtl4_body_impl(
                 fg_prev_split = split;
                 if (!prev_matches || !made_target) {
                     fg_project_ready = fg_was_projected = NO;
+                    fg_prev_ui_valid = NO;
                     id<MTLTexture> seed = mfx_ensure_private_tex(
                         &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
                         out_w, out_h, src.pixelFormat, col_u, nil);
@@ -1373,6 +1406,7 @@ static BOOL present_mtl4_body_impl(
                         fg_seed_dst = fg_prev_color;
                         fg_seeded_this_frame = 1;
                         fg_need_reset = 1;
+                        fg_prev_ui_valid = NO;
                         made_target = nil;
                     } else {
                         NSMutableArray *fg_retain = [NSMutableArray new];
