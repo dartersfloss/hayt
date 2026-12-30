@@ -47,7 +47,7 @@ enum TopCommand {
         /// Lighting / ray tracing mode: off, compute, hw.
         #[arg(long)]
         rays: Option<String>,
-        /// Frame generation toggle: on or off.
+        /// Frame generation mode: on (metalfx), redstone, or off.
         #[arg(long)]
         fg: Option<String>,
         /// HDR10 toggle: on or off.
@@ -74,6 +74,9 @@ enum TopCommand {
         /// Skip automatic Cargo runtime and Metal bridge rebuilds.
         #[arg(long)]
         no_build: bool,
+        /// Skip automatic offline shader prewarm before launch (sets HAYT_PREWARM=0).
+        #[arg(long)]
+        no_prewarm: bool,
         /// Optional log file path for session output.
         #[arg(long)]
         log: Option<PathBuf>,
@@ -125,9 +128,28 @@ enum TopCommand {
         /// Declarative profile name under profiles/*.toml.
         #[arg(long, default_value = "default")]
         profile: String,
-        /// Prewarm mode (`only`, `recent`, `pipelines`, `all`).
+        /// Prewarm mode (`auto`, `only`, `recent`, `pipelines`, `all`).
         #[arg(long, default_value = "pipelines")]
         mode: String,
+        /// Check whether the cache is already warm without opening Metal or building.
+        /// Prints JSON on stdout and exits 0 if warm or 3 if cold.
+        #[arg(long)]
+        check: bool,
+        /// Worker thread count forwarded to `hayt-rt translate --jobs`.
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Runtime / translator: crossarch, fex, or mast.
+        #[arg(long)]
+        runtime: Option<String>,
+        /// Simulate a host (e.g. gpu=apple10,ram=16,runtime=mast).
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit KEY=VAL environment overrides (repeatable).
+        #[arg(long = "set", value_name = "KEY=VAL")]
+        overrides: Vec<String>,
+        /// Skip automatic Cargo runtime and Metal bridge rebuilds.
+        #[arg(long)]
+        no_build: bool,
         /// Rebuild existing cached entries.
         #[arg(long)]
         force: bool,
@@ -135,6 +157,15 @@ enum TopCommand {
         #[arg(long)]
         compute_only: bool,
         /// Print the resolved prewarm plan without executing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Install an optional local component (`fsr4` or `redstone`).
+    Install {
+        /// Component to install: `fsr4` or `redstone`.
+        component: String,
+        /// Print the installer script path without executing it.
         #[arg(long)]
         dry_run: bool,
     },
@@ -753,6 +784,8 @@ fn runtime_needs_rebuild(repo_root: &Path, bin_path: &Path) -> bool {
 
 fn parse_run_prewarm_action(raw: &str) -> Option<(&'static str, bool)> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Some(("auto", false)),
+        "0" | "off" | "false" | "no" | "skip" => None,
         "only" => Some(("only", true)),
         "1" => Some(("only", false)),
         "full" | "pipelines" | "all" => Some(("pipelines", false)),
@@ -767,9 +800,11 @@ fn run_native_prewarm(
     resolved: &ResolvedConfig,
     exe: &Path,
     mode: &str,
+    jobs: Option<usize>,
     force: bool,
     compute_only: bool,
     no_build: bool,
+    check: bool,
     dry_run: bool,
 ) -> Result<ExitCode> {
     let target = if exe.is_file()
@@ -800,6 +835,40 @@ fn run_native_prewarm(
         );
         return Ok(ExitCode::SUCCESS);
     }
+    if check {
+        if !host_rt.is_file() {
+            println!("{{\"warm\":false,\"mode\":\"auto\",\"reason\":\"runtime-not-built\",\"has_early_pipelines\":false}}");
+            return Ok(ExitCode::from(3));
+        }
+        let mut cmd = Command::new(&host_rt);
+        cmd.arg("translate")
+            .arg("--cache")
+            .arg("--check")
+            .arg(&target)
+            .current_dir(repo_root)
+            .env("HAYT_HOST_CAPS", resolved.host.to_spec())
+            .envs(resolved.env_map())
+            .env("HAYT_PREWARM", "auto");
+        if resolved.get("HAYT_CACHE_DIR").is_empty()
+            && resolved.host.runtime == WineRuntime::Arm64Mast
+        {
+            if let Some(mc) = default_host_cache_dir() {
+                cmd.env("HAYT_METAL_CACHE", &mc);
+            }
+            let rt_exe = repo_root.join("target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe");
+            let Some(fw) = find_mast_framework(repo_root) else {
+                println!("{{\"warm\":false,\"mode\":\"auto\",\"reason\":\"mast-not-found\",\"has_early_pipelines\":false}}");
+                return Ok(ExitCode::from(3));
+            };
+            let Some(container) = find_mast_container_dir(&fw, Some(&rt_exe), false) else {
+                println!("{{\"warm\":false,\"mode\":\"auto\",\"reason\":\"mast-cache-not-initialized\",\"has_early_pipelines\":false}}");
+                return Ok(ExitCode::from(3));
+            };
+            cmd.env("HAYT_CACHE_DIR", container.join("hayt/cache"));
+        }
+        let status = cmd.status().context("checking native shader cache warmness")?;
+        return Ok(ExitCode::from(status.code().unwrap_or(3) as u8));
+    }
     if !no_build {
         ensure_metal_bridge(repo_root, &bridge_dir, is_fsr4, false)?;
         ensure_host_runtime(repo_root, &host_rt)?;
@@ -809,10 +878,17 @@ fn run_native_prewarm(
             host_rt.display()
         );
     }
+    let effective_jobs = jobs.or_else(|| {
+        let raw = resolved.get("HAYT_PREWARM_JOBS").trim();
+        raw.parse::<usize>().ok().filter(|&n| n > 0)
+    });
     let mut cmd = Command::new(&host_rt);
     cmd.arg("translate").arg("--cache");
-    if mode != "only" {
+    if matches!(mode, "pipelines" | "full" | "all" | "recent") {
         cmd.arg("--pipelines");
+    }
+    if let Some(n) = effective_jobs.filter(|&n| n > 0) {
+        cmd.arg("--jobs").arg(n.to_string());
     }
     cmd.arg(&target)
         .current_dir(repo_root)
@@ -1164,6 +1240,47 @@ fn bridge_needs_rebuild(repo_root: &Path, bridge_dir: &Path, require_wine_dll: b
     false
 }
 
+fn resolve_fsr4_root(
+    repo_root: &Path,
+    bridge_dir: &Path,
+    resolved: Option<&ResolvedConfig>,
+) -> Option<PathBuf> {
+    if let Some(cfg) = resolved {
+        let raw = cfg.get("HAYT_FSR4_ROOT").trim();
+        if !raw.is_empty() {
+            return Some(PathBuf::from(raw));
+        }
+    }
+    if let Ok(raw) = std::env::var("HAYT_FSR4_ROOT")
+        && !raw.trim().is_empty()
+    {
+        return Some(PathBuf::from(raw.trim()));
+    }
+    for note in [
+        bridge_dir.join("fsr4-root"),
+        repo_root.join("target/metal-arm64-fsr4/fsr4-root"),
+    ] {
+        if let Ok(text) = std::fs::read_to_string(&note)
+            && let Some(line) = text.lines().next()
+        {
+            let trimmed = line.trim();
+            if trimmed.starts_with('/') {
+                let p = PathBuf::from(trimmed);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let v53 = Path::new(&home).join("Library/Application Support/Hayt/fsr4-native-macos-v5.3");
+        if v53.is_dir() {
+            return Some(v53);
+        }
+    }
+    None
+}
+
 fn ensure_metal_bridge(
     repo_root: &Path,
     bridge_dir: &Path,
@@ -1190,6 +1307,9 @@ fn ensure_metal_bridge(
         .current_dir(repo_root);
     if is_fsr4 {
         cmd.env("HAYT_BUILD_FSR4", "1");
+        if let Some(fsr_root) = resolve_fsr4_root(repo_root, bridge_dir, None) {
+            cmd.env("HAYT_FSR4_ROOT", &fsr_root);
+        }
     }
     let status = cmd.status().context("building ARM64 Metal bridge")?;
     if !status.success() {
@@ -1444,9 +1564,11 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
 
     if as_json {
         println!(
-            "{{\n  \"host\": \"{}\",\n  \"gpu_family\": {},\n  \"ram_gb\": {},\n  \"macos_major\": {},\n  \"runtime\": \"{}\",\n  \"arm64_wine\": {},\n  \"mast_framework\": {},\n  \"mast_external_bridges_ok\": {},\n  \"arm64ec_sdk\": {},\n  \"arm64ec_runtime\": {},\n  \"x86_64_runtime\": {},\n  \"llvm_mingw\": {},\n  \"bridge_so\": {},\n  \"bridge_dll\": {},\n  \"mast_bridge\": {},\n  \"mast_native_bridge\": {},\n  \"fsr4_installed\": {},\n  \"low_power_mode\": {},\n  \"chromium_gpu_helpers\": {}\n}}",
+            "{{\n  \"host\": \"{}\",\n  \"gpu_family\": {},\n  \"chip_tier\": \"{}\",\n  \"fanless\": {},\n  \"ram_gb\": {},\n  \"macos_major\": {},\n  \"runtime\": \"{}\",\n  \"arm64_wine\": {},\n  \"mast_framework\": {},\n  \"mast_external_bridges_ok\": {},\n  \"arm64ec_sdk\": {},\n  \"arm64ec_runtime\": {},\n  \"x86_64_runtime\": {},\n  \"llvm_mingw\": {},\n  \"bridge_so\": {},\n  \"bridge_dll\": {},\n  \"mast_bridge\": {},\n  \"mast_native_bridge\": {},\n  \"fsr4_installed\": {},\n  \"low_power_mode\": {},\n  \"chromium_gpu_helpers\": {}\n}}",
             host.summary(),
             host.gpu_family,
+            host.chip_tier.as_str(),
+            host.fanless,
             host.ram_gb,
             host.macos_major,
             host.runtime.as_str(),
@@ -1728,11 +1850,15 @@ fn main() -> Result<ExitCode> {
             strict,
             dry_run,
             no_build,
+            no_prewarm,
             log,
             settings_ini,
             title_args,
         } => {
             let mut kv = parse_kv_overrides(&overrides)?;
+            if no_prewarm {
+                kv.insert("HAYT_PREWARM".to_owned(), "0".to_owned());
+            }
             if let Some(v) = output {
                 kv.insert("HAYT_OUTPUT".to_owned(), v);
             }
@@ -1747,7 +1873,13 @@ fn main() -> Result<ExitCode> {
                 kv.insert("HAYT_RAYS".to_owned(), norm.to_owned());
             }
             if let Some(v) = fg {
-                kv.insert("HAYT_METALFX_FG".to_owned(), parse_on_off("fg", &v)?.to_owned());
+                let norm = match v.trim().to_ascii_lowercase().as_str() {
+                    "0" | "off" | "false" | "no" => "0",
+                    "1" | "on" | "true" | "yes" | "metalfx" => "1",
+                    "redstone" => "redstone",
+                    other => bail!("invalid --fg '{other}' (expected on, metalfx, redstone, or off)"),
+                };
+                kv.insert("HAYT_METALFX_FG".to_owned(), norm.to_owned());
             }
             if let Some(v) = hdr {
                 kv.insert("HAYT_HDR".to_owned(), parse_on_off("hdr", &v)?.to_owned());
@@ -1773,14 +1905,22 @@ fn main() -> Result<ExitCode> {
                 return Ok(ExitCode::from(2));
             }
             if let Some((pw_mode, exit_after)) = parse_run_prewarm_action(resolved.get("HAYT_PREWARM")) {
+                if !dry_run && pw_mode == "auto" {
+                    eprintln!(
+                        "hayt: checking shader cache for profile '{}' (pass --no-prewarm to skip)...",
+                        resolved.profile_name
+                    );
+                }
                 let code = run_native_prewarm(
                     &repo_root,
                     &resolved,
                     &exe,
                     pw_mode,
+                    None,
                     resolved.get_bool("HAYT_PREWARM_FORCE"),
                     resolved.get_bool("HAYT_PREBUILD_COMPUTE_ONLY"),
                     no_build,
+                    false,
                     dry_run,
                 )?;
                 if code != ExitCode::SUCCESS || exit_after {
@@ -1917,6 +2057,13 @@ fn main() -> Result<ExitCode> {
                     .envs(resolved.env_map())
                     .env("HAYT_MAST", "1")
                     .env("MAST_BRIDGE_FOLDER", &merged_bridges);
+                if is_fsr4
+                    && resolved.get("HAYT_FSR4_ROOT").trim().is_empty()
+                    && let Some(fsr_root) =
+                        resolve_fsr4_root(&repo_root, &bridge_dir, Some(&resolved))
+                {
+                    cmd.env("HAYT_FSR4_ROOT", &fsr_root);
+                }
                 if std::env::var_os("PTHREAD_YIELD_TO_ZERO").is_none() {
                     cmd.env("PTHREAD_YIELD_TO_ZERO", "0");
                 }
@@ -2031,6 +2178,12 @@ fn main() -> Result<ExitCode> {
                 )
                 .env("HAYT_HOST_CAPS", resolved.host.to_spec())
                 .envs(resolved.env_map());
+            if is_fsr4
+                && resolved.get("HAYT_FSR4_ROOT").trim().is_empty()
+                && let Some(fsr_root) = resolve_fsr4_root(&repo_root, &bridge_dir, Some(&resolved))
+            {
+                cmd.env("HAYT_FSR4_ROOT", &fsr_root);
+            }
             if std::env::var_os("PTHREAD_YIELD_TO_ZERO").is_none() {
                 cmd.env("PTHREAD_YIELD_TO_ZERO", "0");
             }
@@ -2063,14 +2216,21 @@ fn main() -> Result<ExitCode> {
             exe,
             profile,
             mode,
+            check,
+            jobs,
+            runtime,
+            host,
+            overrides,
+            no_build,
             force,
             compute_only,
             dry_run,
         } => {
-            if !matches!(mode.as_str(), "only" | "recent" | "pipelines" | "all") {
-                bail!("invalid --mode '{mode}' (expected only, recent, pipelines, or all)");
+            let mode = mode.trim().to_ascii_lowercase();
+            if !matches!(mode.as_str(), "auto" | "only" | "recent" | "pipelines" | "all") {
+                bail!("invalid --mode '{mode}' (expected auto, only, recent, pipelines, or all)");
             }
-            let mut kv = BTreeMap::new();
+            let mut kv = parse_kv_overrides(&overrides)?;
             kv.insert("HAYT_PREWARM".to_owned(), mode.clone());
             kv.insert("HAYT_PREWARM_WINDOW".to_owned(), "0".to_owned());
             if force {
@@ -2079,10 +2239,60 @@ fn main() -> Result<ExitCode> {
             if compute_only {
                 kv.insert("HAYT_PREBUILD_COMPUTE_ONLY".to_owned(), "1".to_owned());
             }
-            let resolved =
-                resolve_cli_config(&repo_root, &profile, None, None, kv, &[], true)?;
-            println!("{}", resolved.manifest_line());
-            run_native_prewarm(&repo_root, &resolved, &exe, &mode, force, compute_only, false, dry_run)
+            let host_override = match (host, runtime) {
+                (Some(mut h), Some(r)) => {
+                    h.push_str(&format!(",runtime={r}"));
+                    Some(h)
+                }
+                (Some(h), None) => Some(h),
+                (None, Some(r)) => Some(format!("runtime={r}")),
+                (None, None) => None,
+            };
+            let resolved = resolve_cli_config(
+                &repo_root,
+                &profile,
+                host_override.as_deref(),
+                None,
+                kv,
+                &[],
+                true,
+            )?;
+            if !check {
+                println!("{}", resolved.manifest_line());
+            }
+            run_native_prewarm(
+                &repo_root,
+                &resolved,
+                &exe,
+                &mode,
+                jobs,
+                force,
+                compute_only,
+                no_build,
+                check,
+                dry_run,
+            )
+        }
+        TopCommand::Install { component, dry_run } => {
+            let rel = match component.trim().to_ascii_lowercase().as_str() {
+                "fsr4" | "fsr" => "bridge/fsr4/install.sh",
+                "redstone" => "bridge/redstone/install.sh",
+                other => bail!("unknown component '{other}' (expected fsr4 or redstone)"),
+            };
+            let script = repo_root.join(rel);
+            if !script.is_file() {
+                bail!("installer script not found at {}", script.display());
+            }
+            if dry_run {
+                println!("install: component={} script={}", component, script.display());
+                return Ok(ExitCode::SUCCESS);
+            }
+            let status = Command::new("/bin/sh")
+                .arg(&script)
+                .current_dir(&repo_root)
+                .status()
+                .with_context(|| format!("running {}", script.display()))?;
+            Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
         }
         TopCommand::Doctor { json } => {
             run_doctor(&repo_root, json)?;
@@ -2127,6 +2337,22 @@ mod tests {
         ] {
             assert!(names.iter().any(|n| n == expected), "missing profile {expected}");
         }
+    }
+
+    #[test]
+    fn cli_parses_install_and_fg_redstone() {
+        let parsed = Cli::try_parse_from(["hayt", "install", "redstone", "--dry-run"])
+            .expect("parse install redstone");
+        assert!(matches!(
+            parsed.command,
+            TopCommand::Install { ref component, dry_run: true } if component == "redstone"
+        ));
+        let parsed_fg = Cli::try_parse_from(["hayt", "run", "--fg", "redstone", "/tmp/game.exe"])
+            .expect("parse run --fg redstone");
+        assert!(matches!(
+            parsed_fg.command,
+            TopCommand::Run { fg: Some(ref mode), .. } if mode == "redstone"
+        ));
     }
 
     #[test]
@@ -2308,6 +2534,23 @@ mod tests {
         let (ov_dir, ov_fsr4) = select_bridge_dir(&root, &resolved_fsr, Some("metal-custom"));
         assert!(!ov_fsr4);
         assert!(ov_dir.ends_with("target/metal-custom"));
+    }
+
+    #[test]
+    fn resolve_fsr4_root_reads_bridge_note_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_repo = tmp.path().join("repo");
+        let bridge_dir = fake_repo.join("target/metal-arm64-fsr4");
+        let fsr_dir = tmp.path().join("fsr4-native-macos-v5.3");
+        std::fs::create_dir_all(&bridge_dir).unwrap();
+        std::fs::create_dir_all(&fsr_dir).unwrap();
+        std::fs::write(
+            bridge_dir.join("fsr4-root"),
+            format!("{}\n", fsr_dir.display()),
+        )
+        .unwrap();
+        let resolved_root = resolve_fsr4_root(&fake_repo, &bridge_dir, None);
+        assert_eq!(resolved_root.as_deref(), Some(fsr_dir.as_path()));
     }
 
     #[test]
@@ -2845,6 +3088,9 @@ TeamIdentifier=ABCDE12345
 
     #[test]
     fn parse_run_prewarm_action_maps_modes() {
+        assert_eq!(parse_run_prewarm_action(""), Some(("auto", false)));
+        assert_eq!(parse_run_prewarm_action("auto"), Some(("auto", false)));
+        assert_eq!(parse_run_prewarm_action("AUTO"), Some(("auto", false)));
         assert_eq!(parse_run_prewarm_action("only"), Some(("only", true)));
         assert_eq!(parse_run_prewarm_action("ONLY"), Some(("only", true)));
         assert_eq!(parse_run_prewarm_action("1"), Some(("only", false)));
@@ -2854,8 +3100,9 @@ TeamIdentifier=ABCDE12345
         assert_eq!(parse_run_prewarm_action("recent"), Some(("recent", false)));
         assert_eq!(parse_run_prewarm_action("0"), None);
         assert_eq!(parse_run_prewarm_action("off"), None);
-        assert_eq!(parse_run_prewarm_action("auto"), None);
-        assert_eq!(parse_run_prewarm_action(""), None);
+        assert_eq!(parse_run_prewarm_action("false"), None);
+        assert_eq!(parse_run_prewarm_action("no"), None);
+        assert_eq!(parse_run_prewarm_action("skip"), None);
     }
 
     #[test]
