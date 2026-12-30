@@ -251,6 +251,8 @@ let display = [
     upscaler,
     Option("METALFX_FG", "Frame generation", "1:MetalFX|redstone:AMD Redstone|0:Off",
            "Requires macOS 26 and temporal upscaling. On M3, M4, and M5 (Apple 9+), AMD Redstone is the default once installed (falling back to MetalFX if missing or on unsupported sizes); M1 and M2 default to MetalFX."),
+    Option("FG_MULTIPLIER", "Frame multiplier", "2:2× (default)|3:3× (up to 3× on 120 Hz)|4:4× (up to 4× on 120 Hz)",
+           "Generates 1, 2, or 3 frames per real frame with AMD Redstone and even pacing. Best on 120 Hz displays; stays at 2× on 60 Hz above 30 base FPS. Controls still feel like the real frame rate."),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display.", controlStyle: .segmented),
     Option("HDR", "HDR (HDR10)", "1:On|0:Off",
            "Renders HDR10 highlights on displays with HDR (EDR) headroom.",
@@ -899,6 +901,8 @@ struct Settings: Codable {
         var opts = active
         if isRedstoneActive(redstoneInstalled: redstoneInstalled) {
             opts.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" }
+        } else {
+            opts.removeAll { $0.id == "HAYT_FG_MULTIPLIER" }
         }
         return opts
     }
@@ -918,10 +922,13 @@ struct Settings: Codable {
         if !Self.arm64Supported { options.removeAll { $0.id == wineRuntime.id } }
         if !Self.frameGeneration
             || (fsrMode == nil && values[upscaler.id] ?? "temporal" != "temporal") {
-            options.removeAll { $0.id.hasPrefix("HAYT_METALFX_FG") }
+            options.removeAll { $0.id.hasPrefix("HAYT_METALFX_FG") || $0.id == "HAYT_FG_MULTIPLIER" }
         }
         if values["HAYT_METALFX_FG"] == "0" || values["HAYT_METALFX_FG"] == "redstone" {
             options.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" }
+        }
+        if values["HAYT_METALFX_FG"] == "0" || values["HAYT_METALFX_FG"] == "1" {
+            options.removeAll { $0.id == "HAYT_FG_MULTIPLIER" }
         }
         return options
     }

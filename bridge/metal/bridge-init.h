@@ -708,6 +708,12 @@ static id<MTLBuffer> rs_ensure_wires(void)
 }
 static id<MTLTexture> rs_out;
 static u64 rs_out_w, rs_out_h, rs_out_fmt, rs_out_usage;
+static id<MTLTexture> rs_out_extra[2];
+static u64 rs_out_extra_w[2], rs_out_extra_h[2], rs_out_extra_fmt[2], rs_out_extra_usage[2];
+static id<MTLTexture> rs_between_net[3];
+static u64 rs_between_w[3], rs_between_h[3], rs_between_fmt[3], rs_between_usage[3];
+static FGPlan rs_fg_plan;
+static os_unfair_lock rs_fg_plan_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLTexture> rs_work_cur, rs_work_prev, rs_work_out;
 static u64 rs_work_cw, rs_work_ch, rs_work_cfmt, rs_work_cusage;
 static u64 rs_work_pw, rs_work_ph, rs_work_pfmt, rs_work_pusage;
@@ -830,7 +836,8 @@ static void mfx_fg_init_once(void)
             mfx_redstone_enabled = 1;
             mfx_fg_enabled = 1;
             mfx_fg_env = 2;
-            fprintf(stderr, "hayt_metal: AMD Redstone frame generation enabled\n");
+            fprintf(stderr, "hayt_metal: AMD Redstone frame generation enabled (multiplier=%dx, pacing=%s)\n",
+                    redstone_multiplier(), redstone_pacing_enabled() ? "even" : "legacy");
             return;
         }
         fprintf(stderr, "hayt_metal: AMD Redstone unavailable (%s); falling back to MetalFX\n", rs_why);

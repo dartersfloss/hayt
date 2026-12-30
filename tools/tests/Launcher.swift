@@ -239,11 +239,20 @@ struct LauncherTests {
         precondition(rsSettings.isRedstoneActive(redstoneInstalled: true))
         precondition(!rsSettings.isRedstoneActive(redstoneInstalled: false))
         precondition(!rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_METALFX_FG_CLEAN" }, "Redstone default on Apple 9+ must hide MetalFX FG clean-up option")
+        precondition(rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_MULTIPLIER" }, "Redstone default on Apple 9+ must show Frame multiplier")
         precondition(rsSettings.activeOptions(redstoneInstalled: false).contains { $0.id == "HAYT_METALFX_FG_CLEAN" }, "MetalFX FG default must keep FG clean-up option visible")
+        precondition(!rsSettings.activeOptions(redstoneInstalled: false).contains { $0.id == "HAYT_FG_MULTIPLIER" }, "MetalFX FG default must hide Frame multiplier")
+        var rsMultSettings = rsSettings
+        rsMultSettings.values["HAYT_FG_MULTIPLIER"] = "3"
+        precondition(rsMultSettings.environment["HAYT_FG_MULTIPLIER"] == "3", "Redstone multiplier must pass through environment")
+        rsMultSettings.values["HAYT_METALFX_FG"] = "1"
+        precondition(!rsMultSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_MULTIPLIER" }, "MetalFX FG must hide Frame multiplier")
+        precondition(rsMultSettings.environment["HAYT_FG_MULTIPLIER"] == nil, "MetalFX FG must omit HAYT_FG_MULTIPLIER")
         Settings.redstoneDefaultOnChip = false
         precondition(rsSettings.frameGenerationDefault(redstoneInstalled: true) == "MetalFX (default)")
         precondition(!rsSettings.isRedstoneActive(redstoneInstalled: true))
         precondition(rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_METALFX_FG_CLEAN" })
+        precondition(!rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_MULTIPLIER" })
         Settings.redstoneDefaultOnChip = savedRsDefaultOnChip
         Settings.frameGeneration = savedFgSupport
 

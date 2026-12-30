@@ -83,8 +83,9 @@ Fetched at setup, not included
 
 Adapted third-party GPL-3.0-or-later code
 -----------------------------------------
-- AMD Redstone frame generation setup/converter (bridge/redstone/) and Metal
-  implementation (bridge/metal/redstone*.h) are adapted from HybridMac
+- AMD Redstone frame generation setup/converter (bridge/redstone/), Metal
+  implementation (bridge/metal/redstone*.h), and frame pacing planner
+  (bridge/metal/fg-pacing.h) are adapted from HybridMac
   (https://github.com/TheHandsomeShr3k/HybridMac, GPL-3.0-or-later).
 
 No game files

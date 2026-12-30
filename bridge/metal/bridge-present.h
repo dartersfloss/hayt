@@ -702,8 +702,19 @@ static NTSTATUS present(void *p)
             && !replay_request(a->frame) && !frame_levels_on();
         HaytFGPresent *job = nil;
         BOOL drop = NO;
-        if (use_mtl4 && ((mfx_fg_enabled && mfx_fg_ok) || mfx_redstone_enabled) && !spacing_enabled() && mtl4_fg_present_available())
+        BOOL rs_paced = use_mtl4 && mfx_redstone_enabled && redstone_pacing_enabled() && mtl4_fg_present_available();
+        if (rs_paced) {
+            int rs_mult = redstone_multiplier();
+            unsigned max_made = (unsigned)(rs_mult >= 3 ? rs_mult - 1 : 1);
+            job = fg_present_acquire_n(layer, hdr_present_format(), a->frame, want_fg, max_made, YES,
+                                       before_fg != 0, &drop, NULL);
+            if (job) {
+                job->paced_redstone = YES;
+                job->hud_fg_kind = HUD_FG_REDSTONE;
+            }
+        } else if (use_mtl4 && ((mfx_fg_enabled && mfx_fg_ok) || mfx_redstone_enabled) && !spacing_enabled() && mtl4_fg_present_available()) {
             job = fg_present_acquire(layer, hdr_present_format(), a->frame, want_fg, before_fg != 0, &drop);
+        }
         // Let already-committed copies schedule their presents before any
         // inline frame on a different GPU queue can overtake them.
         if (drop || (!job && !fg_present_stop(NO))) {

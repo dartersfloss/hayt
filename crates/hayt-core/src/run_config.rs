@@ -769,6 +769,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_UPSCALER", category: SettingCategory::UserIntent, default_value: "metalfx", affects_shader_cache: false },
     SettingSpec { key: "HAYT_UPSCALER_MODE", category: SettingCategory::UserIntent, default_value: "balanced", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG", category: SettingCategory::UserIntent, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FG_MULTIPLIER", category: SettingCategory::UserIntent, default_value: "2", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HDR", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_RAYS", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_CROWD_DENSITY", category: SettingCategory::UserIntent, default_value: "0.5", affects_shader_cache: false },
@@ -901,6 +902,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METALFX_FG_HITCH_SKIP", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_UI_SPLIT", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_SCENE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FG_PACING", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DSTORAGE_MEMCACHE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DSTORAGE_BATCH", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HANDLE_FIX", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -1886,7 +1888,11 @@ impl ResolvedConfig {
                 .trim()
                 .eq_ignore_ascii_case("redstone")
             {
-                "redstone"
+                match self.get("HAYT_FG_MULTIPLIER").trim() {
+                    "3" => "redstone/3x",
+                    "4" => "redstone/4x",
+                    _ => "redstone",
+                }
             } else if self.get_bool("HAYT_METALFX_FG") {
                 "1"
             } else {
@@ -2903,6 +2909,73 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                 });
             }
         }
+    }
+
+    // Normalize HAYT_FG_PACING (even pacing for Redstone FG).
+    if let Some(raw_pacing) = entries.get("HAYT_FG_PACING").map(|e| e.value.trim().to_ascii_lowercase()) {
+        let norm = match raw_pacing.as_str() {
+            "0" | "off" | "false" | "old" => "0",
+            "1" | "on" | "true" | "auto" | "" => "1",
+            _ => "1",
+        };
+        if norm != entries["HAYT_FG_PACING"].value {
+            let src = entries["HAYT_FG_PACING"].source.clone();
+            set(&mut entries, "HAYT_FG_PACING", norm, src);
+        }
+    }
+
+    // Normalize HAYT_FG_MULTIPLIER (2, 3, or 4) and clamp to 2 when Redstone is not active.
+    if let Some(raw_mult) = entries.get("HAYT_FG_MULTIPLIER").map(|e| e.value.clone()) {
+        let trimmed = raw_mult.trim();
+        let stripped = trimmed.strip_suffix(['x', 'X']).unwrap_or(trimmed);
+        let src = entries["HAYT_FG_MULTIPLIER"].source.clone();
+        let norm = match stripped {
+            "2" | "" => "2",
+            "3" => "3",
+            "4" => "4",
+            _ => {
+                set(
+                    &mut entries,
+                    "HAYT_FG_MULTIPLIER",
+                    "2",
+                    ValueSource::Fallback("invalid-fg-multiplier"),
+                );
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    key: "HAYT_FG_MULTIPLIER".to_owned(),
+                    message: format!(
+                        "invalid HAYT_FG_MULTIPLIER '{trimmed}' (expected 2, 3, or 4); fell back to 2"
+                    ),
+                });
+                "2"
+            }
+        };
+        if matches!(norm, "2" | "3" | "4") && norm != raw_mult && !matches!(entries["HAYT_FG_MULTIPLIER"].source, ValueSource::Fallback(_)) {
+            set(&mut entries, "HAYT_FG_MULTIPLIER", norm, src);
+        }
+    }
+    let fg_is_redstone = entries
+        .get("HAYT_METALFX_FG")
+        .is_some_and(|e| e.value.trim().eq_ignore_ascii_case("redstone"));
+    if !fg_is_redstone
+        && entries
+            .get("HAYT_FG_MULTIPLIER")
+            .is_some_and(|e| matches!(e.value.trim(), "3" | "4"))
+    {
+        let prev = entries["HAYT_FG_MULTIPLIER"].value.clone();
+        set(
+            &mut entries,
+            "HAYT_FG_MULTIPLIER",
+            "2",
+            ValueSource::Fallback("fg-multiplier-requires-redstone"),
+        );
+        diagnostics.push(Diagnostic {
+            severity: DiagnosticSeverity::Warning,
+            key: "HAYT_FG_MULTIPLIER".to_owned(),
+            message: format!(
+                "HAYT_FG_MULTIPLIER={prev} requires AMD Redstone FG; clamped to 2"
+            ),
+        });
     }
 
     // FSR 4 requested when not installed -> fall back to MetalFX temporal
@@ -4733,5 +4806,55 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(overridden.get("HAYT_NO_HANG_WATCHDOG"), "0");
+    }
+
+    #[test]
+    fn fg_multiplier_and_pacing_normalize_and_clamp() {
+        let host = HostCaps {
+            gpu_family: 9,
+            ram_gb: 64,
+            macos_major: 27,
+            redstone_installed: true,
+            ..HostCaps::default()
+        };
+        for (raw, want, want_manifest) in [
+            ("2", "2", " fg=redstone "),
+            ("2x", "2", " fg=redstone "),
+            ("3", "3", " fg=redstone/3x "),
+            ("3X", "3", " fg=redstone/3x "),
+            ("4", "4", " fg=redstone/4x "),
+            ("4x", "4", " fg=redstone/4x "),
+        ] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+            env.insert("HAYT_FG_MULTIPLIER".to_owned(), raw.to_owned());
+            let r = resolve(&ResolveInput { host: host.clone(), explicit_env: env, ..Default::default() });
+            assert_eq!(r.get("HAYT_FG_MULTIPLIER"), want, "raw={raw:?}");
+            assert!(r.manifest_line().contains(want_manifest), "{}", r.manifest_line());
+        }
+
+        // Invalid value warns and falls back to 2.
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        bad_env.insert("HAYT_FG_MULTIPLIER".to_owned(), "5x".to_owned());
+        let bad = resolve(&ResolveInput { host: host.clone(), explicit_env: bad_env, ..Default::default() });
+        assert_eq!(bad.get("HAYT_FG_MULTIPLIER"), "2");
+        assert!(matches!(bad.entries["HAYT_FG_MULTIPLIER"].source, ValueSource::Fallback(_)));
+
+        // Non-Redstone FG clamps 3/4 back to 2.
+        let mut mfx_env = BTreeMap::new();
+        mfx_env.insert("HAYT_METALFX_FG".to_owned(), "1".to_owned());
+        mfx_env.insert("HAYT_FG_MULTIPLIER".to_owned(), "4".to_owned());
+        let mfx = resolve(&ResolveInput { host: host.clone(), explicit_env: mfx_env, ..Default::default() });
+        assert_eq!(mfx.get("HAYT_FG_MULTIPLIER"), "2");
+        assert!(matches!(mfx.entries["HAYT_FG_MULTIPLIER"].source, ValueSource::Fallback(_)));
+
+        // Pacing normalization.
+        for (raw, want) in [("0", "0"), ("off", "0"), ("old", "0"), ("1", "1"), ("on", "1"), ("auto", "1")] {
+            let mut p_env = BTreeMap::new();
+            p_env.insert("HAYT_FG_PACING".to_owned(), raw.to_owned());
+            let p = resolve(&ResolveInput { host: host.clone(), explicit_env: p_env, ..Default::default() });
+            assert_eq!(p.get("HAYT_FG_PACING"), want, "raw={raw:?}");
+        }
     }
 }

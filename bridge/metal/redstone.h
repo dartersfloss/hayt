@@ -10,11 +10,17 @@ extern "C" {
 #endif
 
 // Configure from reserved[0] of hayt_bridge_config:
-//   low byte (& 0xff): kind (0/1 = MetalFX, 2 = AMD Redstone)
+//   byte 0 (& 0xff): kind (0/1 = MetalFX, 2 = AMD Redstone)
 //   byte 1 ((>> 8) & 0xff): math (0 = auto, 1 = m5, 2 = simd [M3/M4], 3 = simd32 [M1/M2])
+//   byte 2 ((>> 16) & 0xff): multiplier (0/2 = 2x, 3 = 3x, 4 = 4x)
+//   byte 3 ((>> 24) & 0xff): pacing (0/1 = even pacing on, 2 = off)
 void redstone_configure(uint64_t mode);
 // Whether reserved[0] asks for AMD Redstone.
 int redstone_asked(void);
+// Configured frame generation multiplier for Redstone (2, 3, or 4).
+int redstone_multiplier(void);
+// Whether even pacing is enabled for Redstone (1 = on, 0 = off).
+int redstone_pacing_enabled(void);
 // Its files exist in ~/Library/Application Support/Hayt/redstone and this Mac can run them; else `why` says what is missing.
 int redstone_there(id<MTLDevice> device, char *why, size_t room);
 
@@ -44,6 +50,13 @@ struct redstone_picture {
 // 1: `out` gets the picture between `before` and `now`. 0: `now` begins a history, there is none this time. -1: nothing was encoded (`why`).
 // `before` has to be the `now` of the last call.
 int redstone_make(id<MTLCommandBuffer> commands, const struct redstone_picture *picture, char *why, size_t room);
+// Intermediate-time synthesis (redstone-times.h) for 3x/4x Redstone:
+// 1 ready, 0 compiling in background, -1 refused.
+int redstone_times_ready(MTLPixelFormat format, uint64_t w, uint64_t h);
+// Encodes the picture at `t` (0..1) from `before`, `now`, and `middle` (from redstone_make) into `out`.
+// Returns 1 on success, 0 on failure (`why`).
+int redstone_times(id<MTLCommandBuffer> commands, float t, id<MTLTexture> before, id<MTLTexture> now,
+                   id<MTLTexture> middle, id<MTLTexture> out, id<MTLFence> fence, char *why, size_t room);
 // How many of the points looked at fit the camera's movement as it was found, 0 to 1, a few pictures ago.
 float redstone_camera_share(void);
 // How it computes on this Mac, for the log.
