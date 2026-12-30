@@ -602,6 +602,27 @@ int main(int, char **argv)
                 self.assertTrue(said[1].startswith('0 0 its library is not there') and said[2].startswith('0 0 its library is not there'), said)
                 self.assertTrue(said[3].startswith('0 0 ') and says in said[3], said)
 
+    def test_record(self):
+        """--record schreibt das Pruefergebnis in redstone.json ohne Pruefsummen zu brechen und lehnt defekte Ordner ab."""
+        neural.make(self.redstone, self.SIZE)
+        code, out = self.call('--record', str(self.redstone), self.SIZE, '--ok', '--paced', '4.256', '--chip', 'Apple M5', '--build', '26B131')
+        self.assertEqual((code, json.loads(out)['ok']), (0, True))
+        self.assertEqual(neural.check(self.redstone, self.SIZE), (0, ''))
+        mark = json.loads((self.redstone/'neural'/self.SIZE/'redstone.json').read_text())
+        self.assertEqual(mark['tested'], {'ok': True, 'chip': 'Apple M5', 'build': '26B131', 'paced': 4.26})
+
+        code, out = self.call('--record', str(self.redstone), self.SIZE, '--fail', '--chip', 'Apple M5', '--build', '26B131')
+        self.assertEqual((code, json.loads(out)['ok']), (0, True))
+        self.assertEqual(neural.check(self.redstone, self.SIZE), (0, ''))
+        mark = json.loads((self.redstone/'neural'/self.SIZE/'redstone.json').read_text())
+        self.assertEqual(mark['tested'], {'ok': False, 'chip': 'Apple M5', 'build': '26B131'})
+
+        # Corrupt model folder must be refused without overwriting tested.
+        (self.redstone/'neural'/self.SIZE/'plan.json').unlink()
+        code, out = self.call('--record', str(self.redstone), self.SIZE, '--ok', '--paced', '3.0', '--chip', 'Apple M5', '--build', '26B131')
+        self.assertEqual((code, json.loads(out)['ok']), (4, False))
+        self.assertEqual(self.call('--record', str(self.redstone), self.SIZE)[0], 2)
+
 
 if __name__ == '__main__':
     unittest.main()

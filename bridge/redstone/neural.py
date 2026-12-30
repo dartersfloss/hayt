@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -344,6 +345,37 @@ def check(redstone, size):
         return 4, str(e) or type(e).__name__
 
 
+def _sysctl(key):
+    r = subprocess.run(['/usr/sbin/sysctl', '-n', key], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ''
+
+
+def record(redstone, size, ok, paced=None, chip=None, build=None):
+    code, why = check(redstone, size)
+    if code != 0:
+        return code, why
+    chip_val = chip if chip else _sysctl('machdep.cpu.brand_string')
+    build_val = build if build else _sysctl('kern.osversion')
+    if not chip_val or not build_val:
+        return 1, 'could not determine host chip or macOS build'
+    folder = Path(redstone)/'neural'/size
+    mark_path = folder/MARK
+    try:
+        data = json.loads(mark_path.read_text())
+        tested = {'ok': bool(ok), 'chip': chip_val, 'build': build_val}
+        if ok and paced is not None:
+            paced_f = float(paced)
+            if paced_f > 0:
+                tested['paced'] = round(paced_f, 2)
+        data['tested'] = tested
+        tmp = folder/(MARK + '.tmp')
+        tmp.write_text(json.dumps(data, indent=1)+'\n')
+        os.replace(tmp, mark_path)
+        return 0, ''
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return 1, str(e) or type(e).__name__
+
+
 def main(argv):
     start, code, why = time.monotonic(), 0, ''
     if argv == ['--made-by']:
@@ -351,6 +383,34 @@ def main(argv):
         return 0
     if len(argv) == 3 and argv[0] == '--check':
         code, why = check(*argv[1:])
+    elif len(argv) >= 4 and argv[0] == '--record':
+        redstone, size = argv[1], argv[2]
+        ok, paced, chip, build = None, None, None, None
+        i = 3
+        while i < len(argv):
+            a = argv[i]
+            if a == '--ok':
+                ok = True
+                i += 1
+            elif a == '--fail':
+                ok = False
+                i += 1
+            elif a == '--paced' and i + 1 < len(argv):
+                paced = argv[i + 1]
+                i += 2
+            elif a == '--chip' and i + 1 < len(argv):
+                chip = argv[i + 1]
+                i += 2
+            elif a == '--build' and i + 1 < len(argv):
+                build = argv[i + 1]
+                i += 2
+            else:
+                ok = None
+                break
+        if ok is None:
+            print('usage: neural.py --record REDSTONE SIZE (--ok | --fail) [--paced MS] [--chip CHIP] [--build BUILD]', file=sys.stderr)
+            return 2
+        code, why = record(redstone, size, ok, paced=paced, chip=chip, build=build)
     elif len(argv) > 2 and argv[0] == '--make':
         quant, no_concat, act_scale, quant_all = 'fp16', False, 1.0/16.0, False
         rest = []
@@ -378,7 +438,7 @@ def main(argv):
         except (OSError, ValueError, KeyError, TypeError) as e:
             code, why = 1, str(e) or type(e).__name__
     else:
-        print('usage: neural.py --make REDSTONE [--quant fp16|w8a16|w8a8] [--quant-all] [--no-concat] [--act-scale F] SIZE ... | --check REDSTONE SIZE | --made-by', file=sys.stderr)
+        print('usage: neural.py --make REDSTONE [--quant fp16|w8a16|w8a8] [--quant-all] [--no-concat] [--act-scale F] SIZE ... | --check REDSTONE SIZE | --record REDSTONE SIZE (--ok|--fail) [--paced MS] | --made-by', file=sys.stderr)
         return 2
     print(json.dumps({'ok': not code, 'why': why, 'seconds': round(time.monotonic()-start, 2)}))
     return code

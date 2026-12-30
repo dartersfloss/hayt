@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # How AMD Redstone's two networks do on this Mac's Neural Engine, without the graphics chip and without a title:
-#   bridge/redstone/neural.sh REDSTONE [--size 2560x1440] [--seconds 180] [--fps 30] [--processor] [--again] [--json]
+#   bridge/redstone/neural.sh REDSTONE [--size 2560x1440] [--seconds 180] [--fps 30] [--processor] [--again] [--record] [--json]
 # REDSTONE is the folder Setup makes out of AMD's file. neural.py writes the five models of that size to REDSTONE/neural/SIZE, macOS compiles them, and both networks run on
 # made-up numbers as they would for a picture: first as fast as they go, then at the pace given, with the processor as busy as with a title: a chip that rests between two pictures gets slower. What the
 # Neural Engine makes is held against what the processor makes of the same numbers. And it says up to how many frames a second a made picture is in time (bridge/metal/redstone-spare.h).
@@ -9,10 +9,10 @@
 # only looks up its name. 0: it works here. 1: it does not, and the line says why: the numbers are too far off, macOS gives the models to the processor instead, or it all takes too long.
 set -e
 folder="$1"
-[ -n "$folder" ] || { echo "usage: $0 REDSTONE [--size 2560x1440] [--seconds 180] [--fps 30] [--processor] [--again] [--json]" >&2; exit 2; }
+[ -n "$folder" ] || { echo "usage: $0 REDSTONE [--size 2560x1440] [--seconds 180] [--fps 30] [--processor] [--again] [--record] [--json]" >&2; exit 2; }
 shift
 here="$(cd "$(dirname "$0")" && pwd)"
-size=1920x1080; before=; again=; quant=fp16; no_concat=; act_scale=; quant_all=
+size=1920x1080; before=; again=; quant=fp16; no_concat=; act_scale=; quant_all=; record=; on_proc=
 for a in "$@"; do
     case "$before" in
         --size) size="$a" ;;
@@ -22,6 +22,8 @@ for a in "$@"; do
     [ "$a" != --again ] || again=1
     [ "$a" != --no-concat ] || no_concat=1
     [ "$a" != --quant-all ] || quant_all=1
+    [ "$a" != --record ] || record=1
+    [ "$a" != --processor ] || on_proc=1
     before="$a"
 done
 work="$(mktemp -d)"
@@ -172,13 +174,15 @@ int main(int argc, char **argv)
         double seconds = 5, fps = 30;
         bool on_processor = false;
         NSString *ref_folder = nil;
+        const char *record_out = nullptr;
         for (int i = 2; i < argc; i++) {
             const std::string a = argv[i];
             if (a == "--json") as_json = true;
-            else if (a == "--again" || a == "--no-concat" || a == "--quant-all") continue;
+            else if (a == "--again" || a == "--no-concat" || a == "--quant-all" || a == "--record") continue;
             else if (a == "--processor") on_processor = true;
             else if (i + 1 < argc && (a == "--quant" || a == "--act-scale")) { ++i; continue; }
             else if (i + 1 < argc && a == "--ref") ref_folder = @(argv[++i]);
+            else if (i + 1 < argc && a == "--record-out") record_out = argv[++i];
             else if (i + 1 < argc && a == "--size") { if (sscanf(argv[++i], "%ux%u", &w, &h) != 2) no("what size is that?"); }
             else if (i + 1 < argc && a == "--seconds") seconds = atof(argv[++i]);
             else if (i + 1 < argc && a == "--fps") fps = std::max(1.0, atof(argv[++i]));
@@ -262,6 +266,12 @@ int main(int argc, char **argv)
         for (size_t i = 0, n = paced.all.size(); i < 3; i++) if (n >= 3) half = std::min(half, Times::at({ paced.all.begin() + long(i * n / 3), paced.all.begin() + long((i + 1) * n / 3) }, .5));
         const std::string no_good = on_processor ? "" : refused(square, Times::at(fast.all, .5), cost, half);
         const bool good = no_good.empty();
+        if (record_out) {
+            if (FILE *rf = fopen(record_out, "wb")) {
+                fprintf(rf, "{\"ok\":%s,\"paced\":%.2f}\n", good ? "true" : "false", half);
+                fclose(rf);
+            }
+        }
         if (as_json) printf("{\"ok\":%s,\"ms\":%.2f,\"paced\":%.2f,\"worst\":%.2f,\"processor_ms\":%.2f,\"open_s\":%.2f,\"mb\":%.0f,\"off\":%.2f,\"non_ane_ops\":%d,\"why\":\"%s\"}\n", good ? "true" : "false", Times::at(fast.all, .5),
                             half, Times::at(paced.all, 1), cost, opened / 1e3, memory, square, non_ane_ops_total, no_good.c_str());
         else {
@@ -275,4 +285,26 @@ int main(int argc, char **argv)
 }
 MM
 /usr/bin/clang++ -arch arm64 -std=c++20 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wall -Wextra -I"$here/../metal" "$work/neural.mm" -framework CoreML -framework CoreVideo -framework IOSurface -framework Foundation -o "$work/neural"
-"$work/neural" "$folder" $ref_flag "$@"
+record_flag=
+if [ -n "$record" ] && [ -z "$on_proc" ] && [ "$quant" = fp16 ] && [ -z "$no_concat" ] && [ -z "$act_scale" ] && [ -z "$quant_all" ]; then
+    record_flag="--record-out $work/result.json"
+fi
+set +e
+"$work/neural" "$folder" $ref_flag $record_flag "$@"
+rc=$?
+set -e
+if [ -n "$record_flag" ] && [ -f "$work/result.json" ]; then
+    /usr/bin/python3 -E -s -B - "$here/neural.py" "$folder" "$size" "$work/result.json" <<'PY' >/dev/null
+import json, subprocess, sys
+script, folder, size, res_path = sys.argv[1:5]
+res = json.loads(open(res_path).read())
+cmd = [sys.executable, '-E', '-s', '-B', script, '--record', folder, size]
+if res.get('ok'):
+    cmd += ['--ok', '--paced', str(res.get('paced', 0))]
+else:
+    cmd += ['--fail']
+r = subprocess.run(cmd)
+sys.exit(r.returncode)
+PY
+fi
+exit "$rc"
