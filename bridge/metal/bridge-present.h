@@ -995,7 +995,16 @@ static NTSTATUS present(void *p)
                                 rp.take = redstone_take_args((uint32_t)r_depth.width, (uint32_t)r_depth.height,
                                                              1, 1, fg_snap_near, fg_snap_far, fg_snap_depth_rev);
                                 char make_why[256] = "";
-                                made = redstone_make(cb_interp, &rp, make_why, sizeof make_why);
+                                if (redstone_neural_asked() && redstone_neural()) {
+                                    id<MTLCommandBuffer> cb_ane = [queue commandBuffer];
+                                    struct redstone_picture rp_ane = rp;
+                                    rp_ane.fence = nil;
+                                    double budget_s = fg_ema_dt > 0.0 ? fg_ema_dt : (1.0 / 30.0);
+                                    int ane_got = hayt_fn_run_split(device, cb_ane, &rp_ane, budget_s, make_why, sizeof make_why);
+                                    made = (ane_got == -2) ? redstone_make(cb_interp, &rp, make_why, sizeof make_why) : ane_got;
+                                } else {
+                                    made = redstone_make(cb_interp, &rp, make_why, sizeof make_why);
+                                }
                                 if (made < 0) {
                                     fprintf(stderr, "hayt_metal: AMD Redstone failed on Metal 3 (%s); falling back to MetalFX\n", make_why);
                                     mfx_redstone_enabled = 0;
