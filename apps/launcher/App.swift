@@ -913,11 +913,14 @@ struct Launcher: View {
                     && (installingOptional || (!s.running && !dismissedBaseUpgrades && (missingFSR || missingRedstone))) {
                     Panel {
                         VStack(alignment: .leading, spacing: 10) {
-                            let bannerTitle = (missingFSR && missingRedstone)
-                                ? "FSR 4 v5.3 & AMD Redstone available"
-                                : missingFSR
-                                    ? "FSR 4 v5.3 available"
-                                    : "AMD Redstone frame generation available"
+                            let bannerTitle: String = {
+                                if Settings.fsrDefaultOnChip {
+                                    if missingFSR && missingRedstone { return "Recommended upgrades: FSR 4 v5.3 & AMD Redstone" }
+                                    return missingFSR ? "Recommended upgrade: FSR 4 v5.3" : "Recommended upgrade: AMD Redstone frame generation"
+                                }
+                                if missingFSR && missingRedstone { return "FSR 4 v5.3 & AMD Redstone available" }
+                                return missingFSR ? "FSR 4 v5.3 available" : "AMD Redstone frame generation available"
+                            }()
                             Label(bannerTitle, systemImage: "sparkles")
                                 .font(.headline).foregroundStyle(spiceGlow)
                             if installingOptional {
@@ -926,10 +929,10 @@ struct Launcher: View {
                                     showSession: { navigate(to: .session) }
                                 )
                             } else {
-                                let chipNote = Settings.fsrDefaultOnChip
-                                    ? "Once installed they become the default on M3/M4/M5, and MetalFX stays selectable in Graphics."
-                                    : "On M1/M2 MetalFX stays the default for best frame rate, and both become selectable in Graphics."
-                                Text("Now included in Hayt’s base setup (takes seconds, no full Xcode needed). \(chipNote)")
+                                let bannerBody = Settings.fsrDefaultOnChip
+                                    ? "Strongly recommended — now included and enabled by default on M3, M4, and M5 for sharper upscaling and smoother frame generation. Installs in seconds with no full Xcode needed, and MetalFX stays selectable in Graphics."
+                                    : "Now included in Hayt’s base setup (takes seconds, no full Xcode needed). On M1/M2 MetalFX stays the default for best frame rate, and both become selectable in Graphics."
+                                Text(bannerBody)
                                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                                 HStack(spacing: 10) {
                                     if missingFSR {

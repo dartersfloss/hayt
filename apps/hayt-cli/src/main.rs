@@ -2211,9 +2211,12 @@ fn main() -> Result<ExitCode> {
                             .map(|c| format!("./target/release/hayt install {c}"))
                             .collect::<Vec<_>>()
                             .join(" / ");
-                        eprintln!(
-                            "hayt: tip: base upgrades available for this Mac ({cmds})"
-                        );
+                        let prefix = if resolved.host.gpu_family >= 9 {
+                            "strongly recommended upgrades available for this Mac"
+                        } else {
+                            "optional base upgrades available for this Mac"
+                        };
+                        eprintln!("hayt: tip: {prefix} ({cmds})");
                     }
                 }
                 let mast_bin = mast_cli_bin(&mast_fw);

@@ -834,7 +834,9 @@ struct SetupGuide: View {
         Panel {
             HStack {
                 Text("FSR 4 upscaler").font(.title3.bold())
-                Text(needsUpdate ? "Update required" : "Optional").font(.callout).foregroundStyle(needsUpdate ? spiceGlow : .secondary)
+                Text(needsUpdate ? "Update required" : (Settings.fsrDefaultOnChip ? "Recommended" : "Optional"))
+                    .font(.callout)
+                    .foregroundStyle(needsUpdate ? spiceGlow : .secondary)
                 Spacer()
                 if installed { Button("Reinstall") { confirmFSR = true }.disabled(s.running || confirmFSR) }
                 else if fsrSkipped && !needsUpdate { Button("Install") { confirmFSR = true }.disabled(s.running || confirmFSR || !recent || core?.tools != true) }
@@ -900,7 +902,7 @@ struct SetupGuide: View {
         Panel {
             HStack {
                 Text("AMD Redstone frame generation").font(.title3.bold())
-                Text("Optional").font(.callout).foregroundStyle(.secondary)
+                Text(Settings.redstoneDefaultOnChip ? "Recommended" : "Optional").font(.callout).foregroundStyle(.secondary)
                 Spacer()
                 if installed {
                     Button("Reinstall") { confirmRedstone = true }.disabled(s.running || confirmRedstone)
