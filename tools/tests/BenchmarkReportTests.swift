@@ -322,6 +322,44 @@ struct BenchmarkReportTests {
         precondition(longStorm.measuredWindows == 40 && longStorm.skippedTotal == 400)
         precondition(!longStorm.warmCache, "heavy skip storm (400 skips > 240 ceiling) must be COLD")
 
+        // 10b. Metal 3 cache lines log "pipeline archives read" (with optional stale-removal suffix)
+        func metal3Session(cacheLine: String) -> BenchmarkReport {
+            var lines: [String] = [
+                "hayt-run: profile=16gb-safe intent=aaaa1111 effective=bbbb2222 | console=series-s out=1280x720 up=metalfx/50% rays=0 fg=0 hdr=0 | host=apple7/16g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                cacheLine,
+                "2026-12-28T06:00:01.000Z INFO shaders from the cache and translated so far hits=3000 misses=1",
+            ]
+            for i in 0..<5 {
+                lines.append(summaryLine(sec: 5 + i * 5, fps: 22.0, frameMs: 45.4, gpuMs: 40.0, skipped: 0))
+            }
+            let parsed = BenchmarkReport.parse(
+                logText: lines.joined(separator: "\n"),
+                telemetry: sampleTelemetry(duration: 45),
+                hardware: sampleHardware(),
+                build: sampleBuild(),
+                benchmarkModeLaunch: true
+            )
+            guard case .ready(let r) = parsed else {
+                fatalError("expected .ready metal3 session, got \(parsed)")
+            }
+            return r
+        }
+        let m3Warm = metal3Session(cacheLine: "hayt_metal: shader cache /tmp/cache (compiler=metal3, 42 pipeline archives read)")
+        precondition(m3Warm.metalCompiler == "metal3", "expected compiler=metal3, got \(String(describing: m3Warm.metalCompiler))")
+        precondition(m3Warm.metalShardsRead == 42, "expected 42 pipeline archives read, got \(String(describing: m3Warm.metalShardsRead))")
+        precondition(m3Warm.warmCache, "warm Metal 3 session must be marked WARM")
+        precondition(m3Warm.markdown.contains("Cache Status:** WARM (42 Metal shards read, metal3)"), "unexpected markdown: \(m3Warm.markdown)")
+
+        let m3StalePruned = metal3Session(cacheLine: "hayt_metal: shader cache /tmp/cache (compiler=metal3, 18 pipeline archives read, some made by another macOS removed)")
+        precondition(m3StalePruned.metalCompiler == "metal3")
+        precondition(m3StalePruned.metalShardsRead == 18)
+        precondition(m3StalePruned.warmCache, "Metal 3 session with stale-removal suffix must still be marked WARM")
+
+        let m3Cold = metal3Session(cacheLine: "hayt_metal: shader cache /tmp/cache (compiler=metal3, 0 pipeline archives read)")
+        precondition(m3Cold.metalCompiler == "metal3")
+        precondition(m3Cold.metalShardsRead == 0)
+        precondition(!m3Cold.warmCache, "0 pipeline archives read must remain COLD")
+
         // 11. processTreeBytes traverses single-child multi-level process trees (matching hayt -> mast -> mast-host)
         let shell = Process()
         shell.executableURL = URL(fileURLWithPath: "/bin/sh")
