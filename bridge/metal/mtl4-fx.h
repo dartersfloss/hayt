@@ -1099,6 +1099,12 @@ static BOOL present_mtl4_body_impl(
                     int ip_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
                     if (rs_cur && rs_dst && rs_wcur && rs_wprev && rs_net_out && queue
                         && mtl4_wait_sem(mtl4_pres_sem[ip_slot], "present_rs_disp")) {
+                        if (mtl4_disp_done_val > 0) {
+                            if (mtl4_disp_ev && mtl4_disp_ev.signaledValue < mtl4_disp_done_val) {
+                                hg_wait(q4, mtl4_disp_ev, mtl4_disp_done_val);
+                            }
+                            mtl4_disp_done_val = 0;
+                        }
                         residency_commit_dirty(NULL);
                         u64 rs_sync = ++mtl4_xval;
                         hg_tell(q4, mtl4_xev, rs_sync);
