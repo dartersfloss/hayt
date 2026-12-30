@@ -28,6 +28,7 @@ static void pace_display(id<MTLDrawable> drawable, u64 frame, int generated)
     }];
 }
 
+static void al_shown(u64 frame, int real, double time) { (void)frame; (void)real; (void)time; }
 #include "fg-presenter.h"
 #include "handoff-gate.h"
 #include "serial-present.h"
