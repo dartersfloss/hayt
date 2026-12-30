@@ -513,10 +513,10 @@ struct Settings: Codable {
 
     var hardwareRays: Bool { values["RAYS"] == "1" }
 
-    /// The Upscaler menu says what will run: without the optional FSR 4 component, MetalFX temporal upscales
-    /// whatever FSR 4 choice is saved, so the default is named for it and the FSR 4 choices cannot be picked.
+    /// The Upscaler menu says what will run: on M3/M4/M5 (Apple 9+), FSR 4 Lite is the default once installed;
+    /// on M1/M2 (Apple 7/8) or when FSR 4 is not installed, MetalFX temporal is the default.
     func upscalerDefault(fsrInstalled: Bool) -> String {
-        fsrInstalled ? upscaler.defaultLabel : "MetalFX temporal (default)"
+        fsrInstalled && Self.fsrDefaultOnChip ? upscaler.defaultLabel : "MetalFX temporal (default)"
     }
 
     func upscalerLabel(_ value: String, _ label: String, fsrInstalled: Bool, reducedGrid: Bool = true) -> String {
@@ -536,7 +536,12 @@ struct Settings: Codable {
 
     func upscalerHint(fsrInstalled: Bool) -> String {
         let saved = values[upscaler.id]?.hasPrefix("fsr4-") == true
-        if fsrInstalled { return upscaler.hint + (Self.fsrNative ? "" : Self.fsrSlowerHint) }
+        if fsrInstalled {
+            if !Self.fsrDefaultOnChip {
+                return "MetalFX temporal is the default on M1 and M2 for best frame rate. FSR 4 v5.3 is installed and can be selected above."
+            }
+            return upscaler.hint + (Self.fsrNative ? "" : Self.fsrSlowerHint)
+        }
         return (saved ? "FSR 4 is not installed, so MetalFX temporal upscales instead of this choice. " : "MetalFX temporal upscales. ")
             + "To use FSR 4, which keeps thin details steady in motion, install it on System → FSR 4 upscaler."
     }
@@ -597,14 +602,23 @@ struct Settings: Codable {
         MTLGPUFamily(rawValue: 1010).map(device.supportsFamily) ?? false
     } ?? false
 
-    /// The Upscaler choices listed: the default is FSR 4 Lite already.
+    /// Whether FSR 4 Lite is the default upscaler once installed (Apple GPU family 9+, M3/M4/M5).
+    /// M1/M2 (Apple 7/8) keep MetalFX temporal as default while leaving FSR 4 selectable.
+    static var fsrDefaultOnChip = MTLCreateSystemDefaultDevice().map { device in
+        MTLGPUFamily(rawValue: 1009).map(device.supportsFamily) ?? false
+    } ?? false
+
+    /// The Upscaler choices listed: omit whichever option is already shown as the default entry.
     var upscalerChoices: [(String, String)] {
-        upscaler.choices.filter { $0.0 != "fsr4-lite" }
+        Self.fsrDefaultOnChip
+            ? upscaler.choices.filter { $0.0 != "fsr4-lite" }
+            : upscaler.choices.filter { $0.0 != "temporal" }
     }
 
-    /// The FSR 4 model asked for (a `HAYT_FSR4_MODE`), or nil for another upscaler. Unset is FSR 4 Lite.
+    /// The FSR 4 model asked for (a `HAYT_FSR4_MODE`), or nil for another upscaler.
+    /// Unset defaults to FSR 4 Lite on Apple 9+ (M3/M4/M5) and MetalFX temporal on Apple 7/8 (M1/M2).
     var fsrMode: String? {
-        let choice = values[upscaler.id] ?? "fsr4-lite"
+        let choice = values[upscaler.id] ?? (Self.fsrDefaultOnChip ? "fsr4-lite" : "temporal")
         return choice.hasPrefix("fsr4-") ? String(choice.dropFirst(5)) : nil
     }
 

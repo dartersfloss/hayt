@@ -436,14 +436,24 @@ say "building Metal bridge for Mast (cc=${cc_arg:t})"
 HAYT_BRIDGE_ARCH=arm64 sh "$ROOT/tools/macos/build-metal-bridge.sh" "$ROOT/target/metal-arm64" "$cc_arg" \
   || die "Metal bridge build failed"
 
-# Optional FSR 4 v5.3 bridge if FSR 4 v5.3 runtime is already installed.
+# Base FSR 4 v5.3 upscaler setup (source-only, no full Xcode required; non-fatal if offline).
 fsr_noted="$(cat "$ROOT/target/metal-arm64-fsr4/fsr4-root" 2>/dev/null || true)"
 fsr_root="${HAYT_FSR4_ROOT:-${fsr_noted:-}}"
 if [[ -z $fsr_root ]]; then
   cand="$HOME/Library/Application Support/Hayt/fsr4-native-macos-v5.3"
   [[ -d $cand/src && -d $cand/build/fsr412_native_1080 ]] && fsr_root="$cand"
 fi
-if [[ -n $fsr_root && -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 ]] && sh "$ROOT/bridge/fsr4/build.sh" --check "$fsr_root" >/dev/null 2>&1; then
+fsr_just_installed=0
+if [[ -z $fsr_root ]]; then
+  say "setting up FSR 4 v5.3 upscaler (source-only, no full Xcode required)"
+  if sh "$ROOT/bridge/fsr4/install.sh"; then
+    fsr_just_installed=1
+    fsr_root="$(cat "$ROOT/target/metal-arm64-fsr4/fsr4-root" 2>/dev/null || printf '%s' "$HOME/Library/Application Support/Hayt/fsr4-native-macos-v5.3")"
+  else
+    warn "FSR 4 v5.3 setup failed; MetalFX temporal upscales until sh bridge/fsr4/install.sh succeeds"
+  fi
+fi
+if [[ $fsr_just_installed -eq 0 && -n $fsr_root && -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 ]] && sh "$ROOT/bridge/fsr4/build.sh" --check "$fsr_root" >/dev/null 2>&1; then
   say "building FSR 4 v5.3 Metal bridge for Mast"
   HAYT_BRIDGE_ARCH=arm64 HAYT_FSR4_ROOT="$fsr_root" HAYT_BUILD_FSR4=1 \
     sh "$ROOT/tools/macos/build-metal-bridge.sh" "$ROOT/target/metal-arm64-fsr4" "$cc_arg" \

@@ -216,6 +216,15 @@ struct LauncherTests {
         precondition(!Settings.fsrNeedsUpdate(root: repo, runtime: fakeFsrRuntime, legacyDirs: [fakeFsrV47]), "v5.3 install must clear fsrNeedsUpdate even if old v4.7 folder remains on disk")
         fsrGateSettings.values[upscaler.id] = nil
         precondition(!fsrGateSettings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrRuntime, legacyDirs: [fakeFsrV47]), "v5.3 install must unlock Play")
+        let savedFsrDefaultOnChip = Settings.fsrDefaultOnChip
+        Settings.fsrDefaultOnChip = false
+        var m1Settings = Settings(exe: exe.path, folder: temp.path)
+        precondition(m1Settings.upscalerDefault(fsrInstalled: true) == "MetalFX temporal (default)", "M1/M2 must default to MetalFX temporal even when FSR 4 is installed")
+        precondition(m1Settings.fsrMode == nil, "M1/M2 default fsrMode must be nil")
+        precondition(m1Settings.upscalerChoices.contains { $0.0 == "fsr4-lite" }, "M1/M2 picker must keep FSR 4 Lite selectable")
+        m1Settings.values[upscaler.id] = "fsr4-lite"
+        precondition(m1Settings.fsrMode == "lite", "M1/M2 explicit FSR 4 Lite choice must still work")
+        Settings.fsrDefaultOnChip = savedFsrDefaultOnChip
 
         // 6. Live RunConfigBridge JSON decode against real workspace profiles & hayt CLI
         let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
