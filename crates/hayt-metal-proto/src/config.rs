@@ -297,6 +297,11 @@ impl BridgeConfig {
         (self.reserved[0] >> FG_PACING_SHIFT) & FG_PACING_MASK
     }
 
+    /// Returns the packed Redstone ANE execution mode (`REDSTONE_NEURAL_*`).
+    pub fn redstone_neural(&self) -> u64 {
+        (self.reserved[0] >> REDSTONE_NEURAL_SHIFT) & REDSTONE_NEURAL_MASK
+    }
+
     /// Canonical layout table (`field=offset`) compared by `tools/tests/bridge-abi-parity.sh`.
     pub fn layout_report() -> String {
         let fields: &[(&str, usize)] = &[
@@ -460,6 +465,27 @@ mod tests {
             assert_eq!((cfg.reserved[0] >> REDSTONE_MATH_SHIFT) & REDSTONE_MATH_MASK, REDSTONE_MATH_M5);
             assert_eq!(cfg.fg_multiplier(), 4);
             assert_eq!(cfg.fg_pacing(), expected, "raw={raw:?}");
+        }
+        for (raw, expected) in [
+            ("0", REDSTONE_NEURAL_OFF),
+            ("off", REDSTONE_NEURAL_OFF),
+            ("1", REDSTONE_NEURAL_ON),
+            ("on", REDSTONE_NEURAL_ON),
+            ("2", REDSTONE_NEURAL_FORCE),
+            ("force", REDSTONE_NEURAL_FORCE),
+            ("3", REDSTONE_NEURAL_WORKER),
+            ("worker", REDSTONE_NEURAL_WORKER),
+        ] {
+            env.insert("HAYT_FG_PACING".to_owned(), "on".to_owned());
+            env.insert("HAYT_FG_MULTIPLIER".to_owned(), "3".to_owned());
+            env.insert("HAYT_REDSTONE_NEURAL".to_owned(), raw.to_owned());
+            let mut cfg = BridgeConfig::from_env_map(&env);
+            cfg.set_redstone_math(REDSTONE_MATH_SIMD);
+            assert_eq!(cfg.reserved[0] & FG_KIND_MASK, FG_KIND_REDSTONE);
+            assert_eq!((cfg.reserved[0] >> REDSTONE_MATH_SHIFT) & REDSTONE_MATH_MASK, REDSTONE_MATH_SIMD);
+            assert_eq!(cfg.fg_multiplier(), 3, "raw={raw:?}");
+            assert_eq!(cfg.fg_pacing(), FG_PACING_ON, "raw={raw:?}");
+            assert_eq!(cfg.redstone_neural(), expected, "raw={raw:?}");
         }
     }
 

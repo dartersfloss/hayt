@@ -66,6 +66,9 @@ enum TopCommand {
         /// Redstone frame generation multiplier: 2, 3, or 4 (also accepts 2x, 3x, 4x).
         #[arg(long)]
         fg_multiplier: Option<String>,
+        /// Redstone Apple Neural Engine offload mode: off, on, force, or worker.
+        #[arg(long)]
+        fg_ane: Option<String>,
         /// HDR10 toggle: on or off.
         #[arg(long)]
         hdr: Option<String>,
@@ -443,6 +446,16 @@ fn parse_fg_multiplier_flag(raw: &str) -> Result<&'static str> {
         "3" => Ok("3"),
         "4" => Ok("4"),
         _ => bail!("invalid --fg-multiplier '{raw}' (expected 2, 3, or 4)"),
+    }
+}
+
+fn parse_fg_ane_flag(raw: &str) -> Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" => Ok("0"),
+        "1" | "on" | "true" => Ok("1"),
+        "2" | "force" => Ok("2"),
+        "3" | "worker" => Ok("3"),
+        other => bail!("invalid --fg-ane '{other}' (expected off, on, force, or worker)"),
     }
 }
 
@@ -3135,6 +3148,7 @@ fn main() -> Result<ExitCode> {
             rays,
             fg,
             fg_multiplier,
+            fg_ane,
             hdr,
             runtime,
             app,
@@ -3229,6 +3243,10 @@ fn main() -> Result<ExitCode> {
             if let Some(v) = fg_multiplier {
                 let mult = parse_fg_multiplier_flag(&v)?;
                 kv.insert("HAYT_FG_MULTIPLIER".to_owned(), mult.to_owned());
+            }
+            if let Some(v) = fg_ane {
+                let ane = parse_fg_ane_flag(&v)?;
+                kv.insert("HAYT_REDSTONE_NEURAL".to_owned(), ane.to_owned());
             }
             if let Some(v) = hdr {
                 kv.insert("HAYT_HDR".to_owned(), parse_on_off("hdr", &v)?.to_owned());
@@ -3942,6 +3960,38 @@ mod tests {
             assert_eq!(parse_fg_multiplier_flag(raw).unwrap(), want, "raw={raw:?}");
         }
         assert!(parse_fg_multiplier_flag("5x").is_err());
+
+        let parsed_ane = Cli::try_parse_from([
+            "hayt",
+            "run",
+            "--fg",
+            "redstone/3x",
+            "--fg-ane",
+            "worker",
+            "/tmp/game.exe",
+        ])
+        .expect("parse run --fg redstone/3x --fg-ane worker");
+        assert!(matches!(
+            parsed_ane.command,
+            TopCommand::Run {
+                fg: Some(ref mode),
+                fg_ane: Some(ref ane),
+                ..
+            } if mode == "redstone/3x" && ane == "worker"
+        ));
+        for (raw, want) in [
+            ("0", "0"),
+            ("off", "0"),
+            ("1", "1"),
+            ("on", "1"),
+            ("2", "2"),
+            ("force", "2"),
+            ("3", "3"),
+            ("worker", "3"),
+        ] {
+            assert_eq!(parse_fg_ane_flag(raw).unwrap(), want, "raw={raw:?}");
+        }
+        assert!(parse_fg_ane_flag("invalid").is_err());
     }
 
     #[test]
