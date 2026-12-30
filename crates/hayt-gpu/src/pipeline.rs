@@ -280,7 +280,7 @@ pub(crate) struct Translated {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-const LEAN_DXIL_CAP: usize = 64;
+const LEAN_DXIL_CAP: usize = 256;
 #[cfg(any(windows, target_os = "macos"))]
 static LEAN_DXIL_LRU: Mutex<std::collections::VecDeque<std::sync::Weak<Shader>>> =
     Mutex::new(std::collections::VecDeque::new());

@@ -292,7 +292,7 @@ A size that is not 16:9 (640..=7680 by 360..=4320, `crates/hayt-ultrawide`) suit
 
 Another "looks like" size moves the drawable with it (1710x1112 on the 13-inch Air gives 1710x1074 below the camera); a 16:10 output then leaves at most a few pixels of bar. Measured on a 16 GB M5 MacBook Air 13" at 1710x1112: `HAYT_OUTPUT=1470x918`, full screen, `HAYT_METAL_RETINA=0`, drew 1710x1074 with 3-pixel bars above and below (`tools/tests/picture-viewport.sh` holds every row). An external display is fitted the same way, in the output's shape.
 
-The first starts at a new size translate shaders again (about 4,200 programs over two starts at 1280x720 here). The first of them stopped by itself about a minute into play: the title's own hang check, which ends the title when frames stall that long while shaders are translated. Start it again; `HAYT_NO_HANG_WATCHDOG=1` turns that check off.
+The first starts at a new size translate shaders again (about 4,200 programs over two starts at 1280x720 here). `HAYT_NO_HANG_WATCHDOG=1` is on by default so the title's own 30-second hang check does not end the title during long shader translation or slow-storage stalls (`HAYT_NO_HANG_WATCHDOG=0` re-enables it).
 
 It changes the title's code at load (`crates/hayt-loader/src/resolution.rs`), at places built in for the supported build, or named by a **title profile**'s `[resolution]` in their place (`docs/asset-policy.md`). Every place is compared before anything is written: on another build the run says `resolution not applied` and the title keeps its own size. The section, every offset an RVA in the executable and every `bytes` what is there in your copy:
 

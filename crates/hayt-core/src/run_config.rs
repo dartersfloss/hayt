@@ -971,6 +971,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_TARGET_EVICT", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_LIVE_BUDGET", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_HELD_POLL", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_NO_HANG_WATCHDOG", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_REWRITE_TRAPS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NATIVE_CLEAR_LOOPS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NATIVE_SSE4A", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -1269,7 +1270,6 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_RT_VIEW_SPAN", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_SERIAL_NO_BARRIER", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NOP_CLWB", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_NO_HANG_WATCHDOG", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PARACHUTE_GUARD", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PATCH_WIDE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_POKE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -4715,5 +4715,23 @@ mod tests {
             "expected Redstone memory label: {:?}",
             mem.breakdown
         );
+    }
+
+    #[test]
+    fn no_hang_watchdog_defaults_on_and_allows_opt_out() {
+        let base = resolve(&ResolveInput::default());
+        assert_eq!(base.get("HAYT_NO_HANG_WATCHDOG"), "1");
+        assert_eq!(
+            base.entries["HAYT_NO_HANG_WATCHDOG"].source,
+            ValueSource::CompiledDefault
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_NO_HANG_WATCHDOG".to_owned(), "0".to_owned());
+        let overridden = resolve(&ResolveInput {
+            explicit_env: env,
+            ..Default::default()
+        });
+        assert_eq!(overridden.get("HAYT_NO_HANG_WATCHDOG"), "0");
     }
 }

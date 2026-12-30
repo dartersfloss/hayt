@@ -1772,6 +1772,174 @@ fn report_mast_crash_logs(
     }
 }
 
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn copy_dir_incremental(
+    src: &Path,
+    dst: &Path,
+    overwrite: impl Fn(&std::fs::Metadata, &std::fs::Metadata) -> bool + Copy,
+) -> std::io::Result<usize> {
+    std::fs::create_dir_all(dst)?;
+    let mut copied = 0usize;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copied += copy_dir_incremental(&src_path, &dst_path, overwrite)?;
+        } else if ty.is_file() {
+            let src_meta = entry.metadata()?;
+            let should_copy = match std::fs::metadata(&dst_path) {
+                Ok(dst_meta) => overwrite(&src_meta, &dst_meta),
+                Err(_) => true,
+            };
+            if should_copy {
+                std::fs::copy(&src_path, &dst_path)?;
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
+}
+
+fn clone_dir_cow_or_copy(src: &Path, dst: &Path) -> std::io::Result<usize> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if Command::new("/bin/cp")
+            .args(["-cR"])
+            .arg(src)
+            .arg(dst)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Ok(1);
+        }
+        let _ = std::fs::remove_dir_all(dst);
+    }
+    copy_dir_incremental(src, dst, |_, _| true)
+}
+
+fn sync_mast_cache_in(host_cache: &Path, container: &Path) -> usize {
+    let guest_cache = container.join("hayt/cache");
+    if !host_cache.is_dir() || same_dir(host_cache, &guest_cache) {
+        return 0;
+    }
+    if std::fs::create_dir_all(&guest_cache).is_err() {
+        return 0;
+    }
+    let mut synced = 0usize;
+    let src_shaders = host_cache.join("shaders");
+    if src_shaders.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&src_shaders)
+    {
+        let dst_shaders = guest_cache.join("shaders");
+        let _ = std::fs::create_dir_all(&dst_shaders);
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let src_bucket = entry.path();
+            let dst_bucket = dst_shaders.join(entry.file_name());
+            let res = if dst_bucket.is_dir() {
+                copy_dir_incremental(&src_bucket, &dst_bucket, |s, d| s.len() != d.len())
+            } else {
+                clone_dir_cow_or_copy(&src_bucket, &dst_bucket)
+            };
+            match res {
+                Ok(n) => synced += n,
+                Err(err) => eprintln!(
+                    "hayt: warning: failed to sync shader bucket {} into Mast cache: {err}",
+                    src_bucket.display()
+                ),
+            }
+        }
+    }
+    let src_pipes = host_cache.join("pipelines");
+    if src_pipes.is_dir() {
+        let dst_pipes = guest_cache.join("pipelines");
+        match copy_dir_incremental(&src_pipes, &dst_pipes, |s, d| {
+            s.len() != d.len()
+                || matches!((s.modified(), d.modified()), (Ok(sm), Ok(dm)) if sm > dm)
+        }) {
+            Ok(n) => synced += n,
+            Err(err) => eprintln!("hayt: warning: failed to sync pipelines into Mast cache: {err}"),
+        }
+    }
+    if synced > 0 {
+        eprintln!(
+            "hayt: synced Mast shader cache <- {} ({synced} items)",
+            host_cache.display()
+        );
+    }
+    synced
+}
+
+fn sync_mast_cache_out(container: &Path, host_cache: &Path) -> usize {
+    let guest_cache = container.join("hayt/cache");
+    if !guest_cache.is_dir() || same_dir(host_cache, &guest_cache) {
+        return 0;
+    }
+    if std::fs::create_dir_all(host_cache).is_err() {
+        return 0;
+    }
+    let mut synced = 0usize;
+    let src_shaders = guest_cache.join("shaders");
+    if src_shaders.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&src_shaders)
+    {
+        let dst_shaders = host_cache.join("shaders");
+        let _ = std::fs::create_dir_all(&dst_shaders);
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let src_bucket = entry.path();
+            let dst_bucket = dst_shaders.join(entry.file_name());
+            let res = if dst_bucket.is_dir() {
+                copy_dir_incremental(&src_bucket, &dst_bucket, |_, _| false)
+            } else {
+                clone_dir_cow_or_copy(&src_bucket, &dst_bucket)
+            };
+            match res {
+                Ok(n) => synced += n,
+                Err(err) => eprintln!(
+                    "hayt: warning: failed to sync shader bucket {} out of Mast cache: {err}",
+                    src_bucket.display()
+                ),
+            }
+        }
+    }
+    let src_pipes = guest_cache.join("pipelines");
+    if src_pipes.is_dir() {
+        let dst_pipes = host_cache.join("pipelines");
+        match copy_dir_incremental(&src_pipes, &dst_pipes, |s, d| {
+            s.len() > d.len()
+                || matches!((s.modified(), d.modified()), (Ok(sm), Ok(dm)) if sm > dm)
+        }) {
+            Ok(n) => synced += n,
+            Err(err) => {
+                eprintln!("hayt: warning: failed to sync pipelines out of Mast cache: {err}")
+            }
+        }
+    }
+    if synced > 0 {
+        eprintln!(
+            "hayt: synced Mast shader cache -> {} ({synced} items)",
+            host_cache.display()
+        );
+    }
+    synced
+}
+
 fn sync_mast_saves(
     repo_root: &Path,
     resolved: &ResolvedConfig,
@@ -2426,6 +2594,9 @@ fn main() -> Result<ExitCode> {
                 let mast_container = find_mast_container_dir(&mast_fw, Some(&rt_exe), true);
                 if let Some(container) = &mast_container {
                     sync_mast_saves(&repo_root, &resolved, container, "sync-mast-in");
+                    if let Some(cache) = explicit_cache.as_deref() {
+                        sync_mast_cache_in(Path::new(cache), container);
+                    }
                 }
                 let merged_bridges = stage_mast_bridge_folder(&bridge_dir, &mast_fw)?;
                 let args = mast_run_args(
@@ -2464,6 +2635,9 @@ fn main() -> Result<ExitCode> {
                     "launching Mast",
                 )?;
                 if let Some(container) = &mast_container {
+                    if let Some(cache) = explicit_cache.as_deref() {
+                        sync_mast_cache_out(container, Path::new(cache));
+                    }
                     let saves_root =
                         sync_mast_saves(&repo_root, &resolved, container, "sync-mast-out");
                     report_mast_crash_logs(
@@ -3688,5 +3862,106 @@ TeamIdentifier=ABCDE12345
         assert!(!found.iter().any(|(id, _)| id == "00000001"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_mast_cache_in_populates_empty_container_and_is_idempotent() {
+        let base = std::env::temp_dir().join(format!("hayt-cache-sync-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let host = base.join("host");
+        let container = base.join("container");
+        std::fs::create_dir_all(host.join("shaders/hashA/00")).unwrap();
+        std::fs::create_dir_all(host.join("pipelines")).unwrap();
+        std::fs::write(host.join("shaders/hashA/00/a.bin"), b"shader-a").unwrap();
+        std::fs::write(host.join("pipelines/early-pipelines.txt"), b"p1\n").unwrap();
+
+        // Keep an unrelated bucket in the container; sync_mast_cache_in must not delete it.
+        std::fs::create_dir_all(container.join("hayt/cache/shaders/otherHash")).unwrap();
+        std::fs::write(
+            container.join("hayt/cache/shaders/otherHash/keep.bin"),
+            b"keep",
+        )
+        .unwrap();
+
+        assert!(sync_mast_cache_in(&host, &container) > 0);
+        assert_eq!(
+            std::fs::read(container.join("hayt/cache/shaders/hashA/00/a.bin")).unwrap(),
+            b"shader-a"
+        );
+        assert_eq!(
+            std::fs::read(container.join("hayt/cache/pipelines/early-pipelines.txt")).unwrap(),
+            b"p1\n"
+        );
+        assert!(
+            container
+                .join("hayt/cache/shaders/otherHash/keep.bin")
+                .is_file()
+        );
+        // Second call sees matching files and does no work.
+        assert_eq!(sync_mast_cache_in(&host, &container), 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_mast_cache_skips_when_host_and_container_match() {
+        let base =
+            std::env::temp_dir().join(format!("hayt-cache-sync-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let container = base.join("container");
+        let same = container.join("hayt/cache");
+        std::fs::create_dir_all(same.join("shaders/hashA")).unwrap();
+        std::fs::write(same.join("shaders/hashA/a.bin"), b"x").unwrap();
+
+        assert_eq!(sync_mast_cache_in(&same, &container), 0);
+        assert_eq!(sync_mast_cache_out(&container, &same), 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_mast_cache_out_returns_new_shaders_and_grown_pipelines() {
+        let base =
+            std::env::temp_dir().join(format!("hayt-cache-sync-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let host = base.join("host");
+        let container = base.join("container");
+        std::fs::create_dir_all(host.join("shaders/hashA")).unwrap();
+        std::fs::create_dir_all(host.join("pipelines")).unwrap();
+        std::fs::write(host.join("shaders/hashA/a.bin"), b"orig").unwrap();
+        std::fs::write(host.join("pipelines/early-pipelines.txt"), b"p1\n").unwrap();
+
+        std::fs::create_dir_all(container.join("hayt/cache/shaders/hashA")).unwrap();
+        std::fs::create_dir_all(container.join("hayt/cache/shaders/hashB")).unwrap();
+        std::fs::create_dir_all(container.join("hayt/cache/pipelines")).unwrap();
+        std::fs::write(container.join("hayt/cache/shaders/hashA/a.bin"), b"changed").unwrap();
+        std::fs::write(container.join("hayt/cache/shaders/hashA/b.bin"), b"new-b").unwrap();
+        std::fs::write(container.join("hayt/cache/shaders/hashB/c.bin"), b"new-c").unwrap();
+        std::fs::write(
+            container.join("hayt/cache/pipelines/early-pipelines.txt"),
+            b"p1\np2\n",
+        )
+        .unwrap();
+
+        assert!(sync_mast_cache_out(&container, &host) >= 3);
+        // Existing matching-path shader file is preserved.
+        assert_eq!(
+            std::fs::read(host.join("shaders/hashA/a.bin")).unwrap(),
+            b"orig"
+        );
+        assert_eq!(
+            std::fs::read(host.join("shaders/hashA/b.bin")).unwrap(),
+            b"new-b"
+        );
+        assert_eq!(
+            std::fs::read(host.join("shaders/hashB/c.bin")).unwrap(),
+            b"new-c"
+        );
+        assert_eq!(
+            std::fs::read(host.join("pipelines/early-pipelines.txt")).unwrap(),
+            b"p1\np2\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
