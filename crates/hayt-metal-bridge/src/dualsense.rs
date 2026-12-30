@@ -222,6 +222,7 @@ fn call(mut sample: Sample) -> Option<Sample> {
 
 /// Set by the input poll thread when the title is about to look at the controller: the next [`poll`] asks the
 /// bridge to read it now (op 14) instead of at the bridge timer's last tick.
+#[cfg(windows)]
 static FRESH: AtomicBool = AtomicBool::new(false);
 
 /// The title is about to look at the controller: read it anew at the next poll.
