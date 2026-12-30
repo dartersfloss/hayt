@@ -255,6 +255,16 @@ static id mtl4_make_prewarm_temporal(id<MTLDevice> dev, MTLFXTemporalScalerDescr
     return nil;
 }
 
+static id<MTLSharedEvent> mtl4_ensure_fg_event_locked(void) API_AVAILABLE(macos(26.0))
+{
+    if (!mtl4_fg_ev) {
+        mtl4_fg_ev = [device newSharedEvent];
+        atomic_store_explicit(&mtl4_fg_val, 0, memory_order_release);
+        mtl4_fg_done_val = 0;
+    }
+    return mtl4_fg_ev;
+}
+
 static id<MTL4CommandQueue> mtl4_ensure_fg_queue_locked(void) API_AVAILABLE(macos(26.0))
 {
     if (!mtl4_fg_async_q_on()) return nil;
@@ -262,13 +272,10 @@ static id<MTL4CommandQueue> mtl4_ensure_fg_queue_locked(void) API_AVAILABLE(maco
     if (mtl4_fg_init_tried) return nil;
     mtl4_fg_init_tried = 1;
     id<MTL4CommandQueue> fgq = [device newMTL4CommandQueue];
-    id<MTLSharedEvent> fgev = [device newSharedEvent];
+    id<MTLSharedEvent> fgev = mtl4_ensure_fg_event_locked();
     if (fgq && fgev) {
         residency_attach_m4_queue(fgq);
         mtl4_fg_queue = fgq;
-        mtl4_fg_ev = fgev;
-        atomic_store_explicit(&mtl4_fg_val, 0, memory_order_release);
-        mtl4_fg_done_val = 0;
         fprintf(stderr, "hayt_metal: mtl4 async FG queue active (lazy init)\n");
         return fgq;
     }
@@ -1130,9 +1137,13 @@ static BOOL present_mtl4_body_impl(
                     int ip_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
                     if (rs_cur && rs_dst && rs_wcur && rs_wprev && rs_net_out && queue
                         && mtl4_wait_sem(mtl4_pres_sem[ip_slot], "present_rs_disp")) {
+                        id<MTLSharedEvent> rs_fg_ev = mtl4_ensure_fg_event_locked();
+                        int rs_async = (rs_fg_ev != nil);
+                        u64 rs_disp_wait = 0;
                         if (mtl4_disp_done_val > 0) {
                             if (mtl4_disp_ev && mtl4_disp_ev.signaledValue < mtl4_disp_done_val) {
-                                hg_wait(q4, mtl4_disp_ev, mtl4_disp_done_val);
+                                if (rs_async) rs_disp_wait = mtl4_disp_done_val;
+                                else hg_wait(q4, mtl4_disp_ev, mtl4_disp_done_val);
                             }
                             mtl4_disp_done_val = 0;
                         }
@@ -1140,6 +1151,7 @@ static BOOL present_mtl4_body_impl(
                         u64 rs_sync = ++mtl4_xval;
                         hg_tell(q4, mtl4_xev, rs_sync);
                         id<MTLCommandBuffer> rcb = [queue commandBuffer];
+                        if (rs_disp_wait > 0) [rcb encodeWaitForEvent:mtl4_disp_ev value:rs_disp_wait];
                         [rcb encodeWaitForEvent:mtl4_xev value:rs_sync];
                         if (!rs_layered) {
                             id<MTLBlitCommandEncoder> rbe = [rcb blitCommandEncoder];
@@ -1156,17 +1168,18 @@ static BOOL present_mtl4_body_impl(
                         }
                         int rs_learnt_ready = 0;
                         if (!rs_layered) {
-                            rs_learnt_ready = rs_hud_encode_learn(&rs_hud, rcb, rs_hud.fence, src, rs_prev, rs_motion, rs_pair_reset);
+                            rs_learnt_ready = rs_hud_encode_learn(&rs_hud, rcb, rs_hud.fence, rs_cur, rs_prev, rs_motion, rs_pair_reset);
                         }
                         id<MTLTexture> r_depth = rs_depth[rs_turn];
                         id<MTLTexture> r_old = (!rs_reset && rs_depth_no[!rs_turn] == rs_depth_used)
                             ? rs_depth[!rs_turn] : nil;
+                        id<MTLBuffer> wbuf = nil;
                         int made = 0;
                         if (!rs_layered && !rs_learnt_ready) {
                             // Advance the real-frame history while HUD learning is still in progress.
                             rs_need_history_reset = 1;
                         } else {
-                            id<MTLBuffer> wbuf = (rs_wires_valid && rs_wires && rs_wires_w == (u64)out_w && rs_wires_h == (u64)out_h) ? rs_wires : nil;
+                            wbuf = (rs_wires_valid && rs_wires && rs_wires_w == (u64)out_w && rs_wires_h == (u64)out_h) ? rs_wires : nil;
                             rs_wires_valid = 0;
                             struct redstone_picture rp = {
                                 .now = rs_wcur, .before = rs_wprev, .depth = r_depth, .depth_before = r_old,
@@ -1189,7 +1202,7 @@ static BOOL present_mtl4_body_impl(
                                     if (rs_layered) {
                                         rs_hud_encode_put_layer(&rs_hud, rcb, rs_hud.fence, rs_net_out, src, rs_cur, fg_scene_cover, rs_dst, a->pq != 0);
                                     } else {
-                                        rs_hud_encode_put_learnt(&rs_hud, rcb, rs_hud.fence, rs_net_out, src, rs_dst);
+                                        rs_hud_encode_put_learnt(&rs_hud, rcb, rs_hud.fence, rs_net_out, rs_cur, rs_dst);
                                     }
                                 }
                             }
@@ -1197,15 +1210,35 @@ static BOOL present_mtl4_body_impl(
                         if (made >= 0) {
                             rs_history_advanced = 1;
                             rs_depth_used = rs_depth_no[rs_turn];
-                            u64 rs_done = ++mtl4_xval;
-                            [rcb encodeSignalEvent:mtl4_xev value:rs_done];
-                            [rcb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                                (void)rs_retain;
-                                if (done.status == MTLCommandBufferStatusError && error_word)
-                                    atomic_fetch_add(error_word, 1);
-                            }];
-                            [rcb commit];
-                            hg_wait(q4, mtl4_xev, rs_done);
+                            if (src) [rs_retain addObject:src];
+                            if (rs_prev) [rs_retain addObject:rs_prev];
+                            if (r_depth) [rs_retain addObject:r_depth];
+                            if (r_old) [rs_retain addObject:r_old];
+                            if (rs_motion) [rs_retain addObject:rs_motion];
+                            if (rs_layered && fg_scene_cover) [rs_retain addObject:fg_scene_cover];
+                            if (wbuf) [rs_retain addObject:wbuf];
+                            if (rs_async) {
+                                u64 rs_done = atomic_fetch_add_explicit(&mtl4_fg_val, 1, memory_order_acq_rel) + 1;
+                                [rcb encodeSignalEvent:rs_fg_ev value:rs_done];
+                                [rcb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                    (void)rs_retain;
+                                    if (done.status == MTLCommandBufferStatusError && error_word)
+                                        atomic_fetch_add(error_word, 1);
+                                }];
+                                [rcb commit];
+                                mtl4_fg_done_val = rs_done;
+                                fg_async_committed = (made > 0) ? 1 : 0;
+                            } else {
+                                u64 rs_done = ++mtl4_xval;
+                                [rcb encodeSignalEvent:mtl4_xev value:rs_done];
+                                [rcb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                    (void)rs_retain;
+                                    if (done.status == MTLCommandBufferStatusError && error_word)
+                                        atomic_fetch_add(error_word, 1);
+                                }];
+                                [rcb commit];
+                                hg_wait(q4, mtl4_xev, rs_done);
+                            }
                             if (made > 0) {
                                 fg_disp_ready = 1;
                                 disp_fg_kind = HUD_FG_REDSTONE;
@@ -1465,6 +1498,11 @@ static BOOL present_mtl4_body_impl(
                                 u64 fg_handoff_val = ++mtl4_xval;
                                 hg_tell(q4, mtl4_xev, fg_handoff_val);
                                 hg_wait(fgq, mtl4_xev, fg_handoff_val);
+                            } else if (mtl4_fg_done_val > 0 && mtl4_fg_ev) {
+                                if (mtl4_fg_ev.signaledValue < mtl4_fg_done_val) {
+                                    hg_wait(q4, mtl4_fg_ev, mtl4_fg_done_val);
+                                }
+                                mtl4_fg_done_val = 0;
                             }
 
                             int clean = fg_clean();
