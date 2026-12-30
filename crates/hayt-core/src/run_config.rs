@@ -2956,6 +2956,28 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         );
     }
 
+    // Apple 7-8 (M1/M2) lack dedicated hardware mesh shaders: keep wire overlay
+    // (9x mesh-shader redraws + 2 full-res targets) off for profile defaults unless
+    // the user explicitly opted in via SettingsIni or ExplicitEnv.
+    if h.gpu_family <= 8
+        && entries.get("HAYT_WIRE_OVERLAY").is_some_and(|e| {
+            e.value.trim() == "1"
+                && matches!(
+                    e.source,
+                    ValueSource::CompiledDefault
+                        | ValueSource::HardwarePolicy(_)
+                        | ValueSource::Profile(_)
+                )
+        })
+    {
+        set(
+            &mut entries,
+            "HAYT_WIRE_OVERLAY",
+            "0",
+            ValueSource::HardwarePolicy("apple7-8-no-wire-overlay"),
+        );
+    }
+
     // 6. Coded Safety Fallbacks (never silent!)
     // macOS 26 startup divide-by-zero crash (#484): force HAYT_METAL_MTL4_COMPILER=0
     if h.macos_major == 26
@@ -4977,5 +4999,75 @@ mod tests {
         assert_eq!(a10.get("HAYT_TRAFFIC_DENSITY"), "0.3");
         assert_eq!(a10.get("HAYT_DRAW_SCALE"), "0.5");
         assert_eq!(a10.get("HAYT_WIRE_OVERLAY"), "1");
+    }
+
+    #[test]
+    fn apple7_8_clamps_profile_wire_overlay_off_but_respects_explicit_env() {
+        let default_pf: ProfileFile = toml::from_str(include_str!("../../../profiles/default.toml"))
+            .expect("profiles/default.toml must parse cleanly");
+        let sx_pf: ProfileFile = toml::from_str(include_str!("../../../profiles/seriesx-1440p-rt.toml"))
+            .expect("profiles/seriesx-1440p-rt.toml must parse cleanly");
+
+        for gpu_family in [7u32, 8] {
+            for pf in [&default_pf, &sx_pf] {
+                let r = resolve(&ResolveInput {
+                    host: HostCaps {
+                        gpu_family,
+                        ram_gb: 16,
+                        macos_major: 27,
+                        runtime: WineRuntime::Arm64Mast,
+                        ..HostCaps::default()
+                    },
+                    profile_file: Some(pf.clone()),
+                    ..Default::default()
+                });
+                assert_eq!(
+                    r.get("HAYT_WIRE_OVERLAY"),
+                    "0",
+                    "apple{gpu_family} {} should clamp profile wire overlay off",
+                    pf.name
+                );
+            }
+        }
+
+        // Explicit user opt-in on Apple 7 must still be respected.
+        let mut opt_in = BTreeMap::new();
+        opt_in.insert("HAYT_WIRE_OVERLAY".to_owned(), "1".to_owned());
+        let a7_explicit = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 7,
+                ram_gb: 16,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                ..HostCaps::default()
+            },
+            profile_file: Some(default_pf.clone()),
+            explicit_env: opt_in,
+            ..Default::default()
+        });
+        assert_eq!(a7_explicit.get("HAYT_WIRE_OVERLAY"), "1");
+
+        // Apple 9-10 keep profile wire overlay enabled unchanged.
+        for gpu_family in [9u32, 10] {
+            for pf in [&default_pf, &sx_pf] {
+                let r = resolve(&ResolveInput {
+                    host: HostCaps {
+                        gpu_family,
+                        ram_gb: 64,
+                        macos_major: 27,
+                        runtime: WineRuntime::Arm64Mast,
+                        ..HostCaps::default()
+                    },
+                    profile_file: Some(pf.clone()),
+                    ..Default::default()
+                });
+                assert_eq!(
+                    r.get("HAYT_WIRE_OVERLAY"),
+                    "1",
+                    "apple{gpu_family} {} should keep profile wire overlay on",
+                    pf.name
+                );
+            }
+        }
     }
 }
