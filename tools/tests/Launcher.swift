@@ -245,19 +245,27 @@ struct LauncherTests {
         precondition(!rsSettings.isRedstoneActive(redstoneInstalled: false))
         precondition(!rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_METALFX_FG_CLEAN" }, "Redstone default on Apple 9+ must hide MetalFX FG clean-up option")
         precondition(rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_MULTIPLIER" }, "Redstone default on Apple 9+ must show Frame multiplier")
+        precondition(rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_REDSTONE_NEURAL" }, "Redstone default on Apple 9+ must show Redstone Neural Engine")
         precondition(rsSettings.activeOptions(redstoneInstalled: false).contains { $0.id == "HAYT_METALFX_FG_CLEAN" }, "MetalFX FG default must keep FG clean-up option visible")
         precondition(!rsSettings.activeOptions(redstoneInstalled: false).contains { $0.id == "HAYT_FG_MULTIPLIER" }, "MetalFX FG default must hide Frame multiplier")
+        precondition(!rsSettings.activeOptions(redstoneInstalled: false).contains { $0.id == "HAYT_REDSTONE_NEURAL" }, "MetalFX FG default must hide Redstone Neural Engine")
         var rsMultSettings = rsSettings
         rsMultSettings.values["HAYT_FG_MULTIPLIER"] = "3"
+        rsMultSettings.values["HAYT_REDSTONE_NEURAL"] = "worker"
         precondition(rsMultSettings.environment["HAYT_FG_MULTIPLIER"] == "3", "Redstone multiplier must pass through environment")
+        precondition(rsMultSettings.environment["HAYT_REDSTONE_NEURAL"] == "worker", "Redstone ANE mode must pass through environment")
+        precondition(rsMultSettings.recipeSummary(effective: nil, fsrInstalled: false, redstoneInstalled: true).contains("Redstone FG · ANE"), "Recipe summary must show ANE when active")
         rsMultSettings.values["HAYT_METALFX_FG"] = "1"
         precondition(!rsMultSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_MULTIPLIER" }, "MetalFX FG must hide Frame multiplier")
+        precondition(!rsMultSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_REDSTONE_NEURAL" }, "MetalFX FG must hide Redstone Neural Engine")
         precondition(rsMultSettings.environment["HAYT_FG_MULTIPLIER"] == nil, "MetalFX FG must omit HAYT_FG_MULTIPLIER")
+        precondition(rsMultSettings.environment["HAYT_REDSTONE_NEURAL"] == nil, "MetalFX FG must omit HAYT_REDSTONE_NEURAL")
         Settings.redstoneDefaultOnChip = false
         precondition(rsSettings.frameGenerationDefault(redstoneInstalled: true) == "MetalFX (default)")
         precondition(!rsSettings.isRedstoneActive(redstoneInstalled: true))
         precondition(rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_METALFX_FG_CLEAN" })
         precondition(!rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_MULTIPLIER" })
+        precondition(!rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_REDSTONE_NEURAL" })
         Settings.redstoneDefaultOnChip = savedRsDefaultOnChip
         Settings.frameGeneration = savedFgSupport
 

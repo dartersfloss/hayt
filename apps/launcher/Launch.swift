@@ -253,6 +253,8 @@ let display = [
            "Requires macOS 26 and temporal upscaling. On M3, M4, and M5 (Apple 9+), AMD Redstone is the default once installed (falling back to MetalFX if missing or on unsupported sizes); M1 and M2 default to MetalFX."),
     Option("FG_MULTIPLIER", "Frame multiplier", "2:2× (default)|3:3× (up to 3× on 120 Hz)|4:4× (up to 4× on 120 Hz)",
            "Generates 1, 2, or 3 frames per real frame with AMD Redstone and even pacing. Best on 120 Hz displays; stays at 2× on 60 Hz above 30 base FPS. Controls still feel like the real frame rate."),
+    Option("REDSTONE_NEURAL", "Redstone Neural Engine", "0:Off (GPU)|worker:ANE Worker (recommended)|1:ANE In-process",
+           "Offloads AMD Redstone optical-flow and blend networks to the Apple Neural Engine (Core ML), freeing GPU time on GPU-bound scenes. ANE Worker isolates Core ML in a helper process (~25 MB) so disabling FG reclaims 100% of its memory."),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display.", controlStyle: .segmented),
     Option("HDR", "HDR (HDR10)", "1:On|0:Off",
            "Renders HDR10 highlights on displays with HDR (EDR) headroom.",
@@ -902,7 +904,7 @@ struct Settings: Codable {
         if isRedstoneActive(redstoneInstalled: redstoneInstalled) {
             opts.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" }
         } else {
-            opts.removeAll { $0.id == "HAYT_FG_MULTIPLIER" }
+            opts.removeAll { $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" }
         }
         return opts
     }
@@ -922,13 +924,17 @@ struct Settings: Codable {
         if !Self.arm64Supported { options.removeAll { $0.id == wineRuntime.id } }
         if !Self.frameGeneration
             || (fsrMode == nil && values[upscaler.id] ?? "temporal" != "temporal") {
-            options.removeAll { $0.id.hasPrefix("HAYT_METALFX_FG") || $0.id == "HAYT_FG_MULTIPLIER" }
+            options.removeAll {
+                $0.id.hasPrefix("HAYT_METALFX_FG")
+                    || $0.id == "HAYT_FG_MULTIPLIER"
+                    || $0.id == "HAYT_REDSTONE_NEURAL"
+            }
         }
         if values["HAYT_METALFX_FG"] == "0" || values["HAYT_METALFX_FG"] == "redstone" {
             options.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" }
         }
         if values["HAYT_METALFX_FG"] == "0" || values["HAYT_METALFX_FG"] == "1" {
-            options.removeAll { $0.id == "HAYT_FG_MULTIPLIER" }
+            options.removeAll { $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" }
         }
         return options
     }
@@ -2237,8 +2243,12 @@ extension Settings {
         }
         let rawFg = values["HAYT_METALFX_FG"] ?? effective?.env["HAYT_METALFX_FG"] ?? "0"
         let fgText: String
-        if rawFg == "redstone" || (rawFg == "1" && values["HAYT_METALFX_FG"] == nil && redstoneInstalled && Self.redstoneDefaultOnChip && effective?.env["HAYT_METALFX_FG"] == "redstone") {
-            fgText = "Redstone FG"
+        if rawFg == "redstone"
+            || (values["HAYT_METALFX_FG"] == nil && effective == nil && isRedstoneActive(redstoneInstalled: redstoneInstalled))
+            || (rawFg == "1" && values["HAYT_METALFX_FG"] == nil && redstoneInstalled && Self.redstoneDefaultOnChip && effective?.env["HAYT_METALFX_FG"] == "redstone") {
+            let rawAne = (values["HAYT_REDSTONE_NEURAL"] ?? effective?.env["HAYT_REDSTONE_NEURAL"] ?? "0").lowercased()
+            let aneOn = ["1", "2", "3", "on", "force", "worker"].contains(rawAne)
+            fgText = aneOn ? "Redstone FG · ANE" : "Redstone FG"
         } else if rawFg == "1" {
             fgText = "FG On"
         } else {

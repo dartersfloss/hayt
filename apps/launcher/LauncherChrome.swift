@@ -813,9 +813,12 @@ struct PresetStrip: View {
             let rays = ["1", "hw"].contains((cfg.env["HAYT_RAYS"] ?? "0").lowercased()) ? "HW RT" : "Stand-in"
             let rawFg = cfg.env["HAYT_METALFX_FG"] ?? "0"
             let rawMult = cfg.env["HAYT_FG_MULTIPLIER"] ?? "2"
+            let rawAne = (cfg.env["HAYT_REDSTONE_NEURAL"] ?? "0").lowercased()
+            let aneOn = ["1", "2", "3", "on", "force", "worker"].contains(rawAne)
             let fg: String
             if rawFg == "redstone" {
-                fg = (rawMult == "3" || rawMult == "4") ? "Redstone \(rawMult)×" : "Redstone"
+                let base = (rawMult == "3" || rawMult == "4") ? "Redstone \(rawMult)×" : "Redstone"
+                fg = aneOn ? "\(base) · ANE" : base
             } else {
                 fg = rawFg == "1" ? "On" : "Off"
             }
@@ -1426,6 +1429,13 @@ struct OptionRow: View {
                 return "Auto (\(raw.replacingOccurrences(of: "x", with: " × ")))"
             }
             return opt.defaultLabel
+        case "HAYT_REDSTONE_NEURAL":
+            switch (cfg.env["HAYT_REDSTONE_NEURAL"] ?? "0").lowercased() {
+            case "3", "worker": return "Auto (ANE Worker)"
+            case "1", "on": return "Auto (ANE In-process)"
+            case "2", "force": return "Auto (ANE Force)"
+            default: return "Auto (Off · GPU)"
+            }
         case "RAYS":
             let raw = (cfg.env["HAYT_RAYS"] ?? "0").lowercased()
             return ["1", "hw"].contains(raw) ? "Auto (Hardware rays)" : "Auto (No rays)"
