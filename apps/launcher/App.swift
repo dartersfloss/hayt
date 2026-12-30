@@ -336,7 +336,9 @@ struct Launcher: View {
                     )) {
                         let fsr = opt.id != upscaler.id || s.fsrInstalled
                         let grid = opt.id != upscaler.id || s.fsrReducedGrid
-                        let label = opt.id == "HAYT_PROMPTS" ? s.settings.padDefault(opt) : opt.defaultLabel
+                        let label = opt.id == "HAYT_PROMPTS"
+                            ? s.settings.padDefault(opt)
+                            : (opt.id == "HAYT_METALFX_FG" ? s.settings.frameGenerationDefault() : opt.defaultLabel)
                         Text(opt.id == upscaler.id ? s.settings.upscalerDefault(fsrInstalled: fsr) : label).tag(nil as String?)
                         ForEach(opt.id == upscaler.id ? s.settings.upscalerChoices : opt.id == preferredDisplay.id ? s.settings.displayChoices(connected) : opt.choices, id: \.0) { value, label in
                             let mastOk = Settings.mastInstalled(root: root)

@@ -467,6 +467,12 @@ if [[ -n $fsr_root && -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 
     || warn "the ARM64 FSR 4 bridge failed to build; MetalFX temporal upscales until sh bridge/fsr4/install.sh succeeds"
 fi
 
+if [[ ! -f "$HOME/Library/Application Support/Hayt/redstone/plan.json" ]]; then
+  say "setting up AMD Redstone frame generation"
+  sh "$ROOT/bridge/redstone/install.sh" \
+    || warn "AMD Redstone setup failed; MetalFX frame generation will be used until sh bridge/redstone/install.sh succeeds"
+fi
+
 say "building native Hayt host CLI (hayt)"
 [[ -f hayt.toml ]] || cp hayt.example.toml hayt.toml
 cargo build --release -p hayt-cli || die "failed to build hayt CLI"

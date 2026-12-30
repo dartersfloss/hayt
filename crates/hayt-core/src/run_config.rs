@@ -173,6 +173,9 @@ pub struct HostCaps {
     pub runtime: WineRuntime,
     /// Whether an external FSR 4 runtime is installed.
     pub fsr4_installed: bool,
+    /// Whether AMD Redstone frame generation is installed.
+    #[serde(default)]
+    pub redstone_installed: bool,
     /// Physical form factor (laptop vs desktop), when detectable.
     #[serde(default)]
     pub form_factor: FormFactor,
@@ -189,6 +192,7 @@ impl Default for HostCaps {
             macos_major: 27,
             runtime: WineRuntime::Arm64CrossArch,
             fsr4_installed: false,
+            redstone_installed: false,
             form_factor: FormFactor::Unknown,
             fanless: false,
         }
@@ -219,6 +223,7 @@ impl HostCaps {
             }
         };
         let fsr4_installed = detect_fsr4_installed_in(repo_root);
+        let redstone_installed = detect_redstone_installed();
         let form_factor = detect_form_factor();
         let fanless = detect_fanless();
         Self {
@@ -227,6 +232,7 @@ impl HostCaps {
             macos_major,
             runtime,
             fsr4_installed,
+            redstone_installed,
             form_factor,
             fanless,
         }
@@ -263,6 +269,9 @@ impl HostCaps {
                 "fsr4" => {
                     out.fsr4_installed = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
                 }
+                "redstone" => {
+                    out.redstone_installed = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+                }
                 "form" | "form_factor" => {
                     out.form_factor = FormFactor::parse(v)?;
                 }
@@ -294,6 +303,9 @@ impl HostCaps {
             self.runtime.as_str(),
             if self.fsr4_installed { 1 } else { 0 },
         );
+        if self.redstone_installed {
+            out.push_str(",redstone=1");
+        }
         if self.form_factor != FormFactor::Unknown {
             out.push_str(&format!(",form={}", self.form_factor.as_str()));
         }
@@ -588,6 +600,14 @@ fn detect_fsr4_installed_in(repo_root: &Path) -> bool {
         }
     }
     false
+}
+
+fn detect_redstone_installed() -> bool {
+    std::env::var("HOME").ok().is_some_and(|home| {
+        Path::new(&home)
+            .join("Library/Application Support/Hayt/redstone/plan.json")
+            .is_file()
+    })
 }
 
 /// Declarative TOML profile loaded from `profiles/<name>.toml`.
@@ -2009,6 +2029,28 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         );
     }
 
+    // Default to AMD Redstone on Apple 9+ (M3/M4/M5) when installed and FG is enabled by
+    // default or profile (falls back to MetalFX at runtime on unsupported sizes; M1/M2 keep MetalFX).
+    if h.gpu_family >= 9
+        && h.redstone_installed
+        && entries.get("HAYT_METALFX_FG").is_some_and(|e| {
+            e.value.trim() == "1"
+                && matches!(
+                    e.source,
+                    ValueSource::CompiledDefault
+                        | ValueSource::HardwarePolicy(_)
+                        | ValueSource::Profile(_)
+                )
+        })
+    {
+        set(
+            &mut entries,
+            "HAYT_METALFX_FG",
+            "redstone",
+            ValueSource::HardwarePolicy("apple9+-redstone-default"),
+        );
+    }
+
     // 6. Coded Safety Fallbacks (never silent!)
     // macOS 26 startup divide-by-zero crash (#484): force HAYT_METAL_MTL4_COMPILER=0
     if h.macos_major == 26
@@ -2212,6 +2254,7 @@ mod tests {
                                 macos_major,
                                 runtime,
                                 fsr4_installed: false,
+                                redstone_installed: false,
                                 form_factor: FormFactor::Unknown,
                                 fanless: false,
                             },
@@ -2386,6 +2429,7 @@ mod tests {
             macos_major: 27,
             runtime: WineRuntime::Arm64Mast,
             fsr4_installed: false,
+            redstone_installed: false,
             form_factor: FormFactor::Unknown,
             fanless: false,
         };
@@ -2450,6 +2494,7 @@ mod tests {
             macos_major: 27,
             runtime: WineRuntime::Arm64CrossArch,
             fsr4_installed: true,
+            redstone_installed: true,
             form_factor: FormFactor::Laptop,
             fanless: false,
         };
@@ -2819,6 +2864,7 @@ mod tests {
                 macos_major: 27,
                 runtime: WineRuntime::Arm64Mast,
                 fsr4_installed: false,
+                redstone_installed: false,
                 form_factor: FormFactor::Laptop,
                 fanless: true,
             },
@@ -2836,6 +2882,7 @@ mod tests {
                 macos_major: 27,
                 runtime: WineRuntime::Arm64Mast,
                 fsr4_installed: false,
+                redstone_installed: false,
                 form_factor: FormFactor::Desktop,
                 fanless: false,
             },
@@ -3153,5 +3200,101 @@ mod tests {
         assert_eq!(redstone_math_for_host(9), 2);
         assert_eq!(redstone_math_for_host(10), 1);
         assert_eq!(redstone_math_for_host(11), 1);
+    }
+
+    #[test]
+    fn redstone_defaults_on_apple9_plus_when_installed_and_keeps_metalfx_on_apple7_8() {
+        let profile_fg_on = ProfileFile {
+            name: "test-fg-on".to_owned(),
+            description: String::new(),
+            intent: UserIntentProfile {
+                frame_generation: Some(true),
+                ..Default::default()
+            },
+            title_set: BTreeMap::new(),
+            experimental_overrides: BTreeMap::new(),
+        };
+        let profile_fg_off = ProfileFile {
+            name: "test-fg-off".to_owned(),
+            description: String::new(),
+            intent: UserIntentProfile {
+                frame_generation: Some(false),
+                ..Default::default()
+            },
+            title_set: BTreeMap::new(),
+            experimental_overrides: BTreeMap::new(),
+        };
+
+        for family in [9, 10] {
+            let resolved = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family: family,
+                    redstone_installed: true,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(profile_fg_on.clone()),
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_METALFX_FG"), "redstone", "apple{family}");
+        }
+        for family in [7, 8] {
+            let resolved = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family: family,
+                    redstone_installed: true,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(profile_fg_on.clone()),
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_METALFX_FG"), "1", "apple{family}");
+        }
+        let not_installed = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                redstone_installed: false,
+                ..HostCaps::default()
+            },
+            profile_file: Some(profile_fg_on.clone()),
+            ..Default::default()
+        });
+        assert_eq!(not_installed.get("HAYT_METALFX_FG"), "1");
+
+        let fg_off = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                redstone_installed: true,
+                ..HostCaps::default()
+            },
+            profile_file: Some(profile_fg_off),
+            ..Default::default()
+        });
+        assert_eq!(fg_off.get("HAYT_METALFX_FG"), "0");
+
+        let mut explicit_mfx = BTreeMap::new();
+        explicit_mfx.insert("HAYT_METALFX_FG".to_owned(), "1".to_owned());
+        let forced_mfx = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                redstone_installed: true,
+                ..HostCaps::default()
+            },
+            profile_file: Some(profile_fg_on.clone()),
+            explicit_env: explicit_mfx,
+            ..Default::default()
+        });
+        assert_eq!(forced_mfx.get("HAYT_METALFX_FG"), "1");
+
+        let pre26 = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                macos_major: 15,
+                redstone_installed: true,
+                ..HostCaps::default()
+            },
+            profile_file: Some(profile_fg_on),
+            ..Default::default()
+        });
+        assert_eq!(pre26.get("HAYT_METALFX_FG"), "0");
     }
 }

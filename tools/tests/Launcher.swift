@@ -200,6 +200,14 @@ struct LauncherTests {
             try Data().write(to: f)
         }
         precondition(Settings.fsrInstalled(root: repo, runtime: fakeFsrRuntime), "Mast-only FSR 4 bridge must satisfy fsrInstalled")
+        let savedRsDefaultOnChip = Settings.redstoneDefaultOnChip
+        let rsSettings = Settings(exe: exe.path, folder: temp.path)
+        Settings.redstoneDefaultOnChip = true
+        precondition(rsSettings.frameGenerationDefault(redstoneInstalled: true) == "AMD Redstone (default)")
+        precondition(rsSettings.frameGenerationDefault(redstoneInstalled: false) == "MetalFX (default)")
+        Settings.redstoneDefaultOnChip = false
+        precondition(rsSettings.frameGenerationDefault(redstoneInstalled: true) == "MetalFX (default)")
+        Settings.redstoneDefaultOnChip = savedRsDefaultOnChip
 
         // 6. Live RunConfigBridge JSON decode against real workspace profiles & hayt CLI
         let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)

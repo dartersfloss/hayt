@@ -460,6 +460,12 @@ say "building native ARM64 Mast bridge (hayt-native)"
 sh "$ROOT/tools/macos/build-mast-native.sh" "$ROOT/target/metal-arm64" \
   || die "native ARM64 Mast bridge build failed"
 
+if [[ ! -f "$HOME/Library/Application Support/Hayt/redstone/plan.json" ]]; then
+  say "setting up AMD Redstone frame generation"
+  sh "$ROOT/bridge/redstone/install.sh" \
+    || warn "AMD Redstone setup failed; MetalFX frame generation will be used until sh bridge/redstone/install.sh succeeds"
+fi
+
 # 7. Build x86_64 Windows runtime (hayt-rt.exe) and native host CLI (hayt).
 say "building x86_64 runtime (hayt-rt.exe)"
 cargo build --release --target x86_64-pc-windows-gnullvm -p hayt-runtime \

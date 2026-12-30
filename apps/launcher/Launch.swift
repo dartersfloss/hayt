@@ -122,7 +122,7 @@ let display = [
     renderQuality,
     upscaler,
     Option("METALFX_FG", "Frame generation", "1:MetalFX|redstone:AMD Redstone|0:Off",
-           "Requires macOS 26 and MetalFX temporal. AMD Redstone uses the local folder from bridge/redstone/install.sh and falls back to MetalFX if missing or the size is unsupported."),
+           "Requires macOS 26 and temporal upscaling. On M3, M4, and M5 (Apple 9+), AMD Redstone is the default once installed (falling back to MetalFX if missing or on unsupported sizes); M1 and M2 default to MetalFX."),
     Option("METALFX_FG_CLEAN", "Motion clean-up", "1:On|0:Off", "Reduces motion smear around moving edges when Frame Generation is on."),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX", "How the finished frame is scaled to fit the window or display."),
@@ -629,6 +629,23 @@ struct Settings: Codable {
     /// MetalFX frame generation needs macOS 26. A variable so that the launcher test covers both cases on any Mac.
     static var frameGeneration = ProcessInfo.processInfo.isOperatingSystemAtLeast(
         .init(majorVersion: 26, minorVersion: 0, patchVersion: 0))
+
+    /// Local AMD Redstone model folder installed by `bridge/redstone/install.sh`.
+    static let redstoneDirectory = URL(fileURLWithPath: NSHomeDirectory())
+        .appendingPathComponent("Library/Application Support/Hayt/redstone")
+
+    static func redstoneInstalled(at dir: URL = redstoneDirectory) -> Bool {
+        FileManager.default.fileExists(atPath: dir.appendingPathComponent("plan.json").path)
+    }
+
+    /// Whether AMD Redstone is the default FG engine once installed (Apple GPU family 9+, M3/M4/M5).
+    static var redstoneDefaultOnChip = MTLCreateSystemDefaultDevice().map { device in
+        MTLGPUFamily(rawValue: 1009).map(device.supportsFamily) ?? false
+    } ?? false
+
+    func frameGenerationDefault(redstoneInstalled: Bool = Self.redstoneInstalled()) -> String {
+        redstoneInstalled && Self.redstoneDefaultOnChip ? "AMD Redstone (default)" : "MetalFX (default)"
+    }
 
     var xboxLayout: Bool { values["HAYT_KEYMAP"] == "xbox" }
 
