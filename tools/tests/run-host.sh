@@ -149,6 +149,7 @@ for test_script in \
     tools/tests/barrier-chains.sh \
     tools/tests/redstone-net.sh \
     tools/tests/redstone-turn.sh \
+    tools/tests/redstone-worker.sh \
     tools/tests/redstone-camera.sh \
     tools/tests/redstone-hud.sh
 do

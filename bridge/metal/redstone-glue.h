@@ -325,13 +325,13 @@ const char *way_said(const char *name)
     return !strcmp(name, "m5") ? "the chip's neural cores" : !strcmp(name, "simd32") ? "the way for M1 and M2" : "the way for M3 and M4";
 }
 
-std::string engine_library()
+std::string engine_binary(const char *name)
 {
     Dl_info here;
     if (!dladdr(reinterpret_cast<const void *>(&redstone_asked), &here) || !here.dli_fname) return "";
     const std::string path = here.dli_fname;
     const size_t end = path.rfind('/');
-    return end == std::string::npos ? "" : path.substr(0, end + 1) + "redstone-engine.dylib";
+    return end == std::string::npos ? "" : path.substr(0, end + 1) + name;
 }
 double tested_takes(const std::string &files)
 {
@@ -351,8 +351,10 @@ void open_engine(Pictures &with)
 {
     const auto began = std::chrono::steady_clock::now();
     const std::string size = std::to_string(with.config.width) + "x" + std::to_string(with.config.height), files = folder + "/neural/" + size;
+    const bool use_worker = redstone_neural_asked() == 3;
+    const std::string bin = engine_binary(use_worker ? "redstone-ane-worker" : "redstone-engine.dylib");
     std::string why;
-    with.engine = rsengine::opened(engine_library().c_str(), files.c_str(), with.config.width, with.config.height, false, 30, why);
+    with.engine = rsengine::opened(bin.c_str(), files.c_str(), with.config.width, with.config.height, false, 30, why, use_worker);
     if (with.engine) {
         RSSurface surfaces[rsnet::SURFACES];
         for (int i = 0; i < rsnet::SURFACES; i++) surfaces[i].surface = with.engine->surface(i, surfaces[i].w, surfaces[i].h);

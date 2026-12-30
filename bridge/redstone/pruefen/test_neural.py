@@ -591,7 +591,7 @@ int main(int, char **argv)
             library, test = d+'/engine.dylib', d+'/test'
             r = subprocess.run(['/bin/sh', str(HERE/'engine.sh'), library], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual((r.returncode, r.stdout), (0, b''))
-            r = subprocess.run([CLANG, '-arch', 'arm64', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-mmacosx-version-min=15.0', '-I', str(BRIDGE), '-x', 'c++', '-', '-o', test], input=program.encode(),
+            r = subprocess.run([CLANG, '-arch', 'arm64', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-mmacosx-version-min=15.0', '-I', str(BRIDGE), '-x', 'c++', '-', '-framework', 'IOSurface', '-framework', 'CoreFoundation', '-o', test], input=program.encode(),
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual(r.returncode, 0, r.stdout.decode()[:2000])
             for tested, says in (({}, 'Setup has not tested'), ({'ok': False, **here}, 'did not pass'), ({'ok': True, 'chip': here['chip']}, 'another chip or another macOS'),
