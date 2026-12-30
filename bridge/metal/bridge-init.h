@@ -690,12 +690,13 @@ static int fg_snap_reset = 0;
 #include "redstone-hud.h"
 #include "fg-neural.h"
 static RsHudState rs_hud;
-static id<MTLTexture> rs_depth[2];
-static u64 rs_depth_w[2], rs_depth_h[2], rs_depth_fmt[2], rs_depth_usage[2];
-static u64 rs_depth_no[2], rs_depth_count, rs_depth_used;
+static id<MTLTexture> rs_depth[3];
+static u64 rs_depth_w[3], rs_depth_h[3], rs_depth_fmt[3], rs_depth_usage[3];
+static u64 rs_depth_no[3], rs_depth_count, rs_depth_used;
 static int rs_turn;
-static id<MTLTexture> rs_motion;
-static u64 rs_motion_w, rs_motion_h, rs_motion_fmt, rs_motion_usage;
+static id<MTLTexture> rs_motion[2];
+static u64 rs_motion_w[2], rs_motion_h[2], rs_motion_fmt[2], rs_motion_usage[2];
+static int rs_motion_turn;
 static id<MTLBuffer> rs_wires;
 static int rs_wires_valid;
 static u64 rs_wires_w, rs_wires_h;

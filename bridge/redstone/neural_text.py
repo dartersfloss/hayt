@@ -180,7 +180,42 @@ def zero_scratch_metal(picture_metal):
     return head + ns0 + '\n\n' + ns152 + '\n\n' + ns190 + '\n\n' + way_head + way_kernel
 
 
-def acts(display, way='simd', zero_scratch=False):
+def zero_scratch_clean_metal(clean_metal):
+    """Build zero-scratch rs_clean_other_neural inside a dedicated namespace from clean.metal.
+    Keeps rs_clean_begin/rs_clean_sort/rs_clean_calm in clean.metal without symbol collisions."""
+    start = clean_metal.index('namespace rs_step_190 {\n')
+    body = clean_metal[start:]
+    body = _sub_exact(body, r'namespace rs_step_190 \{', 'namespace rs_clean_step_190 {', 1, 'clean ns190')
+    body = _sub_exact(body, r'rs_step_190::blend\(scratch,', 'rs_clean_step_190::blend(neural_shares,', 1, 'clean call blend')
+    body = _sub_exact(body, r'inline void blend\(const device uint\* ScratchBuffer,',
+                      'inline void blend(texture2d<half, access::read> neural_shares,', 1, 'clean blend sig')
+    body = _sub_exact(body,
+                      r'const uint (_\d+) = 3u \* \(962u \* \(uint\((_\d+)\.y\) \+ 1u\) \+ uint\(\2\.x\) \+ 1u\) \+ \(uint\((_\d+)\.z\) >> 1u\);',
+                      r'const uint \1 = rs_step_190::rs_neural_share_pair(neural_shares, int2(\2.xy), uint(\3.z));', 4, 'clean share addr')
+    body = _sub_exact(body, r'ScratchBuffer\[(_\d+)\]', r'\1', 8, 'clean share load')
+    body = _sub_exact(body,
+                      r'inline float3 rs_network\(device uint \*scratch,',
+                      'inline float3 rs_network(texture2d<half, access::read> neural_shares,', 1, 'clean rs_network sig')
+    body = _sub_exact(body,
+                      r'kernel void rs_clean_other\(RS_PICTURES, device uint \*scratch \[\[buffer\(0\)\]\],',
+                      '[[host_name("rs_clean_other_neural")]] kernel void rs_clean_other_neural(RS_PICTURES, texture2d<half, access::read> neural_shares [[texture(6)]],',
+                      1, 'clean other sig')
+    body = _sub_exact(body, r'rs_network\(scratch,', 'rs_network(neural_shares,', 2, 'clean call network')
+    if 'ScratchBuffer' in body or 'scratch' in body:
+        raise ValueError('clean.metal rewrite still references scratch')
+    # Strip the three non-neural kernels already loaded from clean.metal.
+    begin_idx = body.index('kernel void rs_clean_begin(')
+    other_idx = body.index('[[host_name("rs_clean_other_neural")]]')
+    before_begin = body[:begin_idx]
+    # Keep helper declarations (Hard, Tile, Lists, WAYS, etc.) between rs_clean_begin and rs_clean_other by dropping only kernel bodies.
+    keep_helpers = body[body.index('struct Tile {'):body.index('kernel void rs_clean_begin(')]
+    before_tile = body[:body.index('struct Tile {')]
+    only_light_idx = body.index('inline bool only_light(')
+    other_part = body[only_light_idx:]
+    return '\nnamespace rs_clean_neural {\n' + before_tile + keep_helpers + other_part + '\n}\n'
+
+
+def acts(display, way='simd', zero_scratch=False, has_clean=False):
     """Drei Listen von Schritten in der Sprache von plan.py. Nach der ersten rechnet das erste Netz (samt dem Verschieben dazwischen, redstone-moves.h), nach der zweiten das zweite."""
     net = {s['at']: s for s in plan.network(way, {'model': 0, 'decoder': 0, 'edge': 0}, display) if s['at'] in ('0', '152')}
 
@@ -195,14 +230,18 @@ def acts(display, way='simd', zero_scratch=False):
         s152 = dict(net['152'], source='neural', kernel='rs_second_neural',
                     bind=[b for b in net['152']['bind'] if not (b[0] == 'buffer' and b[2] == 'scratch')] + [['texture', 6, 'neural_warped']])
         last_steps = [dict({'when': 'always'}, **s) for s in plan.last(display)]
+        clean_here = has_clean and any(s['at'] == 'clean' for s in last_steps)
         fused_last = []
         for s in last_steps:
             if s['at'] == '190':
-                s = dict(s, source='neural', kernel='rs_blend_neural', when='always',
+                s = dict(s, source='neural', kernel='rs_blend_neural', when='first' if clean_here else 'always',
                          bind=[b for b in s['bind'] if not (b[0] == 'buffer' and b[2] == 'scratch')] + [['texture', 6, 'neural_shares']])
             elif s['at'] == 'clean':
-                # Commit 3 keeps non-clean zero-scratch path clean; Commit 4 adds rs_clean_other_neural.
-                continue
+                if not clean_here:
+                    continue
+                if s['kernel'] == 'rs_clean_other':
+                    s = dict(s, source='neural', kernel='rs_clean_other_neural',
+                             bind=[b for b in s['bind'] if not (b[0] == 'buffer' and b[2] == 'scratch')] + [['texture', 6, 'neural_shares']])
             fused_last.append(s)
         return [[dict({'when': 'always'}, **s) for s in plan.before(way, display) + [s0]],
                 [own('rs_neural_way', layout.flow(display), [(0, 'neural_way'), (1, 'flow_before'), (2, 'flow_now')]), dict({'when': 'always'}, **s152)],
@@ -214,7 +253,8 @@ def acts(display, way='simd', zero_scratch=False):
     return [[dict({'when': 'always'}, **s) for s in act] for act in out]
 
 
-def written(display, of, zero_scratch=False):
+def written(display, of, zero_scratch=False, has_clean=False):
     """neural/BREITExHOEHE/plan.json: die drei Akte einer Ausgabe."""
     return {'v': 1, 'display': list(display), 'of': of, 'sources': {'neural': ZERO_SCRATCH_SOURCE if zero_scratch else SOURCE},
-            'surfaces': {'neural_'+name: [w, c*h] for name, (c, w, h) in surfaces(display).items()}, 'acts': acts(display, zero_scratch=zero_scratch)}
+            'surfaces': {'neural_'+name: [w, c*h] for name, (c, w, h) in surfaces(display).items()},
+            'acts': acts(display, zero_scratch=zero_scratch, has_clean=has_clean)}

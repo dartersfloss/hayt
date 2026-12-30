@@ -219,9 +219,14 @@ def make(redstone, size):
     try:
         write((redstone/'amd/model.bin').read_bytes(), temporary, display)
         pic_metal = redstone/'picture.metal'
+        clean_metal = redstone/'clean.metal'
         if pic_metal.is_file():
-            (temporary/'neural.metal').write_text(neural_text.zero_scratch_metal(pic_metal.read_text()))
-            (temporary/'plan.json').write_text(json.dumps(neural_text.written(display, of, zero_scratch=True), separators=(',', ':'))+'\n')
+            metal_src = neural_text.zero_scratch_metal(pic_metal.read_text())
+            has_clean = clean_metal.is_file() and display == (1920, 1080)
+            if has_clean:
+                metal_src += '\n' + neural_text.zero_scratch_clean_metal(clean_metal.read_text())
+            (temporary/'neural.metal').write_text(metal_src)
+            (temporary/'plan.json').write_text(json.dumps(neural_text.written(display, of, zero_scratch=True, has_clean=has_clean), separators=(',', ':'))+'\n')
         else:
             (temporary/'neural.metal').write_text(neural_text.TEXT)
             (temporary/'plan.json').write_text(json.dumps(neural_text.written(display, of), separators=(',', ':'))+'\n')

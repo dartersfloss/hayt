@@ -855,7 +855,7 @@ static NTSTATUS present(void *p)
             fg_snap_w = 0;
             fg_snap_h = 0;
             BOOL rs_handled = NO;
-            if (mfx_redstone_enabled && has_snap && src && pipeline && rs_depth[rs_turn] && rs_motion) {
+            if (mfx_redstone_enabled && has_snap && src && pipeline && rs_depth[rs_turn] && rs_motion[rs_motion_turn]) {
                 NSUInteger in_w = snap_w, in_h = snap_h;
                 NSUInteger out_w = src.width, out_h = src.height;
                 MTLPixelFormat rs_net_fmt = rs_hud_net_format(src.pixelFormat);
@@ -975,11 +975,12 @@ static NTSTATUS present(void *p)
                             }
                             int rs_learnt_ready = 0;
                             if (!rs_layered) {
-                                rs_learnt_ready = rs_hud_encode_learn(&rs_hud, cb_interp, fence, src, rs_prev, rs_motion, rs_pair_reset);
+                                rs_learnt_ready = rs_hud_encode_learn(&rs_hud, cb_interp, fence, src, rs_prev, rs_motion[rs_motion_turn], rs_pair_reset);
                             }
                             id<MTLTexture> r_depth = rs_depth[rs_turn];
-                            id<MTLTexture> r_old = (!rs_reset && rs_depth_no[!rs_turn] == rs_depth_used)
-                                ? rs_depth[!rs_turn] : nil;
+                            int r_prev_turn = (rs_turn + 2) % 3;
+                            id<MTLTexture> r_old = (!rs_reset && rs_depth_no[r_prev_turn] == rs_depth_used)
+                                ? rs_depth[r_prev_turn] : nil;
                             int made = 0;
                             if (!rs_layered && !rs_learnt_ready) {
                                 // Advance the real-frame history while HUD learning is still in progress.
@@ -989,7 +990,7 @@ static NTSTATUS present(void *p)
                                 rs_wires_valid = 0;
                                 struct redstone_picture rp = {
                                     .now = rs_wcur, .before = rs_wprev, .depth = r_depth, .depth_before = r_old,
-                                    .motion = rs_motion, .out = rs_net_out, .fence = fence,
+                                    .motion = rs_motion[rs_motion_turn], .out = rs_net_out, .fence = fence,
                                     .fov = fg_snap_fov, .reset = rs_reset, .wires = wbuf,
                                 };
                                 rp.take = redstone_take_args((uint32_t)r_depth.width, (uint32_t)r_depth.height,

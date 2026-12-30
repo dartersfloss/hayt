@@ -1071,7 +1071,7 @@ static BOOL present_mtl4_body_impl(
         fg_snap_w = 0;
         fg_snap_h = 0;
         BOOL rs_handled = NO;
-        if (mfx_redstone_enabled && has_snap && src && pipeline && rs_depth[rs_turn] && rs_motion) {
+        if (mfx_redstone_enabled && has_snap && src && pipeline && rs_depth[rs_turn] && rs_motion[rs_motion_turn]) {
             NSUInteger in_w = snap_w, in_h = snap_h;
             NSUInteger out_w = src.width, out_h = src.height;
             MTLPixelFormat rs_net_fmt = rs_hud_net_format(src.pixelFormat);
@@ -1212,11 +1212,12 @@ static BOOL present_mtl4_body_impl(
                         }
                         int rs_learnt_ready = 0;
                         if (!rs_layered) {
-                            rs_learnt_ready = rs_hud_encode_learn(&rs_hud, rcb, rs_hud.fence, rs_cur, rs_prev, rs_motion, rs_pair_reset);
+                            rs_learnt_ready = rs_hud_encode_learn(&rs_hud, rcb, rs_hud.fence, rs_cur, rs_prev, rs_motion[rs_motion_turn], rs_pair_reset);
                         }
                         id<MTLTexture> r_depth = rs_depth[rs_turn];
-                        id<MTLTexture> r_old = (!rs_reset && rs_depth_no[!rs_turn] == rs_depth_used)
-                            ? rs_depth[!rs_turn] : nil;
+                        int r_prev_turn = (rs_turn + 2) % 3;
+                        id<MTLTexture> r_old = (!rs_reset && rs_depth_no[r_prev_turn] == rs_depth_used)
+                            ? rs_depth[r_prev_turn] : nil;
                         id<MTLBuffer> wbuf = nil;
                         int made = 0;
                         int n_want = 1;
@@ -1274,7 +1275,7 @@ static BOOL present_mtl4_body_impl(
                             rs_wires_valid = 0;
                             struct redstone_picture rp = {
                                 .now = rs_wcur, .before = rs_wprev, .depth = r_depth, .depth_before = r_old,
-                                .motion = rs_motion, .out = rs_net_out, .fence = rs_hud.fence,
+                                .motion = rs_motion[rs_motion_turn], .out = rs_net_out, .fence = rs_hud.fence,
                                 .fov = fg_snap_fov, .reset = rs_reset, .wires = wbuf,
                             };
                             rp.take = redstone_take_args((uint32_t)r_depth.width, (uint32_t)r_depth.height,
@@ -1367,7 +1368,7 @@ static BOOL present_mtl4_body_impl(
                             if (rs_prev) [rs_retain addObject:rs_prev];
                             if (r_depth) [rs_retain addObject:r_depth];
                             if (r_old) [rs_retain addObject:r_old];
-                            if (rs_motion) [rs_retain addObject:rs_motion];
+                            if (rs_motion[rs_motion_turn]) [rs_retain addObject:rs_motion[rs_motion_turn]];
                             if (rs_layered && fg_scene_cover) [rs_retain addObject:fg_scene_cover];
                             if (wbuf) [rs_retain addObject:wbuf];
                             BOOL rs_have_out = (made > 0 && disp_made_count > 0);
@@ -1401,7 +1402,7 @@ static BOOL present_mtl4_body_impl(
                                 disp_out_c = disp_out_row[0];
                                 disp_prev_c = rs_prev;
                                 disp_depth_tex = r_depth;
-                                disp_motion_tex = rs_motion;
+                                disp_motion_tex = rs_motion[rs_motion_turn];
                                 disp_reset_fg = rs_reset;
                                 disp_risky = NO;
                                 disp_projected = NO;

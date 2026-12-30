@@ -175,8 +175,9 @@ int main(int argc, char **argv)
         if (!on_processor) {
             auto other = std::make_unique<Networks>();
             if (!other->open(folder, w, h, why, true)) no(why);
-            // Each model by itself, on what the Neural Engine had: a small difference in the first one grows from model to model, on either side.
-            for (int p = 0; p < PARTS; p++) {
+            // Each model by itself, on what the Neural Engine had. Because Flow4 aliases Flow3's
+            // input/output IOSurfaces, re-run and compare Flow3 explicitly before Flow4 overwrites them.
+            const auto check_part = [&](int p) {
                 std::vector<__fp16> kept;
                 each(n->in(p), false, [&](__fp16 *row, size_t) { kept.insert(kept.end(), row, row + n->in(p).shape.width); });
                 each(other->in(p), true, [&](__fp16 *row, size_t y) { memcpy(row, &kept[y * other->in(p).shape.width], other->in(p).shape.width * sizeof *row); });
@@ -186,7 +187,30 @@ int main(int argc, char **argv)
                     wrong = std::max(wrong, is.all);
                     if (is.square > square) { square = is.square; most = told(p).name; }
                 }
+            };
+            check_part(Look);
+            check_part(Flow2);
+            // Rebuild Flow3 input directly via Flow2 -> Moves::full, run & verify Flow3 before Flow4 aliases it.
+            // Keep a single Moves instance alive so mv.flow carries from Flow3 into Flow4.
+            {
+                const Shape s = shape(Look, 0, w, h);
+                Moves mv(s.width, s.height);
+                {
+                    Held p0(n->in(Look), false), f0(n->out(Look, 0), true), l1(n->out(Look, 1), false), i2(n->in(Flow2), true), o2(n->out(Flow2), false), i3(n->in(Flow3), true);
+                    mv.take(p0.rows, f0.rows);
+                    mv.half(l1.rows, i2.rows);
+                    mv.full(o2.rows, i3.rows);
+                }
+                if (!n->run(Flow3, why)) no(why);
+                check_part(Flow3);
+                {
+                    Held o3(n->out(Flow3), false), i4(n->in(Flow4), true);
+                    mv.again(o3.rows, i4.rows);
+                }
+                if (!n->run(Flow4, why)) no(why);
+                check_part(Flow4);
             }
+            check_part(Blend);
         }
         // Without a title nothing keeps the processor awake, and it moves the pictures between the models: on an iPhone 15 Pro its part then took five times as long.
         std::atomic<bool> over{ false };

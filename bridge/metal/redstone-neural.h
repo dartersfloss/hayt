@@ -161,8 +161,8 @@ public:
     // The second network: from in(Blend) to out(Blend)
     bool second(std::string &why) { return run(Blend, why); }
 
-    Field &in(int part) { return model[part].in; }
-    Field &out(int part, int i = 0) { return model[part].out[i]; }
+    Field &in(int part) { return *model[part].in; }
+    Field &out(int part, int i = 0) { return *model[part].out[i]; }
 
     // One model, and back when its numbers are in out(). One call at a time for each model. The graphics chip has to be done with in() before, and may read out() after.
     bool run(int part, std::string &why)
@@ -173,7 +173,7 @@ public:
             id<MLFeatureProvider> got = [m.net predictionFromFeatures:m.given options:m.how error:&e];
             if (!got) { why = std::string(told(part).name) + ": " + text_of(e); return false; }
             for (int i = 0; i < 2 && told(part).out[i]; i++)
-                if ([got featureValueForName:@(told(part).out[i])].multiArrayValue != m.out[i].numbers) { why = std::string(told(part).name) + ": Core ML put the numbers somewhere else"; return false; }
+                if ([got featureValueForName:@(told(part).out[i])].multiArrayValue != m.out[i]->numbers) { why = std::string(told(part).name) + ": Core ML put the numbers somewhere else"; return false; }
             return true;
         }
     }
@@ -183,7 +183,7 @@ private:
         __strong MLModel *net = nil;
         __strong id<MLFeatureProvider> given = nil;
         __strong MLPredictionOptions *how = nil;
-        Field in, out[2];
+        std::shared_ptr<Field> in, out[2];
     } model[PARTS];
     std::unique_ptr<Moves> moves;
     Field found;
@@ -222,17 +222,28 @@ private:
         NSString *in = @(told(p).in);
         const Shape s = shape(p, 0, w, h);
         if (!fits(m.net.modelDescription.inputDescriptionsByName[in], s, why)) return false;
-        if (!m.in.make(s)) { why = "no memory"; return false; }
+        if (p == Flow4) {
+            // Alias Flow4's input and output IOSurfaces directly onto Flow3's (zero copy; Flow3 completes before Flow4 starts).
+            m.in = model[Flow3].in;
+        } else {
+            m.in = std::make_shared<Field>();
+            if (!m.in->make(s)) { why = "no memory"; return false; }
+        }
         NSMutableDictionary *back = [NSMutableDictionary dictionary];
         for (int i = 0; i < 2 && told(p).out[i]; i++) {
             const Shape o = shape(p, p == Look ? i + 1 : 1, w, h);
             if (!fits(m.net.modelDescription.outputDescriptionsByName[@(told(p).out[i])], o, why)) return false;
-            if (!m.out[i].make(o)) { why = "no memory"; return false; }
-            back[@(told(p).out[i])] = m.out[i].numbers;
+            if (p == Flow4 && i == 0) {
+                m.out[i] = model[Flow3].out[0];
+            } else {
+                m.out[i] = std::make_shared<Field>();
+                if (!m.out[i]->make(o)) { why = "no memory"; return false; }
+            }
+            back[@(told(p).out[i])] = m.out[i]->numbers;
         }
         m.how = [MLPredictionOptions new];
         m.how.outputBackings = back;
-        m.given = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{ in : [MLFeatureValue featureValueWithMultiArray:m.in.numbers] } error:&e];
+        m.given = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{ in : [MLFeatureValue featureValueWithMultiArray:m.in->numbers] } error:&e];
         if (!m.given) { why = text_of(e); return false; }
         return run(p, why);                                             // the first call takes longest
     }

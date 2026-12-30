@@ -393,6 +393,49 @@ class Acts(unittest.TestCase):
             self.assertIn('neural_way', names)
             self.assertEqual([s['when'] for act in a for s in act if s['at'] == '190'], ['always'])
 
+    def test_zero_scratch_clean_metal(self):
+        """Zero-scratch clean.metal rewrite removes scratch, preserves non-neural kernels in clean.metal, and sets when='first'/'history'."""
+        load190 = ''.join(
+            f'        const uint _{700+k} = 3u * (962u * (uint(_{300+k}.y) + 1u) + uint(_{300+k}.x) + 1u) + (uint(_{400+k}.z) >> 1u);\n'
+            f'        uint _5{k} = ScratchBuffer[_{700+k}]; uint _6{k} = ScratchBuffer[_{700+k}];\n'
+            for k in range(4)
+        )
+        fake_clean = (
+            '#include <metal_stdlib>\nusing namespace metal;\n'
+            'namespace rs_step_190 {\n'
+            'inline void blend(const device uint* ScratchBuffer, texture2d<float> a) {\n'
+            + load190 + '}\n}\n'
+            'inline float3 rs_network(device uint *scratch, texture2d<float> a, uint2 p) {\n'
+            '    float3 out = 0; rs_step_190::blend(scratch, a); return out;\n}\n'
+            'struct Tile { uint at; };\n'
+            'kernel void rs_clean_begin(device uint *lists [[buffer(0)]]) {}\n'
+            'inline bool only_light() { return true; }\n'
+            'kernel void rs_clean_other(RS_PICTURES, device uint *scratch [[buffer(0)]], texture2d<float, access::write> output [[texture(7)]]) {\n'
+            '    float3 x = rs_network(scratch, RS_GIVEN, uint2(0));\n'
+            '    float3 y = rs_network(scratch, RS_GIVEN, uint2(1));\n'
+            '    output.write(float4(x + y, 1), uint2(0));\n}\n'
+        )
+        out = neural_text.zero_scratch_clean_metal(fake_clean)
+        self.assertNotIn('ScratchBuffer', out)
+        self.assertNotIn('scratch', out)
+        self.assertNotIn('rs_clean_begin', out)
+        self.assertIn('namespace rs_clean_neural', out)
+        self.assertIn('rs_clean_other_neural', out)
+        self.assertIn('rs_neural_share_pair', out)
+        a1080 = neural_text.acts((1920, 1080), zero_scratch=True, has_clean=True)
+        last = a1080[2]
+        self.assertEqual([s['when'] for s in last if s['at'] == '190'], ['first'])
+        clean_steps = [s for s in last if s['at'] == 'clean']
+        self.assertEqual(len(clean_steps), 4)
+        self.assertTrue(all(s['when'] == 'history' for s in clean_steps))
+        other = [s for s in clean_steps if s['kernel'] == 'rs_clean_other_neural']
+        self.assertEqual(len(other), 1)
+        self.assertNotIn('scratch', [b[2] for b in other[0]['bind']])
+        self.assertIn('neural_shares', [b[2] for b in other[0]['bind']])
+        a1440 = neural_text.acts((2560, 1440), zero_scratch=True, has_clean=True)
+        self.assertEqual([s['when'] for s in a1440[2] if s['at'] == '190'], ['always'])
+        self.assertEqual([s for s in a1440[2] if s['at'] == 'clean'], [])
+
     @unittest.skipUnless(METAL, 'no Metal compiler')
     def test_kernels(self):
         with tempfile.TemporaryDirectory() as d:

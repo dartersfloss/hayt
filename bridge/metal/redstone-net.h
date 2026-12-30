@@ -486,6 +486,8 @@ struct RSNet {
     std::string folder_path;                     // for lazy weights reload on GPU fallback
     bool gpu_dormant = false;                    // weights released + scratch marked volatile
     bool acts_zero_scratch = false;              // true when acts reference neither scratch nor weights
+    bool acts_has_clean = false;                 // true when acts include rs_clean_other_neural
+    std::vector<bool> acts_buffer_used;          // true for buffers referenced by acts (never mark volatile)
 };
 
 namespace rsnet {
@@ -873,7 +875,7 @@ inline bool rs_ensure_gpu_ready(RSNet *net, id<MTLCommandBuffer> commands, std::
     std::vector<id<MTLBuffer>> to_zero;
     for (size_t i = OwnBuffers; i < net->buffers.size(); i++) {
         id<MTLBuffer> b = net->buffers[i];
-        if (!b) continue;
+        if (!b || (i < net->acts_buffer_used.size() && net->acts_buffer_used[i])) continue;
         MTLPurgeableState prev = [b setPurgeableState:MTLPurgeableStateNonVolatile];
         if (prev == MTLPurgeableStateEmpty) to_zero.push_back(b);
     }
@@ -888,12 +890,14 @@ inline bool rs_ensure_gpu_ready(RSNet *net, id<MTLCommandBuffer> commands, std::
 }
 
 // Marks GPU fallback memory dormant (releases weights-simd.bin + sets scratch volatile) when ANE acts use 0 bytes of scratch/weights.
+// Buffers referenced by acts (e.g. splat32, clean_*) remain NonVolatile.
 inline bool rs_neural_dormant_gpu(RSNet *net, bool dormant)
 {
     if (!net || !dormant || !net->acts_zero_scratch || net->gpu_dormant) return false;
     net->buffers[rsnet::Weights] = nil;
     for (size_t i = rsnet::OwnBuffers; i < net->buffers.size(); i++)
-        if (net->buffers[i]) [net->buffers[i] setPurgeableState:MTLPurgeableStateVolatile];
+        if (net->buffers[i] && !(i < net->acts_buffer_used.size() && net->acts_buffer_used[i]))
+            [net->buffers[i] setPurgeableState:MTLPurgeableStateVolatile];
     net->gpu_dormant = true;
     return true;
 }
@@ -906,7 +910,7 @@ inline size_t rs_allocated_bytes(const RSNet *net)
     for (size_t i = 0; i < net->buffers.size(); i++) {
         id<MTLBuffer> b = net->buffers[i];
         if (!b) continue;
-        if (net->gpu_dormant && i >= rsnet::OwnBuffers) continue;
+        if (net->gpu_dormant && i >= rsnet::OwnBuffers && !(i < net->acts_buffer_used.size() && net->acts_buffer_used[i])) continue;
         total += b.allocatedSize;
     }
     for (id<MTLBuffer> b : net->consts) if (b) total += b.allocatedSize;
@@ -1055,20 +1059,31 @@ inline bool rs_neural_open(RSNet *net, NSString *redstone, NSString *folder, con
         }
         net->programs.insert(net->programs.end(), made.begin(), made.end());
         net->textures.insert(net->textures.end(), seen.begin(), seen.end());
-        bool uses_gpu_mem = false;
+        bool uses_gpu_mem = false, has_clean = false;
+        std::vector<bool> buf_used(net->buffers.size(), false);
         const int scratch_idx = find(buffer_names(net->plan), "scratch");
         for (const Step &s : acts.steps) {
-            if (s.how == Indirect && (s.lists == Weights || (scratch_idx >= 0 && s.lists == scratch_idx))) uses_gpu_mem = true;
-            for (const Bind &b : s.binds)
-                if (b.kind == Buffer && (b.which == Weights || (scratch_idx >= 0 && b.which == scratch_idx))) uses_gpu_mem = true;
+            if (s.run >= 0 && size_t(s.run) < way.programs.size() && way.programs[size_t(s.run)].kernel == "rs_clean_other_neural") has_clean = true;
+            if (s.how == Indirect) {
+                if (s.lists < buf_used.size()) buf_used[s.lists] = true;
+                if (s.lists == Weights || (scratch_idx >= 0 && s.lists == scratch_idx)) uses_gpu_mem = true;
+            }
+            for (const Bind &b : s.binds) {
+                if (b.kind != Buffer) continue;
+                if (b.which < buf_used.size()) buf_used[b.which] = true;
+                if (b.which == Weights || (scratch_idx >= 0 && b.which == scratch_idx)) uses_gpu_mem = true;
+            }
         }
         net->acts_zero_scratch = !uses_gpu_mem;
+        net->acts_has_clean = has_clean;
+        net->acts_buffer_used = std::move(buf_used);
         net->acts = std::move(acts);
         say(why, n, "");
         return true;
     }
 }
 inline bool rs_neural(const RSNet *net) { return net && !net->acts.steps.empty(); }
+inline bool rs_neural_has_clean(const RSNet *net) { return net && net->acts_has_clean; }
 
 // One act of a picture. Act 0 takes the place of rs_encode, with the same rules and the same answer, but the caller always hands over the last color: without it the picture begins a
 // history. The history moves on with it, so acts 1 and 2 may be left out: after a 0 there is nothing for them to show, and after a 1 when the Neural Engine is late. They may go to
