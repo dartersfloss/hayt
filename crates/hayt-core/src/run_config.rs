@@ -4938,4 +4938,44 @@ mod tests {
             assert_eq!(p.get("HAYT_FG_PACING"), want, "raw={raw:?}");
         }
     }
+
+    #[test]
+    fn safe_16gb_profile_uses_conservative_density_and_hw_wire_policy() {
+        let profile: ProfileFile = toml::from_str(include_str!("../../../profiles/16gb-safe.toml"))
+            .expect("profiles/16gb-safe.toml must parse cleanly");
+
+        let a7 = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 7,
+                ram_gb: 16,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                ..HostCaps::default()
+            },
+            profile_file: Some(profile.clone()),
+            ..Default::default()
+        });
+        assert_eq!(a7.get("HAYT_CONSOLE"), "series-s");
+        assert_eq!(a7.get("HAYT_RAYS"), "0");
+        assert_eq!(a7.get("HAYT_CROWD_DENSITY"), "0.3");
+        assert_eq!(a7.get("HAYT_TRAFFIC_DENSITY"), "0.3");
+        assert_eq!(a7.get("HAYT_DRAW_SCALE"), "0.5");
+        assert_eq!(a7.get("HAYT_WIRE_OVERLAY"), "0");
+
+        let a10 = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 10,
+                ram_gb: 16,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                ..HostCaps::default()
+            },
+            profile_file: Some(profile),
+            ..Default::default()
+        });
+        assert_eq!(a10.get("HAYT_CROWD_DENSITY"), "0.3");
+        assert_eq!(a10.get("HAYT_TRAFFIC_DENSITY"), "0.3");
+        assert_eq!(a10.get("HAYT_DRAW_SCALE"), "0.5");
+        assert_eq!(a10.get("HAYT_WIRE_OVERLAY"), "1");
+    }
 }
