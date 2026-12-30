@@ -52,9 +52,12 @@ enum TopCommand {
         /// Lighting / ray tracing mode: off, compute, hw.
         #[arg(long)]
         rays: Option<String>,
-        /// Frame generation mode: on (metalfx), redstone, or off.
+        /// Frame generation mode: on (metalfx), redstone, redstone/3x, redstone/4x, or off.
         #[arg(long)]
         fg: Option<String>,
+        /// Redstone frame generation multiplier: 2, 3, or 4 (also accepts 2x, 3x, 4x).
+        #[arg(long)]
+        fg_multiplier: Option<String>,
         /// HDR10 toggle: on or off.
         #[arg(long)]
         hdr: Option<String>,
@@ -271,6 +274,30 @@ fn parse_on_off(flag: &str, raw: &str) -> Result<&'static str> {
         "1" | "on" | "true" | "yes" => Ok("1"),
         "0" | "off" | "false" | "no" => Ok("0"),
         other => bail!("invalid --{flag} '{other}' (expected on or off)"),
+    }
+}
+
+fn parse_fg_flag(raw: &str) -> Result<(&'static str, Option<&'static str>)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Ok(("0", None)),
+        "1" | "on" | "true" | "yes" | "metalfx" => Ok(("1", None)),
+        "redstone" => Ok(("redstone", None)),
+        "redstone/2" | "redstone/2x" => Ok(("redstone", Some("2"))),
+        "redstone/3" | "redstone/3x" => Ok(("redstone", Some("3"))),
+        "redstone/4" | "redstone/4x" => Ok(("redstone", Some("4"))),
+        other => bail!(
+            "invalid --fg '{other}' (expected on, metalfx, redstone, redstone/2x, redstone/3x, redstone/4x, or off)"
+        ),
+    }
+}
+
+fn parse_fg_multiplier_flag(raw: &str) -> Result<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.strip_suffix('x').unwrap_or(&lower) {
+        "2" => Ok("2"),
+        "3" => Ok("3"),
+        "4" => Ok("4"),
+        _ => bail!("invalid --fg-multiplier '{raw}' (expected 2, 3, or 4)"),
     }
 }
 
@@ -2427,6 +2454,7 @@ fn main() -> Result<ExitCode> {
             output,
             rays,
             fg,
+            fg_multiplier,
             hdr,
             runtime,
             app,
@@ -2469,13 +2497,15 @@ fn main() -> Result<ExitCode> {
                 kv.insert("HAYT_RAYS".to_owned(), norm.to_owned());
             }
             if let Some(v) = fg {
-                let norm = match v.trim().to_ascii_lowercase().as_str() {
-                    "0" | "off" | "false" | "no" => "0",
-                    "1" | "on" | "true" | "yes" | "metalfx" => "1",
-                    "redstone" => "redstone",
-                    other => bail!("invalid --fg '{other}' (expected on, metalfx, redstone, or off)"),
-                };
-                kv.insert("HAYT_METALFX_FG".to_owned(), norm.to_owned());
+                let (mode, mult) = parse_fg_flag(&v)?;
+                kv.insert("HAYT_METALFX_FG".to_owned(), mode.to_owned());
+                if let Some(m) = mult {
+                    kv.insert("HAYT_FG_MULTIPLIER".to_owned(), m.to_owned());
+                }
+            }
+            if let Some(v) = fg_multiplier {
+                let mult = parse_fg_multiplier_flag(&v)?;
+                kv.insert("HAYT_FG_MULTIPLIER".to_owned(), mult.to_owned());
             }
             if let Some(v) = hdr {
                 kv.insert("HAYT_HDR".to_owned(), parse_on_off("hdr", &v)?.to_owned());
@@ -3018,8 +3048,47 @@ mod tests {
             .expect("parse run --fg redstone");
         assert!(matches!(
             parsed_fg.command,
-            TopCommand::Run { fg: Some(ref mode), .. } if mode == "redstone"
+            TopCommand::Run { fg: Some(ref mode), fg_multiplier: None, .. } if mode == "redstone"
         ));
+        let parsed_shorthand =
+            Cli::try_parse_from(["hayt", "run", "--fg", "redstone/3x", "/tmp/game.exe"])
+                .expect("parse run --fg redstone/3x");
+        assert!(matches!(
+            parsed_shorthand.command,
+            TopCommand::Run { fg: Some(ref mode), fg_multiplier: None, .. } if mode == "redstone/3x"
+        ));
+        let parsed_mult = Cli::try_parse_from([
+            "hayt",
+            "run",
+            "--fg",
+            "redstone/4x",
+            "--fg-multiplier",
+            "4x",
+            "/tmp/game.exe",
+        ])
+        .expect("parse run --fg redstone/4x --fg-multiplier 4x");
+        assert!(matches!(
+            parsed_mult.command,
+            TopCommand::Run {
+                fg: Some(ref mode),
+                fg_multiplier: Some(ref mult),
+                ..
+            } if mode == "redstone/4x" && mult == "4x"
+        ));
+
+        assert_eq!(parse_fg_flag("off").unwrap(), ("0", None));
+        assert_eq!(parse_fg_flag("metalfx").unwrap(), ("1", None));
+        assert_eq!(parse_fg_flag("redstone").unwrap(), ("redstone", None));
+        assert_eq!(parse_fg_flag("redstone/2").unwrap(), ("redstone", Some("2")));
+        assert_eq!(parse_fg_flag("redstone/2x").unwrap(), ("redstone", Some("2")));
+        assert_eq!(parse_fg_flag("redstone/3x").unwrap(), ("redstone", Some("3")));
+        assert_eq!(parse_fg_flag("redstone/4X").unwrap(), ("redstone", Some("4")));
+        assert!(parse_fg_flag("metalfx/3x").is_err());
+
+        for (raw, want) in [("2", "2"), ("2x", "2"), ("3", "3"), ("3X", "3"), ("4", "4"), ("4x", "4")] {
+            assert_eq!(parse_fg_multiplier_flag(raw).unwrap(), want, "raw={raw:?}");
+        }
+        assert!(parse_fg_multiplier_flag("5x").is_err());
     }
 
     #[test]
