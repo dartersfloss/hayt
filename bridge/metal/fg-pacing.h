@@ -512,6 +512,7 @@ static void plan_row_shown(FGPlan *s, const FGPair *p, double before)
         s->low = s->missed ? fmin(s->low, gap) : gap;
         if (!waits && ++s->missed >= PLAN_MISSES) {
             s->missed = s->known = s->push = 0;
+            if (p->many > 1 && s->way > s->least) s->way = s->least;
             // One less did not help: it is not behind, it takes that long. Is the way as long as that already it does as it likes: at once for a while.
             if (p->many < 2 && s->low - half > s->way + 0.001 && s->low < 4 * s->least) s->way = s->low - half;
             // Not so where two are more than the screen shows: at once they would queue up, a picture of it later each second. There the row begins anew.
@@ -542,9 +543,9 @@ static void plan_shown(FGPlan *s, const FGPair *p)
         return;
     }
     if (p->row) { plan_row_shown(s, p, before); return; }
-    if (s->most > 1 && p->planned) {
-        const double near = fmax(0.0015, 0.6 * p->step);
-        s->known = fabs(p->shown_real - p->real) < near && fabs(p->shown_made - p->made) < near ? s->known + 1 : s->known > 2 ? s->known - 2 : 0;
+    if (s->most > 1 && p->planned && s->many <= 1) {
+        const double near = fmax(0.0015, 0.6 * p->step), ask_off = 0.25 * p->step;
+        s->known = fabs((p->shown_real - p->real) + ask_off) < near && fabs((p->shown_made - p->made) + ask_off) < near ? s->known + 1 : s->known > 2 ? s->known - 2 : 0;
     }
     // Waited for: that says when the window gives one back. Sooner believed if it is late, for the plan must not be too long
     if (p->held > 0.002 && before && back < 0.002 && back > -3 * s->least) s->back += (back > s->back ? 0.5 : 0.1) * (back - s->back);
@@ -567,18 +568,30 @@ static void plan_shown(FGPlan *s, const FGPair *p)
     // The real one is there long before its time. If it still shows at another, that is the window's way: some whole pictures later while others draw on
     // the same screen, and with whole pictures only. A single one is a picture the screen has missed.
     if (!pushed || !apart) {
+        const int try_fine = p->step > 0 && p->step < s->least * 0.9 && s->coarse <= 0;
         const double whole = round(later / s->least) * s->least;
-        if (fabs(later - whole) > s->least * 0.25) { if (++s->odd >= 3) plan_coarse(s); return; }
-        if (p->step < s->least * 0.9 && fabs(whole) < 0.001 && s->odd > 0) s->odd--;
-        const double shift = fmin(3 * s->least, fmax(0, p->shift + whole));
-        if (fabs(shift - s->shift) > 0.001) {
-            if (fabs(shift - s->shift_seen) > 0.001) s->moved = 0;
-            s->shift_seen = shift;
-            if (++s->moved >= 3) { s->shift = shift; s->moved = 0; }
-            return;
+        int check_shift = 1;
+        if (fabs(later - whole) > s->least * 0.25) {
+            if (try_fine) { if (++s->odd >= 3) plan_coarse(s); return; }
+            // Exiting compositing back to Direct-to-Display VRR leaves a stale s->shift > 0 and lands off-grid early:
+            // let shift step down instead of looping plan_coarse() forever. Normal early VRR with shift==0 skips shift.
+            if (p->shift > 0.0005 && later < -0.5 * s->least) check_shift = 1;
+            else if (later < 0 && fabs(later + 0.25 * p->step) < fmax(0.0015, 0.6 * p->step)) check_shift = 0;
+            else return;
+        } else if (try_fine && fabs(whole) < 0.001 && s->odd > 0) {
+            s->odd--;
         }
-        s->moved = 0;
-        if (fabs(whole) > 0.001) return;                        // asked for before that was known
+        if (check_shift) {
+            const double shift = fmin(3 * s->least, fmax(0, p->shift + whole));
+            if (fabs(shift - s->shift) > 0.001) {
+                if (fabs(shift - s->shift_seen) > 0.001) s->moved = 0;
+                s->shift_seen = shift;
+                if (++s->moved >= 3) { s->shift = shift; s->moved = 0; }
+                return;
+            }
+            s->moved = 0;
+            if (fabs(p->shift - s->shift) > 0.001 || (fabs(whole) > 0.001 && later > 0)) return; // asked for before that was known
+        }
     }
     if (late > half) { if (++s->late >= 2 && took > s->way) s->way += 0.5 * (took - s->way); }
     else { s->late = 0; s->way = s->blind ? fmax(PLAN_SPARE, s->way - 0.000002) : fmax(0, fmin(s->way, gap) - 0.00001); }

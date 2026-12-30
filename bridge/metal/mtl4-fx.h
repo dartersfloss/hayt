@@ -1244,6 +1244,16 @@ static BOOL present_mtl4_body_impl(
                             rs_fg_plan.own = 1;
                             rs_fg_plan.any = (bt_st == 1) ? 1 : 0;
                             rs_fg_plan.most = (rs_mult_eff >= 3) ? (rs_mult_eff - 1) : 1;
+                            double ane_sure = hayt_fn_estimate_ready(job->called_s, CACurrentMediaTime());
+                            if (ane_sure > 0.0) {
+                                rs_fg_plan.sure = ane_sure;
+                                rs_fg_plan.sure_took = (rs_fg_plan.by_chip && rs_fg_plan.pair > 0.004) ? rs_fg_plan.pair
+                                    : (rs_fg_plan.took > 0.004 ? rs_fg_plan.took
+                                       : (fg_ema_dt > 0.004 ? fg_ema_dt : (1.0 / 30.0)));
+                            } else {
+                                rs_fg_plan.sure = 0.0;
+                                rs_fg_plan.sure_took = 0.0;
+                            }
                             int ask_many = plan_many(&rs_fg_plan, job->called_s);
                             disp_plan_pair = (FGPair){ .many = ask_many };
                             int planned = plan_pair(&rs_fg_plan, &disp_plan_pair, job->called_s, job->held_s, 0, rs_pair_reset);
@@ -2576,9 +2586,12 @@ static BOOL present_mtl4_body_impl(
                 if (stats_on) {
                     os_unfair_lock_lock(&rs_fg_plan_lock);
                     const char *why = plan_why(&rs_fg_plan, job->called_s);
+                    int known_now = rs_fg_plan.known;
+                    int missed_now = rs_fg_plan.missed;
                     os_unfair_lock_unlock(&rs_fg_plan_lock);
-                    fprintf(stderr, "hayt_metal: Redstone paced FG (5 s): mult=%dx avg_made=%.2f dropped_late=%llu reals=%llu%s%s\n",
+                    fprintf(stderr, "hayt_metal: Redstone paced FG (5 s): mult=%dx avg_made=%.2f dropped_late=%llu reals=%llu known=%d missed=%d%s%s\n",
                             mult_cfg, avg_made, (unsigned long long)dropped_delta, (unsigned long long)rs_row_reals,
+                            known_now, missed_now,
                             why ? " note=" : "", why ?: "");
                 }
                 rs_row_log_ns = now_stat;

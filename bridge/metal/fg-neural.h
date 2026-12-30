@@ -224,6 +224,22 @@ static int hayt_fn_ensure(id<MTLDevice> dev)
     return hayt_fn_thread_state > 0 && hayt_fn_queue && hayt_fn_event;
 }
 
+// Returns the 95th-percentile estimated completion timestamp (CACurrentMediaTime seconds)
+// for a new ANE frame submitted at `now` for a present called at `called_s`, or 0.0 when
+// ANE is inactive or has fewer than 2 measured frames. Feeds FGPlan.sure (fg-pacing.h)
+// so 3x/4x even pacing accounts for ANE p50->p95 latency spread.
+static double hayt_fn_estimate_ready(double called_s, double now)
+{
+    if (!redstone_neural_asked() || !redstone_neural()) return 0.0;
+    os_unfair_lock_lock(&hayt_fn_turn.lock);
+    unsigned f = hayt_fn_turn.fronts, b = hayt_fn_turn.behinds;
+    int usable = !hayt_fn_turn.never && !hayt_fn_turn.tight && now >= hayt_fn_turn.again;
+    os_unfair_lock_unlock(&hayt_fn_turn.lock);
+    if (!usable || f < 2 || b < 2) return 0.0;
+    // room=0.0 uses full p95 front+behind + 1 ms; add 1 ms for MTL4 display compose.
+    return rt_done(&hayt_fn_turn, called_s, now, 0.0, RT_MOST) + 0.001;
+}
+
 // Non-blocking async submission for Metal 4 (mtl4-fx.h).
 // Encodes Act 0 onto `cb0`, prepares Act 1 and Act 2 (+ `encode_post_act2` for redstone_times
 // and HUD put + `fg_ev` signal) on `hayt.neural`, commits `cb0`, and hands the job to the
@@ -310,7 +326,7 @@ static int hayt_fn_submit_async(
 
     now = hayt_fn_now();
     double last_s = (deadline_s > now)
-        ? fmin(fmax(deadline_s, now + 0.015), now + RT_MOST)
+        ? fmin(fmax(deadline_s, now + 0.015), now + 0.080)
         : (now + fmin(RT_MOST, fmax(took_s, 0.025)));
     a->job.asked = called_s > 0.0 ? called_s : now;
     a->job.given = now;
