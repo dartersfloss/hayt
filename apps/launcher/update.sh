@@ -178,3 +178,10 @@ if [[ -x target/release/hayt && ! -L target && ! -L target/release ]]; then
         fi
     fi
 fi
+# Keep stock Mast.app aligned with the pinned version when Mast is already installed.
+if [[ -x tools/macos/install-mast.sh && -z ${HAYT_MAST_DIR:-} && ! -e target/mast/mast.framework &&
+      ( -d /Applications/Mast.app || -d "$HOME/Applications/Mast.app" ) ]]; then
+    if ! NONINTERACTIVE=1 /bin/zsh tools/macos/install-mast.sh --upgrade-mast-only >/dev/null 2>&1; then
+        echo "Mast.app was not upgraded automatically. Use Upgrade Mast in Hayt.app or run tools/macos/install-mast.sh --upgrade-mast-only." >&2
+    fi
+fi

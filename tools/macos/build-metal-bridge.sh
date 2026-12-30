@@ -60,12 +60,13 @@ if [ "${HAYT_BUILD_FSR4:-0}" = 1 ]; then
     mkdir -p "$fsr_dir"
     fsr_root="${HAYT_FSR4_ROOT:-}"
     if [ -z "$fsr_root" ] && [ -f "$out/fsr4-root" ]; then
-        fsr_root="$(head -n 1 "$out/fsr4-root" 2>/dev/null || true)"
+        fsr_root="$(cat "$out/fsr4-root" 2>/dev/null || true)"
     fi
     if [ -z "$fsr_root" ]; then
         fsr_root="$HOME/Library/Application Support/Hayt/fsr4-native-macos-v5.3"
     fi
     HAYT_BRIDGE_ARCH=arm64 sh "$fsr_src/build.sh" "$fsr_root" "$fsr_dir/hayt_fsr4.o"
+    printf '%s\n' "$fsr_root" > "$out/fsr4-root"
     set -- -mmacosx-version-min=26.0 -DHAYT_HAVE_FSR4=1 -I"$fsr_dir" -x none "$fsr_dir/hayt_fsr4.o" "$redstone_obj" -lc++
 fi
 
@@ -118,9 +119,6 @@ nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_uni
 nm -gU "$so_tmp" | grep -q _mbi_bridge_entry || { echo "$so: no mbi_bridge_entry" >&2; exit 1; }
 mv -f "$so_tmp" "$so"
 cp -f "$so" "$dylib"
-if [ "${HAYT_BUILD_FSR4:-0}" = 1 ] && [ -n "${fsr_root:-}" ]; then
-    printf '%s\n' "$fsr_root" > "$out/fsr4-root"
-fi
 
 mast_plug="$out/mast-bridges/hayt-metal"
 mkdir -p "$mast_plug"

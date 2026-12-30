@@ -1028,6 +1028,22 @@ class BenchReportTests(unittest.TestCase):
             with self.assertRaises(report_bench.ReportError):
                 report_bench.generate_report(fg_log)
 
+            rs_log = Path(td) / "fg_redstone.log"
+            rs_log.write_text(
+                "\n".join(
+                    [
+                        "2026-12-28T06:00:00.000Z INFO hayt-run: console=series-x fg=redstone out=2560x1440 up=metalfx/balanced rays=1 hdr=0 | host=apple9/64g/macos27/arm64-mast",
+                        _synthetic_summary(5, 40.0, 25.0, 24.0),
+                        _synthetic_summary(10, 40.0, 25.0, 24.0),
+                        _synthetic_summary(15, 40.0, 25.0, 24.0),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(report_bench.ReportError):
+                report_bench.generate_report(rs_log)
+
             ok_log = Path(td) / "ok.log"
             ok_log.write_text(
                 "\n".join(
