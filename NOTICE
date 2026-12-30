@@ -110,6 +110,8 @@ Adapted code
   those too, adapted from ZverDVD by Animacustoms
   (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
   GPL-3.0-or-later), changed for Hayt.
+- bridge/metal/mtl4-cmd-state.h (rt_bottom4): a ray tracing geometry without a
+  triangle has an address (commit 370b36a).
 
 Included third-party material
 -----------------------------
