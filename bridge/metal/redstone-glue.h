@@ -491,8 +491,8 @@ extern "C" int redstone_ready(MTLPixelFormat format, uint64_t w, uint64_t h, uin
             auto fresh = std::make_shared<Pictures>();
             fresh->config = c;
             fresh->net = rs_open(gpu, @(folder.c_str()), c.format, { c.width, c.height, c.render_width, c.render_height }, way_asked(), wrong, sizeof wrong);
-            fresh->camera[0] = [gpu newBufferWithLength:sizeof(State) options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-            fresh->camera[1] = [gpu newBufferWithLength:sizeof(State) options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+            fresh->camera[0] = [gpu newBufferWithLength:sizeof(State) options:MTLResourceStorageModeShared];
+            fresh->camera[1] = [gpu newBufferWithLength:sizeof(State) options:MTLResourceStorageModeShared];
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
             const bool good = fresh->net && fresh->camera[0] && fresh->camera[1];
             if (good && redstone_neural_asked()) open_engine(*fresh);
@@ -549,10 +549,6 @@ Asked prepare_asked(const std::shared_ptr<Pictures> &with, const struct redstone
     in.output = p->out;
     int cam_idx = with->cam_turn;
     id<MTLBuffer> camera = with->camera[cam_idx];
-    if (rs_neural(with->net) && !fresh) {
-        // ANE split waits for Act 0/Act 2 before returning; copy carried camera state into the next ring slot.
-        memcpy(camera.contents, with->camera[!cam_idx].contents, sizeof(State));
-    }
     in.camera = camera;
     in.fence = p->fence;
     id<MTLTexture> depth = p->depth, motion = p->motion;
@@ -582,6 +578,19 @@ Asked prepare_asked(const std::shared_ptr<Pictures> &with, const struct redstone
     };
     return a;
 }
+void carry_camera_gpu(id<MTLCommandBuffer> commands, const std::shared_ptr<Pictures> &with,
+                      id<MTLBuffer> dst_cam, bool fresh, id<MTLFence> fence)
+{
+    if (!rs_neural(with->net) || fresh || !commands || commands.status >= MTLCommandBufferStatusCommitted) return;
+    id<MTLBuffer> src_cam = with->camera[!with->cam_turn];
+    if (!src_cam || !dst_cam || src_cam == dst_cam) return;
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    if (!blit) return;
+    if (fence) [blit waitForFence:fence];
+    [blit copyFromBuffer:src_cam sourceOffset:0 toBuffer:dst_cam destinationOffset:0 size:sizeof(State)];
+    if (fence) [blit updateFence:fence];
+    [blit endEncoding];
+}
 void finish_encoded(const std::shared_ptr<Pictures> with, const Asked &a, id<MTLCommandBuffer> commands)
 {
     with->tx = a.tx;
@@ -589,6 +598,7 @@ void finish_encoded(const std::shared_ptr<Pictures> with, const Asked &a, id<MTL
     id<MTLBuffer> cam = a.in.camera;
     if (rs_neural(with->net)) with->cam_turn = !with->cam_turn;
     [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        (void)with;
         if (done.status == MTLCommandBufferStatusCompleted) share.store(static_cast<const State *>(cam.contents)->share);
     }];
 }
@@ -605,6 +615,7 @@ extern "C" int redstone_make(id<MTLCommandBuffer> commands, const struct redston
     const std::shared_ptr<Pictures> with = current_pictures();
     if (!with) { say(why, room, "AMD Redstone was not ready"); return -1; }
     const Asked a = prepare_asked(with, p);
+    carry_camera_gpu(commands, with, a.in.camera, a.frame.reset, p->fence);
     char wrong[300] = "";
     const int got = rs_encode(with->net, commands, &a.in, &a.frame, wrong, sizeof wrong);
     if (got < 0) { say(why, room, std::string("AMD Redstone refused a picture: ") + wrong); return -1; }
@@ -683,6 +694,7 @@ extern "C" int redstone_ahead(id<MTLCommandBuffer> commands, const struct redsto
     const std::shared_ptr<Pictures> with = current_pictures();
     if (!with) { say(why, room, "AMD Redstone was not ready"); return -1; }
     const Asked a = prepare_asked(with, p);
+    carry_camera_gpu(commands, with, a.in.camera, a.frame.reset, p->fence);
     rsnet::Turn turn;
     char wrong[300] = "";
     const int got = rs_act(with->net, 0, commands, &a.in, &a.frame, turn, wrong, sizeof wrong);

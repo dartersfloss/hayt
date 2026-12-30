@@ -313,6 +313,28 @@ static int rt_takes(struct rt *t, double now, double needs, double took, char *l
     os_unfair_lock_unlock(&t->lock);
     return yes;
 }
+// Like rt_takes, for queuing one next picture while the previous turn is still active (t->at != RT_GONE).
+static inline int rt_can_queue(struct rt *t, double now, double needs, double took, char *line, size_t room)
+{
+    line[0] = 0;
+    int yes = 0;
+    os_unfair_lock_lock(&t->lock);
+    if (atomic_load(&t->at) != RT_GONE && !t->never && now >= t->again && rt_fits(t, now, needs, took, line, room)) {
+        if (t->again) {
+            t->again = 0;
+            t->behinds = t->seen = 0;
+            memset(t->takes, 0, sizeof t->takes);
+            t->looks = 0;
+            t->row = 0;
+            snprintf(line, room, "AMD Redstone tries the Neural Engine again");
+        }
+        if (!t->since) t->since = now;
+        if (!t->sum.since) t->sum.since = now;
+        yes = 1;
+    }
+    os_unfair_lock_unlock(&t->lock);
+    return yes;
+}
 // It gets the turn: from here on the thread has it (rt_run).
 static void rt_begins(struct rt *t, struct rt_job *j)
 {

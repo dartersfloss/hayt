@@ -3884,8 +3884,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             id<MTLTexture> snap_d = nil;
                             id<MTLTexture> snap_m = nil;
                             if (use_rs_snap) {
-                                int turn = rs_turn = (rs_turn + 1) % 3;
-                                int mturn = rs_motion_turn = !rs_motion_turn;
+                                int turn = rs_turn = (rs_turn + 1) % 4;
+                                int mturn = rs_motion_turn = (rs_motion_turn + 1) % 3;
                                 rs_depth_no[turn] = ++rs_depth_count;
                                 snap_d = mfx_ensure_private_tex(
                                     &rs_depth[turn], &rs_depth_w[turn], &rs_depth_h[turn], &rs_depth_fmt[turn], &rs_depth_usage[turn],

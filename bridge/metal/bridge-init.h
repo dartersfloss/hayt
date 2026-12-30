@@ -671,6 +671,7 @@ static u64 mfx_fg_use_clock;
 // lock-free pre-checks before `[layer nextDrawable]`.
 static _Atomic int fg_snap_valid;
 static _Atomic int fg_prev_ready;
+static _Atomic u64 rs_stat_slot_drop;
 static id<MTLTexture> fg_depth_r32f;
 static u64 fg_depth_w, fg_depth_h, fg_depth_fmt, fg_depth_usage;
 static id<MTLTexture> fg_motion_snap;
@@ -681,6 +682,8 @@ static id<MTLTexture> fg_curr_color;
 static u64 fg_curr_w, fg_curr_h, fg_curr_fmt, fg_curr_usage;
 static id<MTLTexture> fg_spare_color;
 static u64 fg_spare_w, fg_spare_h, fg_spare_fmt, fg_spare_usage;
+static id<MTLTexture> fg_spare2_color;
+static u64 fg_spare2_w, fg_spare2_h, fg_spare2_fmt, fg_spare2_usage;
 static id<MTLTexture> fg_interp_out;
 static u64 fg_out_w, fg_out_h, fg_out_fmt, fg_out_usage;
 static NSUInteger fg_snap_w, fg_snap_h;
@@ -692,12 +695,21 @@ static int fg_snap_reset = 0;
 #include "redstone-hud.h"
 #include "fg-neural.h"
 static RsHudState rs_hud;
-static id<MTLTexture> rs_depth[3];
-static u64 rs_depth_w[3], rs_depth_h[3], rs_depth_fmt[3], rs_depth_usage[3];
-static u64 rs_depth_no[3], rs_depth_count, rs_depth_used;
+static id<MTLCommandQueue> hayt_rs_queue;
+static id<MTLCommandQueue> hayt_rs_queue_ensure(id<MTLDevice> dev)
+{
+    if (!hayt_rs_queue && dev) {
+        hayt_rs_queue = [dev newCommandQueueWithMaxCommandBufferCount:16];
+        hayt_rs_queue.label = @"hayt.redstone";
+    }
+    return hayt_rs_queue;
+}
+static id<MTLTexture> rs_depth[4];
+static u64 rs_depth_w[4], rs_depth_h[4], rs_depth_fmt[4], rs_depth_usage[4];
+static u64 rs_depth_no[4], rs_depth_count, rs_depth_used;
 static int rs_turn;
-static id<MTLTexture> rs_motion[2];
-static u64 rs_motion_w[2], rs_motion_h[2], rs_motion_fmt[2], rs_motion_usage[2];
+static id<MTLTexture> rs_motion[3];
+static u64 rs_motion_w[3], rs_motion_h[3], rs_motion_fmt[3], rs_motion_usage[3];
 static int rs_motion_turn;
 static id<MTLBuffer> rs_wires;
 static int rs_wires_valid;
@@ -731,6 +743,8 @@ static id<MTLTexture> fg_scene_cover;
 static u64 fg_scene_cw, fg_scene_ch, fg_scene_cfmt, fg_scene_cusage;
 static id<MTLTexture> fg_scene_cover_spare;
 static u64 fg_scene_csw, fg_scene_csh, fg_scene_csfmt, fg_scene_csusage;
+static id<MTLTexture> fg_scene_cover_spare2;
+static u64 fg_scene_cs2w, fg_scene_cs2h, fg_scene_cs2fmt, fg_scene_cs2usage;
 static const void *fg_scene_target;
 static id<MTLTexture> fg_scene_layer;
 static BOOL fg_scene_taken, fg_scene_shown;

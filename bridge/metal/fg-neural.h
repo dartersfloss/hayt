@@ -10,12 +10,14 @@
 #include "redstone-deadline.h"
 #include "redstone-turn.h"
 #include <dispatch/dispatch.h>
+#include <errno.h>
 #include <mach/mach_time.h>
 #include <os/lock.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 @interface HaytNeuralAbortBox : NSObject { @public
     _Atomic int aborted;
@@ -33,11 +35,14 @@
     uint64_t event_base;
     id<MTLSharedEvent> fg_ev;
     uint64_t fg_done_val;
+    uint64_t turn_seq;
     HaytNeuralAbortBox *abort_box;
     id retain_bag;
     _Atomic uint64_t *error_word;
     _Atomic int act2_committed;
     _Atomic int fg_ev_done;
+    _Atomic int worker_started;
+    _Atomic int deferred_abort_fg_ev;
     os_unfair_lock timer_lock;
     dispatch_source_t deadline_timer;
     uint64_t sent_ns[3];
@@ -51,14 +56,22 @@
 @implementation HaytNeuralJob
 @end
 
+enum { HAYT_FN_MAX_INFLIGHT = 2 };
 static struct rt hayt_fn_turn = RT_INIT;
 static os_unfair_lock hayt_fn_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock hayt_fn_ev_lock = OS_UNFAIR_LOCK_INIT;
-static __strong HaytNeuralJob *hayt_fn_next = nil;
+static pthread_mutex_t hayt_fn_free_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t hayt_fn_free_cv = PTHREAD_COND_INITIALIZER;
+static _Atomic int hayt_fn_in_flight = 0;
+static __strong HaytNeuralJob *hayt_fn_ring[HAYT_FN_MAX_INFLIGHT] = { nil, nil };
+static unsigned hayt_fn_head = 0, hayt_fn_tail = 0, hayt_fn_count = 0;
 static dispatch_semaphore_t hayt_fn_sem = nil;
 static id<MTLCommandQueue> hayt_fn_queue = nil;
 static id<MTLSharedEvent> hayt_fn_event = nil;
+static id<MTLSharedEvent> hayt_fn_turn_ev = nil;
 static uint64_t hayt_fn_event_val = 0;
+static uint64_t hayt_fn_turn_seq = 0;
+static double hayt_fn_last_deadline = 0.0;
 static _Atomic int hayt_fn_lost = 0;
 static int hayt_fn_thread_state = 0;
 
@@ -105,6 +118,7 @@ static void hayt_fn_finish_part(HaytNeuralJob *a)
     char line[900] = "";
     rt_told_wait(&hayt_fn_turn, &a->job, a->from[0], act, act1_wait, hayt_fn_now(), line, sizeof line);
     hayt_fn_log(line);
+    if (a->way) { redstone_let_go(a->way); a->way = NULL; }
     a->on_complete = nil;
     a->retain_bag = nil;
 }
@@ -167,8 +181,17 @@ static void hayt_fn_made(void *who, int shows)
 {
     HaytNeuralJob *a = (__bridge HaytNeuralJob *)who;
     hayt_fn_cancel_timer(a);
-    if (!atomic_load_explicit(&a->act2_committed, memory_order_acquire))
-        hayt_fn_signal_fg_ev_if_needed(a, 1);
+    if (!atomic_load_explicit(&a->act2_committed, memory_order_acquire)) {
+        if (atomic_load_explicit(&a->worker_started, memory_order_seq_cst)) {
+            hayt_fn_signal_fg_ev_if_needed(a, 1);
+        } else {
+            if (a->abort_box)
+                atomic_store_explicit(&a->abort_box->aborted, 1, memory_order_release);
+            atomic_store_explicit(&a->deferred_abort_fg_ev, 1, memory_order_seq_cst);
+            if (atomic_load_explicit(&a->worker_started, memory_order_seq_cst))
+                hayt_fn_signal_fg_ev_if_needed(a, 1);
+        }
+    }
     if (a->on_complete) a->on_complete(shows, a->acts[1]);
 }
 
@@ -192,15 +215,40 @@ static void *hayt_fn_worker(void *unused)
         dispatch_semaphore_wait(hayt_fn_sem, DISPATCH_TIME_FOREVER);
         @autoreleasepool {
             os_unfair_lock_lock(&hayt_fn_lock);
-            HaytNeuralJob *a = hayt_fn_next;
-            hayt_fn_next = nil;
+            HaytNeuralJob *a = nil;
+            if (hayt_fn_count > 0) {
+                a = hayt_fn_ring[hayt_fn_head];
+                hayt_fn_ring[hayt_fn_head] = nil;
+                hayt_fn_head = (hayt_fn_head + 1) % HAYT_FN_MAX_INFLIGHT;
+                hayt_fn_count--;
+            }
             os_unfair_lock_unlock(&hayt_fn_lock);
             if (!a) continue;
+
+            atomic_store_explicit(&a->worker_started, 1, memory_order_seq_cst);
+            if (atomic_load_explicit(&a->deferred_abort_fg_ev, memory_order_seq_cst))
+                hayt_fn_signal_fg_ev_if_needed(a, 1);
+
             char line[700] = "";
-            rt_run(&hayt_fn_turn, &a->job, &hayt_fn_hands, (__bridge void *)a, line, sizeof line);
-            hayt_fn_log(line);
+            os_unfair_lock_lock(&hayt_fn_turn.lock);
+            int skip_run = hayt_fn_turn.never;
+            os_unfair_lock_unlock(&hayt_fn_turn.lock);
+            if (atomic_load(&hayt_fn_turn.at) == RT_GONE || skip_run) {
+                hayt_fn_cancel_timer(a);
+                hayt_fn_signal_fg_ev_if_needed(a, 1);
+                if (a->on_complete) a->on_complete(0, nil);
+            } else {
+                rt_begins(&hayt_fn_turn, &a->job);
+                rt_run(&hayt_fn_turn, &a->job, &hayt_fn_hands, (__bridge void *)a, line, sizeof line);
+                hayt_fn_log(line);
+            }
             a->acts[0] = a->acts[1] = nil;
-            if (a->way) { redstone_let_go(a->way); a->way = NULL; }
+            if (hayt_fn_turn_ev && a->turn_seq > 0 && hayt_fn_turn_ev.signaledValue < a->turn_seq)
+                hayt_fn_turn_ev.signaledValue = a->turn_seq;
+            pthread_mutex_lock(&hayt_fn_free_mu);
+            atomic_fetch_sub_explicit(&hayt_fn_in_flight, 1, memory_order_acq_rel);
+            pthread_cond_broadcast(&hayt_fn_free_cv);
+            pthread_mutex_unlock(&hayt_fn_free_mu);
             hayt_fn_finish_part(a);
         }
     }
@@ -215,13 +263,33 @@ static int hayt_fn_ensure(id<MTLDevice> dev)
         hayt_fn_queue.label = @"hayt.neural";
     }
     if (!hayt_fn_event) hayt_fn_event = [dev newSharedEvent];
+    if (!hayt_fn_turn_ev) hayt_fn_turn_ev = [dev newSharedEvent];
     if (!hayt_fn_thread_state) {
         pthread_t th;
         hayt_fn_sem = dispatch_semaphore_create(0);
         hayt_fn_thread_state = (hayt_fn_sem && !pthread_create(&th, NULL, hayt_fn_worker, NULL)) ? 1 : -1;
         if (hayt_fn_thread_state > 0) pthread_detach(th);
     }
-    return hayt_fn_thread_state > 0 && hayt_fn_queue && hayt_fn_event;
+    return hayt_fn_thread_state > 0 && hayt_fn_queue && hayt_fn_event && hayt_fn_turn_ev;
+}
+
+static void hayt_fn_encode_turn_wait(id<MTLCommandBuffer> cb)
+{
+    if (cb && hayt_fn_turn_ev && hayt_fn_turn_seq > 0
+        && hayt_fn_turn_ev.signaledValue < hayt_fn_turn_seq) {
+        [cb encodeWaitForEvent:hayt_fn_turn_ev value:hayt_fn_turn_seq];
+    }
+}
+
+static void hayt_fn_enqueue(HaytNeuralJob *a)
+{
+    atomic_fetch_add_explicit(&hayt_fn_in_flight, 1, memory_order_acq_rel);
+    os_unfair_lock_lock(&hayt_fn_lock);
+    hayt_fn_ring[hayt_fn_tail] = a;
+    hayt_fn_tail = (hayt_fn_tail + 1) % HAYT_FN_MAX_INFLIGHT;
+    hayt_fn_count++;
+    os_unfair_lock_unlock(&hayt_fn_lock);
+    dispatch_semaphore_signal(hayt_fn_sem);
 }
 
 // Returns the 95th-percentile estimated completion timestamp (CACurrentMediaTime seconds)
@@ -238,6 +306,29 @@ static double hayt_fn_estimate_ready(double called_s, double now)
     if (!usable || f < 2 || b < 2) return 0.0;
     // room=0.0 uses full p95 front+behind + 1 ms; add 1 ms for MTL4 display compose.
     return rt_done(&hayt_fn_turn, called_s, now, 0.0, RT_MOST) + 0.001;
+}
+
+static void hayt_fn_wait_slot(double max_wait_s)
+{
+    if (!(max_wait_s > 0.0) || !redstone_neural_asked() || !redstone_neural()) return;
+    if (atomic_load_explicit(&hayt_fn_in_flight, memory_order_acquire) < HAYT_FN_MAX_INFLIGHT)
+        return;
+    double now = hayt_fn_now();
+    double until = rt_until(&hayt_fn_turn);
+    double wait_s = (until > now) ? fmin(max_wait_s, until - now) : max_wait_s;
+    if (!(wait_s > 0.0002)) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    int64_t add_ns = (int64_t)(wait_s * 1e9);
+    ts.tv_sec += add_ns / 1000000000LL;
+    ts.tv_nsec += add_ns % 1000000000LL;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&hayt_fn_free_mu);
+    while (atomic_load_explicit(&hayt_fn_in_flight, memory_order_acquire) >= HAYT_FN_MAX_INFLIGHT) {
+        if (pthread_cond_timedwait(&hayt_fn_free_cv, &hayt_fn_free_mu, &ts) == ETIMEDOUT)
+            break;
+    }
+    pthread_mutex_unlock(&hayt_fn_free_mu);
 }
 
 // Non-blocking async submission for Metal 4 (mtl4-fx.h).
@@ -268,15 +359,23 @@ static int hayt_fn_submit_async(
 
     double now = hayt_fn_now();
     char line[300] = "";
-    if (!rt_free(&hayt_fn_turn, now, line, sizeof line)) {
+    if (atomic_load_explicit(&hayt_fn_in_flight, memory_order_acquire) >= HAYT_FN_MAX_INFLIGHT) {
+        int was_gone = (atomic_load(&hayt_fn_turn.at) == RT_GONE);
+        int free_now = rt_free(&hayt_fn_turn, now, line, sizeof line);
         hayt_fn_log(line);
-        if (out_turn_busy) *out_turn_busy = 1;
-        return 0;
+        if (!was_gone && atomic_load(&hayt_fn_turn.at) == RT_GONE && hayt_fn_turn_ev
+            && hayt_fn_turn_ev.signaledValue < hayt_fn_turn_seq) {
+            hayt_fn_turn_ev.signaledValue = hayt_fn_turn_seq;
+        }
+        if (atomic_load(&hayt_fn_turn.at) == RT_GONE) return -2;
+        if (!free_now || atomic_load_explicit(&hayt_fn_in_flight, memory_order_acquire) >= HAYT_FN_MAX_INFLIGHT) {
+            if (out_turn_busy) *out_turn_busy = 1;
+            return 0;
+        }
     }
-    hayt_fn_log(line);
 
     double needs = (redstone_neural_asked() == 2) ? 0.0 : redstone_neural_takes();
-    if (!rt_takes(&hayt_fn_turn, now, needs, took_s, line, sizeof line)) {
+    if (!rt_can_queue(&hayt_fn_turn, now, needs, took_s, line, sizeof line)) {
         hayt_fn_log(line);
         return -2;
     }
@@ -326,11 +425,17 @@ static int hayt_fn_submit_async(
 
     now = hayt_fn_now();
     double last_s = (deadline_s > now)
-        ? fmin(fmax(deadline_s, now + 0.015), now + 0.080)
+        ? fmin(fmax(deadline_s, now + 0.015), now + 0.120)
         : (now + fmin(RT_MOST, fmax(took_s, 0.025)));
+    if (atomic_load_explicit(&hayt_fn_in_flight, memory_order_acquire) > 0
+        && last_s < hayt_fn_last_deadline + 0.001) {
+        last_s = hayt_fn_last_deadline + 0.001;
+    }
+    hayt_fn_last_deadline = last_s;
     a->job.asked = called_s > 0.0 ? called_s : now;
     a->job.given = now;
     a->job.last = last_s;
+    a->turn_seq = ++hayt_fn_turn_seq;
     a->sent_ns[0] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     a->sent_media[0] = now;
     atomic_store(&a->parts, 2);
@@ -355,11 +460,7 @@ static int hayt_fn_submit_async(
     [cb0 addCompletedHandler:^(id<MTLCommandBuffer> d) { hayt_fn_on_back(a, 0, d); }];
     [cb0 commit];
     if (out_cb0_committed) *out_cb0_committed = 1;
-    rt_begins(&hayt_fn_turn, &a->job);
-    os_unfair_lock_lock(&hayt_fn_lock);
-    hayt_fn_next = a;
-    os_unfair_lock_unlock(&hayt_fn_lock);
-    dispatch_semaphore_signal(hayt_fn_sem);
+    hayt_fn_enqueue(a);
     return 1;
 }
 
@@ -377,7 +478,8 @@ static int hayt_fn_run_split(id<MTLDevice> dev, id<MTLCommandBuffer> cb0,
     hayt_fn_turn.late = 0;
     os_unfair_lock_unlock(&hayt_fn_turn.lock);
     char line[300] = "";
-    if (!rt_free(&hayt_fn_turn, hayt_fn_now(), line, sizeof line)) {
+    if (atomic_load_explicit(&hayt_fn_in_flight, memory_order_acquire) > 0
+        || !rt_free(&hayt_fn_turn, hayt_fn_now(), line, sizeof line)) {
         hayt_fn_log(line);
         return 0;
     }
@@ -388,6 +490,7 @@ static int hayt_fn_run_split(id<MTLDevice> dev, id<MTLCommandBuffer> cb0,
         return -2; // fall back to GPU Redstone cleanly
     }
     hayt_fn_log(line);
+    hayt_fn_encode_turn_wait(cb0);
     struct redstone_ahead *way = NULL;
     int got = redstone_ahead(cb0, rp, &way, why, room);
     if (got <= 0) return got;
@@ -414,6 +517,7 @@ static int hayt_fn_run_split(id<MTLDevice> dev, id<MTLCommandBuffer> cb0,
     a->job.asked = now;
     a->job.given = now;
     a->job.last = now + (budget_s > 0.008 ? budget_s : 0.030);
+    a->turn_seq = ++hayt_fn_turn_seq;
     a->sent_ns[0] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     a->sent_media[0] = now;
     atomic_store(&a->parts, 2);
@@ -426,11 +530,7 @@ static int hayt_fn_run_split(id<MTLDevice> dev, id<MTLCommandBuffer> cb0,
     };
     [cb0 addCompletedHandler:^(id<MTLCommandBuffer> d) { hayt_fn_on_back(a, 0, d); }];
     [cb0 commit];
-    rt_begins(&hayt_fn_turn, &a->job);
-    os_unfair_lock_lock(&hayt_fn_lock);
-    hayt_fn_next = a;
-    os_unfair_lock_unlock(&hayt_fn_lock);
-    dispatch_semaphore_signal(hayt_fn_sem);
+    hayt_fn_enqueue(a);
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     return shown ? 1 : 0;
 }

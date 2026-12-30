@@ -711,6 +711,9 @@ static NTSTATUS present(void *p)
             if (job) {
                 job->paced_redstone = YES;
                 job->hud_fg_kind = HUD_FG_REDSTONE;
+                if (want_fg && redstone_neural_asked() && redstone_neural()) {
+                    hayt_fn_wait_slot(0.005);
+                }
             }
         } else if (use_mtl4 && ((mfx_fg_enabled && mfx_fg_ok) || mfx_redstone_enabled) && !spacing_enabled() && mtl4_fg_present_available()) {
             job = fg_present_acquire(layer, hdr_present_format(), a->frame, want_fg, before_fg != 0, &drop);
@@ -718,6 +721,7 @@ static NTSTATUS present(void *p)
         // Let already-committed copies schedule their presents before any
         // inline frame on a different GPU queue can overtake them.
         if (drop || (!job && !fg_present_stop(NO))) {
+            if (rs_paced && drop) atomic_fetch_add_explicit(&rs_stat_slot_drop, 1, memory_order_relaxed);
             a->cpu_ns = now_ns() - start;
             if (before_fg) pace_frame(a->frame, a->pipes_left, 0, 0, 0);
             return 0;
@@ -978,7 +982,7 @@ static NTSTATUS present(void *p)
                                 rs_learnt_ready = rs_hud_encode_learn(&rs_hud, cb_interp, fence, src, rs_prev, rs_motion[rs_motion_turn], rs_pair_reset);
                             }
                             id<MTLTexture> r_depth = rs_depth[rs_turn];
-                            int r_prev_turn = (rs_turn + 2) % 3;
+                            int r_prev_turn = (rs_turn + 3) % 4;
                             id<MTLTexture> r_old = (!rs_reset && rs_depth_no[r_prev_turn] == rs_depth_used)
                                 ? rs_depth[r_prev_turn] : nil;
                             int made = 0;

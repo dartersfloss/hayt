@@ -1054,6 +1054,8 @@ static BOOL present_mtl4_body_impl(
     BOOL rs_row_attempted = NO;
     BOOL rs_ane_async = NO;
     HaytNeuralAbortBox *disp_ane_abort = nil;
+    static u64 rs_stat_no_snap = 0, rs_stat_no_prev = 0, rs_stat_hitch = 0;
+    static u64 rs_stat_hud_lrn = 0, rs_stat_ane_busy = 0, rs_stat_rs_rst = 0, rs_stat_ane_fb = 0;
 
     id<MTLTexture> made_target = job ? (want_fg ? job->picture[FG_PRESENT_MADE] : nil)
                                      : drawable_interp.texture;
@@ -1073,6 +1075,7 @@ static BOOL present_mtl4_body_impl(
         fg_snap_w = 0;
         fg_snap_h = 0;
         BOOL rs_handled = NO;
+        if (mfx_redstone_enabled && !has_snap) rs_stat_no_snap++;
         if (mfx_redstone_enabled && has_snap && src && pipeline && rs_depth[rs_turn] && rs_motion[rs_motion_turn]) {
             NSUInteger in_w = snap_w, in_h = snap_h;
             NSUInteger out_w = src.width, out_h = src.height;
@@ -1106,6 +1109,7 @@ static BOOL present_mtl4_body_impl(
                 int rs_layer_flip = (rs_prev_layered >= 0 && rs_prev_layered != (int)rs_layered);
                 int rs_pair_reset = fg_need_reset || fg_snap_reset || rs_layer_flip;
                 if (!rs_prev_ok || !made_target) {
+                    rs_stat_no_prev++;
                     id<MTLTexture> seed = mfx_ensure_private_tex(
                         &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
                         out_w, out_h, src.pixelFormat, rs_col_u, nil);
@@ -1140,6 +1144,7 @@ static BOOL present_mtl4_body_impl(
                     int skip_interp = hitch_skip && elapsed_s > prev_ema * 2.0 && elapsed_s > 0.080;
                     int bail_hold = hitch_skip && elapsed_s > prev_ema * 1.35 && elapsed_s > 0.050;
                     if (skip_interp) {
+                        rs_stat_hitch++;
                         fg_seed_dst = fg_prev_color;
                         fg_seeded_this_frame = 1;
                         fg_need_reset = 1;
@@ -1181,7 +1186,8 @@ static BOOL present_mtl4_body_impl(
                             out_w, out_h, rs_net_fmt, rs_col_u, rs_retain);
                     }
                     int ip_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
-                    if (rs_cur && rs_dst && rs_wcur && rs_wprev && rs_net_out && queue
+                    id<MTLCommandQueue> rs_q = hayt_rs_queue_ensure(device) ?: queue;
+                    if (rs_cur && rs_dst && rs_wcur && rs_wprev && rs_net_out && rs_q
                         && mtl4_wait_sem(mtl4_pres_sem[ip_slot], "present_rs_disp")) {
                         id<MTLSharedEvent> rs_fg_ev = mtl4_ensure_fg_event_locked();
                         int rs_async = (rs_fg_ev != nil);
@@ -1196,8 +1202,9 @@ static BOOL present_mtl4_body_impl(
                         residency_commit_dirty(NULL);
                         u64 rs_sync = ++mtl4_xval;
                         hg_tell(q4, mtl4_xev, rs_sync);
-                        id<MTLCommandBuffer> rcb = [queue commandBuffer];
+                        id<MTLCommandBuffer> rcb = [rs_q commandBuffer];
                         if (rs_disp_wait > 0) [rcb encodeWaitForEvent:mtl4_disp_ev value:rs_disp_wait];
+                        hayt_fn_encode_turn_wait(rcb);
                         [rcb encodeWaitForEvent:mtl4_xev value:rs_sync];
                         if (!rs_layered) {
                             id<MTLBlitCommandEncoder> rbe = [rcb blitCommandEncoder];
@@ -1217,7 +1224,7 @@ static BOOL present_mtl4_body_impl(
                             rs_learnt_ready = rs_hud_encode_learn(&rs_hud, rcb, rs_hud.fence, rs_cur, rs_prev, rs_motion[rs_motion_turn], rs_pair_reset);
                         }
                         id<MTLTexture> r_depth = rs_depth[rs_turn];
-                        int r_prev_turn = (rs_turn + 2) % 3;
+                        int r_prev_turn = (rs_turn + 3) % 4;
                         id<MTLTexture> r_old = (!rs_reset && rs_depth_no[r_prev_turn] == rs_depth_used)
                             ? rs_depth[r_prev_turn] : nil;
                         id<MTLTexture> r_motion = rs_motion[rs_motion_turn];
@@ -1296,6 +1303,7 @@ static BOOL present_mtl4_body_impl(
                         if (rs_cover) [rs_retain addObject:rs_cover];
                         if (!rs_layered && !rs_learnt_ready) {
                             // Advance the real-frame history while HUD learning is still in progress.
+                            rs_stat_hud_lrn++;
                             rs_need_history_reset = 1;
                         } else {
                             wbuf = (rs_wires_valid && rs_wires && rs_wires_w == (u64)out_w && rs_wires_h == (u64)out_h) ? rs_wires : nil;
@@ -1394,6 +1402,7 @@ static BOOL present_mtl4_body_impl(
                                     },
                                     &ane_cb0_committed, &ane_turn_busy, make_why, sizeof make_why);
                                 if (ane_got == -2) {
+                                    rs_stat_ane_fb++;
                                     ane_tried = 0;
                                 } else if (ane_got == 1) {
                                     made = 1;
@@ -1404,14 +1413,15 @@ static BOOL present_mtl4_body_impl(
                                     disp_ane_abort = ane_abort;
                                 } else {
                                     made = ane_got;
-                                    if (ane_turn_busy) rs_need_history_reset = 1;
-                                    else if (made == 0) rs_need_history_reset = 0;
+                                    if (ane_turn_busy) { rs_stat_ane_busy++; rs_need_history_reset = 1; }
+                                    else if (made == 0) { rs_stat_rs_rst++; rs_need_history_reset = 0; }
                                 }
                             }
                             if (!ane_tried) {
                                 made = redstone_make(rcb, &rp, make_why, sizeof make_why);
                                 if (made >= 0) {
                                     rs_need_history_reset = 0;
+                                    if (made == 0) rs_stat_rs_rst++;
                                     if (made > 0) encode_post(rcb, rs_hud.fence, 0);
                                 }
                             }
@@ -1500,7 +1510,8 @@ static BOOL present_mtl4_body_impl(
                                 u64 op_w = fg_prev_w, op_h = fg_prev_h, op_f = fg_prev_fmt, op_u = fg_prev_usage;
                                 fg_prev_color = fg_curr_color; fg_prev_w = fg_curr_w; fg_prev_h = fg_curr_h; fg_prev_fmt = fg_curr_fmt; fg_prev_usage = fg_curr_usage;
                                 fg_curr_color = fg_spare_color; fg_curr_w = fg_spare_w; fg_curr_h = fg_spare_h; fg_curr_fmt = fg_spare_fmt; fg_curr_usage = fg_spare_usage;
-                                fg_spare_color = old_prev; fg_spare_w = op_w; fg_spare_h = op_h; fg_spare_fmt = op_f; fg_spare_usage = op_u;
+                                fg_spare_color = fg_spare2_color; fg_spare_w = fg_spare2_w; fg_spare_h = fg_spare2_h; fg_spare_fmt = fg_spare2_fmt; fg_spare_usage = fg_spare2_usage;
+                                fg_spare2_color = old_prev; fg_spare2_w = op_w; fg_spare2_h = op_h; fg_spare2_fmt = op_f; fg_spare2_usage = op_u;
                                 if (rs_need_conv) {
                                     id<MTLTexture> ow_prev = rs_work_prev;
                                     u64 wp_w = rs_work_pw, wp_h = rs_work_ph, wp_f = rs_work_pfmt, wp_u = rs_work_pusage;
@@ -1509,12 +1520,11 @@ static BOOL present_mtl4_body_impl(
                                     rs_work_spare = ow_prev; rs_work_sw = wp_w; rs_work_sh = wp_h; rs_work_sfmt = wp_f; rs_work_susage = wp_u;
                                 }
                                 if (rs_layered) {
-                                    id<MTLTexture> tmp_cov = fg_scene_cover; fg_scene_cover = fg_scene_cover_spare; fg_scene_cover_spare = tmp_cov;
-                                    u64 tmp_cu;
-                                    tmp_cu = fg_scene_cw; fg_scene_cw = fg_scene_csw; fg_scene_csw = tmp_cu;
-                                    tmp_cu = fg_scene_ch; fg_scene_ch = fg_scene_csh; fg_scene_csh = tmp_cu;
-                                    tmp_cu = fg_scene_cfmt; fg_scene_cfmt = fg_scene_csfmt; fg_scene_csfmt = tmp_cu;
-                                    tmp_cu = fg_scene_cusage; fg_scene_cusage = fg_scene_csusage; fg_scene_csusage = tmp_cu;
+                                    id<MTLTexture> old_cov = fg_scene_cover;
+                                    u64 oc_w = fg_scene_cw, oc_h = fg_scene_ch, oc_f = fg_scene_cfmt, oc_u = fg_scene_cusage;
+                                    fg_scene_cover = fg_scene_cover_spare; fg_scene_cw = fg_scene_csw; fg_scene_ch = fg_scene_csh; fg_scene_cfmt = fg_scene_csfmt; fg_scene_cusage = fg_scene_csusage;
+                                    fg_scene_cover_spare = fg_scene_cover_spare2; fg_scene_csw = fg_scene_cs2w; fg_scene_csh = fg_scene_cs2h; fg_scene_csfmt = fg_scene_cs2fmt; fg_scene_csusage = fg_scene_cs2usage;
+                                    fg_scene_cover_spare2 = old_cov; fg_scene_cs2w = oc_w; fg_scene_cs2h = oc_h; fg_scene_cs2fmt = oc_f; fg_scene_cs2usage = oc_u;
                                 }
                             } else {
                                 id<MTLTexture> tmp_t = fg_prev_color; fg_prev_color = fg_curr_color; fg_curr_color = tmp_t;
@@ -2584,16 +2594,31 @@ static BOOL present_mtl4_body_impl(
                     stats_on = e && strcmp(e, "0") != 0;
                 }
                 if (stats_on) {
+                    u64 sk_drop = atomic_exchange_explicit(&rs_stat_slot_drop, 0, memory_order_relaxed);
+                    char sk_buf[160] = "";
+                    if (sk_drop || rs_stat_no_snap || rs_stat_no_prev || rs_stat_hitch
+                        || rs_stat_hud_lrn || rs_stat_ane_busy || rs_stat_rs_rst || rs_stat_ane_fb) {
+                        snprintf(sk_buf, sizeof sk_buf,
+                                 " sk=[drop=%llu snap=%llu prev=%llu hitch=%llu hud=%llu busy=%llu rst=%llu fb=%llu]",
+                                 (unsigned long long)sk_drop, (unsigned long long)rs_stat_no_snap,
+                                 (unsigned long long)rs_stat_no_prev, (unsigned long long)rs_stat_hitch,
+                                 (unsigned long long)rs_stat_hud_lrn, (unsigned long long)rs_stat_ane_busy,
+                                 (unsigned long long)rs_stat_rs_rst, (unsigned long long)rs_stat_ane_fb);
+                    }
                     os_unfair_lock_lock(&rs_fg_plan_lock);
                     const char *why = plan_why(&rs_fg_plan, job->called_s);
                     int known_now = rs_fg_plan.known;
                     int missed_now = rs_fg_plan.missed;
                     os_unfair_lock_unlock(&rs_fg_plan_lock);
-                    fprintf(stderr, "hayt_metal: Redstone paced FG (5 s): mult=%dx avg_made=%.2f dropped_late=%llu reals=%llu known=%d missed=%d%s%s\n",
+                    fprintf(stderr, "hayt_metal: Redstone paced FG (5 s): mult=%dx avg_made=%.2f dropped_late=%llu reals=%llu known=%d missed=%d%s%s%s\n",
                             mult_cfg, avg_made, (unsigned long long)dropped_delta, (unsigned long long)rs_row_reals,
-                            known_now, missed_now,
+                            known_now, missed_now, sk_buf,
                             why ? " note=" : "", why ?: "");
+                } else {
+                    atomic_store_explicit(&rs_stat_slot_drop, 0, memory_order_relaxed);
                 }
+                rs_stat_no_snap = rs_stat_no_prev = rs_stat_hitch = 0;
+                rs_stat_hud_lrn = rs_stat_ane_busy = rs_stat_rs_rst = rs_stat_ane_fb = 0;
                 rs_row_log_ns = now_stat;
                 rs_row_reals = 0;
                 rs_row_mades = 0;
