@@ -31,6 +31,25 @@ impl<T> CompletionState<T> {
     }
 }
 
+/// An unwinding publisher may have written part of a batch that it already
+/// removed from the queue. Stop the process before a later fence can report
+/// that batch as complete or a queue waiter is left waiting for its publisher.
+#[inline]
+pub(crate) fn publish_or_abort(publish: impl FnOnce()) {
+    struct AbortOnUnwind;
+
+    impl Drop for AbortOnUnwind {
+        #[cold]
+        fn drop(&mut self) {
+            std::process::abort();
+        }
+    }
+
+    let on_unwind = AbortOnUnwind;
+    publish();
+    std::mem::forget(on_unwind);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,8 +96,10 @@ mod tests {
                 assert_eq!(claimed_batch, [1]);
                 claimed.send(()).unwrap();
                 wait_publish.recv_timeout(TIMEOUT).unwrap();
-                memory.store(claimed_batch[0], Ordering::Relaxed);
-                state.lock().unwrap().paying = false;
+                publish_or_abort(|| {
+                    memory.store(claimed_batch[0], Ordering::Relaxed);
+                    state.lock().unwrap().paying = false;
+                });
             });
             let later = scope.spawn(move || {
                 wait_claimed.recv_timeout(TIMEOUT).unwrap();
@@ -123,5 +144,42 @@ mod tests {
         });
         assert!(state.lock().unwrap().can_pay_immediately(6));
         crate::fence::let_go(fence);
+    }
+
+    #[cfg(all(unix, panic = "unwind"))]
+    #[test]
+    fn partial_publication_panicking_on_a_worker_aborts_the_process() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, exit};
+
+        const CHILD: &str = "HAYT_TEST_COMPLETION_UNWIND_CHILD";
+        const INJECTED: &str = "injected panic after the first completion write";
+        if std::env::var_os(CHILD).is_some() {
+            let worker = std::thread::spawn(|| {
+                let mut state = CompletionState::new();
+                state.owed.extend([(5, 1), (5, 2)]);
+                let batch = state.take_finished(5);
+                let guest_memory = AtomicU64::new(0);
+                publish_or_abort(|| {
+                    guest_memory.store(batch[0], Ordering::Relaxed);
+                    assert_eq!(guest_memory.load(Ordering::Relaxed), 1);
+                    panic!("{INJECTED}");
+                });
+            });
+            // With ordinary Rust worker unwinding, join returns and the process survives.
+            exit(if worker.join().is_err() { 42 } else { 43 });
+        }
+
+        let module = module_path!().split_once("::").unwrap().1;
+        let test_name = format!("{module}::partial_publication_panicking_on_a_worker_aborts_the_process");
+        let child = Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args(["--exact", &test_name, "--nocapture"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(stderr.contains(INJECTED), "{stderr}");
+        const SIGABRT: i32 = 6;
+        assert_eq!(child.status.signal(), Some(SIGABRT), "{}\n{stderr}", child.status);
     }
 }

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::hold::{Held, Item, World};
 use crate::list::metal::Segment;
-use crate::metal_completion::CompletionState;
+use crate::metal_completion::{CompletionState, publish_or_abort};
 use crate::object::This;
 use crate::queue::Written;
 
@@ -921,11 +921,13 @@ fn complete() -> bool {
         }
         return false;
     }
-    for owed in finished {
-        pay(owed);
-    }
-    COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).paying = false;
-    OWING.notify_one();
+    publish_or_abort(|| {
+        for owed in finished {
+            pay(owed);
+        }
+        COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).paying = false;
+        OWING.notify_one();
+    });
     if let Some(t) = started {
         COMPLETE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
@@ -1577,7 +1579,7 @@ fn workers() {
                             };
                             record_committed_token(seq, last);
                             if let Some(owed) = pay_now {
-                                pay(owed);
+                                publish_or_abort(|| pay(owed));
                                 let mut s = state();
                                 pump(&mut s);
                             }
@@ -1656,8 +1658,10 @@ fn workers() {
                             }
                         };
                         if immediate {
-                            crate::fence::set(fence as This, value);
-                            finish_pending(&[pending_id]);
+                            publish_or_abort(|| {
+                                crate::fence::set(fence as This, value);
+                                finish_pending(&[pending_id]);
+                            });
                         }
                     }
                     SubmitJob::Present { frame, size, texture, pq, overlay } => {
