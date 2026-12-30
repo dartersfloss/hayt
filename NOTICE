@@ -19,6 +19,10 @@ parts derived from them is preserved; this release carries no change to their
 licence.
 
 Adapted code
+- apps/hayt/src/run.rs (`missing_archive`): naming a startup archive that is
+  missing from a package folder, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commit ab99128 by Coderunner07,
+  GPL-3.0-or-later).
 ------------
 - bridge/metal/fg-presenter.h: deferred drawable acquisition architecture
   adapted from munder6's WinMac contribution
