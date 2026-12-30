@@ -105,6 +105,11 @@ Adapted code
   write watch keeps its blocks open while a Metal buffer is made over them,
   adapted from Silica (https://github.com/Silica01/Silica, commit 510df82,
   GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-shader/src/emit/lower.rs and lower/ds.rs: the barriers that
+  order buffer and texture accesses across the halves of a console wave fence
+  those too, adapted from ZverDVD by Animacustoms
+  (https://github.com/Animacustoms/ZverDVD, commit 0796eb3,
+  GPL-3.0-or-later), changed for Hayt.
 
 Included third-party material
 -----------------------------
