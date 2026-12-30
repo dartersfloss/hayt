@@ -292,7 +292,7 @@ A size that is not 16:9 (640..=7680 by 360..=4320, `crates/hayt-ultrawide`) suit
 
 Another "looks like" size moves the drawable with it (1710x1112 on the 13-inch Air gives 1710x1074 below the camera); a 16:10 output then leaves at most a few pixels of bar. Measured on a 16 GB M5 MacBook Air 13" at 1710x1112: `HAYT_OUTPUT=1470x918`, full screen, `HAYT_METAL_RETINA=0`, drew 1710x1074 with 3-pixel bars above and below (`tools/tests/picture-viewport.sh` holds every row). An external display is fitted the same way, in the output's shape.
 
-The first starts at a new size translate shaders again (about 4,200 programs over two starts at 1280x720 here). The first of them stopped by itself about a minute into play: the title's own hang check, which ends the title when frames stall that long while shaders are translated. Start it again; `HAYT_NO_HANG_WATCHDOG=1` turns that check off.
+The first starts at a new size translate shaders again (about 4,200 programs over two starts at 1280x720 here). `HAYT_NO_HANG_WATCHDOG=1` is on by default so the title's own 30-second hang check does not end the title during long shader translation or slow-storage stalls (`HAYT_NO_HANG_WATCHDOG=0` re-enables it).
 
 It changes the title's code at load (`crates/hayt-loader/src/resolution.rs`), at places built in for the supported build, or named by a **title profile**'s `[resolution]` in their place (`docs/asset-policy.md`). Every place is compared before anything is written: on another build the run says `resolution not applied` and the title keeps its own size. The section, every offset an RVA in the executable and every `bytes` what is there in your copy:
 
@@ -535,6 +535,7 @@ If memory is tight or textures turn to coloured noise:
 | `HAYT_VIGNETTE` | `1` | `0` leaves out the composite's vignette, the darker corners. 13 programs |
 | `HAYT_HEAT_HAZE` | `1` | `0` takes the early composite's and the in-scattering programs' own no-heat-haze path: no shimmer, with the sky and haze kept. 6 programs |
 | `HAYT_GLASS_SMOOTH` | `1` | How many times as much the neighbouring rays count, up to `50`, where the title makes its reflections on glass full size. It traces them at half size each way, takes nearly only the nearest ray and keeps the result for about half a second, so on glass that moves the noise of one frame stays as small blocks. In a model of the title's formula `5` halves that grain and takes about a fifth of the finest detail of a reflection at rest. No extra pass. 1 program |
+| `HAYT_PROBE_SPACING` | `1` | Keeps the light probes' finest spacing from staying on after the finest GI quality was chosen once (16x the probes until a restart); set `0` for the title's own behaviour |
 
 **Water and fog.** `HAYT_WATER_FIX` and `HAYT_FOG_FIX` come from earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)), ported in `crates/hayt-shader/src/emit/water.rs`: stretches of a program's console code are replaced before translation, and only in the program whose code has the length and hash looked for; the resolve's fallback loads get the ray-ID test the program makes everywhere else. The first start after a change of either switch translates those programs again.
 

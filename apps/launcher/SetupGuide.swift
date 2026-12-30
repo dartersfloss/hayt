@@ -420,9 +420,13 @@ struct PlaySetupCard<Header: View>: View {
                         .font(.callout).foregroundStyle(.secondary)
                     commandRow("xattr -dr com.apple.quarantine \(originalFolder ?? "~/Downloads/Hayt")")
                 } else if !hasSource {
-                    Text("Hayt can’t find its source files. Keep Hayt.app beside setup.sh in a writable folder.")
+                    Text("Hayt can’t find its source files. Choose the extracted Hayt folder containing setup.sh, or keep Hayt.app beside setup.sh.")
                         .font(.callout).foregroundStyle(.secondary)
-                    Link("Get Hayt on GitHub ↗", destination: URL(string: "https://github.com/dartersfloss/hayt")!)
+                    HStack(spacing: 10) {
+                        Button("Choose Hayt folder…") { s.locateHaytFolder() }
+                            .buttonStyle(.borderedProminent)
+                        Link("Get Hayt on GitHub ↗", destination: URL(string: "https://github.com/dartersfloss/hayt")!)
+                    }
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(s.checks, id: \.0) { name, ok in
@@ -989,8 +993,10 @@ struct SetupGuide: View {
                     checkAgainButton
                 }
             } else if !source {
-                Text("Hayt can’t find its source files. Extract the entire Hayt folder to a writable location. Keep Hayt.app beside setup.sh. If you only have the app, download the complete project.")
-                HStack {
+                Text("Hayt can’t find its source files. Choose your extracted Hayt folder containing setup.sh, or download the complete project.")
+                HStack(spacing: 10) {
+                    Button("Choose Hayt folder…") { s.locateHaytFolder() }
+                        .buttonStyle(.borderedProminent)
                     Link("Get Hayt on GitHub ↗", destination: URL(string: "https://github.com/dartersfloss/hayt")!)
                     Spacer()
                     checkAgainButton
@@ -1002,6 +1008,9 @@ struct SetupGuide: View {
                 Divider().overlay(Color.white.opacity(0.06))
                 HStack(spacing: 8) {
                     Button("Show Hayt folder") { NSWorkspace.shared.open(root) }
+                    if !s.inApplications && !root.path.contains("/AppTranslocation/") && fm.fileExists(atPath: root.appendingPathComponent("Hayt.app").path) {
+                        Button("Add to Applications") { s.addToApplications() }
+                    }
                     Button("Read setup guide") { NSWorkspace.shared.open(root.appendingPathComponent("README.md")) }
                     if !missing { Button(expand ? "Hide setup" : "Review setup") { expand.toggle() } }
                     Spacer()

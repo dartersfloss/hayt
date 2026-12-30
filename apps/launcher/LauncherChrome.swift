@@ -812,7 +812,13 @@ struct PresetStrip: View {
             }
             let rays = ["1", "hw"].contains((cfg.env["HAYT_RAYS"] ?? "0").lowercased()) ? "HW RT" : "Stand-in"
             let rawFg = cfg.env["HAYT_METALFX_FG"] ?? "0"
-            let fg = rawFg == "redstone" ? "Redstone" : (rawFg == "1" ? "On" : "Off")
+            let rawMult = cfg.env["HAYT_FG_MULTIPLIER"] ?? "2"
+            let fg: String
+            if rawFg == "redstone" {
+                fg = (rawMult == "3" || rawMult == "4") ? "Redstone \(rawMult)×" : "Redstone"
+            } else {
+                fg = rawFg == "1" ? "On" : "Off"
+            }
             return [("Console", console), ("Output", outShort), ("Lighting", rays), ("Frame Gen", fg)]
         }
         return preset.summary

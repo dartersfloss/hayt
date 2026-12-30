@@ -51,6 +51,12 @@ Adapted code
   clean-room `HAYT_METAL_LAZY_STEP_MB` commit-step sizing (4 MiB default across
   all RAM tiers and Apple GPU families 7–10, 1..=64 MiB range), inspired by the
   lazy-step proposal tracked in Hayt issue #21.
+- crates/hayt-gpu/src/mac_switches.rs (`AIR_BOUNDS_DEFAULT_MARKS`): the list of
+  particle programs that keep their bounds checks, adapted from HybridMac
+  (https://github.com/TheHandsomeShr3k/HybridMac, GPL-3.0-or-later).
+- apps/hayt/src/probe_spacing.rs: keeping the light probes' spacing limit after
+  the finest GI quality, adapted from kali113's `ab/probe-spacing` branch and
+  WinMac PR #754 (GPL-3.0-or-later), adding the `HAYT_PROBE_SPACING` switch.
 - crates/hayt-gpu/src/metal/memory.rs: the canonical owned buffer over wraps
   (one GPU address per title buffer), adapted from Silica
   (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed for Hayt.
@@ -86,8 +92,9 @@ Fetched at setup, not included
 
 Adapted third-party GPL-3.0-or-later code
 -----------------------------------------
-- AMD Redstone frame generation setup/converter (bridge/redstone/) and Metal
-  implementation (bridge/metal/redstone*.h) are adapted from HybridMac
+- AMD Redstone frame generation setup/converter (bridge/redstone/), Metal
+  implementation (bridge/metal/redstone*.h), and frame pacing planner
+  (bridge/metal/fg-pacing.h) are adapted from HybridMac
   (https://github.com/TheHandsomeShr3k/HybridMac, GPL-3.0-or-later).
 
 No game files

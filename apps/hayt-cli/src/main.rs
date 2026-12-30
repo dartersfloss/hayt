@@ -52,9 +52,12 @@ enum TopCommand {
         /// Lighting / ray tracing mode: off, compute, hw.
         #[arg(long)]
         rays: Option<String>,
-        /// Frame generation mode: on (metalfx), redstone, or off.
+        /// Frame generation mode: on (metalfx), redstone, redstone/3x, redstone/4x, or off.
         #[arg(long)]
         fg: Option<String>,
+        /// Redstone frame generation multiplier: 2, 3, or 4 (also accepts 2x, 3x, 4x).
+        #[arg(long)]
+        fg_multiplier: Option<String>,
         /// HDR10 toggle: on or off.
         #[arg(long)]
         hdr: Option<String>,
@@ -271,6 +274,30 @@ fn parse_on_off(flag: &str, raw: &str) -> Result<&'static str> {
         "1" | "on" | "true" | "yes" => Ok("1"),
         "0" | "off" | "false" | "no" => Ok("0"),
         other => bail!("invalid --{flag} '{other}' (expected on or off)"),
+    }
+}
+
+fn parse_fg_flag(raw: &str) -> Result<(&'static str, Option<&'static str>)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Ok(("0", None)),
+        "1" | "on" | "true" | "yes" | "metalfx" => Ok(("1", None)),
+        "redstone" => Ok(("redstone", None)),
+        "redstone/2" | "redstone/2x" => Ok(("redstone", Some("2"))),
+        "redstone/3" | "redstone/3x" => Ok(("redstone", Some("3"))),
+        "redstone/4" | "redstone/4x" => Ok(("redstone", Some("4"))),
+        other => bail!(
+            "invalid --fg '{other}' (expected on, metalfx, redstone, redstone/2x, redstone/3x, redstone/4x, or off)"
+        ),
+    }
+}
+
+fn parse_fg_multiplier_flag(raw: &str) -> Result<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.strip_suffix('x').unwrap_or(&lower) {
+        "2" => Ok("2"),
+        "3" => Ok("3"),
+        "4" => Ok("4"),
+        _ => bail!("invalid --fg-multiplier '{raw}' (expected 2, 3, or 4)"),
     }
 }
 
@@ -758,9 +785,49 @@ fn find_mast_container_dir(
     rt_exe: Option<&Path>,
     allow_bootstrap: bool,
 ) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    let containers_root = PathBuf::from(home).join("Library/Application Support/Mast/Containers");
+    let containers_root = mast_containers_root()?;
     find_mast_container_dir_in(mast_fw, rt_exe, allow_bootstrap, &containers_root)
+}
+
+fn mast_containers_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(home).join("Library/Application Support/Mast/Containers"))
+}
+
+fn inspect_mast_container_dir(
+    mast_bin: &Path,
+    rt_exe: &Path,
+    allow_bootstrap: bool,
+    containers_root: &Path,
+) -> Result<Option<PathBuf>> {
+    let inspect = || -> Result<Option<String>> {
+        let out = Command::new(mast_bin).arg("inspect").arg(rt_exe).output()?;
+        if !out.status.success() {
+            bail!("mast inspect exited with {}", out.status);
+        }
+        Ok(parse_mast_inspect_container_id(&String::from_utf8_lossy(
+            &out.stdout,
+        )))
+    };
+    let mut cid = inspect()?;
+    if cid.is_none() && allow_bootstrap {
+        bootstrap_mast_container(mast_bin, rt_exe);
+        cid = inspect().ok().flatten();
+    }
+    let Some(cid) = cid else {
+        return Ok(None);
+    };
+    if let Ok(out) = Command::new(mast_bin)
+        .args(["containers", "path", &cid])
+        .output()
+        && out.status.success()
+    {
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if path.starts_with('/') {
+            return Ok(Some(PathBuf::from(path)));
+        }
+    }
+    Ok(Some(containers_root.join(cid)))
 }
 
 fn find_mast_container_dir_in(
@@ -773,38 +840,12 @@ fn find_mast_container_dir_in(
     if !mast_bin.is_file() {
         return None;
     }
-    if let Some(exe) = rt_exe.filter(|p| p.is_file()) {
-        let inspect = |bin: &Path, target: &Path| {
-            Command::new(bin)
-                .arg("inspect")
-                .arg(target)
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| parse_mast_inspect_container_id(&String::from_utf8_lossy(&o.stdout)))
-        };
-        if let Some(mut cid) = inspect(&mast_bin, exe) {
-            if cid.is_none() && allow_bootstrap {
-                bootstrap_mast_container(&mast_bin, exe);
-                cid = inspect(&mast_bin, exe).flatten();
-            }
-            if let Some(cid) = cid {
-                if let Ok(out) = Command::new(&mast_bin)
-                    .args(["containers", "path", &cid])
-                    .output()
-                    && out.status.success()
-                {
-                    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                    if path.starts_with('/') {
-                        return Some(PathBuf::from(path));
-                    }
-                }
-                return Some(containers_root.join(cid));
-            }
-            // `mast inspect` succeeded and confirmed this executable has no container yet;
-            // do not fall back to `mast containers` and grab an unrelated hayt-rt.exe container.
-            return None;
-        }
+    if let Some(exe) = rt_exe.filter(|p| p.is_file())
+        && let Ok(container) =
+            inspect_mast_container_dir(&mast_bin, exe, allow_bootstrap, containers_root)
+    {
+        // A successful inspect can also confirm this executable has no container yet.
+        return container;
     }
     let out = Command::new(&mast_bin).arg("containers").output().ok()?;
     if !out.status.success() {
@@ -1092,6 +1133,110 @@ fn parse_run_prewarm_action(raw: &str) -> Option<(&'static str, bool)> {
     }
 }
 
+fn mast_c_drive_cache_path(path: &str) -> Option<PathBuf> {
+    let [b'C' | b'c', b':', b'\\' | b'/', ..] = path.as_bytes() else {
+        return None;
+    };
+    let mut relative = PathBuf::new();
+    for part in path[3..].split(['\\', '/']) {
+        match part {
+            "" | "." => {}
+            // Keep a rooted guest path on its drive when resolving `..`.
+            ".." => {
+                relative.pop();
+            }
+            _ => relative.push(part),
+        }
+    }
+    Some(relative)
+}
+
+fn configure_mast_native_prewarm_cache(
+    cmd: &mut Command,
+    repo_root: &Path,
+    resolved: &ResolvedConfig,
+    check: bool,
+    no_build: bool,
+) -> Result<Option<&'static str>> {
+    if resolved.host.runtime != WineRuntime::Arm64Mast {
+        return Ok(None);
+    }
+    let cache = resolved.get("HAYT_CACHE_DIR");
+    let is_default = cache.is_empty();
+    let relative = if is_default {
+        PathBuf::from("hayt/cache")
+    } else if let Some(path) = mast_c_drive_cache_path(cache) {
+        path
+    } else {
+        return Ok(None);
+    };
+
+    if (is_default || resolved.get("HAYT_METAL_CACHE").is_empty())
+        && let Some(metal_cache) = default_host_cache_dir()
+    {
+        if !is_default {
+            // Match the Mast host's archive root without letting the bridge
+            // create a cache inside the checkout.
+            hayt_core::policy::ensure_outside_repo(&repo_root.join(&metal_cache))?;
+        } else if !check {
+            let _ = std::fs::create_dir_all(&metal_cache);
+        }
+        cmd.env("HAYT_METAL_CACHE", metal_cache);
+    }
+
+    let Some(fw) = find_mast_framework(repo_root) else {
+        if check {
+            return Ok(Some("mast-not-found"));
+        }
+        if is_default {
+            return Ok(None);
+        }
+        bail!("Mast framework not found while resolving prewarm cache {cache}");
+    };
+    let rt_exe = repo_root.join("target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe");
+    if !check && !no_build && !rt_exe.is_file() {
+        ensure_x86_64_runtime(repo_root, &rt_exe)?;
+    }
+    let container = if is_default {
+        find_mast_container_dir(&fw, Some(&rt_exe), !check)
+    } else if rt_exe.is_file()
+        && let Some(containers_root) = mast_containers_root()
+    {
+        // A named cache belongs to this guest, so require its inspected container ID.
+        inspect_mast_container_dir(&mast_cli_bin(&fw), &rt_exe, !check, &containers_root)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let Some(container) = container else {
+        if check {
+            return Ok(Some("mast-cache-not-initialized"));
+        }
+        if !is_default {
+            bail!(
+                "could not resolve Mast container for {} to prewarm cache {cache}",
+                rt_exe.display()
+            );
+        }
+        eprintln!(
+            "hayt: warning: could not resolve Mast container for {}; prewarmed shaders will use the default host cache instead of Mast's C:\\hayt\\cache",
+            rt_exe.display()
+        );
+        return Ok(None);
+    };
+    let host_cache = container.join(relative);
+    if !check {
+        eprintln!(
+            "hayt: prewarming Mast shader cache -> {}",
+            host_cache.display()
+        );
+    }
+    // `translate --cache` checks the asset policy before creating cache directories.
+    cmd.env("HAYT_CACHE_DIR", host_cache);
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_native_prewarm(
     repo_root: &Path,
@@ -1147,22 +1292,13 @@ fn run_native_prewarm(
             .env("HAYT_HOST_CAPS", resolved.host.to_spec())
             .envs(resolved.env_map())
             .env("HAYT_PREWARM", "auto");
-        if resolved.get("HAYT_CACHE_DIR").is_empty()
-            && resolved.host.runtime == WineRuntime::Arm64Mast
+        if let Some(reason) =
+            configure_mast_native_prewarm_cache(&mut cmd, repo_root, resolved, true, no_build)?
         {
-            if let Some(mc) = default_host_cache_dir() {
-                cmd.env("HAYT_METAL_CACHE", &mc);
-            }
-            let rt_exe = repo_root.join("target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe");
-            let Some(fw) = find_mast_framework(repo_root) else {
-                println!("{{\"warm\":false,\"mode\":\"auto\",\"reason\":\"mast-not-found\",\"has_early_pipelines\":false}}");
-                return Ok(ExitCode::from(3));
-            };
-            let Some(container) = find_mast_container_dir(&fw, Some(&rt_exe), false) else {
-                println!("{{\"warm\":false,\"mode\":\"auto\",\"reason\":\"mast-cache-not-initialized\",\"has_early_pipelines\":false}}");
-                return Ok(ExitCode::from(3));
-            };
-            cmd.env("HAYT_CACHE_DIR", container.join("hayt/cache"));
+            println!(
+                "{{\"warm\":false,\"mode\":\"auto\",\"reason\":\"{reason}\",\"has_early_pipelines\":false}}"
+            );
+            return Ok(ExitCode::from(3));
         }
         let status = cmd.status().context("checking native shader cache warmness")?;
         return Ok(ExitCode::from(status.code().unwrap_or(3) as u8));
@@ -1206,34 +1342,7 @@ fn run_native_prewarm(
     if std::env::var_os("PTHREAD_YIELD_TO_ZERO").is_none() {
         cmd.env("PTHREAD_YIELD_TO_ZERO", "0");
     }
-    if resolved.get("HAYT_CACHE_DIR").is_empty()
-        && resolved.host.runtime == WineRuntime::Arm64Mast
-    {
-        if let Some(mc) = default_host_cache_dir() {
-            let _ = std::fs::create_dir_all(&mc);
-            cmd.env("HAYT_METAL_CACHE", &mc);
-        }
-        let rt_exe = repo_root.join("target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe");
-        if let Some(fw) = find_mast_framework(repo_root) {
-            if !no_build && !rt_exe.is_file() {
-                ensure_x86_64_runtime(repo_root, &rt_exe)?;
-            }
-            if let Some(container) = find_mast_container_dir(&fw, Some(&rt_exe), true) {
-                let mast_cache = container.join("hayt/cache");
-                let _ = std::fs::create_dir_all(&mast_cache);
-                eprintln!(
-                    "hayt: prewarming Mast shader cache -> {}",
-                    mast_cache.display()
-                );
-                cmd.env("HAYT_CACHE_DIR", &mast_cache);
-            } else {
-                eprintln!(
-                    "hayt: warning: could not resolve Mast container for {}; prewarmed shaders will use the default host cache instead of Mast's C:\\hayt\\cache",
-                    rt_exe.display()
-                );
-            }
-        }
-    }
+    configure_mast_native_prewarm_cache(&mut cmd, repo_root, resolved, false, no_build)?;
     let status = cmd.status().context("running native offline prewarm")?;
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
@@ -1772,6 +1881,174 @@ fn report_mast_crash_logs(
     }
 }
 
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn copy_dir_incremental(
+    src: &Path,
+    dst: &Path,
+    overwrite: impl Fn(&std::fs::Metadata, &std::fs::Metadata) -> bool + Copy,
+) -> std::io::Result<usize> {
+    std::fs::create_dir_all(dst)?;
+    let mut copied = 0usize;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copied += copy_dir_incremental(&src_path, &dst_path, overwrite)?;
+        } else if ty.is_file() {
+            let src_meta = entry.metadata()?;
+            let should_copy = match std::fs::metadata(&dst_path) {
+                Ok(dst_meta) => overwrite(&src_meta, &dst_meta),
+                Err(_) => true,
+            };
+            if should_copy {
+                std::fs::copy(&src_path, &dst_path)?;
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
+}
+
+fn clone_dir_cow_or_copy(src: &Path, dst: &Path) -> std::io::Result<usize> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if Command::new("/bin/cp")
+            .args(["-cR"])
+            .arg(src)
+            .arg(dst)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Ok(1);
+        }
+        let _ = std::fs::remove_dir_all(dst);
+    }
+    copy_dir_incremental(src, dst, |_, _| true)
+}
+
+fn sync_mast_cache_in(host_cache: &Path, container: &Path) -> usize {
+    let guest_cache = container.join("hayt/cache");
+    if !host_cache.is_dir() || same_dir(host_cache, &guest_cache) {
+        return 0;
+    }
+    if std::fs::create_dir_all(&guest_cache).is_err() {
+        return 0;
+    }
+    let mut synced = 0usize;
+    let src_shaders = host_cache.join("shaders");
+    if src_shaders.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&src_shaders)
+    {
+        let dst_shaders = guest_cache.join("shaders");
+        let _ = std::fs::create_dir_all(&dst_shaders);
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let src_bucket = entry.path();
+            let dst_bucket = dst_shaders.join(entry.file_name());
+            let res = if dst_bucket.is_dir() {
+                copy_dir_incremental(&src_bucket, &dst_bucket, |s, d| s.len() != d.len())
+            } else {
+                clone_dir_cow_or_copy(&src_bucket, &dst_bucket)
+            };
+            match res {
+                Ok(n) => synced += n,
+                Err(err) => eprintln!(
+                    "hayt: warning: failed to sync shader bucket {} into Mast cache: {err}",
+                    src_bucket.display()
+                ),
+            }
+        }
+    }
+    let src_pipes = host_cache.join("pipelines");
+    if src_pipes.is_dir() {
+        let dst_pipes = guest_cache.join("pipelines");
+        match copy_dir_incremental(&src_pipes, &dst_pipes, |s, d| {
+            s.len() != d.len()
+                || matches!((s.modified(), d.modified()), (Ok(sm), Ok(dm)) if sm > dm)
+        }) {
+            Ok(n) => synced += n,
+            Err(err) => eprintln!("hayt: warning: failed to sync pipelines into Mast cache: {err}"),
+        }
+    }
+    if synced > 0 {
+        eprintln!(
+            "hayt: synced Mast shader cache <- {} ({synced} items)",
+            host_cache.display()
+        );
+    }
+    synced
+}
+
+fn sync_mast_cache_out(container: &Path, host_cache: &Path) -> usize {
+    let guest_cache = container.join("hayt/cache");
+    if !guest_cache.is_dir() || same_dir(host_cache, &guest_cache) {
+        return 0;
+    }
+    if std::fs::create_dir_all(host_cache).is_err() {
+        return 0;
+    }
+    let mut synced = 0usize;
+    let src_shaders = guest_cache.join("shaders");
+    if src_shaders.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&src_shaders)
+    {
+        let dst_shaders = host_cache.join("shaders");
+        let _ = std::fs::create_dir_all(&dst_shaders);
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let src_bucket = entry.path();
+            let dst_bucket = dst_shaders.join(entry.file_name());
+            let res = if dst_bucket.is_dir() {
+                copy_dir_incremental(&src_bucket, &dst_bucket, |_, _| false)
+            } else {
+                clone_dir_cow_or_copy(&src_bucket, &dst_bucket)
+            };
+            match res {
+                Ok(n) => synced += n,
+                Err(err) => eprintln!(
+                    "hayt: warning: failed to sync shader bucket {} out of Mast cache: {err}",
+                    src_bucket.display()
+                ),
+            }
+        }
+    }
+    let src_pipes = guest_cache.join("pipelines");
+    if src_pipes.is_dir() {
+        let dst_pipes = host_cache.join("pipelines");
+        match copy_dir_incremental(&src_pipes, &dst_pipes, |s, d| {
+            s.len() > d.len()
+                || matches!((s.modified(), d.modified()), (Ok(sm), Ok(dm)) if sm > dm)
+        }) {
+            Ok(n) => synced += n,
+            Err(err) => {
+                eprintln!("hayt: warning: failed to sync pipelines out of Mast cache: {err}")
+            }
+        }
+    }
+    if synced > 0 {
+        eprintln!(
+            "hayt: synced Mast shader cache -> {} ({synced} items)",
+            host_cache.display()
+        );
+    }
+    synced
+}
+
 fn sync_mast_saves(
     repo_root: &Path,
     resolved: &ResolvedConfig,
@@ -2177,6 +2454,7 @@ fn main() -> Result<ExitCode> {
             output,
             rays,
             fg,
+            fg_multiplier,
             hdr,
             runtime,
             app,
@@ -2219,13 +2497,15 @@ fn main() -> Result<ExitCode> {
                 kv.insert("HAYT_RAYS".to_owned(), norm.to_owned());
             }
             if let Some(v) = fg {
-                let norm = match v.trim().to_ascii_lowercase().as_str() {
-                    "0" | "off" | "false" | "no" => "0",
-                    "1" | "on" | "true" | "yes" | "metalfx" => "1",
-                    "redstone" => "redstone",
-                    other => bail!("invalid --fg '{other}' (expected on, metalfx, redstone, or off)"),
-                };
-                kv.insert("HAYT_METALFX_FG".to_owned(), norm.to_owned());
+                let (mode, mult) = parse_fg_flag(&v)?;
+                kv.insert("HAYT_METALFX_FG".to_owned(), mode.to_owned());
+                if let Some(m) = mult {
+                    kv.insert("HAYT_FG_MULTIPLIER".to_owned(), m.to_owned());
+                }
+            }
+            if let Some(v) = fg_multiplier {
+                let mult = parse_fg_multiplier_flag(&v)?;
+                kv.insert("HAYT_FG_MULTIPLIER".to_owned(), mult.to_owned());
             }
             if let Some(v) = hdr {
                 kv.insert("HAYT_HDR".to_owned(), parse_on_off("hdr", &v)?.to_owned());
@@ -2426,6 +2706,9 @@ fn main() -> Result<ExitCode> {
                 let mast_container = find_mast_container_dir(&mast_fw, Some(&rt_exe), true);
                 if let Some(container) = &mast_container {
                     sync_mast_saves(&repo_root, &resolved, container, "sync-mast-in");
+                    if let Some(cache) = explicit_cache.as_deref() {
+                        sync_mast_cache_in(Path::new(cache), container);
+                    }
                 }
                 let merged_bridges = stage_mast_bridge_folder(&bridge_dir, &mast_fw)?;
                 let args = mast_run_args(
@@ -2464,6 +2747,9 @@ fn main() -> Result<ExitCode> {
                     "launching Mast",
                 )?;
                 if let Some(container) = &mast_container {
+                    if let Some(cache) = explicit_cache.as_deref() {
+                        sync_mast_cache_out(container, Path::new(cache));
+                    }
                     let saves_root =
                         sync_mast_saves(&repo_root, &resolved, container, "sync-mast-out");
                     report_mast_crash_logs(
@@ -2762,8 +3048,47 @@ mod tests {
             .expect("parse run --fg redstone");
         assert!(matches!(
             parsed_fg.command,
-            TopCommand::Run { fg: Some(ref mode), .. } if mode == "redstone"
+            TopCommand::Run { fg: Some(ref mode), fg_multiplier: None, .. } if mode == "redstone"
         ));
+        let parsed_shorthand =
+            Cli::try_parse_from(["hayt", "run", "--fg", "redstone/3x", "/tmp/game.exe"])
+                .expect("parse run --fg redstone/3x");
+        assert!(matches!(
+            parsed_shorthand.command,
+            TopCommand::Run { fg: Some(ref mode), fg_multiplier: None, .. } if mode == "redstone/3x"
+        ));
+        let parsed_mult = Cli::try_parse_from([
+            "hayt",
+            "run",
+            "--fg",
+            "redstone/4x",
+            "--fg-multiplier",
+            "4x",
+            "/tmp/game.exe",
+        ])
+        .expect("parse run --fg redstone/4x --fg-multiplier 4x");
+        assert!(matches!(
+            parsed_mult.command,
+            TopCommand::Run {
+                fg: Some(ref mode),
+                fg_multiplier: Some(ref mult),
+                ..
+            } if mode == "redstone/4x" && mult == "4x"
+        ));
+
+        assert_eq!(parse_fg_flag("off").unwrap(), ("0", None));
+        assert_eq!(parse_fg_flag("metalfx").unwrap(), ("1", None));
+        assert_eq!(parse_fg_flag("redstone").unwrap(), ("redstone", None));
+        assert_eq!(parse_fg_flag("redstone/2").unwrap(), ("redstone", Some("2")));
+        assert_eq!(parse_fg_flag("redstone/2x").unwrap(), ("redstone", Some("2")));
+        assert_eq!(parse_fg_flag("redstone/3x").unwrap(), ("redstone", Some("3")));
+        assert_eq!(parse_fg_flag("redstone/4X").unwrap(), ("redstone", Some("4")));
+        assert!(parse_fg_flag("metalfx/3x").is_err());
+
+        for (raw, want) in [("2", "2"), ("2x", "2"), ("3", "3"), ("3X", "3"), ("4", "4"), ("4x", "4")] {
+            assert_eq!(parse_fg_multiplier_flag(raw).unwrap(), want, "raw={raw:?}");
+        }
+        assert!(parse_fg_multiplier_flag("5x").is_err());
     }
 
     #[test]
@@ -3688,5 +4013,106 @@ TeamIdentifier=ABCDE12345
         assert!(!found.iter().any(|(id, _)| id == "00000001"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_mast_cache_in_populates_empty_container_and_is_idempotent() {
+        let base = std::env::temp_dir().join(format!("hayt-cache-sync-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let host = base.join("host");
+        let container = base.join("container");
+        std::fs::create_dir_all(host.join("shaders/hashA/00")).unwrap();
+        std::fs::create_dir_all(host.join("pipelines")).unwrap();
+        std::fs::write(host.join("shaders/hashA/00/a.bin"), b"shader-a").unwrap();
+        std::fs::write(host.join("pipelines/early-pipelines.txt"), b"p1\n").unwrap();
+
+        // Keep an unrelated bucket in the container; sync_mast_cache_in must not delete it.
+        std::fs::create_dir_all(container.join("hayt/cache/shaders/otherHash")).unwrap();
+        std::fs::write(
+            container.join("hayt/cache/shaders/otherHash/keep.bin"),
+            b"keep",
+        )
+        .unwrap();
+
+        assert!(sync_mast_cache_in(&host, &container) > 0);
+        assert_eq!(
+            std::fs::read(container.join("hayt/cache/shaders/hashA/00/a.bin")).unwrap(),
+            b"shader-a"
+        );
+        assert_eq!(
+            std::fs::read(container.join("hayt/cache/pipelines/early-pipelines.txt")).unwrap(),
+            b"p1\n"
+        );
+        assert!(
+            container
+                .join("hayt/cache/shaders/otherHash/keep.bin")
+                .is_file()
+        );
+        // Second call sees matching files and does no work.
+        assert_eq!(sync_mast_cache_in(&host, &container), 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_mast_cache_skips_when_host_and_container_match() {
+        let base =
+            std::env::temp_dir().join(format!("hayt-cache-sync-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let container = base.join("container");
+        let same = container.join("hayt/cache");
+        std::fs::create_dir_all(same.join("shaders/hashA")).unwrap();
+        std::fs::write(same.join("shaders/hashA/a.bin"), b"x").unwrap();
+
+        assert_eq!(sync_mast_cache_in(&same, &container), 0);
+        assert_eq!(sync_mast_cache_out(&container, &same), 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_mast_cache_out_returns_new_shaders_and_grown_pipelines() {
+        let base =
+            std::env::temp_dir().join(format!("hayt-cache-sync-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let host = base.join("host");
+        let container = base.join("container");
+        std::fs::create_dir_all(host.join("shaders/hashA")).unwrap();
+        std::fs::create_dir_all(host.join("pipelines")).unwrap();
+        std::fs::write(host.join("shaders/hashA/a.bin"), b"orig").unwrap();
+        std::fs::write(host.join("pipelines/early-pipelines.txt"), b"p1\n").unwrap();
+
+        std::fs::create_dir_all(container.join("hayt/cache/shaders/hashA")).unwrap();
+        std::fs::create_dir_all(container.join("hayt/cache/shaders/hashB")).unwrap();
+        std::fs::create_dir_all(container.join("hayt/cache/pipelines")).unwrap();
+        std::fs::write(container.join("hayt/cache/shaders/hashA/a.bin"), b"changed").unwrap();
+        std::fs::write(container.join("hayt/cache/shaders/hashA/b.bin"), b"new-b").unwrap();
+        std::fs::write(container.join("hayt/cache/shaders/hashB/c.bin"), b"new-c").unwrap();
+        std::fs::write(
+            container.join("hayt/cache/pipelines/early-pipelines.txt"),
+            b"p1\np2\n",
+        )
+        .unwrap();
+
+        assert!(sync_mast_cache_out(&container, &host) >= 3);
+        // Existing matching-path shader file is preserved.
+        assert_eq!(
+            std::fs::read(host.join("shaders/hashA/a.bin")).unwrap(),
+            b"orig"
+        );
+        assert_eq!(
+            std::fs::read(host.join("shaders/hashA/b.bin")).unwrap(),
+            b"new-b"
+        );
+        assert_eq!(
+            std::fs::read(host.join("shaders/hashB/c.bin")).unwrap(),
+            b"new-c"
+        );
+        assert_eq!(
+            std::fs::read(host.join("pipelines/early-pipelines.txt")).unwrap(),
+            b"p1\np2\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

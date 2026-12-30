@@ -39,6 +39,17 @@ pub const REDSTONE_MATH_M5: u64 = 1;
 pub const REDSTONE_MATH_SIMD: u64 = 2;
 pub const REDSTONE_MATH_SIMD32: u64 = 3;
 
+/// Frame generation multiplier (`2`, `3`, or `4`) encoded in `reserved[0]` byte 2.
+pub const FG_MULTIPLIER_SHIFT: u32 = 16;
+pub const FG_MULTIPLIER_MASK: u64 = 0xff;
+
+/// Frame generation even-pacing mode encoded in `reserved[0]` byte 3.
+pub const FG_PACING_SHIFT: u32 = 24;
+pub const FG_PACING_MASK: u64 = 0xff;
+pub const FG_PACING_AUTO: u64 = 0;
+pub const FG_PACING_ON: u64 = 1;
+pub const FG_PACING_OFF: u64 = 2;
+
 /// Typed resolved Metal bridge configuration transferred across the Wine Unix
 /// call boundary once right before `Call::Init`.
 #[repr(C)]
@@ -179,6 +190,36 @@ impl BridgeConfig {
             Some(_) => FG_SPACING_ON,
             None => FG_SPACING_AUTO,
         };
+        let fg_multiplier = match get("HAYT_FG_MULTIPLIER")
+            .map(str::trim)
+            .map(|s| s.strip_suffix(['x', 'X']).unwrap_or(s))
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            Some(3) => 3,
+            Some(4) => 4,
+            _ => 2,
+        };
+        let fg_pacing = match get("HAYT_FG_PACING").map(str::trim) {
+            Some(v)
+                if v == "0"
+                    || v.eq_ignore_ascii_case("false")
+                    || v.eq_ignore_ascii_case("off")
+                    || v.eq_ignore_ascii_case("old") =>
+            {
+                FG_PACING_OFF
+            }
+            Some(v)
+                if v == "1"
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("on") =>
+            {
+                FG_PACING_ON
+            }
+            _ => FG_PACING_AUTO,
+        };
+        let fg_packed = (fg_kind & FG_KIND_MASK)
+            | ((fg_multiplier & FG_MULTIPLIER_MASK) << FG_MULTIPLIER_SHIFT)
+            | ((fg_pacing & FG_PACING_MASK) << FG_PACING_SHIFT);
         Self {
             version: BRIDGE_CONFIG_VERSION,
             size_bytes: size_of::<Self>() as u64,
@@ -214,14 +255,29 @@ impl BridgeConfig {
             residency_detach: flag("HAYT_METAL_RESIDENCY_DETACH", 1),
             no_app_nap: flag("HAYT_METAL_NO_APP_NAP", 1),
             visual_shot_enabled,
-            reserved: [fg_kind, 0, 0, 0],
+            reserved: [fg_packed, 0, 0, 0],
         }
     }
 
     /// Packs the `HardwarePolicy`-selected Redstone math mode into byte 1 of `reserved[0]`.
     pub fn set_redstone_math(&mut self, math: u64) {
-        self.reserved[0] = (self.reserved[0] & FG_KIND_MASK)
+        let mask = REDSTONE_MATH_MASK << REDSTONE_MATH_SHIFT;
+        self.reserved[0] = (self.reserved[0] & !mask)
             | ((math & REDSTONE_MATH_MASK) << REDSTONE_MATH_SHIFT);
+    }
+
+    /// Returns the packed frame generation multiplier (`2`, `3`, or `4`).
+    pub fn fg_multiplier(&self) -> u64 {
+        match (self.reserved[0] >> FG_MULTIPLIER_SHIFT) & FG_MULTIPLIER_MASK {
+            3 => 3,
+            4 => 4,
+            _ => 2,
+        }
+    }
+
+    /// Returns the packed frame generation even-pacing mode (`FG_PACING_*`).
+    pub fn fg_pacing(&self) -> u64 {
+        (self.reserved[0] >> FG_PACING_SHIFT) & FG_PACING_MASK
     }
 
     /// Canonical layout table (`field=offset`) compared by `tools/tests/bridge-abi-parity.sh`.
@@ -351,6 +407,40 @@ mod tests {
                 expected,
                 "raw={raw:?}"
             );
+        }
+    }
+
+    #[test]
+    fn bridge_config_fg_multiplier_and_pacing_survive_set_redstone_math() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        for (raw, expected) in [("2", 2), ("2x", 2), ("3", 3), ("3X", 3), ("4", 4), ("4x", 4), ("9", 2), ("bad", 2)] {
+            env.insert("HAYT_FG_MULTIPLIER".to_owned(), raw.to_owned());
+            let mut cfg = BridgeConfig::from_env_map(&env);
+            cfg.set_redstone_math(REDSTONE_MATH_SIMD);
+            assert_eq!(cfg.reserved[0] & FG_KIND_MASK, FG_KIND_REDSTONE);
+            assert_eq!((cfg.reserved[0] >> REDSTONE_MATH_SHIFT) & REDSTONE_MATH_MASK, REDSTONE_MATH_SIMD);
+            assert_eq!(cfg.fg_multiplier(), expected, "raw={raw:?}");
+            assert_eq!(cfg.fg_pacing(), FG_PACING_AUTO, "raw={raw:?}");
+        }
+        for (raw, expected) in [
+            ("0", FG_PACING_OFF),
+            ("off", FG_PACING_OFF),
+            ("old", FG_PACING_OFF),
+            ("false", FG_PACING_OFF),
+            ("1", FG_PACING_ON),
+            ("on", FG_PACING_ON),
+            ("true", FG_PACING_ON),
+            ("auto", FG_PACING_AUTO),
+        ] {
+            env.insert("HAYT_FG_PACING".to_owned(), raw.to_owned());
+            env.insert("HAYT_FG_MULTIPLIER".to_owned(), "4".to_owned());
+            let mut cfg = BridgeConfig::from_env_map(&env);
+            cfg.set_redstone_math(REDSTONE_MATH_M5);
+            assert_eq!(cfg.reserved[0] & FG_KIND_MASK, FG_KIND_REDSTONE);
+            assert_eq!((cfg.reserved[0] >> REDSTONE_MATH_SHIFT) & REDSTONE_MATH_MASK, REDSTONE_MATH_M5);
+            assert_eq!(cfg.fg_multiplier(), 4);
+            assert_eq!(cfg.fg_pacing(), expected, "raw={raw:?}");
         }
     }
 

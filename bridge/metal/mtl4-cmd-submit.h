@@ -3176,6 +3176,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     rs_wires_valid = 1;
                     rs_wires_w = (u64)wp.size[0];
                     rs_wires_h = (u64)wp.size[1];
+                    cb_wrote_fg_snap = 1;
                     if (!cb_retain) cb_retain = [NSMutableArray new];
                     [cb_retain addObject:wbuf];
                 }

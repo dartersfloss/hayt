@@ -104,6 +104,8 @@ for test_script in \
     tools/tests/visual-shot-roundtrip.sh \
     tools/tests/present-in-turn.sh \
     tools/tests/fg-presenter.sh \
+    tools/tests/fg-pacing.sh \
+    tools/tests/redstone-times.sh \
     tools/tests/mtl4-cmd.sh \
     tools/tests/fg-settle.sh \
     tools/tests/fg-settle-hud.sh \

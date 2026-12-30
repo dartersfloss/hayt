@@ -36,4 +36,5 @@ cp "$src/Info.plist" "$bundle/"
 plutil -replace CFBundleShortVersionString -string "$version" "$bundle/Info.plist"
 mv -f "$work/Hayt" "$bundle/MacOS/"
 codesign --force --sign - Hayt.app
-echo "Open Hayt.app next to setup.sh to play."
+sh tools/macos/install-app-link.sh || true
+echo "Open Hayt from Applications or next to setup.sh to play."

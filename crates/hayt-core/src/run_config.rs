@@ -769,6 +769,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_UPSCALER", category: SettingCategory::UserIntent, default_value: "metalfx", affects_shader_cache: false },
     SettingSpec { key: "HAYT_UPSCALER_MODE", category: SettingCategory::UserIntent, default_value: "balanced", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG", category: SettingCategory::UserIntent, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FG_MULTIPLIER", category: SettingCategory::UserIntent, default_value: "2", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HDR", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_RAYS", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_CROWD_DENSITY", category: SettingCategory::UserIntent, default_value: "0.5", affects_shader_cache: false },
@@ -901,6 +902,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METALFX_FG_HITCH_SKIP", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_UI_SPLIT", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_SCENE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FG_PACING", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DSTORAGE_MEMCACHE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DSTORAGE_BATCH", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HANDLE_FIX", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -971,6 +973,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_TARGET_EVICT", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_LIVE_BUDGET", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_HELD_POLL", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_NO_HANG_WATCHDOG", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_REWRITE_TRAPS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NATIVE_CLEAR_LOOPS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NATIVE_SSE4A", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -1149,6 +1152,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_SMALL_ATOMICS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WAIT_EVENTS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_TEXTURE_RECORDS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_PROBE_SPACING", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_STALE_JOBS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_EMPTY_READS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_FIRST_LEVEL", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -1269,7 +1273,6 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_RT_VIEW_SPAN", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_SERIAL_NO_BARRIER", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NOP_CLWB", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_NO_HANG_WATCHDOG", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PARACHUTE_GUARD", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PATCH_WIDE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_POKE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -1886,7 +1889,11 @@ impl ResolvedConfig {
                 .trim()
                 .eq_ignore_ascii_case("redstone")
             {
-                "redstone"
+                match self.get("HAYT_FG_MULTIPLIER").trim() {
+                    "3" => "redstone/3x",
+                    "4" => "redstone/4x",
+                    _ => "redstone",
+                }
             } else if self.get_bool("HAYT_METALFX_FG") {
                 "1"
             } else {
@@ -2341,14 +2348,14 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "4096", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "1024", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-48gb+"));
-        set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "60", ValueSource::HardwarePolicy("ram-36gb+-idle"));
-    } else if h.ram_gb >= 36 {
-        set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-36gb+"));
-        set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "2048", ValueSource::HardwarePolicy("ram-36gb+"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "1024", ValueSource::HardwarePolicy("ram-36gb+"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "512", ValueSource::HardwarePolicy("ram-36gb+"));
-        set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-36gb+"));
-        set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "60", ValueSource::HardwarePolicy("ram-36gb+-idle"));
+        set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "60", ValueSource::HardwarePolicy("ram-32gb+-idle"));
+    } else if h.ram_gb >= 32 {
+        set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-32gb+"));
+        set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "2048", ValueSource::HardwarePolicy("ram-32gb+"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "1024", ValueSource::HardwarePolicy("ram-32gb+"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "512", ValueSource::HardwarePolicy("ram-32gb+"));
+        set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-32gb+"));
+        set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "60", ValueSource::HardwarePolicy("ram-32gb+-idle"));
     } else {
         set(&mut entries, "HAYT_METAL_GOVERNOR", "1", ValueSource::HardwarePolicy("ram-24gb"));
         set(&mut entries, "HAYT_METAL_BUF_HEAP_MB", "128", ValueSource::HardwarePolicy("ram-24gb"));
@@ -2905,6 +2912,73 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         }
     }
 
+    // Normalize HAYT_FG_PACING (even pacing for Redstone FG).
+    if let Some(raw_pacing) = entries.get("HAYT_FG_PACING").map(|e| e.value.trim().to_ascii_lowercase()) {
+        let norm = match raw_pacing.as_str() {
+            "0" | "off" | "false" | "old" => "0",
+            "1" | "on" | "true" | "auto" | "" => "1",
+            _ => "1",
+        };
+        if norm != entries["HAYT_FG_PACING"].value {
+            let src = entries["HAYT_FG_PACING"].source.clone();
+            set(&mut entries, "HAYT_FG_PACING", norm, src);
+        }
+    }
+
+    // Normalize HAYT_FG_MULTIPLIER (2, 3, or 4) and clamp to 2 when Redstone is not active.
+    if let Some(raw_mult) = entries.get("HAYT_FG_MULTIPLIER").map(|e| e.value.clone()) {
+        let trimmed = raw_mult.trim();
+        let stripped = trimmed.strip_suffix(['x', 'X']).unwrap_or(trimmed);
+        let src = entries["HAYT_FG_MULTIPLIER"].source.clone();
+        let norm = match stripped {
+            "2" | "" => "2",
+            "3" => "3",
+            "4" => "4",
+            _ => {
+                set(
+                    &mut entries,
+                    "HAYT_FG_MULTIPLIER",
+                    "2",
+                    ValueSource::Fallback("invalid-fg-multiplier"),
+                );
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    key: "HAYT_FG_MULTIPLIER".to_owned(),
+                    message: format!(
+                        "invalid HAYT_FG_MULTIPLIER '{trimmed}' (expected 2, 3, or 4); fell back to 2"
+                    ),
+                });
+                "2"
+            }
+        };
+        if matches!(norm, "2" | "3" | "4") && norm != raw_mult && !matches!(entries["HAYT_FG_MULTIPLIER"].source, ValueSource::Fallback(_)) {
+            set(&mut entries, "HAYT_FG_MULTIPLIER", norm, src);
+        }
+    }
+    let fg_is_redstone = entries
+        .get("HAYT_METALFX_FG")
+        .is_some_and(|e| e.value.trim().eq_ignore_ascii_case("redstone"));
+    if !fg_is_redstone
+        && entries
+            .get("HAYT_FG_MULTIPLIER")
+            .is_some_and(|e| matches!(e.value.trim(), "3" | "4"))
+    {
+        let prev = entries["HAYT_FG_MULTIPLIER"].value.clone();
+        set(
+            &mut entries,
+            "HAYT_FG_MULTIPLIER",
+            "2",
+            ValueSource::Fallback("fg-multiplier-requires-redstone"),
+        );
+        diagnostics.push(Diagnostic {
+            severity: DiagnosticSeverity::Warning,
+            key: "HAYT_FG_MULTIPLIER".to_owned(),
+            message: format!(
+                "HAYT_FG_MULTIPLIER={prev} requires AMD Redstone FG; clamped to 2"
+            ),
+        });
+    }
+
     // FSR 4 requested when not installed -> fall back to MetalFX temporal
     let fsr4_requested = entries
         .get("HAYT_UPSCALER")
@@ -3060,7 +3134,7 @@ mod tests {
     #[test]
     fn exhaustive_host_caps_safety_matrix() {
         for gpu_family in [7u32, 8, 9, 10, 11] {
-            for ram_gb in [16u32, 24, 36, 64] {
+            for ram_gb in [16u32, 24, 32, 36, 64] {
                 for macos_major in [15u32, 26, 27] {
                     for runtime in [
                         WineRuntime::Arm64CrossArch,
@@ -3151,13 +3225,13 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "320");
                         }
                         assert_eq!(resolved.get("HAYT_METAL_LAZY_STEP_MB"), "4");
-                        // Invariant 7: 36+ GB Macs get 64 MiB texture heaps; kept-mip ceiling scales by RAM tier
+                        // Invariant 7: 32+ GB Macs get 64 MiB texture heaps; kept-mip ceiling scales by RAM tier
                         if ram_gb >= 48 {
                             assert_eq!(resolved.get("HAYT_METAL_TEX_HEAP_MB"), "64");
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "4096");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "4096");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "1024");
-                        } else if ram_gb >= 36 {
+                        } else if ram_gb >= 32 {
                             assert_eq!(resolved.get("HAYT_METAL_TEX_HEAP_MB"), "64");
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "2048");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "1024");
@@ -4715,5 +4789,73 @@ mod tests {
             "expected Redstone memory label: {:?}",
             mem.breakdown
         );
+    }
+
+    #[test]
+    fn no_hang_watchdog_defaults_on_and_allows_opt_out() {
+        let base = resolve(&ResolveInput::default());
+        assert_eq!(base.get("HAYT_NO_HANG_WATCHDOG"), "1");
+        assert_eq!(
+            base.entries["HAYT_NO_HANG_WATCHDOG"].source,
+            ValueSource::CompiledDefault
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_NO_HANG_WATCHDOG".to_owned(), "0".to_owned());
+        let overridden = resolve(&ResolveInput {
+            explicit_env: env,
+            ..Default::default()
+        });
+        assert_eq!(overridden.get("HAYT_NO_HANG_WATCHDOG"), "0");
+    }
+
+    #[test]
+    fn fg_multiplier_and_pacing_normalize_and_clamp() {
+        let host = HostCaps {
+            gpu_family: 9,
+            ram_gb: 64,
+            macos_major: 27,
+            redstone_installed: true,
+            ..HostCaps::default()
+        };
+        for (raw, want, want_manifest) in [
+            ("2", "2", " fg=redstone "),
+            ("2x", "2", " fg=redstone "),
+            ("3", "3", " fg=redstone/3x "),
+            ("3X", "3", " fg=redstone/3x "),
+            ("4", "4", " fg=redstone/4x "),
+            ("4x", "4", " fg=redstone/4x "),
+        ] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+            env.insert("HAYT_FG_MULTIPLIER".to_owned(), raw.to_owned());
+            let r = resolve(&ResolveInput { host: host.clone(), explicit_env: env, ..Default::default() });
+            assert_eq!(r.get("HAYT_FG_MULTIPLIER"), want, "raw={raw:?}");
+            assert!(r.manifest_line().contains(want_manifest), "{}", r.manifest_line());
+        }
+
+        // Invalid value warns and falls back to 2.
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        bad_env.insert("HAYT_FG_MULTIPLIER".to_owned(), "5x".to_owned());
+        let bad = resolve(&ResolveInput { host: host.clone(), explicit_env: bad_env, ..Default::default() });
+        assert_eq!(bad.get("HAYT_FG_MULTIPLIER"), "2");
+        assert!(matches!(bad.entries["HAYT_FG_MULTIPLIER"].source, ValueSource::Fallback(_)));
+
+        // Non-Redstone FG clamps 3/4 back to 2.
+        let mut mfx_env = BTreeMap::new();
+        mfx_env.insert("HAYT_METALFX_FG".to_owned(), "1".to_owned());
+        mfx_env.insert("HAYT_FG_MULTIPLIER".to_owned(), "4".to_owned());
+        let mfx = resolve(&ResolveInput { host: host.clone(), explicit_env: mfx_env, ..Default::default() });
+        assert_eq!(mfx.get("HAYT_FG_MULTIPLIER"), "2");
+        assert!(matches!(mfx.entries["HAYT_FG_MULTIPLIER"].source, ValueSource::Fallback(_)));
+
+        // Pacing normalization.
+        for (raw, want) in [("0", "0"), ("off", "0"), ("old", "0"), ("1", "1"), ("on", "1"), ("auto", "1")] {
+            let mut p_env = BTreeMap::new();
+            p_env.insert("HAYT_FG_PACING".to_owned(), raw.to_owned());
+            let p = resolve(&ResolveInput { host: host.clone(), explicit_env: p_env, ..Default::default() });
+            assert_eq!(p.get("HAYT_FG_PACING"), want, "raw={raw:?}");
+        }
     }
 }

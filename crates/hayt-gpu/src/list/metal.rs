@@ -405,6 +405,7 @@ struct PendingClear {
     resource: This,
     a: Attachment,
     tex: Arc<MetalTexture>,
+    texback: Option<crate::texback::MetalTarget>,
     size: (u32, u32),
     slice_count: u32,
     view_format: u64,
@@ -1374,6 +1375,12 @@ impl Recording {
                     a.slice = sl;
                     emit_c(self, a, sl, 1);
                 }
+            }
+            if let Some(target) = c.texback
+                && target.valid()
+                && !self.texback_targets.iter().any(|t| t.owner() == target.owner() && t.valid())
+            {
+                self.texback_targets.push(target);
             }
         }
         self.current.keep.push(c.tex);
@@ -4854,12 +4861,14 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                         _ => 1,
                     };
                     let vals = clear_words(colour, type_off);
+                    let mut wrote = false;
                     for rc in rects {
                         let x0 = rc.left.max(0) as u32;
                         let y0 = rc.top.max(0) as u32;
                         let x1 = (rc.right.max(0) as u32).min(size.0);
                         let y1 = (rc.bottom.max(0) as u32).min(size.1);
                         if x1 > x0 && y1 > y0 {
+                            wrote = true;
                             note_clear(v.handle, || {
                                 format!("render target {:#x} {}x{} format {view_format}, rects {}, values {vals:x?}", record.resource as usize, size.0, size.1, rects.len())
                             });
@@ -4872,6 +4881,9 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                                 vals,
                             );
                         }
+                    }
+                    if wrote {
+                        r.note_texback(record.resource);
                     }
                     r.current.keep.push(t);
                     return;
@@ -4892,16 +4904,21 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                 let vals = clear_words(colour, kind);
                 let place = (u32::from(a.level), u32::from(a.slice), slice_count);
                 r.current.stream.barrier();
+                let mut wrote = false;
                 for rc in rects {
                     let x0 = rc.left.max(0) as u32;
                     let y0 = rc.top.max(0) as u32;
                     let x1 = (rc.right.max(0) as u32).min(size.0);
                     let y1 = (rc.bottom.max(0) as u32).min(size.1);
                     if x1 > x0 && y1 > y0 {
+                        wrote = true;
                         r.current.stream.clear_rect(a.texture, place, kind, [x0, y0, x1 - x0, y1 - y0], vals);
                     }
                 }
                 r.current.stream.barrier();
+                if wrote {
+                    r.note_texback(record.resource);
+                }
                 r.current.keep.push(t);
                 return;
             }
@@ -4924,10 +4941,16 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
             r.pending_clears.retain(|c| {
                 !(!c.depth && c.a.texture == a.texture && c.a.level == a.level && c.a.slice == a.slice && c.slice_count == slice_count)
             });
+            // Take the ticket while the resource is live. Standalone clears
+            // transfer it at emission, and merged clears use the pass's target.
+            let texback = crate::texback::wanted(record.resource)
+                .then(|| crate::texback::MetalTarget::new(record.resource))
+                .flatten();
             r.pending_clears.push(PendingClear {
                 resource: record.resource,
                 a,
                 tex: t,
+                texback,
                 size,
                 slice_count,
                 view_format,
@@ -4994,6 +5017,7 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
                     resource: record.resource,
                     a,
                     tex: t,
+                    texback: None,
                     size,
                     slice_count,
                     view_format,

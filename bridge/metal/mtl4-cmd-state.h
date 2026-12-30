@@ -464,9 +464,9 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     return 0;
 }
 
-static int mtl4_wait_sem(dispatch_semaphore_t sem, const char *where)
+static int mtl4_wait_sem_for(dispatch_semaphore_t sem, const char *where, int limit_s)
 {
-    int limit_s = mtl4_wait_secs();
+    if (atomic_load(&mtl4_gpu_halted)) return 0;
     int waited = 0;
     while (waited < limit_s) {
         if (atomic_load(&mtl4_gpu_halted)) return 0;
@@ -476,11 +476,23 @@ static int mtl4_wait_sem(dispatch_semaphore_t sem, const char *where)
         waited += slice;
     }
     if (!atomic_exchange(&mtl4_gpu_halted, 1)) {
-        fprintf(stderr, "hayt_metal: mtl4 semaphore timeout (%ds) in %s; halting submissions\n",
-                limit_s, where ?: "?");
+        if (error_word) atomic_fetch_add(error_word, 1);
+        say_memory("a Metal 4 semaphore timeout");
+        u64 last_s = atomic_load_explicit(&mtl4_last_serial_pub, memory_order_acquire);
+        u64 ev_val = event ? event.signaledValue : 0ull;
+        u64 xev_val = mtl4_xev ? mtl4_xev.signaledValue : 0ull;
+        fprintf(stderr,
+                "hayt_metal: mtl4 semaphore timeout (%ds) in %s (last_serial=%llu ev=%llu xev=%llu); halting submissions\n",
+                limit_s, where ?: "?", last_s, ev_val, xev_val);
+        if (mtl4_gpu_trail_on()) mtl4_log_trail(where ?: "wait_sem", last_s);
     }
     mtl4_wake_all_waiters();
     return 0;
+}
+
+static int mtl4_wait_sem(dispatch_semaphore_t sem, const char *where)
+{
+    return mtl4_wait_sem_for(sem, where, mtl4_wait_secs());
 }
 
 // --- TLAB bump allocator (replaces Metal 3 setBytes) ---

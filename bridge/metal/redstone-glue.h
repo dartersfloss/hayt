@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 #include "redstone.h"
 #include "redstone-net.h"
+#include "redstone-times.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -238,6 +239,8 @@ struct Pictures {
     Config config = {};
     __strong id<MTLBuffer> camera = nil;
     float tx = 0, ty = 0;                        // half the view as the last picture had it
+    std::atomic<int> timed{0};                   // 0 not asked, 1 compiling, 2 ready, 3 refused
+    std::shared_ptr<rsnet::Times> times;         // pictures at arbitrary t in (0, 1)
     ~Pictures() { rs_close(net); }
 };
 
@@ -327,6 +330,30 @@ extern "C" void redstone_configure(uint64_t mode)
 extern "C" int redstone_asked(void)
 {
     return (g_mode.load(std::memory_order_relaxed) & 0xffu) == 2u;
+}
+
+extern "C" int redstone_multiplier(void)
+{
+    const uint64_t mode = g_mode.load(std::memory_order_relaxed);
+    const unsigned packed = unsigned((mode >> 16) & 0xffu);
+    if (packed == 3u || packed == 4u) return int(packed);
+    if (packed == 2u) return 2;
+    const char *env = getenv("HAYT_FG_MULTIPLIER");
+    if (env && (env[0] == '3' || env[0] == '4') && (env[1] == '\0' || env[1] == 'x' || env[1] == 'X'))
+        return env[0] - '0';
+    return 2;
+}
+
+extern "C" int redstone_pacing_enabled(void)
+{
+    const uint64_t mode = g_mode.load(std::memory_order_relaxed);
+    const unsigned packed = unsigned((mode >> 24) & 0xffu);
+    if (packed == 1u) return 1;
+    if (packed == 2u) return 0;
+    const char *env = getenv("HAYT_FG_PACING");
+    if (env && (!strcmp(env, "0") || !strcasecmp(env, "off") || !strcasecmp(env, "false") || !strcasecmp(env, "old")))
+        return 0;
+    return 1;
 }
 
 extern "C" int redstone_there(id<MTLDevice> device, char *why, size_t room)
@@ -479,6 +506,45 @@ extern "C" int redstone_make(id<MTLCommandBuffer> commands, const struct redston
         if (done.status == MTLCommandBufferStatusCompleted) share.store(static_cast<const State *>(with->camera.contents)->share);
     }];
     return got;
+}
+
+extern "C" int redstone_times_ready(MTLPixelFormat format, uint64_t w, uint64_t h)
+{
+    std::shared_ptr<Pictures> with;
+    { std::lock_guard<std::mutex> hold(lock); with = made; }
+    if (!with || with->config.format != format || with->config.width != w || with->config.height != h) return 0;
+    int is = 0;
+    if (!with->timed.compare_exchange_strong(is, 1)) return is == 2 ? 1 : is == 3 ? -1 : 0;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            const auto began = std::chrono::steady_clock::now();
+            std::string wrong;
+            with->times = rsnet::times_open(with->net, wrong);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+            if (with->times)
+                fprintf(stderr, "hayt_metal: AMD Redstone multi-frame synthesis ready for %ux%u in %.0f ms\n",
+                        with->config.width, with->config.height, ms);
+            else
+                fprintf(stderr, "hayt_metal: AMD Redstone multi-frame synthesis unavailable: %s\n", wrong.c_str());
+            with->timed.store(with->times ? 2 : 3, std::memory_order_release);
+        }
+    });
+    return 0;
+}
+
+extern "C" int redstone_times(id<MTLCommandBuffer> commands, float t, id<MTLTexture> before, id<MTLTexture> now,
+                              id<MTLTexture> middle, id<MTLTexture> out, id<MTLFence> fence, char *why, size_t room)
+{
+    std::shared_ptr<Pictures> with;
+    { std::lock_guard<std::mutex> hold(lock); with = made; }
+    if (!with || with->timed.load(std::memory_order_acquire) != 2) { say(why, room, "multi-frame synthesis is not ready"); return 0; }
+    const char *wrong = "";
+    if (!rsnet::times_put(with->net, *with->times, commands, t, before, now, middle, out, fence, wrong)) {
+        say(why, room, wrong);
+        return 0;
+    }
+    [commands addCompletedHandler:^(id<MTLCommandBuffer>) { (void)with; }];
+    return 1;
 }
 
 extern "C" float redstone_camera_share(void) { return share.load(); }

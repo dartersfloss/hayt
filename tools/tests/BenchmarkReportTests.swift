@@ -247,6 +247,8 @@ struct BenchmarkReportTests {
         precondition(q("stability")?.contains("measured /") == true)
         precondition(q("stability")?.contains("1 frames >100 ms") == true)
         precondition(q("notes")?.contains("/Users/") != true)
+        precondition(submit!.absoluteString.contains("delta%3D%2B2"), "expected '+' encoded as %2B in submitURL: \(submit!.absoluteString)")
+        precondition(URLComponents(url: submit!, resolvingAgainstBaseURL: false)?.percentEncodedQuery?.contains("+") == false, "raw '+' left unescaped in submitURL query")
 
         let customSubmit = report.submitURL(overrideBase: "https://example.org/issues/new")
         precondition(customSubmit?.absoluteString.hasPrefix("https://example.org/issues/new?") == true)
@@ -269,7 +271,17 @@ struct BenchmarkReportTests {
         precondition(benchProc.environment?["HAYT_METALFX_FG"] == "0")
         precondition(benchProc.environment?["HAYT_METAL_STATS"] == "1")
         precondition(benchProc.environment?["HAYT_METAL_HITCH_MS"] == "100")
+        precondition(benchProc.environment?["HAYT_FRAME_RATE"] == "120", "benchmarkMode must lift default 30 FPS cap to 120")
         precondition(settings.values["HAYT_METALFX_FG"] == "1", "benchmarkMode must not mutate saved settings")
+        precondition(settings.extra["HAYT_FRAME_RATE"] == nil, "benchmarkMode must not mutate saved HAYT_FRAME_RATE")
+
+        settings.extra["HAYT_FRAME_RATE"] = "0"
+        let benchProcZero = settings.process(root: repo, benchmarkMode: true)
+        precondition(benchProcZero.environment?["HAYT_FRAME_RATE"] == "120", "benchmarkMode must lift HAYT_FRAME_RATE=0 to 120")
+
+        settings.extra["HAYT_FRAME_RATE"] = "60"
+        let benchProcExplicit = settings.process(root: repo, benchmarkMode: true)
+        precondition(benchProcExplicit.environment?["HAYT_FRAME_RATE"] == "60", "benchmarkMode must preserve explicit HAYT_FRAME_RATE")
 
         // 9. submissionKey tracks build + profile and falls back to appVersion when gitShortSHA is nil
         let keyA = BenchmarkReport.submissionKey(build: sampleBuild(), profile: "seriesx-1440p-rt")
@@ -280,6 +292,60 @@ struct BenchmarkReportTests {
         precondition(keyA != keyB && keyA != keyC)
         precondition(keyNoGit == "0.2.0::default", "keyNoGit=\(keyNoGit)")
         precondition(fgReport.submissionKey == keyA, "fgReport.submissionKey=\(fgReport.submissionKey)")
+
+        // 10. Long warm session scales allowed skipped draws per window (52 total -> 12 warmup, 40 measured -> max 240)
+        func longSession(skippedPerWindow: Int) -> BenchmarkReport {
+            var lines: [String] = [
+                "hayt-run: profile=default intent=aaaa1111 effective=bbbb2222 | console=series-s out=1920x1080 up=metalfx/balanced rays=0 fg=0 hdr=0 | host=apple7/32g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                "hayt_metal: shader cache /tmp/cache (compiler=metal4, 119 shards read, req_tpg=1)",
+                "2026-12-28T06:00:01.000Z INFO shaders from the cache and translated so far hits=3600 misses=1",
+            ]
+            for i in 0..<52 {
+                lines.append(summaryLine(sec: 5 + i * 5, fps: 12.0, frameMs: 83.3, gpuMs: 80.0, skipped: skippedPerWindow))
+            }
+            let parsed = BenchmarkReport.parse(
+                logText: lines.joined(separator: "\n"),
+                telemetry: sampleTelemetry(duration: 270),
+                hardware: sampleHardware(),
+                build: sampleBuild(),
+                benchmarkModeLaunch: true
+            )
+            guard case .ready(let r) = parsed else {
+                fatalError("expected .ready long session, got \(parsed)")
+            }
+            return r
+        }
+        let longWarm = longSession(skippedPerWindow: 5)
+        precondition(longWarm.measuredWindows == 40 && longWarm.skippedTotal == 200)
+        precondition(longWarm.warmCache, "long warm session (200 skips <= 240 ceiling) must be WARM")
+        let longStorm = longSession(skippedPerWindow: 10)
+        precondition(longStorm.measuredWindows == 40 && longStorm.skippedTotal == 400)
+        precondition(!longStorm.warmCache, "heavy skip storm (400 skips > 240 ceiling) must be COLD")
+
+        // 11. processTreeBytes traverses single-child multi-level process trees (matching hayt -> mast -> mast-host)
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shell.arguments = [
+            "-c",
+            #"/usr/bin/perl -e 'my $x = "a" x (24*1024*1024); select(undef,undef,undef,10)' & child=$!; trap 'kill $child 2>/dev/null; exit 0' TERM INT; wait $child"#,
+        ]
+        shell.standardOutput = FileHandle.nullDevice
+        shell.standardError = FileHandle.nullDevice
+        try shell.run()
+        defer {
+            if shell.isRunning {
+                shell.terminate()
+                shell.waitUntilExit()
+            }
+        }
+        var peakTree: UInt64 = 0
+        for _ in 0..<40 {
+            let bytes = LiveTelemetrySampler.processTreeBytes(rootPid: shell.processIdentifier)
+            if bytes > peakTree { peakTree = bytes }
+            if peakTree >= 16 * 1024 * 1024 { break }
+            usleep(50_000)
+        }
+        precondition(peakTree >= 16 * 1024 * 1024, "expected grandchild footprint >= 16 MiB, got \(peakTree) bytes")
 
         print("BenchmarkReport tests passed")
     }

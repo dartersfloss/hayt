@@ -402,13 +402,16 @@ static u64 now_ns(void) { return 1000000000ull; }
 static int detach_on(void) { return 0; }
 static void make_resident(id<MTLAllocation> a) { (void)a; }
 static void unresident(id<MTLAllocation> a) { (void)a; }
-static void say_memory(const char *w) { (void)w; }
+static _Atomic u64 err_storage = 0;
+static _Atomic u64 *error_word = &err_storage;
+static unsigned memory_reports = 0;
+static void say_memory(const char *w) { (void)w; memory_reports++; }
 static id<MTLCommandQueue> queue;
 static id<MTLFence> fence;
 static unsigned present_stops;
 static BOOL fg_present_stop(BOOL failed) { assert(!failed); present_stops++; return YES; }
 OBJC
-sed -n '1,/^static int mtl4_wait_sem(/ { /^static int mtl4_wait_sem(/!p; }' "$ROOT/bridge/metal/mtl4-cmd-state.h"
+sed -n '1,/^static uint64_t mtl4_tlab_push(/ { /^static uint64_t mtl4_tlab_push(/!p; }' "$ROOT/bridge/metal/mtl4-cmd-state.h"
 cat <<'OBJC'
 #endif
 int main(void) {
@@ -461,6 +464,26 @@ int main(void) {
             atomic_store(&mtl4_queue_replaces, MTL4_MAX_QUEUE_REPLACES);
             assert(mtl4_note_fault_gen("submit", 105, 3, iogpu14) == 1);
             assert(atomic_load(&mtl4_gpu_halted) == 1);
+
+            // Semaphore timeout must mark halted, report memory, increment error_word once,
+            // and never double-count subsequent callers observing the halted state.
+            atomic_store(&mtl4_gpu_halted, 0);
+            atomic_store(&mtl4_residency_released, 0);
+            atomic_store(&err_storage, 0);
+            memory_reports = 0;
+            dispatch_semaphore_t ready = dispatch_semaphore_create(1);
+            assert(mtl4_wait_sem_for(ready, "test_ok", 1) == 1);
+            assert(atomic_load(&mtl4_gpu_halted) == 0);
+            assert(atomic_load(&err_storage) == 0);
+            // Restore initial count so ARC disposal does not trap in libdispatch.
+            dispatch_semaphore_signal(ready);
+            dispatch_semaphore_t stuck = dispatch_semaphore_create(0);
+            assert(mtl4_wait_sem_for(stuck, "submit_mtl4", 0) == 0);
+            assert(atomic_load(&mtl4_gpu_halted) == 1);
+            assert(atomic_load(&err_storage) == 1);
+            assert(memory_reports == 1);
+            assert(mtl4_wait_sem_for(stuck, "submit_mtl4", 0) == 0);
+            assert(atomic_load(&err_storage) == 1);
         }
     }
     return 0;

@@ -1,7 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-let root = Bundle.main.bundleURL.deletingLastPathComponent()
+let root = Settings.resolveRoot()
 let fm = FileManager.default
 let logs = root.appendingPathComponent("bench-logs")
 let shaderAdvice = """
@@ -25,6 +25,7 @@ struct InstallState: Equatable, Sendable {
     let fsrNeedsUpdate: Bool
     let fsrReducedGrid: Bool
     let redstoneInstalled: Bool
+    let inApplications: Bool
     let preferredTranslator: String
 
     var mastReady: Bool {
@@ -47,6 +48,7 @@ struct InstallState: Equatable, Sendable {
         let fsrNeedsUpdate = fsrInstalled ? false : Settings.fsrNeedsUpdate(root: root)
         let fsrReducedGrid = Settings.fsrReducedGrid(root: root)
         let redstoneInstalled = Settings.redstoneInstalled()
+        let inApplications = Settings.isLinkedInApplications(root: root)
         let preferredTranslator: String = {
             if mastExternalBridgesOK { return "mast" }
             if arm64Installed { return arm64CrossArch ? "crossarch" : "fex" }
@@ -67,6 +69,7 @@ struct InstallState: Equatable, Sendable {
             fsrNeedsUpdate: fsrNeedsUpdate,
             fsrReducedGrid: fsrReducedGrid,
             redstoneInstalled: redstoneInstalled,
+            inApplications: inApplications,
             preferredTranslator: preferredTranslator
         )
     }
@@ -810,6 +813,43 @@ final class Session: ObservableObject {
     var fsrUpdateBlocksPlay: Bool { settings.wantsFSR4 && fsrNeedsUpdate }
     var fsrReducedGrid: Bool { installState.fsrReducedGrid }
     var redstoneInstalled: Bool { installState.redstoneInstalled }
+    var inApplications: Bool { installState.inApplications }
+
+    func addToApplications() {
+        let targetRoot = root
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let problem = Settings.installApplicationsLink(root: targetRoot)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let problem { self.error = problem }
+                self.refreshInstallState(invalidateCache: true)
+            }
+        }
+    }
+
+    func locateHaytFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.prompt = "Select Hayt Folder"
+        panel.message = "Choose the extracted Hayt folder containing setup.sh."
+        guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
+        guard Settings.saveRootPath(url) else {
+            error = "That folder doesn’t contain setup.sh and .hayt-root. Choose the extracted Hayt folder."
+            return
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { _, openError in
+            DispatchQueue.main.async { [weak self] in
+                if let openError {
+                    self?.error = "Saved Hayt folder. Quit and reopen Hayt.app to finish (\(openError.localizedDescription))."
+                } else {
+                    NSApp.terminate(nil)
+                }
+            }
+        }
+    }
 
     /// The optional FSR 4 upscaler, from the System page. Its log is kept in bench-logs like setup's.
     func installFSR() {
