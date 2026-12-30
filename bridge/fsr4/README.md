@@ -23,9 +23,8 @@ In Hayt.app the same is **System → FSR 4 upscaler → Install FSR 4**, offered
 once Hayt itself is set up. **Skip for now** puts it off; the panel keeps an
 **Install** button, and **Reinstall** once it is there.
 
-One command, safe to run again. It needs macOS 26 or newer, full Xcode with the
-Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`; Command Line
-Tools alone do not include it), Python 3, and a finished `./setup.sh` (Mast
+One command, safe to run again. It needs macOS 26 or newer, Xcode Command Line
+Tools (no full Xcode required), Python 3, and a finished `./setup.sh` (Mast
 Framework or Native ARM64 Wine). It
 
 1. downloads `fsr4-mac-v5.3-crossover.zip` from the port's
@@ -33,8 +32,9 @@ Framework or Native ARM64 Wine). It
    (74 MB, checked against its SHA-256) into
    `~/Library/Application Support/Hayt/fsr4-native-macos-v5.3`, or the folder
    `HAYT_FSR4_ROOT` names. That release carries the model data;
-2. compiles the graphs and native weights for every mode below with the
-   port's own tools, inside that folder (about a minute);
+2. prepares the Metal shader sources (`--source-only`, compiled at runtime by
+   macOS) and native weights for every mode below with the port's own tools,
+   inside that folder (takes seconds rather than about a minute);
 3. runs `smoke.sh` natively on `arm64` for each mode on this Mac's GPU;
 4. builds the bridge with the adapter into `target/metal-arm64-fsr4`
    (`HAYT_BUILD_FSR4=1 HAYT_BRIDGE_ARCH=arm64 tools/macos/build-metal-bridge.sh`,

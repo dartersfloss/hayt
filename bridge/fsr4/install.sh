@@ -8,7 +8,7 @@
 # Older v4.7 and v3.2 runtimes are no longer supported; running this script upgrades to v5.3 and changes nothing
 # until every step before the bridge is done.
 # Safe to run again: a folder that is there already is kept, and only what is missing is made.
-# Needs macOS 26 or newer, full Xcode with the Metal toolchain (xcodebuild -downloadComponent MetalToolchain),
+# Needs macOS 26 or newer, Xcode Command Line Tools (no full Xcode required),
 # Python 3, and a finished ./setup.sh (Mast Framework or Native ARM64 Wine). Nothing here is from the game.
 # The model data is AMD's, as that release distributes it: check its terms for your use.
 set -eu
@@ -36,26 +36,12 @@ has_mast_target=0
 if [ -d "$repo/target/metal-arm64/mast-bridges/hayt-metal" ] || [ -d "$repo/target/mast/mast.framework" ] || [ -d "/Applications/Mast.app/Contents/Frameworks/mast.framework" ] || [ -d "$HOME/Applications/Mast.app/Contents/Frameworks/mast.framework" ] || [ -d "/Library/Frameworks/mast.framework" ]; then
     has_mast_target=1
 fi
-if ! xcrun -f metal >/dev/null 2>&1; then
-    for dev_dir in /Applications/Xcode.app/Contents/Developer /Applications/Xcode*.app/Contents/Developer; do
-        if [ -d "$dev_dir" ] && DEVELOPER_DIR="$dev_dir" xcrun -f metal >/dev/null 2>&1; then
-            export DEVELOPER_DIR="$dev_dir"
-            break
-        fi
-    done
+if [ ! -x /usr/bin/clang++ ]; then
+    echo "fsr4: Xcode Command Line Tools are missing (xcode-select --install)" >&2
+    exit 1
 fi
-if ! xcrun metal --version >/dev/null 2>&1; then
-    metal_tc=$(xcodebuild -showComponent MetalToolchain 2>/dev/null | sed -n 's/^Toolchain Identifier: //p' | head -n 1 || true)
-    if [ -n "$metal_tc" ] && TOOLCHAINS="$metal_tc,com.apple.dt.toolchain.XcodeDefault" xcrun metal --version >/dev/null 2>&1; then
-        export TOOLCHAINS="$metal_tc,com.apple.dt.toolchain.XcodeDefault"
-    fi
-fi
-if ! xcrun metal --version >/dev/null 2>&1; then
-    if [ -d /Applications/Xcode.app/Contents/Developer ]; then
-        echo "fsr4: Xcode's Metal toolchain is missing. Run: DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -downloadComponent MetalToolchain" >&2
-    else
-        echo "fsr4: Xcode's Metal toolchain is missing (requires full Xcode.app, not Command Line Tools alone). Install Xcode from the App Store, then run: xcodebuild -downloadComponent MetalToolchain" >&2
-    fi
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "fsr4: python3 is missing" >&2
     exit 1
 fi
 if [ ! -x "$arm64_cc" ] && [ "$has_mast_target" != 1 ]; then
@@ -100,7 +86,7 @@ fi
 # The game's upscale has reversed depth, render-size motion without jitter and asks for auto exposure (ae1); the
 # smoke test also runs a manual exposure (ae0).
 cd "$root"
-echo "fsr4: compiling graphs (about a minute the first time)"
+echo "fsr4: preparing Metal shader sources and native weights"
 # The port moved its 4.1.1 tools into a folder of their own after v3.2.
 tools411=tools
 [ ! -f tools/fsr411/compile_fsr411.py ] || tools411=tools/fsr411
@@ -108,13 +94,13 @@ for ae in 0 1; do
     for fix in 0 1; do
         python3 -I -B tools/fsr412/compile_fsr412.py --root "$root" --builddir "$root/build" --res 1080 \
             --depth-inverted 1 --low-res-mv 1 --jittered-mv 0 --colorspace 0 --auto-exposure "$ae" --optimize 1 \
-            --ultra-performance 0 --external-post-cnb 1 --lossy 0 --pixelization-fix "$fix" >/dev/null
+            --ultra-performance 0 --external-post-cnb 1 --lossy 0 --pixelization-fix "$fix" --source-only >/dev/null
     done
     for profile in exact-fast exact lossy; do
         python3 -B "$tools411/compile_fsr411.py" --root "$root" --builddir "$root/build" --res 1080 \
             --depth-inverted 1 --low-res-mv 1 --jittered-mv 0 --colorspace 0 --auto-exposure "$ae" --optimize 1 \
             --ultra-performance 0 --profile "$profile" --external-post-cnb 1 --strict-math 0 --post-cnb-alias 1 \
-            --temporal-quality 0 >/dev/null
+            --temporal-quality 0 --source-only >/dev/null
     done
 done
 python3 -I -B tools/fsr412/native_model.py --tier 1080 --preset normal --outdir "$root/build/fsr412_native_1080" \
@@ -127,7 +113,7 @@ for ae in 0 1; do
     for fix in 0 1; do
         python3 -I -B tools/fsr412/compile_fsr412.py --root "$root" --builddir "$root/build" --res 2160 \
             --depth-inverted 1 --low-res-mv 1 --jittered-mv 0 --colorspace 0 --auto-exposure "$ae" --optimize 1 \
-            --ultra-performance 0 --external-post-cnb 1 --lossy 0 --pixelization-fix "$fix" >/dev/null || tier2160=0
+            --ultra-performance 0 --external-post-cnb 1 --lossy 0 --pixelization-fix "$fix" --source-only >/dev/null || tier2160=0
     done
 done
 python3 -I -B tools/fsr412/native_model.py --tier 2160 --preset normal --outdir "$root/build/fsr412_native_2160" \
