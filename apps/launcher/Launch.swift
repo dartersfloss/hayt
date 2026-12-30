@@ -1381,7 +1381,27 @@ struct Settings: Codable {
         return true
     }
 
-    static let recommendedMastVersion = "1.0.40"
+    static let fallbackMastVersion = "1.0.40"
+
+    /// Reads `MAST_VERSION="..."` from `tools/macos/install-mast.sh` so future Mast bumps
+    /// automatically propagate to the launcher checklist, cards, and version gate.
+    static func readPinnedMastVersion(root: URL) -> String? {
+        let script = root.appendingPathComponent("tools/macos/install-mast.sh")
+        guard let text = try? String(contentsOf: script, encoding: .utf8) else { return nil }
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("MAST_VERSION=") else { continue }
+            let rhs = line.dropFirst("MAST_VERSION=".count)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"' \t"))
+            if !rhs.isEmpty, rhs.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } }) {
+                return rhs
+            }
+        }
+        return nil
+    }
+
+    static let recommendedMastVersion: String =
+        readPinnedMastVersion(root: Bundle.main.bundleURL.deletingLastPathComponent()) ?? fallbackMastVersion
 
     static let defaultSystemMastFrameworkRoots: [String] = [
         "/Applications/Mast.app/Contents/Frameworks/mast.framework",
@@ -1465,12 +1485,13 @@ struct Settings: Codable {
         return best
     }
 
-    /// True when an active stock `Mast.app` installation is strictly older than `recommendedMastVersion`.
+    /// True when an active stock `Mast.app` installation is strictly older than the pinned Mast version.
     static func mastNeedsUpgrade(root: URL, systemFrameworkRoots: [String]? = nil) -> Bool {
         guard let ver = stockMastAppVersion(root: root, systemFrameworkRoots: systemFrameworkRoots) else {
             return false
         }
-        return mastVersionLessThan(ver, recommendedMastVersion)
+        let wanted = readPinnedMastVersion(root: root) ?? recommendedMastVersion
+        return mastVersionLessThan(ver, wanted)
     }
 
     /// Whether Mast Framework (`mast.framework`) is installed on this Mac or under `target/mast`.

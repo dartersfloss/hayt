@@ -425,7 +425,7 @@ final class Session: ObservableObject {
                 ("Hayt source folder", installState.hasSource),
                 ("Hayt runtime CLI", installState.hasCli),
                 ("Mast Framework", installState.mastInstalled),
-                ("Compatible Mast version (1.0.3+)", installState.mastExternalBridgesOK),
+                ("Compatible Mast version (\(Settings.recommendedMastVersion)+)", installState.mastExternalBridgesOK),
                 ("Hayt Metal graphics support", installState.mastBridgesInstalled),
             ]
         }

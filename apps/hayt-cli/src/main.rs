@@ -360,6 +360,22 @@ fn find_arm64ec_sdk(repo_root: &Path) -> Option<PathBuf> {
 
 const RECOMMENDED_MAST_VERSION: &str = "1.0.40";
 
+fn recommended_mast_version(repo_root: &Path) -> String {
+    let script = repo_root.join("tools/macos/install-mast.sh");
+    if let Ok(text) = std::fs::read_to_string(&script) {
+        for raw in text.lines() {
+            let line = raw.trim();
+            if let Some(rest) = line.strip_prefix("MAST_VERSION=") {
+                let cleaned = rest.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                if parse_numeric_version(cleaned).is_some() {
+                    return cleaned.to_owned();
+                }
+            }
+        }
+    }
+    RECOMMENDED_MAST_VERSION.to_owned()
+}
+
 fn parse_numeric_version(raw: &str) -> Option<Vec<u32>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -521,7 +537,8 @@ fn stock_mast_upgrade_needed(repo_root: &Path, mast_fw: &Path) -> Option<String>
     }
     let ver = mast_version_for_framework(mast_fw)?;
     parse_numeric_version(&ver)?;
-    version_is_newer(RECOMMENDED_MAST_VERSION, &ver).then_some(ver)
+    let wanted = recommended_mast_version(repo_root);
+    version_is_newer(&wanted, &ver).then_some(ver)
 }
 
 fn default_host_cache_dir() -> Option<PathBuf> {
@@ -1754,11 +1771,12 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
             }
         );
         if let Some(ver) = &mast_version {
+            let wanted = recommended_mast_version(repo_root);
             println!(
                 "  mast version:    {}",
                 if mast_needs_upgrade {
                     format!(
-                        "{ver} (OUTDATED — run ./target/release/hayt install mast to upgrade to {RECOMMENDED_MAST_VERSION}+)"
+                        "{ver} (OUTDATED — run ./target/release/hayt install mast to upgrade to {wanted}+)"
                     )
                 } else {
                     format!("{ver} (ok)")
@@ -2069,8 +2087,9 @@ fn main() -> Result<ExitCode> {
                 && let Some(old_ver) = stock_mast_upgrade_needed(&repo_root, &mast_fw)
                 && std::env::var("HAYT_ALLOW_OLD_MAST").as_deref() != Ok("1")
             {
+                let wanted = recommended_mast_version(&repo_root);
                 bail!(
-                    "installed Mast.app (v{old_ver}) is older than {RECOMMENDED_MAST_VERSION}; run `./target/release/hayt install mast` to upgrade (or set HAYT_ALLOW_OLD_MAST=1 to override)"
+                    "installed Mast.app (v{old_ver}) is older than {wanted}; run `./target/release/hayt install mast` to upgrade (or set HAYT_ALLOW_OLD_MAST=1 to override)"
                 );
             }
             if let Some((pw_mode, exit_after)) = parse_run_prewarm_action(resolved.get("HAYT_PREWARM")) {
@@ -2818,6 +2837,19 @@ mod tests {
         assert_eq!(stock_mast_upgrade_needed(&fake_repo, &new_fw), None);
         assert_eq!(stock_mast_upgrade_needed(&fake_repo, &dev_ver_fw), None);
         assert_eq!(stock_mast_upgrade_needed(&fake_repo, &local_fw), None);
+
+        // Dynamic MAST_VERSION lookup from tools/macos/install-mast.sh
+        std::fs::create_dir_all(fake_repo.join("tools/macos")).unwrap();
+        std::fs::write(
+            fake_repo.join("tools/macos/install-mast.sh"),
+            "#!/bin/zsh\nMAST_VERSION=\"1.0.45\"\n",
+        )
+        .unwrap();
+        assert_eq!(recommended_mast_version(&fake_repo), "1.0.45");
+        assert_eq!(
+            stock_mast_upgrade_needed(&fake_repo, &new_fw).as_deref(),
+            Some("1.0.40")
+        );
 
         let cli = Cli::try_parse_from(["hayt", "install", "mast", "--dry-run"]).unwrap();
         match cli.command {

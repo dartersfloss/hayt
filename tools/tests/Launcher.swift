@@ -282,6 +282,15 @@ struct LauncherTests {
         precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [noPlistFw]), "missing Info.plist must fail open")
         precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [oldMastFw, newMastFw]), "newer Mast 1.0.40 alongside older 1.0.3 must satisfy version gate")
         precondition(!Settings.mastNeedsUpgrade(root: repo, systemFrameworkRoots: [oldMastFw]), "local target/mast/mast.framework dev build must bypass stock Mast.app gate")
+        let bumpedRepo = temp.appendingPathComponent("bumped-repo")
+        try fm.createDirectory(at: bumpedRepo.appendingPathComponent("tools/macos"), withIntermediateDirectories: true)
+        try "#!/bin/zsh\nMAST_VERSION=\"1.0.45\"\n".write(
+            to: bumpedRepo.appendingPathComponent("tools/macos/install-mast.sh"),
+            atomically: true,
+            encoding: .utf8
+        )
+        precondition(Settings.readPinnedMastVersion(root: bumpedRepo) == "1.0.45", "pinned Mast version must be read dynamically from install-mast.sh")
+        precondition(Settings.mastNeedsUpgrade(root: bumpedRepo, systemFrameworkRoots: [newMastFw]), "1.0.40 must require upgrade when install-mast.sh bumps MAST_VERSION to 1.0.45")
 
         // 6. Live RunConfigBridge JSON decode against real workspace profiles & hayt CLI
         let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
