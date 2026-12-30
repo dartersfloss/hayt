@@ -301,6 +301,10 @@ final class Session: ObservableObject {
     @Published var benchmarkModeActive = false
     @Published var liveBenchmark: LiveBenchmarkStatus?
     @Published var benchmarkReport: BenchmarkReportParseResult?
+    @Published var benchmarkReportDismissed = false
+    @Published var buildMeta: BuildMeta
+    @Published var metalWatchSubmittedKey = ""
+    @Published var metalWatchDismissedKey = ""
     @Published var prewarmState: PrewarmGateState = .idle
     @Published var prewarmModeLabel = "Shaders & Metal IR"
     @Published var launchAfterPrewarm = false
@@ -323,8 +327,55 @@ final class Session: ObservableObject {
     private var prewarmLogTail = ""
     private var prewarmLineBuffer = ""
 
+    private var metalWatchSubmittedDefaultsKey: String {
+        profile.isolated ? "\(profile.key).metalWatchSubmittedKey" : "metalWatchSubmittedKey"
+    }
+
+    private var metalWatchDismissedDefaultsKey: String {
+        profile.isolated ? "\(profile.key).metalWatchDismissedKey" : "metalWatchDismissedKey"
+    }
+
+    var currentMetalWatchKey: String {
+        BenchmarkReport.submissionKey(build: buildMeta, profile: settings.selectedProfile)
+    }
+
+    var readyBenchmarkReport: BenchmarkReport? {
+        if case .ready(let report) = benchmarkReport { return report }
+        return nil
+    }
+
+    var showsMetalWatchPostSessionBanner: Bool {
+        !running && !settingUp && !benchmarkReportDismissed && readyBenchmarkReport != nil
+    }
+
+    var showsMetalWatchCallout: Bool {
+        !needsSetup && !running && !settingUp && !settings.exe.isEmpty
+            && !showsMetalWatchPostSessionBanner
+            && currentMetalWatchKey != metalWatchSubmittedKey
+            && currentMetalWatchKey != metalWatchDismissedKey
+    }
+
+    func dismissBenchmarkBanner() {
+        benchmarkReportDismissed = true
+    }
+
+    func markMetalWatchSubmitted(for report: BenchmarkReport) {
+        let key = currentMetalWatchKey
+        metalWatchSubmittedKey = key
+        defaults.set(key, forKey: metalWatchSubmittedDefaultsKey)
+    }
+
+    func dismissMetalWatchCallout() {
+        let key = currentMetalWatchKey
+        metalWatchDismissedKey = key
+        defaults.set(key, forKey: metalWatchDismissedDefaultsKey)
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        let bundleVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "dev"
+        self.buildMeta = BuildMeta(appVersion: bundleVersion, gitShortSHA: nil, gitDirty: false)
         self.installState = InstallState.probe(root: root)
         do {
             profile = try LaunchProfile(path: ProcessInfo.processInfo.environment["HAYT_LAUNCHER_PRESET"])
@@ -335,6 +386,15 @@ final class Session: ObservableObject {
         settings = profile.restore(defaults.data(forKey: profile.key))
         let storedPeak = defaults.double(forKey: "lastSessionPeakRAMGB")
         lastSessionPeakRAMGB = storedPeak > 0 ? storedPeak : nil
+        metalWatchSubmittedKey = defaults.string(forKey: profile.isolated ? "\(profile.key).metalWatchSubmittedKey" : "metalWatchSubmittedKey") ?? ""
+        metalWatchDismissedKey = defaults.string(forKey: profile.isolated ? "\(profile.key).metalWatchDismissedKey" : "metalWatchDismissedKey") ?? ""
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let detected = BuildMeta.detect(root: root)
+            DispatchQueue.main.async {
+                guard let self, self.buildMeta != detected else { return }
+                self.buildMeta = detected
+            }
+        }
         // Bring the Wine prefixes' saves and controls into the saves folder before the Controls page reads them.
         if savesShared { SavesFolder.run(root: root, ["prepare"], environment: launchEnvironment) }
         savesFolder = SavesFolder.current(environment: launchEnvironment)
@@ -716,9 +776,11 @@ final class Session: ObservableObject {
             error = "This configuration exceeds your Mac’s GPU memory limit. Switch to a lower-memory profile, or enable Allow launches over memory limit in Advanced."
             return
         }
+        let isGameplay = prewarmMode == nil && !prepareRecent
         run(settings.process(root: root, prepareRecent: prepareRecent, prewarmMode: prewarmMode, benchmarkMode: benchmarkMode),
             setup: false,
-            benchmarkMode: benchmarkMode && prewarmMode == nil && !prepareRecent)
+            benchmarkMode: benchmarkMode && isGameplay,
+            isGameplaySession: isGameplay)
     }
 
     func startBenchmark() {
@@ -767,7 +829,7 @@ final class Session: ObservableObject {
         run(Settings.arm64SetupProcess(root: root, dmg: arm64Dmg ?? dmg, signedLoader: arm64Loader, profile: arm64Profile), setup: true, setupKind: .arm64)
     }
 
-    private func run(_ p: Process, setup: Bool, setupKind: SetupKind? = nil, benchmarkMode: Bool = false) {
+    private func run(_ p: Process, setup: Bool, setupKind: SetupKind? = nil, benchmarkMode: Bool = false, isGameplaySession: Bool = false) {
         cancelBackgroundPrewarm()
         cleanUp()
         do {
@@ -786,7 +848,10 @@ final class Session: ObservableObject {
                 self.setupKind = nil
                 self.setupProgress = nil
             }
-            benchmarkReport = nil
+            if isGameplaySession {
+                benchmarkReport = nil
+                benchmarkReportDismissed = false
+            }
             liveBenchmark = nil
             benchmarkModeActive = benchmarkMode
             telemetrySampler = nil
@@ -800,7 +865,7 @@ final class Session: ObservableObject {
                     guard let self else { return }
                     self.timer?.invalidate()
                     self.refresh()
-                    if !setup, let sampler = self.telemetrySampler, let logURL = self.log {
+                    if isGameplaySession, let sampler = self.telemetrySampler, let logURL = self.log {
                         let finalSnapshot = sampler.finish(rootPid: nil)
                         if finalSnapshot.peakProcessTreeBytes > 0 {
                             let peakGB = Double(finalSnapshot.peakProcessTreeBytes) / 1_073_741_824.0
@@ -808,13 +873,16 @@ final class Session: ObservableObject {
                             self.defaults.set(peakGB, forKey: "lastSessionPeakRAMGB")
                         }
                         let fullLog = (try? String(contentsOf: logURL, encoding: .utf8)) ?? self.output
+                        let detectedBuild = BuildMeta.detect(root: root)
+                        self.buildMeta = detectedBuild
                         self.benchmarkReport = BenchmarkReport.parse(
                             logText: fullLog,
                             telemetry: finalSnapshot,
                             hardware: BenchmarkHardware.current(),
-                            build: BuildMeta.detect(root: root),
+                            build: detectedBuild,
                             benchmarkModeLaunch: self.benchmarkModeActive
                         )
+                        self.benchmarkReportDismissed = false
                     }
                     self.telemetrySampler = nil
                     self.benchmarkModeActive = false
@@ -846,7 +914,7 @@ final class Session: ObservableObject {
             settingUp = setup
             syncMemoryRefreshTimer()
             status = setup ? "Setting up" : (benchmarkMode ? "Benchmarking (FG Off)" : "Running")
-            if !setup {
+            if isGameplaySession {
                 let sampler = LiveTelemetrySampler()
                 sampler.start(rootPid: p.processIdentifier)
                 telemetrySampler = sampler

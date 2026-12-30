@@ -767,6 +767,12 @@ struct Launcher: View {
                     playHeroHeader
                 }
             } else {
+                VStack(alignment: .leading, spacing: 14) {
+                let mastBlocked = !s.running && s.mastUpgradeBlocksPlay
+                let fsrBlocked = !s.running && !mastBlocked && s.fsrUpdateBlocksPlay
+                let updateBlocked = mastBlocked || fsrBlocked
+                let memBlocked = !s.running && !updateBlocked && !s.settings.exe.isEmpty && s.isMemoryHardBlocked
+                let gated = !s.running && !updateBlocked && !s.settings.exe.isEmpty && !memBlocked && s.prewarmState.showsStatusCard
                 if s.setupJustCompleted {
                     SetupCompleteBanner(s: s)
                 }
@@ -783,11 +789,6 @@ struct Launcher: View {
                             .lineLimit(1).truncationMode(.middle)
                     }
                     HStack(spacing: 12) {
-                        let mastBlocked = !s.running && s.mastUpgradeBlocksPlay
-                        let fsrBlocked = !s.running && !mastBlocked && s.fsrUpdateBlocksPlay
-                        let updateBlocked = mastBlocked || fsrBlocked
-                        let memBlocked = !s.running && !updateBlocked && !s.settings.exe.isEmpty && s.isMemoryHardBlocked
-                        let gated = !s.running && !updateBlocked && !s.settings.exe.isEmpty && !memBlocked && s.prewarmState.showsStatusCard
                         if mastBlocked {
                             Button {
                                 triggerPrimaryAction()
@@ -838,7 +839,7 @@ struct Launcher: View {
                             }
                             .buttonStyle(SecondaryCapsule())
                             .disabled(memBlocked || gated)
-                            .help("Launch with Frame Generation off and stats enabled for a text-only native FPS report.")
+                            .help("Launch with Frame Generation off and stats enabled for a pure native FPS MetalWatch report (zero game files or screenshots).")
                         }
                         if !s.settings.exe.isEmpty {
                             Button("Change game…") { s.choose("exe") }.buttonStyle(SecondaryCapsule())
@@ -998,6 +999,89 @@ struct Launcher: View {
                     .animation(.easeInOut(duration: 0.18), value: confirmPlayRedstone)
                 }
 
+                if s.showsMetalWatchPostSessionBanner, let report = s.readyBenchmarkReport {
+                    Panel {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 8) {
+                                Label(
+                                    report.frameGenMode.isEnabled ? "Session ready for MetalWatch" : "Benchmark ready for MetalWatch",
+                                    systemImage: report.frameGenMode.isEnabled ? "speedometer" : "stopwatch"
+                                )
+                                .font(.headline)
+                                .foregroundStyle(spiceGlow)
+                                Spacer()
+                                TelemetryChip(
+                                    text: report.frameGenMode.shortBadge,
+                                    tint: report.frameGenMode.isEnabled ? spiceGlow : ibad
+                                )
+                                TelemetryChip(
+                                    text: report.warmCache ? "WARM CACHE" : "COLD CACHE",
+                                    icon: report.warmCache ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                                    tint: report.warmCache ? ibad : spiceGlow
+                                )
+                                Button("Dismiss") { s.dismissBenchmarkBanner() }
+                                    .buttonStyle(.borderless)
+                                    .foregroundStyle(.secondary)
+                                    .font(.caption)
+                            }
+                            HStack(spacing: 8) {
+                                TelemetryChip(
+                                    text: String(format: "%.2f med / %.2f avg native FPS", report.fpsMedian, report.fpsMean),
+                                    tint: ibad
+                                )
+                                TelemetryChip(text: BenchmarkReport.formatDuration(report.sessionDurationSeconds), icon: "clock")
+                                if report.telemetry.peakProcessTreeBytes > 0 {
+                                    let gb = Double(report.telemetry.peakProcessTreeBytes) / 1_073_741_824.0
+                                    TelemetryChip(text: String(format: "Peak RAM %.2f GB", gb), icon: "memorychip")
+                                }
+                                TelemetryChip(
+                                    text: "Thermal \(TelemetrySnapshot.thermalLabel(report.telemetry.peakThermalLevel))",
+                                    icon: "thermometer.medium"
+                                )
+                                TelemetryChip(
+                                    text: "GPU errors: \(report.gpuErrorsMax)",
+                                    tint: report.gpuErrorsMax == 0 ? ibad : .red
+                                )
+                            }
+                            Text(
+                                report.frameGenMode.isEnabled
+                                    ? "Frame Generation was on — your rendered-only native FPS is pre-filled under MetalWatch’s FG-ON option (text only, zero game files). Want a pure FG-Off score? Use Benchmark (FG Off) above."
+                                    : "Text-only native FPS report (zero game files or screenshots) — opens MetalWatch on GitHub pre-filled for this Mac."
+                            )
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 10) {
+                                if let url = report.submitURL() {
+                                    Button {
+                                        s.markMetalWatchSubmitted(for: report)
+                                        NSWorkspace.shared.open(url)
+                                    } label: {
+                                        Label("Submit to MetalWatch ↗", systemImage: "arrow.up.right.square")
+                                    }
+                                    .buttonStyle(Primary())
+                                }
+                                Button(copiedReport ? "Copied" : "Copy Report") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(report.markdown, forType: .string)
+                                    copiedReport = true
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedReport = false }
+                                }
+                                .buttonStyle(SecondaryCapsule())
+                                Button("Save .txt…") {
+                                    saveReportText(report.markdown)
+                                }
+                                .buttonStyle(SecondaryCapsule())
+                                Spacer()
+                                Button("Full details") { navigate(to: .session) }
+                                    .buttonStyle(.borderless)
+                                    .foregroundStyle(.secondary)
+                                    .font(.caption)
+                            }
+                        }
+                    }
+                }
+
                 if !s.running && !s.settings.exe.isEmpty && s.prewarmState.showsStatusCard {
                     PrewarmStatusCard(s: s)
                 }
@@ -1031,6 +1115,45 @@ struct Launcher: View {
                     }
                     PresetStrip(s: s, compact: true, onSelectCustom: openGraphicsCustom)
                 }
+                if s.showsMetalWatchCallout {
+                    Panel {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Label("Help map your Mac on MetalWatch", systemImage: "chart.bar.doc.horizontal")
+                                    .font(.headline)
+                                    .foregroundStyle(spiceGlow)
+                                Spacer()
+                                Button("Dismiss") { s.dismissMetalWatchCallout() }
+                                    .buttonStyle(.borderless)
+                                    .foregroundStyle(.secondary)
+                                    .font(.caption)
+                            }
+                            Text("Play normally (at least ~30s in-world) or run a pure FG-Off benchmark — Hayt captures rendered-only native FPS, peak RAM, and thermals so you can submit a text-only report to MetalWatch in 2 clicks.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 10) {
+                                Button {
+                                    if let issue = s.settings.problem(root: root) { s.error = issue }
+                                    else {
+                                        s.startBenchmark()
+                                        if s.running { navigate(to: .session) }
+                                    }
+                                } label: {
+                                    Label("Benchmark (FG Off)", systemImage: "stopwatch")
+                                }
+                                .buttonStyle(SecondaryCapsule())
+                                .disabled(memBlocked || gated)
+                                Button {
+                                    NSWorkspace.shared.open(BenchmarkReport.trackerHomeURL)
+                                } label: {
+                                    Label("Open MetalWatch ↗", systemImage: "arrow.up.right.square")
+                                }
+                                .buttonStyle(SecondaryCapsule())
+                            }
+                        }
+                    }
+                }
                 OptionSection(s: s, title: "Launch preferences", list: quick)
                 HStack(spacing: 12) {
                     Toggle("Keep session log in bench-logs", isOn: $s.settings.keepLog).toggleStyle(.switch)
@@ -1041,6 +1164,7 @@ struct Launcher: View {
                     }
                 }
                 Text("Changes save automatically for your next start.").font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
         .animation(.easeInOut(duration: 0.25), value: s.needsSetup)
@@ -1155,11 +1279,20 @@ struct Launcher: View {
                 switch result {
                 case .ready(let report):
                     Panel {
-                        HStack {
-                            Label("Benchmark Report (Text Only · FG Off)", systemImage: "stopwatch")
-                                .font(.headline)
-                                .foregroundStyle(spiceGlow)
+                        HStack(spacing: 8) {
+                            Label(
+                                report.frameGenMode.isEnabled
+                                    ? "Session Report (Text Only · Rendered-Only Native FPS)"
+                                    : "Benchmark Report (Text Only · FG Off)",
+                                systemImage: report.frameGenMode.isEnabled ? "speedometer" : "stopwatch"
+                            )
+                            .font(.headline)
+                            .foregroundStyle(spiceGlow)
                             Spacer()
+                            TelemetryChip(
+                                text: report.frameGenMode.shortBadge,
+                                tint: report.frameGenMode.isEnabled ? spiceGlow : ibad
+                            )
                             TelemetryChip(
                                 text: report.warmCache ? "WARM CACHE" : "COLD CACHE",
                                 icon: report.warmCache ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
@@ -1185,19 +1318,20 @@ struct Launcher: View {
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                         HStack(spacing: 10) {
+                            if let url = report.submitURL() {
+                                Button {
+                                    s.markMetalWatchSubmitted(for: report)
+                                    NSWorkspace.shared.open(url)
+                                } label: {
+                                    Label("Submit to MetalWatch ↗", systemImage: "arrow.up.right.square")
+                                }.buttonStyle(.borderedProminent)
+                            }
                             Button(copiedReport ? "Copied" : "Copy Text Report") {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(report.markdown, forType: .string)
                                 copiedReport = true
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedReport = false }
-                            }.buttonStyle(.borderedProminent)
-                            if let url = report.submitURL() {
-                                Button {
-                                    NSWorkspace.shared.open(url)
-                                } label: {
-                                    Label("Submit Benchmark ↗", systemImage: "arrow.up.right.square")
-                                }.buttonStyle(.bordered)
-                            }
+                            }.buttonStyle(.bordered)
                             Button("Save .txt…") {
                                 saveReportText(report.markdown)
                             }.buttonStyle(.bordered)
@@ -1210,21 +1344,12 @@ struct Launcher: View {
                                 .padding(.top, 6)
                         }
                     }
-                case .frameGenEnabled:
-                    Panel {
-                        Label("Benchmark report skipped: Frame Generation was active", systemImage: "info.circle")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(spiceGlow)
-                        Text("Use Benchmark (FG Off) on the Play page to capture a clean native FPS text report.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
                 case .insufficientData(let count):
                     Panel {
-                        Label("Not enough gameplay windows for a benchmark report", systemImage: "info.circle")
+                        Label("Not enough gameplay windows for a MetalWatch report", systemImage: "info.circle")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(spiceGlow)
-                        Text("Captured \(count) gameplay 5s window\(count == 1 ? "" : "s"). Play in-world for at least ~30 seconds to generate a text-only benchmark report.")
+                        Text("Captured \(count) gameplay 5s window\(count == 1 ? "" : "s"). Play in-world for at least ~30 seconds (normal play or Benchmark FG Off) to generate a text-only MetalWatch report.")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }

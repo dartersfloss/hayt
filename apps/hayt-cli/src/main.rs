@@ -11,8 +11,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -77,6 +82,12 @@ enum TopCommand {
         /// Skip automatic offline shader prewarm before launch (sets HAYT_PREWARM=0).
         #[arg(long)]
         no_prewarm: bool,
+        /// Launch in pure native FPS benchmark mode (FG off, stats enabled, 100 ms hitch threshold).
+        #[arg(long)]
+        benchmark: bool,
+        /// Skip rolling session log capture and post-session MetalWatch summary.
+        #[arg(long)]
+        no_report: bool,
         /// Optional log file path for session output.
         #[arg(long)]
         log: Option<PathBuf>,
@@ -548,6 +559,153 @@ fn default_host_cache_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(|h| PathBuf::from(h).join(".cache").join("hayt").join("cache"))
+}
+
+fn last_session_log_path_from<F>(get_env: F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    if let Some(xdg) = get_env("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("hayt").join("last-session.log"));
+    }
+    get_env("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".cache").join("hayt").join("last-session.log"))
+}
+
+fn default_last_session_log_path() -> Option<PathBuf> {
+    last_session_log_path_from(|k| std::env::var_os(k))
+}
+
+fn run_child_with_session_log(
+    cmd: &mut Command,
+    manifest_line: &str,
+    explicit_log: Option<&Path>,
+    capture_rolling: bool,
+    context_label: &str,
+) -> Result<(std::process::ExitStatus, Option<(PathBuf, bool)>)> {
+    if let Some(log_path) = explicit_log {
+        if let Some(parent) = log_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::File::create(log_path)?;
+        let _ = writeln!(file, "{manifest_line}");
+        let _ = file.flush();
+        let err_file = file.try_clone()?;
+        cmd.stdout(file).stderr(err_file);
+        let status = cmd.status().with_context(|| context_label.to_owned())?;
+        return Ok((status, Some((log_path.to_path_buf(), true))));
+    }
+
+    if capture_rolling
+        && let Some(rolling_path) = default_last_session_log_path()
+        && let Ok(()) = rolling_path
+            .parent()
+            .map(std::fs::create_dir_all)
+            .transpose()
+            .map(|_| ())
+        && let Ok(mut file) = std::fs::File::create(&rolling_path)
+    {
+        let _ = writeln!(file, "{manifest_line}");
+        let _ = file.flush();
+        let shared = Arc::new(Mutex::new(file));
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().with_context(|| context_label.to_owned())?;
+
+        let out_done = Arc::new(AtomicBool::new(false));
+        let err_done = Arc::new(AtomicBool::new(false));
+
+        if let Some(mut child_out) = child.stdout.take() {
+            let shared_out = Arc::clone(&shared);
+            let done = Arc::clone(&out_done);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                let mut stdout = std::io::stdout();
+                while let Ok(n) = child_out.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = stdout.write_all(&buf[..n]);
+                    let _ = stdout.flush();
+                    if let Ok(mut f) = shared_out.lock() {
+                        let _ = f.write_all(&buf[..n]);
+                    }
+                }
+                done.store(true, Ordering::Release);
+            });
+        } else {
+            out_done.store(true, Ordering::Release);
+        }
+
+        if let Some(mut child_err) = child.stderr.take() {
+            let shared_err = Arc::clone(&shared);
+            let done = Arc::clone(&err_done);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                let mut stderr = std::io::stderr();
+                while let Ok(n) = child_err.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = stderr.write_all(&buf[..n]);
+                    let _ = stderr.flush();
+                    if let Ok(mut f) = shared_err.lock() {
+                        let _ = f.write_all(&buf[..n]);
+                    }
+                }
+                done.store(true, Ordering::Release);
+            });
+        } else {
+            err_done.store(true, Ordering::Release);
+        }
+
+        let status = child.wait().with_context(|| context_label.to_owned())?;
+        // Drain final buffered bytes briefly without blocking on lingering background wineserver.
+        for _ in 0..15 {
+            if out_done.load(Ordering::Acquire) && err_done.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if let Ok(mut f) = shared.lock() {
+            let _ = f.flush();
+        }
+        return Ok((status, Some((rolling_path, false))));
+    }
+
+    let status = cmd.status().with_context(|| context_label.to_owned())?;
+    Ok((status, None))
+}
+
+fn print_metalwatch_summary(repo_root: &Path, log_path: &Path, explicit_log: bool) {
+    let script = repo_root.join("tools/bench/report_bench.py");
+    if !script.is_file() || !log_path.is_file() {
+        return;
+    }
+    let python = resolve_bench_python(
+        std::env::var("HAYT_BENCH_PYTHON").ok().as_deref(),
+        |p| Path::new(p).is_file(),
+    );
+    let cmd_hint = if explicit_log {
+        format!("hayt bench report \"{}\"", log_path.display())
+    } else {
+        "hayt bench report".to_owned()
+    };
+    let Ok(out) = Command::new(python)
+        .arg(&script)
+        .arg(log_path)
+        .arg("--repo")
+        .arg(repo_root)
+        .arg("--summary-only")
+        .arg("--cmd-hint")
+        .arg(&cmd_hint)
+        .output()
+    else {
+        return;
+    };
+    if out.status.success() && !out.stdout.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&out.stdout));
+    }
 }
 
 fn parse_mast_inspect_container_id(stdout: &str) -> Option<String> {
@@ -2028,6 +2186,8 @@ fn main() -> Result<ExitCode> {
             dry_run,
             no_build,
             no_prewarm,
+            benchmark,
+            no_report,
             log,
             settings_ini,
             title_args,
@@ -2035,6 +2195,15 @@ fn main() -> Result<ExitCode> {
             let mut kv = parse_kv_overrides(&overrides)?;
             if no_prewarm {
                 kv.insert("HAYT_PREWARM".to_owned(), "0".to_owned());
+            }
+            if benchmark {
+                if fg.is_none() && !kv.contains_key("HAYT_METALFX_FG") {
+                    kv.insert("HAYT_METALFX_FG".to_owned(), "0".to_owned());
+                }
+                kv.entry("HAYT_METAL_STATS".to_owned())
+                    .or_insert_with(|| "1".to_owned());
+                kv.entry("HAYT_METAL_HITCH_MS".to_owned())
+                    .or_insert_with(|| "100".to_owned());
             }
             if let Some(v) = output {
                 kv.insert("HAYT_OUTPUT".to_owned(), v);
@@ -2074,7 +2243,12 @@ fn main() -> Result<ExitCode> {
                 &allow_vars,
                 true,
             )?;
-            println!("{}", resolved.manifest_line());
+            let manifest_line = resolved.manifest_line();
+            println!("{manifest_line}");
+            let report_enabled =
+                !no_report && std::env::var("HAYT_NO_REPORT").as_deref() != Ok("1");
+            let interactive_or_bench = benchmark || std::io::stdout().is_terminal();
+            let capture_rolling = report_enabled && interactive_or_bench;
             if strict && resolved.has_conflicts() {
                 for d in &resolved.diagnostics {
                     eprintln!("config {}: {}: {}", d.severity.as_str(), d.key, d.message);
@@ -2281,16 +2455,14 @@ fn main() -> Result<ExitCode> {
                     let _ = std::fs::create_dir_all(c);
                     cmd.env("HAYT_METAL_CACHE", c);
                 }
-                if let Some(log_path) = &log {
-                    if let Some(parent) = log_path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let file = std::fs::File::create(log_path)?;
-                    let err_file = file.try_clone()?;
-                    cmd.stdout(file).stderr(err_file);
-                }
                 let mast_started_at = std::time::SystemTime::now();
-                let status = cmd.status().context("launching Mast")?;
+                let (status, captured) = run_child_with_session_log(
+                    &mut cmd,
+                    &manifest_line,
+                    log.as_deref(),
+                    capture_rolling,
+                    "launching Mast",
+                )?;
                 if let Some(container) = &mast_container {
                     let saves_root =
                         sync_mast_saves(&repo_root, &resolved, container, "sync-mast-out");
@@ -2300,6 +2472,12 @@ fn main() -> Result<ExitCode> {
                         mast_started_at,
                         log.as_deref(),
                     );
+                }
+                if report_enabled
+                    && interactive_or_bench
+                    && let Some((captured_path, is_explicit)) = captured
+                {
+                    print_metalwatch_summary(&repo_root, &captured_path, is_explicit);
                 }
                 return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
             }
@@ -2411,15 +2589,19 @@ fn main() -> Result<ExitCode> {
                     cmd.env("HAYT_CONTROLS_FILE", format!("{wine_saves}\\controls.ini"));
                 }
             }
-            if let Some(log_path) = log {
-                if let Some(parent) = log_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let file = std::fs::File::create(&log_path)?;
-                let err_file = file.try_clone()?;
-                cmd.stdout(file).stderr(err_file);
+            let (status, captured) = run_child_with_session_log(
+                &mut cmd,
+                &manifest_line,
+                log.as_deref(),
+                capture_rolling,
+                "launching ARM64 Wine",
+            )?;
+            if report_enabled
+                && interactive_or_bench
+                && let Some((captured_path, is_explicit)) = captured
+            {
+                print_metalwatch_summary(&repo_root, &captured_path, is_explicit);
             }
-            let status = cmd.status().context("launching ARM64 Wine")?;
             Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
         }
         TopCommand::Prewarm {
@@ -3440,6 +3622,46 @@ TeamIdentifier=ABCDE12345
                 ref args,
             } if subcommand == "report" && args == &["/tmp/run", "--url-only"]
         ));
+
+        let parsed_open = Cli::try_parse_from(["hayt", "bench", "report", "--open"])
+            .expect("parse hayt bench report --open");
+        assert!(matches!(
+            parsed_open.command,
+            TopCommand::Bench {
+                ref subcommand,
+                ref args,
+            } if subcommand == "report" && args == &["--open"]
+        ));
+    }
+
+    #[test]
+    fn run_parses_benchmark_and_no_report_flags() {
+        let parsed = Cli::try_parse_from(["hayt", "run", "--benchmark", "--no-report", "/tmp/title.exe"])
+            .expect("parse hayt run --benchmark --no-report");
+        assert!(matches!(
+            parsed.command,
+            TopCommand::Run {
+                benchmark: true,
+                no_report: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn last_session_log_path_honors_xdg_cache_home() {
+        let xdg = last_session_log_path_from(|k| match k {
+            "XDG_CACHE_HOME" => Some(OsString::from("/tmp/xdg-cache")),
+            "HOME" => Some(OsString::from("/tmp/home")),
+            _ => None,
+        });
+        assert_eq!(xdg, Some(PathBuf::from("/tmp/xdg-cache/hayt/last-session.log")));
+
+        let home = last_session_log_path_from(|k| match k {
+            "HOME" => Some(OsString::from("/tmp/home")),
+            _ => None,
+        });
+        assert_eq!(home, Some(PathBuf::from("/tmp/home/.cache/hayt/last-session.log")));
     }
 
     #[test]
