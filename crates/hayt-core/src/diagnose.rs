@@ -616,6 +616,12 @@ pub struct SessionLogSummary {
     pub guest_crash_exception: Option<String>,
     pub ir_misses_total: Option<u32>,
     pub gameplay_windows: u32,
+    pub hitches_total: u32,
+    pub worst_frame_ms: Option<u32>,
+    pub worst_gameplay_frame_ms: Option<u32>,
+    pub stutter_windows: u32,
+    pub pipeline_skips_total: u32,
+    pub pipeline_skip_windows: u32,
     pub snap_markers: Vec<SnapMarker>,
 }
 
@@ -704,6 +710,26 @@ pub fn parse_session_log(
             && (lower.contains("gpu=") || lower.contains("gpu_ms=") || lower.contains("frame="))
         {
             s.gameplay_windows = s.gameplay_windows.saturating_add(1);
+            if let Some(h) = extract_u32_kv(line, "hitches=") {
+                s.hitches_total = s.hitches_total.saturating_add(h);
+            }
+            let gpu_ms = extract_f64_kv(line, "gpu_ms=").or_else(|| extract_f64_kv(line, "gpu="));
+            if let Some(w) = extract_u32_kv(line, "worst_ms=") {
+                s.worst_frame_ms = Some(s.worst_frame_ms.map_or(w, |cur| cur.max(w)));
+                if gpu_ms.is_some_and(|g| g >= 5.0) {
+                    s.worst_gameplay_frame_ms =
+                        Some(s.worst_gameplay_frame_ms.map_or(w, |cur| cur.max(w)));
+                    if w >= 150 {
+                        s.stutter_windows = s.stutter_windows.saturating_add(1);
+                    }
+                }
+            }
+            if let Some(sk) = extract_u32_kv(line, "skipped=") {
+                s.pipeline_skips_total = s.pipeline_skips_total.saturating_add(sk);
+                if sk >= 20 {
+                    s.pipeline_skip_windows = s.pipeline_skip_windows.saturating_add(1);
+                }
+            }
         }
 
         if lower.contains("halting submissions")
@@ -810,6 +836,61 @@ fn extract_u32_kv(line: &str, prefix: &str) -> Option<u32> {
     } else {
         digits.parse::<u32>().ok()
     }
+}
+
+fn extract_f64_kv(line: &str, prefix: &str) -> Option<f64> {
+    let idx = line.find(prefix)?;
+    let rest = &line[idx + prefix.len()..];
+    let num: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    if num.is_empty() {
+        None
+    } else {
+        num.parse::<f64>().ok()
+    }
+}
+
+fn output_width_px(raw: &str) -> Option<u32> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if s == "4k" || s == "2160p" {
+        return Some(3840);
+    }
+    if s == "1440p" {
+        return Some(2560);
+    }
+    if s == "1080p" {
+        return Some(1920);
+    }
+    if let Some((w, _)) = s.split_once('x') {
+        return w.trim().parse::<u32>().ok();
+    }
+    None
+}
+
+fn heavy_settings_active(resolved: &ResolvedConfig) -> Vec<&'static str> {
+    let mut active = Vec::new();
+    if resolved.get("HAYT_CONSOLE").trim().eq_ignore_ascii_case("series-x") {
+        active.push("Series X");
+    }
+    let rays = resolved.get("HAYT_RAYS").trim();
+    if !rays.is_empty() && rays != "0" && !rays.eq_ignore_ascii_case("off") {
+        active.push("Ray tracing");
+    }
+    if resolved.get("HAYT_PRO").trim() == "1" {
+        active.push("Pro graphics");
+    }
+    if resolved.get("HAYT_FULL_REFLECTIONS").trim() == "1" {
+        active.push("Full reflections");
+    }
+    if output_width_px(resolved.get("HAYT_OUTPUT")).is_some_and(|w| w >= 2560) {
+        active.push("1440p+ output");
+    }
+    active
 }
 
 fn extract_exception_code(line: &str) -> Option<String> {
@@ -1304,6 +1385,49 @@ pub fn analyze_session(
         });
     }
 
+    // Rule 8b: Sustained in-game pipeline compilation skips
+    let auto_pipeline_stalls =
+        log_summary.pipeline_skips_total >= 150 || log_summary.pipeline_skip_windows >= 3;
+    if auto_pipeline_stalls {
+        findings.push(DiagnosisFinding {
+            id: "pipeline-compile-skips".to_owned(),
+            severity: FindingSeverity::Warning,
+            title: format!(
+                "In-game pipeline compilation stalls ({} skipped draw(s) across {} window(s))",
+                log_summary.pipeline_skips_total, log_summary.pipeline_skip_windows
+            ),
+            detail: "New Metal pipelines compiled during play. Run Graphics -> Prepare all pipelines (or `hayt prewarm --mode pipelines <game.exe>`) before your next launch to eliminate pipeline hitches.".to_owned(),
+            rule: "log:pipeline-skips".to_owned(),
+        });
+    }
+
+    // Rule 8c: Gameplay frame hitches / stutter
+    let auto_stutter = log_summary.hitches_total >= 3 || log_summary.stutter_windows >= 3;
+    if auto_stutter {
+        let worst_note = log_summary
+            .worst_gameplay_frame_ms
+            .or(log_summary.worst_frame_ms)
+            .map(|ms| format!(", worst {ms} ms"))
+            .unwrap_or_default();
+        let summary_counts = if log_summary.hitches_total >= 3 && log_summary.stutter_windows > 0 {
+            format!(
+                "{} hitch(es), {} stutter window(s){worst_note}",
+                log_summary.hitches_total, log_summary.stutter_windows
+            )
+        } else if log_summary.hitches_total >= 3 {
+            format!("{} hitch(es){worst_note}", log_summary.hitches_total)
+        } else {
+            format!("{} stutter window(s){worst_note}", log_summary.stutter_windows)
+        };
+        findings.push(DiagnosisFinding {
+            id: "frame-pacing-stutter".to_owned(),
+            severity: FindingSeverity::Warning,
+            title: format!("Frequent gameplay frame hitches ({summary_counts})"),
+            detail: "Multiple active gameplay windows exceeded 150 ms frame time. Check Low Power Mode, prewarm pipelines, or test frame-generation pacing switches in Troubleshoot.".to_owned(),
+            rule: "log:frame-pacing-stutter".to_owned(),
+        });
+    }
+
     // Rule 9: Non-default settings diff (RPCS3 CompatBot style)
     let mut non_default_overrides = Vec::new();
     for entry in resolved.entries.values() {
@@ -1372,6 +1496,85 @@ pub fn analyze_session(
             stale_workaround_version: stale_ver,
             risk_note,
         });
+    }
+
+    // Rule 9b: 16-18 GB unified-memory over-specced settings (e.g. Series X / 1440p+ / RT / Pro)
+    let heavy_settings = heavy_settings_active(resolved);
+    if resolved.host.ram_gb <= 18 && !heavy_settings.is_empty() {
+        findings.push(DiagnosisFinding {
+            id: "hardware-ram-overspec".to_owned(),
+            severity: FindingSeverity::Warning,
+            title: format!("Heavy settings active on a {} GB Mac", resolved.host.ram_gb),
+            detail: format!(
+                "Active settings ({}) exceed what a {} GB Mac handles smoothly and can drop FPS or run out of memory. Switch to the 16gb-safe profile for the best stability and frame rate.",
+                heavy_settings.join(", "),
+                resolved.host.ram_gb
+            ),
+            rule: "hardware:16gb-overspec".to_owned(),
+        });
+        if seen_candidate_ids.insert("profile-16gb-safe".to_owned()) {
+            pinpointed_candidates.push(TroubleshootCandidate {
+                id: "profile-16gb-safe".to_owned(),
+                title: "Switch to 16 GB Safe profile (--profile 16gb-safe)".to_owned(),
+                reason: "Hardware-tuned lowest unified-memory footprint for 16-18 GB Macs.".to_owned(),
+                env_overrides: BTreeMap::new(),
+                cli_flags: vec!["--profile".to_owned(), "16gb-safe".to_owned()],
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: false,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: true,
+            });
+        }
+    }
+
+    // Rule 9c: M1/M2 (Apple 7-8) heavy GPU settings on >18 GB Macs
+    if resolved.host.gpu_family <= 8 && resolved.host.ram_gb > 18 {
+        let mut gpu_heavy: Vec<&'static str> = heavy_settings
+            .iter()
+            .copied()
+            .filter(|s| matches!(*s, "Ray tracing" | "Pro graphics" | "Full reflections"))
+            .collect();
+        if heavy_settings.contains(&"1440p+ output")
+            && (resolved.host.chip_tier == crate::run_config::ChipTier::Base
+                || resolved.host.ram_gb <= 24)
+        {
+            gpu_heavy.push("1440p+ output");
+        }
+        if !gpu_heavy.is_empty() {
+            findings.push(DiagnosisFinding {
+                id: "hardware-gpu-overspec".to_owned(),
+                severity: FindingSeverity::Warning,
+                title: format!(
+                    "Heavy graphics settings active on M1/M2 (Apple {})",
+                    resolved.host.gpu_family
+                ),
+                detail: format!(
+                    "Active settings ({}) are demanding on Apple {} (M1/M2) GPUs and significantly lower FPS. Switch to Auto (default) for hardware-tuned performance.",
+                    gpu_heavy.join(", "),
+                    resolved.host.gpu_family
+                ),
+                rule: "hardware:apple7-8-heavy".to_owned(),
+            });
+            if seen_candidate_ids.insert("profile-auto-default".to_owned()) {
+                pinpointed_candidates.push(TroubleshootCandidate {
+                    id: "profile-auto-default".to_owned(),
+                    title: "Switch to Auto (default) for M1/M2 (--profile default)".to_owned(),
+                    reason: "Restores hardware-tuned M1/M2 defaults without heavy ray-tracing or Pro overrides.".to_owned(),
+                    env_overrides: BTreeMap::new(),
+                    cli_flags: vec!["--profile".to_owned(), "default".to_owned()],
+                    safe_mode: SafeMode::Off,
+                    cache_bypass: false,
+                    rebuilds_shaders: false,
+                    requires_confirmation: false,
+                    confirmation_prompt: None,
+                    changed_since_last_good: false,
+                    pinpointed: true,
+                });
+            }
+        }
     }
 
     // Rule 10: Last-known-good soak diff (automatic bisect substitute)
@@ -1457,7 +1660,15 @@ pub fn analyze_session(
             pinpointed: false,
         });
     }
-    soak_candidates.sort_by_key(|c| (!c.changed_since_last_good, c.rebuilds_shaders));
+    soak_candidates.sort_by_key(|c| {
+        let matches_stutter = auto_stutter
+            && symptom.is_none()
+            && SOAKING_DEFAULTS
+                .iter()
+                .find(|s| s.id == c.id)
+                .is_some_and(|s| s.symptoms.contains(&SymptomCategory::StutterOrPacing));
+        (!c.changed_since_last_good, !matches_stutter, c.rebuilds_shaders)
+    });
 
     let unclear_failure = (log_summary.gpu_errors_max > 0 || abnormal_exit) && !has_pinpointed;
 
@@ -1506,7 +1717,11 @@ pub fn analyze_session(
         TriageConfidence::Pinpointed
     } else if unclear_failure {
         TriageConfidence::Unclear
-    } else if symptom.is_some() || !changed_since_last_good.is_empty() {
+    } else if symptom.is_some()
+        || !changed_since_last_good.is_empty()
+        || auto_stutter
+        || auto_pipeline_stalls
+    {
         TriageConfidence::Suspected
     } else {
         TriageConfidence::Clean
@@ -1528,6 +1743,18 @@ pub fn analyze_session(
                 format!(
                     "Session log is clean (0 GPU errors). Top targeted checks for {}:",
                     sym.label()
+                )
+            } else if auto_stutter {
+                let worst = log_summary
+                    .worst_gameplay_frame_ms
+                    .or(log_summary.worst_frame_ms)
+                    .map(|ms| format!(" (worst {ms} ms)"))
+                    .unwrap_or_default();
+                format!("Frequent gameplay hitches detected{worst}. Top pacing checks:")
+            } else if auto_pipeline_stalls {
+                format!(
+                    "In-game pipeline compilation stalls detected ({} skipped draws). Run Prepare all pipelines before playing.",
+                    log_summary.pipeline_skips_total
                 )
             } else {
                 "Session log is clean; defaults changed since your last clean session.".to_owned()
@@ -1617,6 +1844,18 @@ impl DiagnosisReport {
             ));
             if let Some(code) = self.log_summary.exit_code {
                 out.push_str(&format!(" exit={code}"));
+            }
+            if self.log_summary.hitches_total > 0 {
+                out.push_str(&format!(" hitches={}", self.log_summary.hitches_total));
+            }
+            if self.log_summary.stutter_windows > 0 {
+                out.push_str(&format!(" stutter_windows={}", self.log_summary.stutter_windows));
+            }
+            if let Some(w) = self.log_summary.worst_gameplay_frame_ms {
+                out.push_str(&format!(" worst_gameplay_ms={w}"));
+            }
+            if self.log_summary.pipeline_skips_total > 0 {
+                out.push_str(&format!(" skipped={}", self.log_summary.pipeline_skips_total));
             }
             if !self.log_summary.snap_markers.is_empty() {
                 out.push_str(&format!(" snaps={}", self.log_summary.snap_markers.len()));
@@ -1781,6 +2020,34 @@ impl DiagnosisReport {
         out.push_str(&format!(
             "    \"gameplay_windows\": {},\n",
             self.log_summary.gameplay_windows
+        ));
+        out.push_str(&format!(
+            "    \"hitches_total\": {},\n",
+            self.log_summary.hitches_total
+        ));
+        out.push_str(&format!(
+            "    \"worst_frame_ms\": {},\n",
+            self.log_summary
+                .worst_frame_ms
+                .map_or_else(|| "null".to_owned(), |n| n.to_string())
+        ));
+        out.push_str(&format!(
+            "    \"worst_gameplay_frame_ms\": {},\n",
+            self.log_summary
+                .worst_gameplay_frame_ms
+                .map_or_else(|| "null".to_owned(), |n| n.to_string())
+        ));
+        out.push_str(&format!(
+            "    \"stutter_windows\": {},\n",
+            self.log_summary.stutter_windows
+        ));
+        out.push_str(&format!(
+            "    \"pipeline_skips_total\": {},\n",
+            self.log_summary.pipeline_skips_total
+        ));
+        out.push_str(&format!(
+            "    \"pipeline_skip_windows\": {},\n",
+            self.log_summary.pipeline_skip_windows
         ));
         out.push_str(&format!(
             "    \"snap_markers_count\": {}\n",
@@ -2064,6 +2331,28 @@ pub fn render_clean_room_issue(
     }
     if let Some(misses) = report.log_summary.ir_misses_total {
         lines.push(format!("- `ir_misses_total={misses}`"));
+    }
+    if report.log_summary.hitches_total > 0
+        || report.log_summary.stutter_windows > 0
+        || report.log_summary.pipeline_skips_total > 0
+    {
+        let mut pacing = Vec::new();
+        if report.log_summary.hitches_total > 0 {
+            pacing.push(format!("`hitches_total={}`", report.log_summary.hitches_total));
+        }
+        if report.log_summary.stutter_windows > 0 {
+            pacing.push(format!("`stutter_windows={}`", report.log_summary.stutter_windows));
+        }
+        if let Some(w) = report.log_summary.worst_gameplay_frame_ms {
+            pacing.push(format!("`worst_gameplay_frame_ms={w}`"));
+        }
+        if report.log_summary.pipeline_skips_total > 0 {
+            pacing.push(format!(
+                "`pipeline_skips_total={}` (`pipeline_skip_windows={}`)",
+                report.log_summary.pipeline_skips_total, report.log_summary.pipeline_skip_windows
+            ));
+        }
+        lines.push(format!("- Pacing/pipeline counters: {}", pacing.join(" | ")));
     }
     if let Some(snaps) = &report.snap_summary
         && (snaps.worst_blink_tile.is_some() || snaps.min_ssim.is_some())
@@ -2732,5 +3021,162 @@ mod tests {
         );
         assert_eq!(report.non_default_overrides.len(), 1);
         assert_eq!(report.non_default_overrides[0].key, "HAYT_METAL_CANONICAL_SPANS");
+    }
+
+    #[test]
+    fn auto_detects_gameplay_hitches_and_pipeline_skips_without_loading_false_positives() {
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            ..Default::default()
+        });
+
+        // 1. Loading-screen spike (gpu_ms=1.2, worst_ms=256) + single skipped=79 window stays Clean.
+        let clean_log = "\
+            metal frame summary frame=100 fps=28.7 gpu_ms=1.2 gpu_errors=0 worst_ms=256 hitches=0 skipped=0\n\
+            metal frame summary frame=250 fps=30.0 gpu_ms=29.1 gpu_errors=0 worst_ms=56 hitches=0 skipped=79\n\
+            metal frame summary frame=400 fps=30.0 gpu_ms=29.8 gpu_errors=0 worst_ms=42 hitches=0 skipped=1\n";
+        let clean_report = analyze_session(
+            clean_log,
+            None,
+            Some(0),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(clean_report.confidence, TriageConfidence::Clean);
+        assert_eq!(clean_report.log_summary.worst_frame_ms, Some(256));
+        assert_eq!(clean_report.log_summary.worst_gameplay_frame_ms, Some(56));
+        assert_eq!(clean_report.log_summary.stutter_windows, 0);
+        assert_eq!(clean_report.log_summary.pipeline_skips_total, 80);
+        assert_eq!(clean_report.log_summary.pipeline_skip_windows, 1);
+        assert!(clean_report.findings.is_empty());
+
+        // 2. Active gameplay hitches (3 windows with gpu_ms>=5 and worst_ms>=150) triggers frame-pacing-stutter.
+        let hitch_log = "\
+            metal frame summary frame=100 fps=24.0 gpu_ms=22.5 gpu_errors=0 worst_ms=180 hitches=1 skipped=0\n\
+            metal frame summary frame=250 fps=25.0 gpu_ms=24.0 gpu_errors=0 worst_ms=210 hitches=1 skipped=0\n\
+            metal frame summary frame=400 fps=23.5 gpu_ms=26.1 gpu_errors=0 worst_ms=165 hitches=1 skipped=0\n";
+        let hitch_report = analyze_session(
+            hitch_log,
+            None,
+            Some(0),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(hitch_report.confidence, TriageConfidence::Suspected);
+        assert_eq!(hitch_report.log_summary.stutter_windows, 3);
+        assert_eq!(hitch_report.log_summary.hitches_total, 3);
+        assert_eq!(hitch_report.log_summary.worst_gameplay_frame_ms, Some(210));
+        assert!(hitch_report.findings.iter().any(|f| f.id == "frame-pacing-stutter"));
+        let first_id = hitch_report.candidates.first().map(|c| c.id.as_str()).unwrap_or("");
+        assert!(
+            SOAKING_DEFAULTS
+                .iter()
+                .find(|s| s.id == first_id)
+                .is_some_and(|s| s.symptoms.contains(&SymptomCategory::StutterOrPacing)),
+            "expected StutterOrPacing candidate first, got {first_id}"
+        );
+
+        // 3. Sustained pipeline compilation skips (3 windows >= 20, total 180) triggers pipeline-compile-skips.
+        let skip_log = "\
+            metal frame summary frame=100 fps=29.5 gpu_ms=25.0 gpu_errors=0 worst_ms=55 hitches=0 skipped=60\n\
+            metal frame summary frame=250 fps=29.4 gpu_ms=25.0 gpu_errors=0 worst_ms=58 hitches=0 skipped=60\n\
+            metal frame summary frame=400 fps=29.2 gpu_ms=25.0 gpu_errors=0 worst_ms=61 hitches=0 skipped=60\n";
+        let skip_report = analyze_session(
+            skip_log,
+            None,
+            Some(0),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(skip_report.confidence, TriageConfidence::Suspected);
+        assert_eq!(skip_report.log_summary.pipeline_skips_total, 180);
+        assert_eq!(skip_report.log_summary.pipeline_skip_windows, 3);
+        assert!(skip_report.findings.iter().any(|f| f.id == "pipeline-compile-skips"));
+    }
+
+    #[test]
+    fn flags_overspecced_settings_on_16gb_and_m1_m2_without_false_positives_on_m4_max() {
+        // 1. M1 16 GB forcing Series X + 1440p -> hardware-ram-overspec + profile-16gb-safe
+        let mut m1_16_env = BTreeMap::new();
+        m1_16_env.insert("HAYT_CONSOLE".to_owned(), "series-x".to_owned());
+        m1_16_env.insert("HAYT_OUTPUT".to_owned(), "2560x1440".to_owned());
+        let m1_16_resolved = resolve(&ResolveInput {
+            host: sample_host(7, 16, WineRuntime::Arm64Mast),
+            explicit_env: m1_16_env,
+            ..Default::default()
+        });
+        let m1_16_report = analyze_session(
+            "",
+            None,
+            Some(0),
+            &m1_16_resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(m1_16_report.confidence, TriageConfidence::Pinpointed);
+        assert!(m1_16_report.findings.iter().any(|f| f.id == "hardware-ram-overspec"));
+        assert_eq!(
+            m1_16_report.candidates.first().map(|c| c.id.as_str()),
+            Some("profile-16gb-safe")
+        );
+
+        // 2. M1 24 GB forcing Ray tracing -> hardware-gpu-overspec + profile-auto-default
+        let mut m1_24_env = BTreeMap::new();
+        m1_24_env.insert("HAYT_RAYS".to_owned(), "1".to_owned());
+        let m1_24_resolved = resolve(&ResolveInput {
+            host: sample_host(7, 24, WineRuntime::Arm64Mast),
+            explicit_env: m1_24_env,
+            ..Default::default()
+        });
+        let m1_24_report = analyze_session(
+            "",
+            None,
+            Some(0),
+            &m1_24_resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(m1_24_report.confidence, TriageConfidence::Pinpointed);
+        assert!(m1_24_report.findings.iter().any(|f| f.id == "hardware-gpu-overspec"));
+        assert_eq!(
+            m1_24_report.candidates.first().map(|c| c.id.as_str()),
+            Some("profile-auto-default")
+        );
+
+        // 3. M4 Max 64 GB with Series X + 1440p + RT -> Clean (zero hardware overspec warnings)
+        let mut m4_64_env = BTreeMap::new();
+        m4_64_env.insert("HAYT_CONSOLE".to_owned(), "series-x".to_owned());
+        m4_64_env.insert("HAYT_OUTPUT".to_owned(), "2560x1440".to_owned());
+        m4_64_env.insert("HAYT_RAYS".to_owned(), "1".to_owned());
+        let m4_64_resolved = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            explicit_env: m4_64_env,
+            ..Default::default()
+        });
+        let m4_64_report = analyze_session(
+            "",
+            None,
+            Some(0),
+            &m4_64_resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(m4_64_report.confidence, TriageConfidence::Clean);
+        assert!(!m4_64_report.findings.iter().any(|f| f.id.starts_with("hardware-")));
     }
 }

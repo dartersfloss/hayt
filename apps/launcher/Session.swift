@@ -305,6 +305,17 @@ final class Session: ObservableObject {
     @Published var liveBenchmark: LiveBenchmarkStatus?
     @Published var benchmarkReport: BenchmarkReportParseResult?
     @Published var benchmarkReportDismissed = false
+    @Published var lastDiagnosis: DiagnosisReportDTO?
+    @Published var diagnosisDismissed = false
+    @Published var workaroundsState: WorkaroundsStateDTO?
+    @Published var snapArmed = false
+    @Published var lastTroubleshootCandidate: TroubleshootCandidateDTO?
+    @Published var lastSnapStatus: String?
+    @Published var cacheResetNotice: String?
+    @Published var launchPhase: LaunchPhase = .starting
+    @Published var launchElapsedText = ""
+    private var launchStartedAt: Date?
+    private var launchCancelledByUser = false
     @Published var buildMeta: BuildMeta
     @Published var metalWatchSubmittedKey = ""
     @Published var metalWatchDismissedKey = ""
@@ -349,6 +360,94 @@ final class Session: ObservableObject {
 
     var showsMetalWatchPostSessionBanner: Bool {
         !running && !settingUp && !benchmarkReportDismissed && readyBenchmarkReport != nil
+    }
+
+    var showsPostExitTriageCard: Bool {
+        !running && !settingUp && !diagnosisDismissed && (lastDiagnosis?.shouldAutoSurface == true)
+    }
+
+    var showsPostExitSnapCard: Bool {
+        !running && !settingUp && !diagnosisDismissed && !showsPostExitTriageCard && (lastDiagnosis?.hasCapturedSnaps == true)
+    }
+
+    func dismissDiagnosis() {
+        diagnosisDismissed = true
+    }
+
+    func refreshWorkarounds() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let state = TroubleshootBridge.listWorkarounds(root: root)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.workaroundsState != state {
+                    self.workaroundsState = state
+                }
+            }
+        }
+    }
+
+    func saveWorkaround(key: String, value: String, reason: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let ok = TroubleshootBridge.addWorkaround(root: root, key: key, value: value, reason: reason)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if ok {
+                    self.refreshWorkarounds()
+                    self.refreshEffectiveConfig(immediate: true)
+                } else {
+                    self.error = "Could not save workaround \(key)=\(value)."
+                }
+            }
+        }
+    }
+
+    func removeWorkaround(key: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let ok = TroubleshootBridge.removeWorkaround(root: root, key: key)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if ok {
+                    self.refreshWorkarounds()
+                    self.refreshEffectiveConfig(immediate: true)
+                } else {
+                    self.error = "Could not remove workaround \(key)."
+                }
+            }
+        }
+    }
+
+    func triggerSnapNow() {
+        guard running, !settingUp, snapArmed else { return }
+        lastSnapStatus = "Capturing 6-frame burst…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let res = TroubleshootBridge.triggerSnap(root: root, frames: 6, stride: 1)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let res {
+                    self.lastSnapStatus = "Saved \(res.label) (\(res.frames)f)"
+                } else {
+                    self.lastSnapStatus = "Snap trigger unavailable"
+                }
+            }
+        }
+    }
+
+    func resetCacheConfirmed() {
+        guard !running else { return }
+        cacheResetNotice = nil
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = TroubleshootBridge.resetCacheConfirmed(root: root)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if result.ok {
+                    self.cacheResetNotice = result.message
+                    self.lastPrewarmFingerprint = nil
+                    self.evaluatePrewarmIfNeeded()
+                } else {
+                    self.error = result.message
+                }
+            }
+        }
     }
 
     var showsMetalWatchCallout: Bool {
@@ -402,6 +501,7 @@ final class Session: ObservableObject {
         if savesShared { SavesFolder.run(root: root, ["prepare"], environment: launchEnvironment) }
         savesFolder = SavesFolder.current(environment: launchEnvironment)
         refreshEffectiveConfig(immediate: true)
+        refreshWorkarounds()
     }
 
     struct PendingSaveImport: Identifiable {
@@ -552,6 +652,31 @@ final class Session: ObservableObject {
         if running, !settingUp, let sampler = telemetrySampler, let pid = task?.processIdentifier {
             sampler.sample(rootPid: pid)
             updateLiveBenchmark(sampler: sampler)
+        }
+        if running, !settingUp {
+            let parsed = LaunchPhase.parse(output: output, hasFrameTelemetry: liveBenchmark?.latestFPS != nil)
+            if launchPhase != .inGame && parsed != launchPhase {
+                launchPhase = parsed
+            }
+            if launchPhase.isPreparing {
+                let now = Date()
+                let totalElapsed = Int(now.timeIntervalSince(launchStartedAt ?? now))
+                if totalElapsed >= 2 {
+                    if totalElapsed >= 60 {
+                        launchElapsedText = String(format: "%d:%02d", totalElapsed / 60, totalElapsed % 60)
+                    } else {
+                        launchElapsedText = "\(totalElapsed)s"
+                    }
+                } else {
+                    launchElapsedText = ""
+                }
+                status = launchPhase.title
+            } else {
+                launchElapsedText = ""
+                status = benchmarkModeActive
+                    ? "Benchmarking (FG Off)"
+                    : (snapArmed ? "Game running · Visual Snap armed" : "Game running")
+            }
         }
     }
 
@@ -740,6 +865,46 @@ final class Session: ObservableObject {
         launchAfterPrewarm = false
     }
 
+    nonisolated private static func childPIDs(of parentPid: Int32) -> [Int32] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-P", String(parentPid)]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return String(decoding: data, as: UTF8.self)
+                .split(whereSeparator: \.isNewline)
+                .compactMap { Int32($0.trimmingCharacters(in: .whitespaces)) }
+        } catch {
+            return []
+        }
+    }
+
+    nonisolated private static func terminateProcessTree(rootPid: Int32) {
+        for child in childPIDs(of: rootPid) {
+            terminateProcessTree(rootPid: child)
+        }
+        _ = Darwin.kill(rootPid, SIGTERM)
+    }
+
+    /// Cancel an in-progress pre-launch build or shader prep cleanly (terminating the full child tree).
+    func cancelPreparingLaunch() {
+        guard running, !settingUp, launchPhase.isPreparing, let p = task else { return }
+        launchCancelledByUser = true
+        status = "Cancelling…"
+        let rootPid = p.processIdentifier
+        DispatchQueue.global(qos: .userInitiated).async {
+            Self.terminateProcessTree(rootPid: rootPid)
+            if p.isRunning {
+                p.terminate()
+            }
+        }
+    }
+
     func cancelBackgroundPrewarm(resetToIdle: Bool = false) {
         prewarmTimer?.invalidate()
         prewarmTimer = nil
@@ -788,6 +953,34 @@ final class Session: ObservableObject {
 
     func startBenchmark() {
         start(benchmarkMode: true)
+    }
+
+    func startTroubleshoot(options: TroubleshootLaunchOptions, candidate: TroubleshootCandidateDTO? = nil) {
+        guard !running else { return }
+        if let issue = settings.problem(root: root) { error = issue; return }
+        if needsSetup { error = "Missing components. See System for setup instructions."; return }
+        let switchingAwayFromMast = options.runtimeOverride != nil && options.runtimeOverride != "mast"
+        if mastUpgradeBlocksPlay && !switchingAwayFromMast {
+            error = "Mast \(Settings.recommendedMastVersion) or newer is required. Upgrade Mast before playing."
+            return
+        }
+        if fsrUpdateBlocksPlay {
+            error = "FSR 4 v5.3 update required. Reinstall FSR 4 in System, or switch Graphics → Upscaler to MetalFX temporal."
+            return
+        }
+        if isMemoryHardBlocked && options.profileOverride != "16gb-safe" && options.extraOverrides["HAYT_RAYS"] != "0" {
+            error = "This configuration exceeds your Mac’s GPU memory limit. Switch to a lower-memory profile, or enable Allow launches over memory limit in Advanced."
+            return
+        }
+        snapArmed = options.armSnap
+        lastSnapStatus = nil
+        lastTroubleshootCandidate = candidate
+        run(
+            settings.process(root: root, troubleshoot: options),
+            setup: false,
+            benchmarkMode: false,
+            isGameplaySession: true
+        )
     }
 
     func setup() {
@@ -891,7 +1084,13 @@ final class Session: ObservableObject {
             if isGameplaySession {
                 benchmarkReport = nil
                 benchmarkReportDismissed = false
+                lastDiagnosis = nil
+                diagnosisDismissed = false
+                lastSnapStatus = nil
+            } else {
+                snapArmed = false
             }
+            let wasSnapArmed = isGameplaySession && snapArmed
             liveBenchmark = nil
             benchmarkModeActive = benchmarkMode
             telemetrySampler = nil
@@ -905,7 +1104,9 @@ final class Session: ObservableObject {
                     guard let self else { return }
                     self.timer?.invalidate()
                     self.refresh()
-                    if isGameplaySession, let sampler = self.telemetrySampler, let logURL = self.log {
+                    let wasCancelled = self.launchCancelledByUser
+                    self.launchCancelledByUser = false
+                    if !wasCancelled, isGameplaySession, let sampler = self.telemetrySampler, let logURL = self.log {
                         let finalSnapshot = sampler.finish(rootPid: nil)
                         if finalSnapshot.peakProcessTreeBytes > 0 {
                             let peakGB = Double(finalSnapshot.peakProcessTreeBytes) / 1_073_741_824.0
@@ -923,7 +1124,27 @@ final class Session: ObservableObject {
                             benchmarkModeLaunch: self.benchmarkModeActive
                         )
                         self.benchmarkReportDismissed = false
+                        let diagProfile = self.settings.selectedProfile
+                        let diagOverrides = self.settings.launchEnvironment(fsrInstalled: self.fsrInstalled)
+                        DispatchQueue.global(qos: .utility).async { [weak self] in
+                            let diag = TroubleshootBridge.diagnose(
+                                root: root,
+                                logPath: logURL,
+                                profile: diagProfile,
+                                overrides: diagOverrides,
+                                includeSnaps: wasSnapArmed
+                            )
+                            DispatchQueue.main.async {
+                                guard let self else { return }
+                                self.lastDiagnosis = diag
+                                self.diagnosisDismissed = false
+                            }
+                        }
                     }
+                    self.snapArmed = false
+                    self.launchPhase = .starting
+                    self.launchElapsedText = ""
+                    self.launchStartedAt = nil
                     self.telemetrySampler = nil
                     self.benchmarkModeActive = false
                     self.liveBenchmark = nil
@@ -932,6 +1153,7 @@ final class Session: ObservableObject {
                     self.settingUp = false
                     self.setupKind = nil
                     self.setupProgress = nil
+                    self.refreshWorkarounds()
                     self.refreshInstallState(invalidateCache: true) { [weak self] in
                         guard let self else { return }
                         if setup && proc.terminationStatus == 0 {
@@ -942,25 +1164,36 @@ final class Session: ObservableObject {
                             self.evaluatePrewarmIfNeeded()
                         }
                     }
-                    self.status = proc.terminationStatus == 0 ? (setup ? "Setup complete" : "Session ended") : "Exit code \(proc.terminationStatus)"
-                    if proc.terminationStatus != 0 { self.error = "Hayt stopped. See Session for details.\n\n" + String(self.output.suffix(450)) }
+                    self.status = wasCancelled
+                        ? "Launch cancelled"
+                        : (proc.terminationStatus == 0 ? (setup ? "Setup complete" : "Session ended") : "Exit code \(proc.terminationStatus)")
+                    if !wasCancelled && proc.terminationStatus != 0 {
+                        self.error = "Hayt stopped. See Session for details.\n\n" + String(self.output.suffix(450))
+                    }
                     self.syncMemoryRefreshTimer()
                 }
             }
             try p.run()
             task = p
             output = ""
+            launchCancelledByUser = false
+            launchPhase = .starting
+            launchElapsedText = ""
+            launchStartedAt = setup ? nil : Date()
             running = true
             settingUp = setup
             syncMemoryRefreshTimer()
-            status = setup ? "Setting up" : (benchmarkMode ? "Benchmarking (FG Off)" : "Running")
+            status = setup ? "Setting up" : (benchmarkMode ? "Starting benchmark…" : LaunchPhase.starting.title)
             if isGameplaySession {
                 let sampler = LiveTelemetrySampler()
                 sampler.start(rootPid: p.processIdentifier)
                 telemetrySampler = sampler
                 updateLiveBenchmark(sampler: sampler)
             }
-            timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.refresh()
+            }
+            timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.refresh() }
             }
         } catch { self.error = error.localizedDescription }

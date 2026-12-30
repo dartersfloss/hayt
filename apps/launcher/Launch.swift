@@ -643,6 +643,18 @@ extension Settings {
     }
 }
 
+/// Temporary non-mutating launch flags for troubleshooting test runs (Safe Mode,
+/// surgical single-flag tests, local visual snaps, or confirmed cache-bypass runs).
+struct TroubleshootLaunchOptions: Equatable {
+    var safeMode: String? = nil          // "fast" (--safe) or "full" (--safe-full --yes)
+    var resetCacheConfirmed: Bool = false // --reset-cache --yes (caller must confirm first)
+    var noWorkarounds: Bool = false       // --no-workarounds
+    var armSnap: Bool = false             // --snap
+    var profileOverride: String? = nil    // optional temporary --profile override
+    var runtimeOverride: String? = nil    // optional temporary --runtime override
+    var extraOverrides: [String: String] = [:] // temporary --set KEY=VAL overrides
+}
+
 struct Settings: Codable {
     var exe = ""
     var folder = ""
@@ -1147,7 +1159,42 @@ struct Settings: Codable {
         return p
     }
 
-    func process(root: URL, prepareRecent: Bool = false, prewarmMode: String? = nil, benchmarkMode: Bool = false) -> Process {
+    /// Build `hayt` CLI arguments for a temporary troubleshooting test launch without
+    /// modifying the user's saved launcher settings.
+    func troubleshootCLIArguments(for options: TroubleshootLaunchOptions) -> [String] {
+        let profile = (options.profileOverride?.isEmpty == false) ? options.profileOverride! : selectedProfile
+        var args = ["run", "--profile", profile]
+        if let runtime = options.runtimeOverride, !runtime.isEmpty {
+            args += ["--runtime", runtime]
+        }
+        if options.safeMode == "fast" {
+            args.append("--safe")
+        } else if options.safeMode == "full" {
+            args += ["--safe-full", "--yes"]
+        }
+        if options.resetCacheConfirmed {
+            args += ["--reset-cache", "--yes"]
+        }
+        if options.noWorkarounds {
+            args.append("--no-workarounds")
+        }
+        if options.armSnap {
+            args.append("--snap")
+        }
+        for (k, v) in options.extraOverrides.sorted(by: { $0.key < $1.key }) where !k.isEmpty {
+            args += ["--set", "\(k)=\(v)"]
+        }
+        args.append(exe)
+        return args
+    }
+
+    func process(
+        root: URL,
+        prepareRecent: Bool = false,
+        prewarmMode: String? = nil,
+        benchmarkMode: Bool = false,
+        troubleshoot: TroubleshootLaunchOptions? = nil
+    ) -> Process {
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = RunConfigBridge.cliBinary(root: root) ?? root.appendingPathComponent("target/release/hayt")
@@ -1155,6 +1202,8 @@ struct Settings: Codable {
             p.arguments = ["prewarm", "--profile", selectedProfile, "--mode", mode, exe]
         } else if prepareRecent {
             p.arguments = ["prewarm", "--profile", selectedProfile, "--mode", "recent", exe]
+        } else if let ts = troubleshoot {
+            p.arguments = troubleshootCLIArguments(for: ts)
         } else {
             p.arguments = Array(arguments.dropFirst())
         }
@@ -1171,7 +1220,26 @@ struct Settings: Codable {
                 launch["HAYT_FRAME_RATE"] = "120"
             }
         }
-        launch["HAYT_ARM64_TRANSLATOR"] = effectiveTranslator(root: root)
+        if let ts = troubleshoot, prewarmMode == nil && !prepareRecent {
+            if let prof = ts.profileOverride, !prof.isEmpty {
+                for key in Self.presetControlledKeys {
+                    launch.removeValue(forKey: key)
+                }
+                for key in ["HAYT_RAYS", "RAYS", "HAYT_CONSOLE", "HAYT_OUTPUT", "HAYT_PRO", "HAYT_FULL_REFLECTIONS"] {
+                    launch.removeValue(forKey: key)
+                }
+            }
+            for (k, v) in ts.extraOverrides where !k.isEmpty {
+                launch[k] = v
+            }
+            if let runtime = ts.runtimeOverride, !runtime.isEmpty {
+                launch["HAYT_ARM64_TRANSLATOR"] = runtime
+            } else {
+                launch["HAYT_ARM64_TRANSLATOR"] = effectiveTranslator(root: root)
+            }
+        } else {
+            launch["HAYT_ARM64_TRANSLATOR"] = effectiveTranslator(root: root)
+        }
         launch["HAYT_REPO_ROOT"] = root.path
         p.environment = launch
         return p

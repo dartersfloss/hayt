@@ -2507,7 +2507,7 @@ static BOOL present_mtl4_body_impl(
                 (filter == 1 && present_linear_pipeline && !scaled) ? present_linear_pipeline : pipeline,
                 ov_shot, overlay_pipeline,
                 frame_id, paired_shot_path, real_retain, &real_unres, &vshot_tex, &vshot_path);
-        } else if (!visual_shot_fg_enabled()) {
+        } else {
             visual_shot_encode_mtl4(cb_r4, at_v, at_f, scaled ?: plane,
                 (filter == 1 && present_linear_pipeline && !scaled) ? present_linear_pipeline : pipeline,
                 ov_shot, overlay_pipeline,

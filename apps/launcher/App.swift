@@ -41,7 +41,7 @@ struct HaytApp: App {
 enum Page: String, CaseIterable {
     case play = "Play", graphics = "Graphics", controls = "Controls"
     case presets = "Configs"
-    case system = "System", session = "Session", advanced = "Advanced", support = "Help"
+    case system = "System", session = "Session", advanced = "Advanced", troubleshoot = "Troubleshoot"
     var icon: String {
         switch self {
         case .play: "play.fill"
@@ -51,7 +51,7 @@ enum Page: String, CaseIterable {
         case .system: "macwindow"
         case .session: "text.alignleft"
         case .advanced: "slider.horizontal.3"
-        case .support: "questionmark.circle"
+        case .troubleshoot: "stethoscope"
         }
     }
     var subtitle: String {
@@ -63,7 +63,7 @@ enum Page: String, CaseIterable {
         case .system: "Runtimes, executable paths, and shared saves folder"
         case .session: "Live process output and reproducible launch command"
         case .advanced: "Display compatibility, memory overrides, and experimental switches"
-        case .support: "First-run notes, troubleshooting guides, and issues"
+        case .troubleshoot: "Targeted fixes, Safe Mode, glitch capture, and issue reporting"
         }
     }
     static let primaryPages: [Page] = [.play, .graphics, .controls]
@@ -92,6 +92,8 @@ struct Launcher: View {
     @ViewState private var showLaunchActions = false
     @ViewState private var pendingGraphicsCustomScroll = false
     @ViewState private var highlightCoreGraphics = false
+    @ViewState private var hoveredPage: Page? = nil
+    @ViewState private var hoveredCommunity: String? = nil
     static let radicleRID = "rad:zGeax8ekE8HBitQ4gYkBPx6ihY3P"
     static let radicleURL = URL(string: "https://radicle.network/nodes/radicle.blackprism.org/rad%3AzGeax8ekE8HBitQ4gYkBPx6ihY3P")!
     static let fluxerURL = URL(string: "https://fluxer.gg/C15r386e")!
@@ -102,7 +104,6 @@ struct Launcher: View {
     var body: some View {
         HStack(spacing: 0) {
             sidebar
-                .transaction { $0.animation = nil }
             VStack(spacing: 0) {
                 header
                 Divider().overlay(Color.white.opacity(0.06))
@@ -239,7 +240,13 @@ struct Launcher: View {
                                     case .system: system
                                     case .session: session
                                     case .advanced: advanced
-                                    case .support: support
+                                    case .troubleshoot:
+                                        TroubleshootPage(
+                                            s: s,
+                                            rootURL: root,
+                                            onLaunched: { if s.running { navigate(to: .session) } },
+                                            onOpenFile: { openFile($0) }
+                                        )
                                     }
                                 }
                             }
@@ -345,6 +352,9 @@ struct Launcher: View {
                                     if s.running { navigate(to: .session) }
                                 }
                             },
+                            onTroubleshoot: {
+                                navigate(to: .troubleshoot)
+                            },
                             onPrewarmAll: {
                                 s.startBackgroundPrewarm(fullSpeed: true, mode: "pipelines")
                             },
@@ -392,7 +402,20 @@ struct Launcher: View {
             ForEach(Page.toolPages, id: \.self) { navButton($0) }
 
             Spacer()
-            navButton(.support)
+            navButton(.troubleshoot)
+
+            navLabel("COMMUNITY").padding(.top, 10)
+            VStack(spacing: 2) {
+                sidebarLink(title: "Fluxer", destination: Self.fluxerURL, help: "Join the Hayt community on Fluxer") {
+                    FluxerMark(size: 16)
+                }
+                sidebarLink(title: "GitHub Issues", destination: URL(string: "https://github.com/dartersfloss/hayt/issues")!, help: "Report a bug or request a feature on GitHub") {
+                    GitHubMark(size: 16)
+                }
+                sidebarLink(title: "Radicle Mirror", destination: Self.radicleURL, help: "Browse decentralized mirror on Radicle (\(Self.radicleRID))") {
+                    RadicleMark(size: 16)
+                }
+            }
 
             HStack(spacing: 8) {
                 let statusColor: Color = s.running ? spice : s.needsSetup ? .orange : ibad
@@ -449,6 +472,41 @@ struct Launcher: View {
             .padding(.bottom, 2)
     }
 
+    func sidebarLink<Icon: View>(
+        title: String,
+        destination: URL,
+        help: String,
+        @ViewBuilder icon: () -> Icon
+    ) -> some View {
+        let hovered = hoveredCommunity == title
+        return Link(destination: destination) {
+            HStack(spacing: 10) {
+                icon()
+                    .frame(width: 18)
+                Text(title)
+                    .font(.callout)
+                    .foregroundStyle(.white.opacity(hovered ? 0.96 : 0.78))
+                Spacer()
+                Image(systemName: "arrow.up.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white.opacity(hovered ? 0.76 : 0.34))
+                    .offset(x: hovered ? 1.5 : 0, y: hovered ? -1.5 : 0)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .contentShape(Rectangle())
+            .background(hovered ? Color.white.opacity(0.065) : .clear, in: RoundedRectangle(cornerRadius: 9))
+            .animation(.easeInOut(duration: 0.14), value: hovered)
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            withAnimation(.easeInOut(duration: 0.14)) {
+                hoveredCommunity = inside ? title : (hoveredCommunity == title ? nil : hoveredCommunity)
+            }
+        }
+        .help(help)
+    }
+
     private func navigate(to target: Page) {
         if !globalSearch.isEmpty { globalSearch = "" }
         if reset { reset = false }
@@ -490,24 +548,46 @@ struct Launcher: View {
 
     func navButton(_ item: Page) -> some View {
         let selected = item == page
+        let hovered = hoveredPage == item
         return Button { navigate(to: item) } label: {
             HStack(spacing: 10) {
                 Capsule()
-                    .fill(selected ? spice : .clear)
+                    .fill(selected ? spice : (hovered ? spice.opacity(0.45) : .clear))
                     .frame(width: 3, height: 18)
+                    .scaleEffect(y: selected ? 1.0 : (hovered ? 0.65 : 0.01), anchor: .center)
                 Image(systemName: item.icon)
                     .frame(width: 18)
-                    .foregroundStyle(selected ? spiceGlow : .white.opacity(0.62))
+                    .foregroundStyle(selected ? spiceGlow : (hovered ? .white.opacity(0.88) : .white.opacity(0.62)))
                 Text(item.rawValue)
                     .fontWeight(selected ? .semibold : .regular)
-                    .foregroundStyle(selected ? .white : .white.opacity(0.76))
+                    .foregroundStyle(selected ? .white : (hovered ? .white.opacity(0.95) : .white.opacity(0.76)))
                 Spacer()
+                if item == .troubleshoot {
+                    if s.showsPostExitTriageCard {
+                        Circle().fill(coralAlert).frame(width: 6, height: 6)
+                    } else if s.showsPostExitSnapCard {
+                        Circle().fill(ibad).frame(width: 6, height: 6)
+                    } else if !(s.workaroundsState?.workarounds.isEmpty ?? true) {
+                        Circle().fill(spiceGlow).frame(width: 6, height: 6)
+                    }
+                }
             }
-            .padding(.trailing, 10).padding(.leading, 4).padding(.vertical, 8)
+            .padding(.trailing, 10).padding(.leading, 4)
+            .frame(height: 34)
             .contentShape(Rectangle())
-            .background(selected ? spice.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 9))
+            .background(
+                selected ? spice.opacity(0.14) : (hovered ? Color.white.opacity(0.065) : .clear),
+                in: RoundedRectangle(cornerRadius: 9)
+            )
+            .animation(.easeInOut(duration: 0.14), value: hovered)
+            .animation(.easeInOut(duration: 0.16), value: selected)
         }
         .buttonStyle(.plain)
+        .onHover { inside in
+            withAnimation(.easeInOut(duration: 0.14)) {
+                hoveredPage = inside ? item : (hoveredPage == item ? nil : hoveredPage)
+            }
+        }
     }
 
     var header: some View {
@@ -546,7 +626,7 @@ struct Launcher: View {
             .padding(.vertical, 6)
             .background(basaltRaised, in: Capsule())
             .overlay(Capsule().stroke(.white.opacity(0.08), lineWidth: 1))
-            if page != .support && page != .session && page != .presets && page != .play {
+            if page != .troubleshoot && page != .session && page != .presets && page != .play {
                 Button("Reset all") { reset = true }
                     .buttonStyle(.link)
                     .font(.caption)
@@ -727,7 +807,7 @@ struct Launcher: View {
             Spacer()
             Link(destination: Self.fluxerURL) {
                 HStack(spacing: 5) {
-                    Image(systemName: "bubble.left.and.bubble.right")
+                    FluxerMark(size: 11)
                     Text("FLUXER ↗")
                 }
                 .font(.system(size: 10, weight: .bold))
@@ -741,7 +821,7 @@ struct Launcher: View {
             .help("Join the Hayt community on Fluxer")
             Link(destination: Self.radicleURL) {
                 HStack(spacing: 5) {
-                    Image(systemName: "network")
+                    RadicleMark(size: 11)
                     Text("RADICLE ↗")
                 }
                 .font(.system(size: 10, weight: .bold))
@@ -775,6 +855,19 @@ struct Launcher: View {
                 let gated = !s.running && !updateBlocked && !s.settings.exe.isEmpty && !memBlocked && s.prewarmState.showsStatusCard
                 if s.setupJustCompleted {
                     SetupCompleteBanner(s: s)
+                }
+                if s.showsPostExitTriageCard, let diag = s.lastDiagnosis {
+                    PostExitTriageCard(s: s, report: diag) {
+                        navigate(to: .troubleshoot)
+                    }
+                }
+                if s.showsPostExitSnapCard, let diag = s.lastDiagnosis, let snap = diag.snap_summary {
+                    PostExitSnapCard(s: s, snap: snap) {
+                        navigate(to: .troubleshoot)
+                    }
+                }
+                ActiveWorkaroundsBanner(s: s) {
+                    navigate(to: .troubleshoot)
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     playHeroHeader
@@ -841,10 +934,66 @@ struct Launcher: View {
                             .disabled(memBlocked || gated)
                             .help("Launch with Frame Generation off and stats enabled for a pure native FPS MetalWatch report (zero game files or screenshots).")
                         }
+                        if !s.running && !updateBlocked {
+                            Button {
+                                navigate(to: .troubleshoot)
+                            } label: {
+                                Label("Troubleshoot", systemImage: "stethoscope")
+                            }
+                            .buttonStyle(SecondaryCapsule())
+                            .help("Open Troubleshooter, Safe Mode, and Glitch Capture (Shift+F9 / Option+Shift+S).")
+                        }
                         if !s.settings.exe.isEmpty {
                             Button("Change game…") { s.choose("exe") }.buttonStyle(SecondaryCapsule())
                         }
                     }.padding(.top, 8)
+                    if s.running && !s.settingUp && s.launchPhase.isPreparing {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(spiceGlow)
+                                Text(s.launchPhase.title)
+                                    .font(.callout.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                if let badge = s.launchPhase.badgeText {
+                                    Text(badge)
+                                        .font(.caption.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(spiceGlow)
+                                }
+                                if !s.launchElapsedText.isEmpty {
+                                    Text("· \(s.launchElapsedText)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.white.opacity(0.62))
+                                }
+                                Spacer()
+                                Button("View live log") { navigate(to: .session) }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                Button("Cancel") { s.cancelPreparingLaunch() }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
+                            if let frac = s.launchPhase.progressFraction {
+                                ProgressView(value: frac)
+                                    .progressViewStyle(.linear)
+                                    .tint(spice)
+                            } else {
+                                ProgressView()
+                                    .progressViewStyle(.linear)
+                                    .tint(spice)
+                            }
+                            Text(s.launchPhase.detail)
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.76))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(obsidian.opacity(0.62), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(spice.opacity(0.32), lineWidth: 1))
+                        .padding(.top, 4)
+                    }
                 }
                 .padding(26)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1272,7 +1421,29 @@ struct Launcher: View {
                         TelemetryChip(text: live.thermalLabel, icon: "thermometer.medium")
                         TelemetryChip(text: "GPU errors: \(live.gpuErrors)", tint: live.gpuErrors == 0 ? ibad : .red)
                         Spacer()
+                        if s.snapArmed {
+                            if let snapMsg = s.lastSnapStatus {
+                                TelemetryChip(text: snapMsg, icon: "camera.viewfinder", tint: ibad)
+                            }
+                            Button {
+                                s.triggerSnapNow()
+                            } label: {
+                                Label("Capture Glitch (6f)", systemImage: "camera.shutter.button")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
                     }
+                }
+            }
+            if s.showsPostExitTriageCard, let diag = s.lastDiagnosis {
+                PostExitTriageCard(s: s, report: diag) {
+                    navigate(to: .troubleshoot)
+                }
+            }
+            if s.showsPostExitSnapCard, let diag = s.lastDiagnosis, let snap = diag.snap_summary {
+                PostExitSnapCard(s: s, snap: snap) {
+                    navigate(to: .troubleshoot)
                 }
             }
             if !s.running, !s.settingUp, let result = s.benchmarkReport {
@@ -1355,10 +1526,52 @@ struct Launcher: View {
                     }
                 }
             }
+            if s.running && !s.settingUp && s.launchPhase.isPreparing {
+                Panel {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(spiceGlow)
+                            Text(s.launchPhase.title)
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(.white)
+                            if let badge = s.launchPhase.badgeText {
+                                Text(badge)
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(spiceGlow)
+                            }
+                            if !s.launchElapsedText.isEmpty {
+                                Text("· \(s.launchElapsedText)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Cancel") { s.cancelPreparingLaunch() }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
+                        if let frac = s.launchPhase.progressFraction {
+                            ProgressView(value: frac)
+                                .progressViewStyle(.linear)
+                                .tint(spice)
+                        } else {
+                            ProgressView()
+                                .progressViewStyle(.linear)
+                                .tint(spice)
+                        }
+                        Text(s.launchPhase.detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
             Panel {
                 HStack {
                     Text(s.status).font(.title3.bold())
                     Spacer()
+                    Button("Troubleshoot") { navigate(to: .troubleshoot) }
                     if let log = s.log {
                         Button("Show log in Finder") { NSWorkspace.shared.activateFileViewerSelecting([log]) }
                     }
@@ -1452,32 +1665,6 @@ struct Launcher: View {
                     }
                 }
             }.padding(.top, 8)
-        }
-    }
-
-    var support: some View {
-        Group {
-            heading("First start")
-            Panel { Text(shaderAdvice).lineSpacing(3).fixedSize(horizontal: false, vertical: true) }
-            heading("Troubleshooting")
-            Panel {
-                Text("Check System for missing components. For a persistent black window, try disabling Retina resolution under Advanced. Keep a session log on Play to investigate crashes.")
-                HStack {
-                    Button("Mac guide") { openFile("docs/macos.md") }
-                    Button("Tuning guide") { openFile("docs/tuning.md") }
-                    Button("View session") { navigate(to: .session) }
-                }
-            }
-            heading("Community & Feedback")
-            Panel {
-                Text("Join the Hayt community on Fluxer, report bugs, or follow development on GitHub and the Radicle mirror.")
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 14) {
-                    Link("Join Fluxer community ↗", destination: Self.fluxerURL)
-                    Link("Report an issue on GitHub ↗", destination: URL(string: "https://github.com/dartersfloss/hayt/issues")!)
-                    Link("Browse mirror on Radicle ↗", destination: Self.radicleURL)
-                }
-            }
         }
     }
 }

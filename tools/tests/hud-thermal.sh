@@ -184,10 +184,14 @@ int main(void)
         uint32_t w_hdr_idle = test_state("hud-redstone-hdr-armed", &s7);
         check(w_hdr_idle == w_hdr, "armed HDR badge matches active HDR width");
 
+        struct hud_state s8 = s2;
+        strcpy(s8.snap_badge_str, "SNAP SAVED (6f)");
+        test_state("hud-snap-toast", &s8);
+
         // 4. Compile live Metal shader library from PRESENT_SOURCE
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
-            printf("hud-thermal.sh: ok (live thermal=%d [%s], 7 Retina HUD states rasterized, no Metal device)\n",
+            printf("hud-thermal.sh: ok (live thermal=%d [%s], 8 Retina HUD states rasterized, no Metal device)\n",
                    level, hud_thermal_name(level));
             return 0;
         }
@@ -201,7 +205,7 @@ int main(void)
         check([lib newFunctionWithName:@"fps_hud_vertex"] != nil, "fps_hud_vertex present");
         check([lib newFunctionWithName:@"fps_hud_fragment"] != nil, "fps_hud_fragment present");
 
-        printf("hud-thermal.sh: ok (live thermal=%d [%s], 7 Retina HUD states rasterized, PRESENT_SOURCE compiled)\n",
+        printf("hud-thermal.sh: ok (live thermal=%d [%s], 8 Retina HUD states rasterized, PRESENT_SOURCE compiled)\n",
                level, hud_thermal_name(level));
     }
     return 0;

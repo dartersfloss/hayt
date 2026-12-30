@@ -58,7 +58,7 @@ step "Redstone converter self-tests (no AMD file)"
 step "Bailout-safe live smoke harness self-tests"
 PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" tools/tests/live-smoke.py --self-test
 
-step "Swift launcher unit test suites (BindingTests, Updates, CommunityTests, Launcher, BenchmarkReportTests)"
+step "Swift launcher unit test suites (BindingTests, Updates, CommunityTests, Launcher, BenchmarkReportTests, TroubleshootTests)"
 swiftc apps/launcher/Bindings.swift tools/tests/BindingTests.swift -o "$TMP/binding-tests"
 "$TMP/binding-tests"
 swiftc apps/launcher/Update.swift tools/tests/Updates.swift -o "$TMP/update-tests"
@@ -72,8 +72,11 @@ swiftc apps/launcher/Bindings.swift apps/launcher/Launch.swift apps/launcher/Run
 swiftc apps/launcher/Bindings.swift apps/launcher/Launch.swift apps/launcher/RunConfig.swift \
     apps/launcher/BenchmarkReport.swift tools/tests/BenchmarkReportTests.swift -o "$TMP/benchmark-report-tests"
 "$TMP/benchmark-report-tests"
+swiftc apps/launcher/Bindings.swift apps/launcher/Launch.swift apps/launcher/RunConfig.swift \
+    apps/launcher/TroubleshootModel.swift tools/tests/TroubleshootTests.swift -o "$TMP/troubleshoot-tests"
+"$TMP/troubleshoot-tests"
 
-step "Full 15-file SwiftUI launcher type-check"
+step "Full 17-file SwiftUI launcher type-check"
 if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
     SWIFTC_CHECK="env DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swiftc"
 else
@@ -95,7 +98,9 @@ $SWIFTC_CHECK \
     apps/launcher/App.swift \
     apps/launcher/CommunityModel.swift \
     apps/launcher/Community.swift \
-    apps/launcher/BenchmarkReport.swift
+    apps/launcher/BenchmarkReport.swift \
+    apps/launcher/TroubleshootModel.swift \
+    apps/launcher/Troubleshoot.swift
 
 for test_script in \
     tools/tests/bridge-config-apply.sh \

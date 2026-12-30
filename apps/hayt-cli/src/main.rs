@@ -2666,7 +2666,7 @@ fn post_run_diagnose_and_record(
     let exit_code = status.code();
     let summary = parse_session_log(&log_text, crash_tail, exit_code);
 
-    // Update last_known_good after a clean normal gameplay session (>= ~60s, 0 GPU errors).
+    // Update last_known_good after a clean normal gameplay session (>= ~60s, 0 GPU errors, low hitches).
     if status.success()
         && safe_mode == SafeMode::Off
         && !reset_cache
@@ -2674,6 +2674,8 @@ fn post_run_diagnose_and_record(
         && summary.gpu_errors_max == 0
         && !summary.mtl4_halted
         && !summary.oom_detected
+        && summary.hitches_total < 3
+        && summary.stutter_windows < 3
         && summary.gameplay_windows >= 12
         && let Some(path) = default_workarounds_path()
     {
@@ -3317,14 +3319,14 @@ fn main() -> Result<ExitCode> {
             }
             if let Some(ref sdir) = snap_dir_display {
                 eprintln!(
-                    "hayt: visual snap armed -> run `hayt snap` in another terminal to capture a 6-frame local burst into {}",
+                    "hayt: visual snap armed -> press Shift+F9 or Option+Shift+S in game (or run `hayt snap` in another terminal) to capture a 6-frame local burst into {}",
                     sdir.display()
                 );
             }
             let report_enabled =
                 !no_report && std::env::var("HAYT_NO_REPORT").as_deref() != Ok("1");
             let interactive_or_bench = benchmark || std::io::stdout().is_terminal();
-            let capture_rolling = report_enabled && interactive_or_bench;
+            let capture_rolling = report_enabled;
             if strict && resolved.has_conflicts() {
                 for d in &resolved.diagnostics {
                     eprintln!("config {}: {}: {}", d.severity.as_str(), d.key, d.message);

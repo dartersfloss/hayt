@@ -361,16 +361,24 @@ static void press_down(NSEvent *event, uint32_t bit, int pressure)
 
 static int hud_key_monitor_installed;
 static void fps_overlay_toggle_hotkey(void);
+static int visual_shot_trigger_hotkey(void);
 static void install_hud_key_monitor_main(void)
 {
     if (hud_key_monitor_installed) return;
     hud_key_monitor_installed = 1;
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
-        if (event.keyCode == 101 && !event.isARepeat) { // F9
-            NSEventModifierFlags mods = event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption);
-            if (mods == 0) {
+        if (!event.isARepeat) {
+            NSEventModifierFlags mods = event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
+            if (event.keyCode == 101 && mods == 0) { // F9: toggle FPS HUD
                 fps_overlay_toggle_hotkey();
                 return nil;
+            }
+            // Shift+F9 or Option+Shift+S (MacBook-friendly): trigger local 6-frame visual snap burst when armed.
+            if ((event.keyCode == 101 && mods == NSEventModifierFlagShift)
+                || (event.keyCode == 1 && mods == (NSEventModifierFlagOption | NSEventModifierFlagShift))) {
+                if (visual_shot_trigger_hotkey()) {
+                    return nil;
+                }
             }
         }
         return event;
