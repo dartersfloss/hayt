@@ -517,8 +517,8 @@ final class Session: ObservableObject {
     func evaluatePrewarmIfNeeded() {
         let shaderKey = (effectiveConfig?.shader_hash).flatMap { $0.isEmpty ? nil : $0 } ?? settings.selectedProfile
         let cacheDir = settings.extra["HAYT_CACHE_DIR"] ?? ""
-        let fingerprint = "\(settings.exe)|\(activeTranslator)|\(cacheDir)|\(settings.prewarmDisabled)|\(isMemoryHardBlocked)|\(shaderKey)"
-        if needsSetup || settings.exe.isEmpty || settings.problem(root: root) != nil || settings.prewarmDisabled || isMemoryHardBlocked {
+        let fingerprint = "\(settings.exe)|\(activeTranslator)|\(cacheDir)|\(settings.prewarmDisabled)|\(isMemoryHardBlocked)|\(mastUpgradeBlocksPlay)|\(fsrUpdateBlocksPlay)|\(shaderKey)"
+        if needsSetup || mastUpgradeBlocksPlay || fsrUpdateBlocksPlay || settings.exe.isEmpty || settings.problem(root: root) != nil || settings.prewarmDisabled || isMemoryHardBlocked {
             cancelBackgroundPrewarm()
             prewarmState = .idle
             lastPrewarmFingerprint = fingerprint

@@ -2063,6 +2063,16 @@ fn main() -> Result<ExitCode> {
                 }
                 return Ok(ExitCode::from(2));
             }
+            if !dry_run
+                && resolved.host.runtime == WineRuntime::Arm64Mast
+                && let Some(mast_fw) = find_mast_framework(&repo_root)
+                && let Some(old_ver) = stock_mast_upgrade_needed(&repo_root, &mast_fw)
+                && std::env::var("HAYT_ALLOW_OLD_MAST").as_deref() != Ok("1")
+            {
+                bail!(
+                    "installed Mast.app (v{old_ver}) is older than {RECOMMENDED_MAST_VERSION}; run `./target/release/hayt install mast` to upgrade (or set HAYT_ALLOW_OLD_MAST=1 to override)"
+                );
+            }
             if let Some((pw_mode, exit_after)) = parse_run_prewarm_action(resolved.get("HAYT_PREWARM")) {
                 if !dry_run && pw_mode == "auto" {
                     eprintln!(
@@ -2187,13 +2197,6 @@ fn main() -> Result<ExitCode> {
                 let mast_fw = mast_fw.context(
                     "Mast framework not found; install with `brew install --cask metalsharp/tap/mast` or set HAYT_MAST_DIR",
                 )?;
-                if let Some(old_ver) = stock_mast_upgrade_needed(&repo_root, &mast_fw)
-                    && std::env::var("HAYT_ALLOW_OLD_MAST").as_deref() != Ok("1")
-                {
-                    bail!(
-                        "installed Mast.app (v{old_ver}) is older than {RECOMMENDED_MAST_VERSION}; run `./target/release/hayt install mast` to upgrade (or set HAYT_ALLOW_OLD_MAST=1 to override)"
-                    );
-                }
                 if resolved.host.macos_major >= 26 {
                     let mut missing = Vec::new();
                     if !resolved.host.fsr4_installed {
