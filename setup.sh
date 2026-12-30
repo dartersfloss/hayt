@@ -449,11 +449,8 @@ fi
 fsr_noted="$(cat "$ROOT/target/metal-arm64-fsr4/fsr4-root" 2>/dev/null || cat "$ROOT/target/metal-fsr4/fsr4-root" 2>/dev/null || true)"
 fsr_root="${HAYT_FSR4_ROOT:-${fsr_noted:-}}"
 if [[ -z $fsr_root ]]; then
-  for cand in \
-    "$HOME/Library/Application Support/Hayt/fsr4-native-macos-v4.7" \
-    "$HOME/Library/Application Support/fsr4-native-macos"; do
-    [[ -d $cand/src && -d $cand/build/fsr412_native_1080 ]] && { fsr_root="$cand"; break; }
-  done
+  cand="$HOME/Library/Application Support/Hayt/fsr4-native-macos-v5.3"
+  [[ -d $cand/src && -d $cand/build/fsr412_native_1080 ]] && fsr_root="$cand"
 fi
 fsr_arm64_dll="$ROOT/target/metal-arm64-fsr4/aarch64-windows/hayt_metal.dll"
 if [[ -n $fsr_root && -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 ]] &&
