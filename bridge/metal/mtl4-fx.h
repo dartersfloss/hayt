@@ -1107,7 +1107,7 @@ static BOOL present_mtl4_body_impl(
                         rs_need_history_reset = 1;
                         rs_work_prev_valid = 0;
                         rs_prev_layered = (int)rs_layered;
-                        fg_prev_time_ns = now_ns();
+                        fg_timing_seed();
                     }
                     made_target = nil;
                 } else {
@@ -1116,10 +1116,12 @@ static BOOL present_mtl4_body_impl(
                         ? (double)(now_fg - fg_prev_time_ns) * 1e-9 : (1.0 / 30.0);
                     double prev_ema = fg_ema_dt > 0.0 ? fg_ema_dt : (1.0 / 30.0);
                     fg_prev_time_ns = now_fg;
+                    double gpu_s = fg_sample_gpu_s();
                     if (elapsed_s > 0.25) {
                         fg_need_reset = 1;
                         rs_pair_reset = 1;
                         fg_ema_dt = 1.0 / 30.0;
+                        spacing_load_reset(&fg_spacing_load);
                     } else {
                         double clamped_e = elapsed_s < 0.008 ? 0.008 : (elapsed_s > 0.125 ? 0.125 : elapsed_s);
                         fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * clamped_e;
@@ -1139,6 +1141,8 @@ static BOOL present_mtl4_body_impl(
                     // The network needs a reset after repeating frames while the HUD learns.
                     // The HUD can still learn from a valid pair of real frames.
                     int rs_reset = rs_pair_reset || rs_need_history_reset;
+                    if (rs_pair_reset) spacing_load_reset(&fg_spacing_load);
+                    else spacing_load_update(&fg_spacing_load, elapsed_s, (double)a->waited_ns * 1e-9, gpu_s);
                     NSMutableArray *rs_retain = [NSMutableArray new];
                     id<MTLTexture> rs_cur = mfx_ensure_private_tex(
                         &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
@@ -1413,7 +1417,7 @@ static BOOL present_mtl4_body_impl(
                         fg_seeded_this_frame = 1;
                         atomic_store_explicit(&fg_prev_ready, 1, memory_order_release);
                         fg_need_reset = 1;
-                        fg_prev_time_ns = now_ns();
+                        fg_timing_seed();
                     } else {
                         atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
                         fg_need_reset = 1;
@@ -1425,9 +1429,11 @@ static BOOL present_mtl4_body_impl(
                         ? (double)(now_fg - fg_prev_time_ns) * 1e-9 : (1.0 / 30.0);
                     double prev_ema = fg_ema_dt > 0.0 ? fg_ema_dt : (1.0 / 30.0);
                     fg_prev_time_ns = now_fg;
+                    double gpu_s = fg_sample_gpu_s();
                     if (elapsed_s > 0.25) {
                         fg_need_reset = 1;
                         fg_ema_dt = 1.0 / 30.0;
+                        spacing_load_reset(&fg_spacing_load);
                     } else {
                         double clamped_e = elapsed_s < 0.008 ? 0.008 : (elapsed_s > 0.125 ? 0.125 : elapsed_s);
                         fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * clamped_e;
@@ -1442,6 +1448,8 @@ static BOOL present_mtl4_body_impl(
                         fg_prev_ui_valid = NO;
                         made_target = nil;
                     } else {
+                        if (fg_need_reset || fg_snap_reset) spacing_load_reset(&fg_spacing_load);
+                        else spacing_load_update(&fg_spacing_load, elapsed_s, (double)a->waited_ns * 1e-9, gpu_s);
                         NSMutableArray *fg_retain = [NSMutableArray new];
                         id<MTLTexture> cur_c = mfx_ensure_private_tex(
                             &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
@@ -2070,11 +2078,15 @@ static BOOL present_mtl4_body_impl(
         if (!job && !disp_bail_hold && spacing_enabled()) {
             int was_slow = spacing_slow;
             int vrr_high = spacing_display_vrr_high_hz();
-            spacing_slow = spacing_active_for(was_slow && !disp_reset_fg, fg_ema_dt, vrr_high);
+            spacing_slow = spacing_load_active(&fg_spacing_load, was_slow && !disp_reset_fg, vrr_high);
             if (spacing_slow) {
                 spacing_note_active(vrr_high);
                 disp_half_dt = spacing_pair(drawable_interp, drawable, frame_id, fg_ema_dt, disp_reset_fg || !was_slow);
                 fg_pace_dt = disp_half_dt;
+            } else if (was_slow) {
+                os_unfair_lock_lock(&spacing_lock);
+                spacing_delay(&spacing, 0, 1);
+                os_unfair_lock_unlock(&spacing_lock);
             }
         } else if (spacing_slow && !spacing_enabled()) {
             spacing_slow = 0;

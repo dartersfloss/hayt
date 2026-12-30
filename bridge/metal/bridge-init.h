@@ -760,6 +760,34 @@ static void fg_drop_projection(void)
 }
 static u64 fg_prev_time_ns;
 static double fg_ema_dt = 1.0 / 30.0;
+static u64 fg_prev_gpu_ns;
+static int fg_prev_gpu_valid;
+static FGSpacingLoad fg_spacing_load;
+
+static void fg_timing_seed(void)
+{
+    fg_prev_time_ns = now_ns();
+    if (gpu_word) {
+        fg_prev_gpu_ns = atomic_load_explicit(gpu_word, memory_order_relaxed);
+        fg_prev_gpu_valid = 1;
+    } else {
+        fg_prev_gpu_ns = 0;
+        fg_prev_gpu_valid = 0;
+    }
+    fg_ema_dt = 1.0 / 30.0;
+    spacing_load_reset(&fg_spacing_load);
+}
+
+static double fg_sample_gpu_s(void)
+{
+    if (!gpu_word) return -1.0;
+    u64 now_gpu = atomic_load_explicit(gpu_word, memory_order_relaxed);
+    double gpu_s = (fg_prev_gpu_valid && now_gpu >= fg_prev_gpu_ns)
+        ? (double)(now_gpu - fg_prev_gpu_ns) * 1e-9 : (1.0 / 30.0);
+    fg_prev_gpu_ns = now_gpu;
+    fg_prev_gpu_valid = 1;
+    return gpu_s;
+}
 static int fg_need_reset = 1;
 static u64 fg_interp_count;
 static id<MTLComputePipelineState> fg_snap_pso[2]; // 0 = depth2d, 1 = r32f
