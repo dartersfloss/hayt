@@ -51,6 +51,9 @@ done
 step "Clean-room benchmark suite unit tests"
 PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" -m unittest discover -s tools/bench -p "test_*.py" -v
 
+step "Redstone converter self-tests (no AMD file)"
+"$PYTHON_BIN" -I -B bridge/redstone/pruefen/test_redstone.py
+
 step "Bailout-safe live smoke harness self-tests"
 PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" tools/tests/live-smoke.py --self-test
 
@@ -69,7 +72,7 @@ swiftc apps/launcher/Bindings.swift apps/launcher/Launch.swift apps/launcher/Run
     apps/launcher/BenchmarkReport.swift tools/tests/BenchmarkReportTests.swift -o "$TMP/benchmark-report-tests"
 "$TMP/benchmark-report-tests"
 
-step "Full 14-file SwiftUI launcher type-check"
+step "Full 15-file SwiftUI launcher type-check"
 if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
     SWIFTC_CHECK="env DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swiftc"
 else
@@ -87,6 +90,7 @@ $SWIFTC_CHECK \
     apps/launcher/SetupGuide.swift \
     apps/launcher/DualSense.swift \
     apps/launcher/Displays.swift \
+    apps/launcher/LauncherChrome.swift \
     apps/launcher/App.swift \
     apps/launcher/CommunityModel.swift \
     apps/launcher/Community.swift \
@@ -139,7 +143,10 @@ for test_script in \
     tools/tests/metal-occlusion.sh \
     tools/tests/character-graph.sh \
     tools/tests/direct-textures.sh \
-    tools/tests/barrier-chains.sh
+    tools/tests/barrier-chains.sh \
+    tools/tests/redstone-net.sh \
+    tools/tests/redstone-camera.sh \
+    tools/tests/redstone-hud.sh
 do
     step "$test_script"
     sh "$test_script"
