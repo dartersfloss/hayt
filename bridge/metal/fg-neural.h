@@ -424,9 +424,12 @@ static int hayt_fn_submit_async(
     if (fg_ev) [a->acts[1] encodeSignalEvent:fg_ev value:fg_done_val];
 
     now = hayt_fn_now();
+    double frame_s = took_s > 0.0 ? took_s : (1.0 / 30.0);
+    double front_s = fmax(rt_front(&hayt_fn_turn), fmin(frame_s, 0.120) * 0.85);
+    double fallback_budget = front_s + fmin(RT_MOST, fmax(frame_s * 0.55, 0.025));
     double last_s = (deadline_s > now)
-        ? fmin(fmax(deadline_s, now + 0.015), now + 0.120)
-        : (now + fmin(RT_MOST, fmax(took_s, 0.025)));
+        ? fmin(fmax(deadline_s, now + 0.015), now + 0.250)
+        : fmin(now + fallback_budget, now + 0.250);
     if (atomic_load_explicit(&hayt_fn_in_flight, memory_order_acquire) > 0
         && last_s < hayt_fn_last_deadline + 0.001) {
         last_s = hayt_fn_last_deadline + 0.001;
