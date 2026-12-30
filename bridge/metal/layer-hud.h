@@ -598,11 +598,11 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     CGFloat w_up_badge = l_upscale ? (hud_line_width(l_upscale) + 10.0) : 0.0;
     CGFloat w_rt_badge = l_runtime ? (hud_line_width(l_runtime) + 10.0) : 0.0;
 
-    CGFloat row1_left = (l_fg_badge ? w_fg_badge + 6.0 : 0.0)
+    CGFloat w_fg_slot = l_fg_badge ? (w_fg_badge + 6.0) : (l_fg_idle ? (w_fg_idle + 6.0) : 0.0);
+    CGFloat row1_left = w_fg_slot
                       + hud_line_width(l_fps) + 3.0 + hud_line_width(l_fps_u)
                       + 9.0 + 1.0 + 9.0
-                      + hud_line_width(l_ms) + 2.5 + hud_line_width(l_ms_u)
-                      + (l_fg_idle ? 8.0 + w_fg_idle : 0.0);
+                      + hud_line_width(l_ms) + 2.5 + hud_line_width(l_ms_u);
     CGFloat row1_w = row1_left + 16.0 + w_hint;
 
     CGFloat row2_w = hud_line_width(l_cpu_k) + 3.5 + hud_line_width(l_cpu_v)
@@ -713,6 +713,17 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
         CGContextFillPath(ctx);
         hud_draw_line(ctx, l_fg_badge, x + 5.0, r1_base - 2.0, h_pt);
         x += w_fg_badge + 6.0;
+    } else if (l_fg_idle) {
+        CGRect ir = CGRectMake(x, h_pt - 10.0 - 14.5, w_fg_idle, 14.5);
+        hud_rounded_rect_path(ctx, ir, 4.0);
+        CGContextSetRGBFillColor(ctx, fi_fr, fi_fg, fi_fb, fi_fa);
+        CGContextFillPath(ctx);
+        hud_rounded_rect_path(ctx, ir, 4.0);
+        CGContextSetRGBStrokeColor(ctx, fi_sr, fi_sg, fi_sb, fi_sa);
+        CGContextSetLineWidth(ctx, 1.0 / sc);
+        CGContextStrokePath(ctx);
+        hud_draw_line(ctx, l_fg_idle, x + 5.0, r1_base - 2.0, h_pt);
+        x += w_fg_idle + 6.0;
     }
     hud_draw_line(ctx, l_fps, x, r1_base, h_pt);
     x += hud_line_width(l_fps) + 3.0;
@@ -728,19 +739,6 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     x += hud_line_width(l_ms) + 2.5;
     hud_draw_line(ctx, l_ms_u, x, r1_base - 0.5, h_pt);
     x += hud_line_width(l_ms_u);
-
-    if (l_fg_idle) {
-        x += 8.0;
-        CGRect ir = CGRectMake(x, h_pt - 10.5 - 13.5, w_fg_idle, 13.5);
-        hud_rounded_rect_path(ctx, ir, 3.5);
-        CGContextSetRGBFillColor(ctx, fi_fr, fi_fg, fi_fb, fi_fa);
-        CGContextFillPath(ctx);
-        hud_rounded_rect_path(ctx, ir, 3.5);
-        CGContextSetRGBStrokeColor(ctx, fi_sr, fi_sg, fi_sb, fi_sa);
-        CGContextSetLineWidth(ctx, 1.0 / sc);
-        CGContextStrokePath(ctx);
-        hud_draw_line(ctx, l_fg_idle, x + 5.0, r1_base - 2.0, h_pt);
-    }
 
     // Right-aligned F9 Hide hint.
     CGFloat hx = w_pt - pad_x - w_hint;
