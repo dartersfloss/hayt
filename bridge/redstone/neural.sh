@@ -12,12 +12,36 @@ folder="$1"
 [ -n "$folder" ] || { echo "usage: $0 REDSTONE [--size 2560x1440] [--seconds 180] [--fps 30] [--processor] [--again] [--json]" >&2; exit 2; }
 shift
 here="$(cd "$(dirname "$0")" && pwd)"
-size=1920x1080; before=; again=
-for a in "$@"; do [ "$before" != --size ] || size="$a"; [ "$a" != --again ] || again=1; before="$a"; done
+size=1920x1080; before=; again=; quant=fp16; no_concat=; act_scale=; quant_all=
+for a in "$@"; do
+    case "$before" in
+        --size) size="$a" ;;
+        --quant) quant="$a" ;;
+        --act-scale) act_scale="$a" ;;
+    esac
+    [ "$a" != --again ] || again=1
+    [ "$a" != --no-concat ] || no_concat=1
+    [ "$a" != --quant-all ] || quant_all=1
+    before="$a"
+done
 work="$(mktemp -d)"
 trap 'rm -r "$work"' EXIT
 # Models that another state of neural.py wrote, or that somebody changed, are made again.
-if ! /usr/bin/python3 -E -s -B "$here/neural.py" --check "$folder" "$size" > /dev/null; then
+make_opts="--quant $quant"
+[ -z "$no_concat" ] || make_opts="$make_opts --no-concat"
+[ -z "$quant_all" ] || make_opts="$make_opts --quant-all"
+[ -z "$act_scale" ] || make_opts="$make_opts --act-scale $act_scale"
+if [ "$quant" != fp16 ] || [ -n "$no_concat" ] || [ -n "$act_scale" ]; then
+    said="$(/usr/bin/python3 -E -s -B "$here/neural.py" --make "$folder" $make_opts "$size")" || { echo "$said"; exit 1; }
+    # Build untouched FP16 reference into $work/fp16 so quantized outputs are always compared to FP16 CPU ref.
+    mkdir -p "$work/fp16/amd"
+    ln -s "$folder/amd/model.bin" "$work/fp16/amd/model.bin"
+    ln -s "$folder/redstone.json" "$work/fp16/redstone.json"
+    [ ! -f "$folder/picture.metal" ] || ln -s "$folder/picture.metal" "$work/fp16/picture.metal"
+    [ ! -f "$folder/clean.metal" ] || ln -s "$folder/clean.metal" "$work/fp16/clean.metal"
+    /usr/bin/python3 -E -s -B "$here/neural.py" --make "$work/fp16" --quant fp16 "$size" > /dev/null
+    ref_flag="--ref $work/fp16/neural/$size"
+elif ! /usr/bin/python3 -E -s -B "$here/neural.py" --check "$folder" "$size" > /dev/null; then
     said="$(/usr/bin/python3 -E -s -B "$here/neural.py" --make "$folder" "$size")" || { echo "$said"; exit 1; }
 elif [ -n "$again" ]; then
     for part in "$folder/neural/$size/"*.mlmodelc; do [ ! -d "$part" ] || rm -r "$part"; done
@@ -64,7 +88,7 @@ static int audit_compute_plan(NSString *folder)
                 if (!fn) { total = -1; break; }
                 int bad = 0;
                 for (MLModelStructureProgramOperation *op in fn.block.operations) {
-                    if ([op.operatorName isEqualToString:@"const"]) continue;
+                    if ([op.operatorName isEqualToString:@"const"] || [op.operatorName isEqualToString:@"ios16.constexpr_affine_dequantize"]) continue;
                     MLComputePlanDeviceUsage *usage = [plan computeDeviceUsageForMLProgramOperation:op];
                     if (!usage || ![usage.preferredComputeDevice isKindOfClass:MLNeuralEngineComputeDevice.class]) {
                         bad++;
@@ -147,11 +171,14 @@ int main(int argc, char **argv)
         unsigned w = 1920, h = 1080;
         double seconds = 5, fps = 30;
         bool on_processor = false;
+        NSString *ref_folder = nil;
         for (int i = 2; i < argc; i++) {
             const std::string a = argv[i];
             if (a == "--json") as_json = true;
-            else if (a == "--again") continue;
+            else if (a == "--again" || a == "--no-concat" || a == "--quant-all") continue;
             else if (a == "--processor") on_processor = true;
+            else if (i + 1 < argc && (a == "--quant" || a == "--act-scale")) { ++i; continue; }
+            else if (i + 1 < argc && a == "--ref") ref_folder = @(argv[++i]);
             else if (i + 1 < argc && a == "--size") { if (sscanf(argv[++i], "%ux%u", &w, &h) != 2) no("what size is that?"); }
             else if (i + 1 < argc && a == "--seconds") seconds = atof(argv[++i]);
             else if (i + 1 < argc && a == "--fps") fps = std::max(1.0, atof(argv[++i]));
@@ -174,7 +201,7 @@ int main(int argc, char **argv)
         const char *most = "";
         if (!on_processor) {
             auto other = std::make_unique<Networks>();
-            if (!other->open(folder, w, h, why, true)) no(why);
+            if (!other->open(ref_folder ? ref_folder : folder, w, h, why, true)) no(why);
             // Each model by itself, on what the Neural Engine had. Because Flow4 aliases Flow3's
             // input/output IOSurfaces, re-run and compare Flow3 explicitly before Flow4 overwrites them.
             const auto check_part = [&](int p) {
@@ -248,4 +275,4 @@ int main(int argc, char **argv)
 }
 MM
 /usr/bin/clang++ -arch arm64 -std=c++20 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wall -Wextra -I"$here/../metal" "$work/neural.mm" -framework CoreML -framework CoreVideo -framework IOSurface -framework Foundation -o "$work/neural"
-"$work/neural" "$folder" "$@"
+"$work/neural" "$folder" $ref_flag "$@"

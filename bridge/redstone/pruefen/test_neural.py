@@ -121,6 +121,34 @@ class Package(unittest.TestCase):
         with self.assertRaises(ValueError):
             coreml.Net(x=(1, 3, 8, 6)).conv('x', coreml.halves([0.0]*8), (5, 3, 3, 3))
 
+    def test_coreml7_w8a8(self):
+        """CoreML7 quantize -> dequantize -> conv(constexpr_affine_dequantize) builds valid protobuf and compiles."""
+        net = coreml.Net(version=coreml.VERSION7, opset=coreml.OPSET7, x=(1, 16, 16, 16))
+        xq = net.q_dq('x', 1.0/16.0)
+        sh = (16, 16, 3, 3)
+        qb, qs = neural.quantize_per_channel(coreml.halves([((i % 15) - 7) * 0.05 for i in range(16*16*9)]), sh, axis=0)
+        wq = net.w8_affine(qb, sh, qs, axis=0)
+        net.output(net.conv(xq, None, sh, coreml.halves([0.0]*16), 1, 1, 1, weight_expr=wq), 'y')
+        with tempfile.TemporaryDirectory() as d:
+            pkg = Path(d)/'w8a8.mlpackage'
+            net.write(pkg)
+            model = (pkg/'Data/com.apple.CoreML/model.mlmodel').read_bytes()
+            self.assertEqual(read(model)[0], (1, coreml.VERSION7))
+            if CLANG and platform.machine() == 'arm64':
+                src = Path(d)/'compile.mm'
+                src.write_text(
+                    '#import <CoreML/CoreML.h>\n#import <Foundation/Foundation.h>\n#include <cstdio>\n'
+                    'int main(int argc, char **argv) { @autoreleasepool { NSError *e = nil;\n'
+                    'NSURL *c = [MLModel compileModelAtURL:[NSURL fileURLWithPath:@(argv[1])] error:&e];\n'
+                    'if (!c) { fprintf(stderr, "%s\\n", e.localizedDescription.UTF8String); return 1; } return 0; } }\n'
+                )
+                r = subprocess.run([CLANG, '-arch', 'arm64', '-std=c++20', '-fobjc-arc', '-mmacosx-version-min=15.0',
+                                    str(src), '-framework', 'CoreML', '-framework', 'Foundation', '-o', d+'/compile'],
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.assertEqual(r.returncode, 0, r.stdout.decode()[:1000])
+                r = subprocess.run([d+'/compile', str(pkg)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.assertEqual(r.returncode, 0, r.stdout.decode()[:1000])
+
 
 class Models(unittest.TestCase):
     @classmethod
