@@ -87,7 +87,8 @@ struct Neural {
     __strong id<MTLCommandQueue> before = nil, behind = nil;
     __strong id<MTLTexture> out = nil;
     std::vector<double> acts[rsnet::ACTS], calls[2], ready;
-    double ours = 0, plain = 0, mean = 0, over = 0;
+    double ours = 0, plain = 0, mean = 0, over = 0, full_mb = 0, dormant_mb = 0;
+    bool zero_scratch = false, fallback_ok = false;
     int most = 0;
     ~Neural() { rs_close(net); }
     double run(id<MTLCommandBuffer> commands)
@@ -142,9 +143,9 @@ struct Neural {
     void say()
     {
         const double a = middle(acts[0]), b = middle(acts[1]), c = middle(acts[2]), first = middle(calls[0]), second = middle(calls[1]);
-        neural_said = as_json ? rsnet::text(",\"neural\":{\"acts\":[%.2f,%.2f,%.2f],\"calls\":[%.2f,%.2f],\"ready\":%.2f,\"off\":%.3f,\"off_net\":%.3f,\"mean\":%.3f,\"over4\":%.3f,\"most\":%d}", a, b, c, first, second, middle(ready), ours, plain, mean, over, most)
+        neural_said = as_json ? rsnet::text(",\"neural\":{\"acts\":[%.2f,%.2f,%.2f],\"calls\":[%.2f,%.2f],\"ready\":%.2f,\"off\":%.3f,\"off_net\":%.3f,\"mean\":%.3f,\"over4\":%.3f,\"most\":%d,\"zero_scratch\":%s,\"full_mb\":%.1f,\"dormant_mb\":%.1f,\"fallback_ok\":%s}", a, b, c, first, second, middle(ready), ours, plain, mean, over, most, zero_scratch ? "true" : "false", full_mb, dormant_mb, fallback_ok ? "true" : "false")
             : rsnet::text("\n  with both networks on the Neural Engine: the graphics chip %.2f + %.2f + %.2f = %.2f ms, the Neural Engine %.2f + %.2f ms, there after %.2f ms\n", a, b, c, a + b + c, first, second, middle(ready)) +
-              rsnet::text("  %.2f and %.2f of 255 off the real picture, %.2f off the other way (%.2f %% of the points by more than 4, the worst by %d)", ours, plain, mean, over, most);
+              rsnet::text("  %.2f and %.2f of 255 off the real picture, %.2f off the other way (%.2f %% of the points by more than 4, the worst by %d), zero_scratch=%s, alloc %.1f -> %.1f MB, fallback=%s", ours, plain, mean, over, most, zero_scratch ? "yes" : "no", full_mb, dormant_mb, fallback_ok ? "ok" : "no");
     }
 };
 // A motion in pixels shown, 12 to the left for example, as motion vectors have it: 16-bit floats in rendered pixels, from now to before
@@ -192,6 +193,10 @@ int main(int argc, char **argv)
             RSSurface fields[rsnet::SURFACES];
             for (int i = 0; i < rsnet::SURFACES; i++) fields[i].surface = neural->engine.surface(i, fields[i].w, fields[i].h);
             if (!neural->net || !rs_neural_open(neural->net, @(argv[1]), models, fields, why, sizeof why)) end(false, 0, 0, 0, false, why);
+            neural->zero_scratch = neural->net->acts_zero_scratch;
+            neural->full_mb = double(rs_allocated_bytes(neural->net)) / 1e6;
+            rs_neural_dormant_gpu(neural->net, true);
+            neural->dormant_mb = double(rs_allocated_bytes(neural->net)) / 1e6;
             neural->out = texture(MTLPixelFormatBGRA8Unorm, W, H);
             neural->before = queue;
             neural->behind = [device newCommandQueue];
@@ -257,6 +262,26 @@ int main(int argc, char **argv)
             const std::vector<uint8_t> real = color(2 * k - 1);
             worst = std::max(worst, off(made, real));
             if (neural) neural->compare(made, real, own);
+        }
+        if (neural && neural->net->gpu_dormant) {
+            // Verify lazy reload of weights + scratch restore on GPU fallback after all ANE compares finish.
+            RSInput fb = {};
+            fb.color = colors[(PICTURES - 1) & 1];
+            fb.color_before = colors[!((PICTURES - 1) & 1)];
+            fb.depth = depths[(PICTURES - 1) & 1];
+            fb.depth_before = nil;
+            fb.motion = motion;
+            fb.output = neural->out;
+            fb.camera = camera;
+            fb.fence = fence;
+            RSFrame fbf = rs_frame();
+            fbf.reset = false;
+            id<MTLCommandBuffer> fcb = [queue commandBuffer];
+            if (rs_encode(neural->net, fcb, &fb, &fbf, why, sizeof why) == 1) {
+                [fcb commit];
+                [fcb waitUntilCompleted];
+                neural->fallback_ok = fcb.status == MTLCommandBufferStatusCompleted;
+            }
         }
         if (getenv("SMOKE_SUM")) {              // for whoever changes the pictures: how far off is it without a network, the mean of the two?
             const std::vector<uint8_t> a = color(2 * PICTURES - 4), b = color(2 * PICTURES - 2);

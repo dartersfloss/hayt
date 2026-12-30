@@ -218,8 +218,13 @@ def make(redstone, size):
     temporary = Path(tempfile.mkdtemp(prefix='.'+size+'.', dir=str(to.parent)))
     try:
         write((redstone/'amd/model.bin').read_bytes(), temporary, display)
-        (temporary/'neural.metal').write_text(neural_text.TEXT)
-        (temporary/'plan.json').write_text(json.dumps(neural_text.written(display, of), separators=(',', ':'))+'\n')
+        pic_metal = redstone/'picture.metal'
+        if pic_metal.is_file():
+            (temporary/'neural.metal').write_text(neural_text.zero_scratch_metal(pic_metal.read_text()))
+            (temporary/'plan.json').write_text(json.dumps(neural_text.written(display, of, zero_scratch=True), separators=(',', ':'))+'\n')
+        else:
+            (temporary/'neural.metal').write_text(neural_text.TEXT)
+            (temporary/'plan.json').write_text(json.dumps(neural_text.written(display, of), separators=(',', ':'))+'\n')
         files = {str(p.relative_to(temporary)): digest(p.read_bytes()) for p in sorted(temporary.rglob('*')) if p.is_file()}
         (temporary/MARK).write_text(json.dumps({'v': 1, 'made_by': made_by(), 'of': of, 'files': files, 'tested': {}}, indent=1)+'\n')
         os.chmod(temporary, 0o755)

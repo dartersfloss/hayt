@@ -339,6 +339,60 @@ class Acts(unittest.TestCase):
                 self.assertIn('neural_'+name, [b[2] for b in s['bind']])
                 self.assertLessEqual(neural_text.surfaces(display)[name][0]*neural_text.surfaces(display)[name][2], 16384)      # so hoch darf ein Bild sein
 
+    def test_zero_scratch_metal(self):
+        """Zero-scratch rewrite removes all ScratchBuffer references and drops scratch/weights bindings from acts."""
+        store152 = ''.join(
+            f'        uint4 _{900+k} = uint4(int4(_100, _101.y, {c}, 0)) + uint4(1u, 1u, 0u, 0u);\n'
+            f'        uint _{920+k} = _{900+k}.x;\n'
+            f'        ScratchBuffer[_{920+k}] = as_type<uint>(half2(float2(float(_{200+c}), 0.0))) | (as_type<uint>(half2(float2(float(_{201+c}), 0.0))) << 16u);\n'
+            f'        ScratchBuffer[_{920+k} + 1u] = as_type<uint>(half2(float2(float(_{202+c}), 0.0))) | (as_type<uint>(half2(float2(float(_{203+c}), 0.0))) << 16u);\n'
+            for k, c in enumerate(range(0, 24, 4))
+        )
+        store0_tail = ''.join(
+            f'        uint4 _{800+k} = uint4(_253, _254, {6+2*k}u, 0u) + uint4(1u, 1u, 0u, 0u);\n'
+            f'        uint _{820+k} = _{800+k}.x;\n'
+            f'        ScratchBuffer[_{820+k}] = _{820+k};\n'
+            for k in range(6)
+        )
+        load190 = ''.join(
+            f'        const uint _{700+k} = 3u * (962u * (uint(_{300+k}.y) + 1u) + uint(_{300+k}.x) + 1u) + (uint(_{400+k}.z) >> 1u);\n'
+            f'        uint _5{k} = ScratchBuffer[_{700+k}]; uint _6{k} = ScratchBuffer[_{700+k}];\n'
+            for k in range(4)
+        )
+        fake = (
+            '#include <metal_stdlib>\nusing namespace metal;\n'
+            'namespace rs_step_0 {\n'
+            '[[host_name("rs_look")]] kernel void rs_look(device uint* ScratchBuffer [[buffer(0)]], sampler g_sampler_linear [[sampler(0)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]]) {\n'
+            '        uint _253 = uint(_10.x);\n        uint _254 = uint(_10.y);\n'
+            '        uint4 _1 = uint4(_253, _254, 0u, 0u) + uint4(1u, 1u, 0u, 0u);\n'
+            '        ScratchBuffer[0] = as_type<uint>(half2(float2(float(_20.x), 0.0))) | (as_type<uint>(half2(float2(float(_20.y), 0.0))) << 16u);\n'
+            '        uint4 _2 = uint4(_253, _254, 2u, 0u) + uint4(1u, 1u, 0u, 0u);\n'
+            '        ScratchBuffer[1] = as_type<uint>(half2(float2(float(_20.z), 0.0))) | (as_type<uint>(half2(float2(float(_21.x), 0.0))) << 16u);\n'
+            '        uint4 _3 = uint4(_253, _254, 4u, 0u) + uint4(1u, 1u, 0u, 0u);\n'
+            '        ScratchBuffer[2] = as_type<uint>(half2(float2(float(_21.y), 0.0))) | (as_type<uint>(half2(float2(float(_21.z), 0.0))) << 16u);\n'
+            + store0_tail + '}\n}\n'
+            'namespace rs_step_152 {\n'
+            '[[host_name("rs_second")]] kernel void rs_second(device uint* ScratchBuffer [[buffer(0)]], sampler g_sampler_linear [[sampler(0)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]]) {\n'
+            + store152 + '}\n}\n'
+            'namespace rs_step_190 {\n'
+            '[[host_name("rs_blend")]] kernel void rs_blend(const device uint* ScratchBuffer [[buffer(0)]], texture2d<float, access::write> rw_prediction [[texture(7)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]]) {\n'
+            + load190 + '}\n}\n'
+        )
+        out = neural_text.zero_scratch_metal(fake)
+        self.assertNotIn('ScratchBuffer', out)
+        for name in ('rs_look_neural', 'rs_second_neural', 'rs_blend_neural', 'rs_neural_way', 'rs_neural_share_pair'):
+            self.assertIn(name, out)
+        for display in layout.DISPLAYS:
+            a = neural_text.acts(display, zero_scratch=True)
+            names = [b[2] for act in a for s in act for b in s['bind']]
+            self.assertNotIn('scratch', names)
+            self.assertNotIn('weights', names)
+            self.assertIn('neural_pictures', names)
+            self.assertIn('neural_warped', names)
+            self.assertIn('neural_shares', names)
+            self.assertIn('neural_way', names)
+            self.assertEqual([s['when'] for act in a for s in act if s['at'] == '190'], ['always'])
+
     @unittest.skipUnless(METAL, 'no Metal compiler')
     def test_kernels(self):
         with tempfile.TemporaryDirectory() as d:

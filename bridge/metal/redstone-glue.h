@@ -361,6 +361,9 @@ void open_engine(Pictures &with)
         for (int i = 0; i < rsnet::SURFACES; i++) surfaces[i].surface = with.engine->surface(i, surfaces[i].w, surfaces[i].h);
         char wrong[400] = "";
         if (!rs_neural_open(with.net, @(folder.c_str()), @(files.c_str()), surfaces, wrong, sizeof wrong)) { why = wrong[0] ? wrong : "no reason given"; with.engine = nullptr; }
+        else if (rs_neural_dormant_gpu(with.net, true)) {
+            fprintf(stderr, "hayt_metal: AMD Redstone GPU fallback memory marked dormant (zero-scratch ANE active)\n");
+        }
         with.takes = tested_takes(files);
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
