@@ -19,6 +19,26 @@ pub const PRESENT_FILTER_NEAREST: u64 = 0;
 pub const PRESENT_FILTER_LINEAR: u64 = 1;
 pub const PRESENT_FILTER_METALFX: u64 = 2;
 
+/// Frame generation spacing mode encoded in `BridgeConfig::fg_spacing`.
+pub const FG_SPACING_OFF: u64 = 0;
+pub const FG_SPACING_ON: u64 = 1;
+pub const FG_SPACING_AUTO: u64 = 2;
+
+/// Frame generation backend encoded in `reserved[0]` low byte (ABI 42 unchanged;
+/// `reserved[2]` and `reserved[3]` are taken).
+pub const FG_KIND_MASK: u64 = 0xff;
+pub const FG_KIND_NONE: u64 = 0;
+pub const FG_KIND_METALFX: u64 = 1;
+pub const FG_KIND_REDSTONE: u64 = 2;
+
+/// Redstone math policy encoded in `reserved[0]` byte 1 (`HardwarePolicy` selects it).
+pub const REDSTONE_MATH_SHIFT: u32 = 8;
+pub const REDSTONE_MATH_MASK: u64 = 0xff;
+pub const REDSTONE_MATH_AUTO: u64 = 0;
+pub const REDSTONE_MATH_M5: u64 = 1;
+pub const REDSTONE_MATH_SIMD: u64 = 2;
+pub const REDSTONE_MATH_SIMD32: u64 = 3;
+
 /// Typed resolved Metal bridge configuration transferred across the Wine Unix
 /// call boundary once right before `Call::Init`.
 #[repr(C)]
@@ -80,7 +100,7 @@ impl Default for BridgeConfig {
             fg_scene: 1,
             fg_hitch_skip: 1,
             fg_ui_split: 1,
-            fg_spacing: 0,
+            fg_spacing: FG_SPACING_AUTO,
             fg_flow_div: 2,
             hdr_enabled: 0,
             wire_overlay: 0,
@@ -135,6 +155,30 @@ impl BridgeConfig {
             get("HAYT_VISUAL_SHOT_DIR").is_some_and(|s| s.starts_with('/'))
                 && get("HAYT_VISUAL_SHOT_TRIGGER").is_some_and(|s| s.starts_with('/')),
         );
+        let fg_raw = get("HAYT_METALFX_FG").map(str::trim);
+        let (fg_enabled, fg_kind) = match fg_raw {
+            Some(s) if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off") => {
+                (0, FG_KIND_NONE)
+            }
+            Some(s) if s.eq_ignore_ascii_case("redstone") || s.eq_ignore_ascii_case("amd-redstone") || s == "2" => {
+                (1, FG_KIND_REDSTONE)
+            }
+            Some(_) => (1, FG_KIND_METALFX),
+            None => (1, FG_KIND_METALFX),
+        };
+        let fg_spacing = match get("HAYT_METALFX_FG_SPACING").map(str::trim) {
+            Some(v)
+                if v.is_empty()
+                    || v == "0"
+                    || v.eq_ignore_ascii_case("false")
+                    || v.eq_ignore_ascii_case("off") =>
+            {
+                FG_SPACING_OFF
+            }
+            Some(v) if v.eq_ignore_ascii_case("auto") || v == "2" => FG_SPACING_AUTO,
+            Some(_) => FG_SPACING_ON,
+            None => FG_SPACING_AUTO,
+        };
         Self {
             version: BRIDGE_CONFIG_VERSION,
             size_bytes: size_of::<Self>() as u64,
@@ -147,12 +191,12 @@ impl BridgeConfig {
             mtl4_fg_async_q: flag("HAYT_MTL4_FG_ASYNC_Q", 0),
             mtl4_present_when_done: flag("HAYT_MTL4_PRESENT_WHEN_DONE", 0),
             _reserved_mtl4_stall: 0,
-            fg_enabled: flag("HAYT_METALFX_FG", 1),
+            fg_enabled,
             fg_settle: flag("HAYT_METALFX_FG_SETTLE", 1),
             fg_scene: flag("HAYT_METALFX_FG_SCENE", 1),
             fg_hitch_skip: flag("HAYT_METALFX_FG_HITCH_SKIP", 1),
             fg_ui_split: flag("HAYT_METALFX_FG_UI_SPLIT", 1),
-            fg_spacing: flag("HAYT_METALFX_FG_SPACING", 0),
+            fg_spacing,
             fg_flow_div: num("HAYT_METALFX_FG_FLOW_DIV", 2),
             hdr_enabled: flag("HAYT_HDR", 0),
             wire_overlay: flag("HAYT_WIRE_OVERLAY", 0),
@@ -170,15 +214,21 @@ impl BridgeConfig {
             residency_detach: flag("HAYT_METAL_RESIDENCY_DETACH", 1),
             no_app_nap: flag("HAYT_METAL_NO_APP_NAP", 1),
             visual_shot_enabled,
-            // ABI 42 stays at 38 fields: `reserved[2]` carries HAYT_MTL4_RT_M3 (0..2),
+            // ABI 42 stays at 38 fields: `reserved[0]` carries the frame generation kind, `reserved[2]` carries HAYT_MTL4_RT_M3 (0..2),
             // `reserved[3]` carries HAYT_MTL4_RT_M3_LEAN (0/1). See bridge-config.h.
             reserved: [
-                0,
+                fg_kind,
                 0,
                 num("HAYT_MTL4_RT_M3", 0).min(2),
                 flag("HAYT_MTL4_RT_M3_LEAN", 0),
             ],
         }
+    }
+
+    /// Packs the `HardwarePolicy`-selected Redstone math mode into byte 1 of `reserved[0]`.
+    pub fn set_redstone_math(&mut self, math: u64) {
+        self.reserved[0] = (self.reserved[0] & FG_KIND_MASK)
+            | ((math & REDSTONE_MATH_MASK) << REDSTONE_MATH_SHIFT);
     }
 
     /// Canonical layout table (`field=offset`) compared by `tools/tests/bridge-abi-parity.sh`.
@@ -256,6 +306,16 @@ mod tests {
         assert_eq!(cfg.tex_heap_mb, 64);
         assert_eq!(cfg.present_filter, PRESENT_FILTER_METALFX);
         assert_eq!(cfg.visual_shot_enabled, 1);
+        assert_eq!(cfg.reserved[0] & FG_KIND_MASK, FG_KIND_METALFX);
+
+        env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        let mut rs = BridgeConfig::from_env_map(&env);
+        rs.set_redstone_math(REDSTONE_MATH_SIMD);
+        assert_eq!(rs.fg_enabled, 1);
+        assert_eq!(rs.reserved[0] & FG_KIND_MASK, FG_KIND_REDSTONE);
+        assert_eq!((rs.reserved[0] >> REDSTONE_MATH_SHIFT) & REDSTONE_MATH_MASK, REDSTONE_MATH_SIMD);
+        assert_eq!(rs.reserved[2], 0);
+        assert_eq!(rs.reserved[3], 0);
     }
 
     #[test]
@@ -276,11 +336,11 @@ mod tests {
 
     #[test]
     fn bridge_config_rt_m3_reserved_slots() {
-        // Defaults keep reserved slots empty.
+        // Defaults keep the ray slots empty (reserved[0] is the frame generation kind).
         let cfg = BridgeConfig::default();
         assert_eq!(cfg.reserved, [0; 4]);
         let empty = BridgeConfig::from_env_map(&BTreeMap::new());
-        assert_eq!(empty.reserved, [0, 0, 0, 0]);
+        assert_eq!(empty.reserved[1..], [0, 0, 0]);
 
         // HAYT_MTL4_RT_M3 maps into reserved[2], clamped to 0..=2.
         for (raw, want) in [("0", 0), ("1", 1), ("2", 2), ("7", 2)] {
@@ -288,7 +348,7 @@ mod tests {
             env.insert("HAYT_MTL4_RT_M3".to_owned(), raw.to_owned());
             env.insert("HAYT_MTL4_RT_M3_LEAN".to_owned(), "1".to_owned());
             let cfg = BridgeConfig::from_env_map(&env);
-            assert_eq!(cfg.reserved[0], 0);
+            assert_eq!(cfg.reserved[0], empty.reserved[0]);
             assert_eq!(cfg.reserved[1], 0);
             assert_eq!(cfg.reserved[2], want, "mode for {raw}");
             assert_eq!(cfg.reserved[3], 1);
@@ -298,6 +358,33 @@ mod tests {
             let mut env = BTreeMap::new();
             env.insert("HAYT_MTL4_RT_M3_LEAN".to_owned(), raw.to_owned());
             assert_eq!(BridgeConfig::from_env_map(&env).reserved[3], 0, "lean for {raw:?}");
+        }
+    }
+
+    #[test]
+    fn bridge_config_fg_spacing_modes() {
+        assert_eq!(BridgeConfig::default().fg_spacing, FG_SPACING_AUTO);
+        assert_eq!(BridgeConfig::from_env_map(&BTreeMap::new()).fg_spacing, FG_SPACING_AUTO);
+
+        for (raw, expected) in [
+            ("0", FG_SPACING_OFF),
+            ("off", FG_SPACING_OFF),
+            ("FALSE", FG_SPACING_OFF),
+            ("", FG_SPACING_OFF),
+            ("1", FG_SPACING_ON),
+            ("on", FG_SPACING_ON),
+            ("True", FG_SPACING_ON),
+            ("auto", FG_SPACING_AUTO),
+            ("AUTO", FG_SPACING_AUTO),
+            ("2", FG_SPACING_AUTO),
+        ] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_METALFX_FG_SPACING".to_owned(), raw.to_owned());
+            assert_eq!(
+                BridgeConfig::from_env_map(&env).fg_spacing,
+                expected,
+                "raw={raw:?}"
+            );
         }
     }
 

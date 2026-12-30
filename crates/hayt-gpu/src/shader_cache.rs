@@ -40,10 +40,15 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+/// Returns the translator-keyed subdirectory inside `dir` without creating it.
+pub fn cache_bucket_dir(dir: PathBuf) -> PathBuf {
+    dir.join(&blake3::Hash::from(*build()).to_hex()[..16])
+}
+
 /// Keeps translated shaders in a folder of `dir` from now on: the folder
 /// of this translator, `None` if it cannot be opened.
 pub fn use_shader_cache(dir: PathBuf) -> Option<PathBuf> {
-    let dir = dir.join(&blake3::Hash::from(*build()).to_hex()[..16]);
+    let dir = cache_bucket_dir(dir);
     match Cache::open(&dir) {
         Ok(cache) => {
             tracing::info!(dir = %dir.display(), "shader cache");
@@ -1201,7 +1206,7 @@ pub(crate) fn host_shader_with_path(
     let full = crate::full_reflections::on()
         && hayt_shader::emit::full_reflections_for(&blake3::hash(container).to_hex()[..16]);
     let bounded = makeup_fix_on() && hayt_shader::emit::view_ends_for(&blake3::hash(container).to_hex()[..16]);
-    let translate = |c: &[u8]| {
+    let unguarded = |c: &[u8]| {
         // The water's and the fog classifier's fixes wrap every translation of this program (below).
         let translate = |opts: hayt_shader::emit::Options| {
             hayt_shader::native::CODE_EDITS.set(edits.clone().unwrap_or_default());
@@ -1275,6 +1280,7 @@ pub(crate) fn host_shader_with_path(
         }
         made.map_err(|e| e.to_string())
     };
+    let translate = |c: &[u8]| guarded(blake3::hash(c), || unguarded(c));
     // Diagnostic (`HAYT_HALVES_REPORT=<16-digit hashes>`, comma list, or `all`): these
     // programs are translated again, past the cache, and the log says how their wave64 halves
     // were handled.
@@ -1406,7 +1412,7 @@ pub(crate) fn host_linked(
         ..options
     };
     let input = linked_key(translation_build(options), mesh_hash, pixel_hash, merge_rows);
-    let translate = move || {
+    let unguarded = move || {
         let (mesh, pixel) = load();
         let invoke = || hayt_shader::emit::translate_linked(&mesh, pixel.as_deref(), options, merge_rows);
         #[cfg(windows)]
@@ -1420,6 +1426,7 @@ pub(crate) fn host_linked(
         let made = invoke();
         made.map_err(|e| e.to_string())
     };
+    let translate = move || guarded(blake3::Hash::from(*mesh_hash), &unguarded);
     match CACHE.get() {
         Some(cache) => cached_linked(cache, &input, translate),
         None => (translate(), false),
@@ -1495,6 +1502,23 @@ fn cached_linked(
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (take_made().unwrap_or_else(|| (converter.translate)()), false)
+}
+
+/// Runs one translation, and turns a panic in the translator into the refusal of that program:
+/// a translation runs on the title's own threads, where a panic that unwinds out of the layer
+/// ends the game. A stack overflow or a memory fault is not caught.
+fn guarded<T>(hash: blake3::Hash, translate: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(translate)).unwrap_or_else(|panic| {
+        // Set for one translation and cleared at its end, which a panic skips.
+        hayt_shader::native::CODE_EDITS.set(Vec::new());
+        let why = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("?");
+        tracing::error!(hash = %&hash.to_hex()[..16], panic = why, "shader translator panicked; program refused");
+        Err(format!("the translator panicked: {why}"))
+    })
 }
 
 /// [`translation_build`]'s part for the marks (mac, prep115): each kind of
@@ -2221,6 +2245,14 @@ mod tests {
         std::fs::write(&refusal_path, encode(&Err("bad".into()))).unwrap();
         assert_eq!(read_cached_dxil(&refusal_path), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_translator_panic_is_a_refusal_of_that_program() {
+        let hash = blake3::hash(b"program");
+        let got: Result<(), String> = super::guarded(hash, || panic!("no such opcode {}", 7));
+        assert_eq!(got.unwrap_err(), "the translator panicked: no such opcode 7");
+        assert_eq!(super::guarded(hash, || Ok(3)), Ok(3));
     }
 
     #[test]
