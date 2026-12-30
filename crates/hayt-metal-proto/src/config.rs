@@ -50,6 +50,14 @@ pub const FG_PACING_AUTO: u64 = 0;
 pub const FG_PACING_ON: u64 = 1;
 pub const FG_PACING_OFF: u64 = 2;
 
+/// Redstone ANE execution mode encoded in `reserved[0]` byte 4 (opt-in, default 0).
+pub const REDSTONE_NEURAL_SHIFT: u32 = 32;
+pub const REDSTONE_NEURAL_MASK: u64 = 0xff;
+pub const REDSTONE_NEURAL_OFF: u64 = 0;
+pub const REDSTONE_NEURAL_ON: u64 = 1;
+pub const REDSTONE_NEURAL_FORCE: u64 = 2;
+pub const REDSTONE_NEURAL_WORKER: u64 = 3;
+
 /// Typed resolved Metal bridge configuration transferred across the Wine Unix
 /// call boundary once right before `Call::Init`.
 #[repr(C)]
@@ -217,9 +225,18 @@ impl BridgeConfig {
             }
             _ => FG_PACING_AUTO,
         };
+        let redstone_neural = match get("HAYT_REDSTONE_NEURAL").map(str::trim) {
+            Some(s) if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") => {
+                REDSTONE_NEURAL_ON
+            }
+            Some(s) if s == "2" || s.eq_ignore_ascii_case("force") => REDSTONE_NEURAL_FORCE,
+            Some(s) if s == "3" || s.eq_ignore_ascii_case("worker") => REDSTONE_NEURAL_WORKER,
+            _ => REDSTONE_NEURAL_OFF,
+        };
         let fg_packed = (fg_kind & FG_KIND_MASK)
             | ((fg_multiplier & FG_MULTIPLIER_MASK) << FG_MULTIPLIER_SHIFT)
-            | ((fg_pacing & FG_PACING_MASK) << FG_PACING_SHIFT);
+            | ((fg_pacing & FG_PACING_MASK) << FG_PACING_SHIFT)
+            | ((redstone_neural & REDSTONE_NEURAL_MASK) << REDSTONE_NEURAL_SHIFT);
         Self {
             version: BRIDGE_CONFIG_VERSION,
             size_bytes: size_of::<Self>() as u64,
@@ -278,6 +295,11 @@ impl BridgeConfig {
     /// Returns the packed frame generation even-pacing mode (`FG_PACING_*`).
     pub fn fg_pacing(&self) -> u64 {
         (self.reserved[0] >> FG_PACING_SHIFT) & FG_PACING_MASK
+    }
+
+    /// Returns the packed Redstone ANE execution mode (`REDSTONE_NEURAL_*`).
+    pub fn redstone_neural(&self) -> u64 {
+        (self.reserved[0] >> REDSTONE_NEURAL_SHIFT) & REDSTONE_NEURAL_MASK
     }
 
     /// Canonical layout table (`field=offset`) compared by `tools/tests/bridge-abi-parity.sh`.
@@ -358,11 +380,13 @@ mod tests {
         assert_eq!(cfg.reserved[0] & FG_KIND_MASK, FG_KIND_METALFX);
 
         env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env.insert("HAYT_REDSTONE_NEURAL".to_owned(), "1".to_owned());
         let mut rs = BridgeConfig::from_env_map(&env);
         rs.set_redstone_math(REDSTONE_MATH_SIMD);
         assert_eq!(rs.fg_enabled, 1);
         assert_eq!(rs.reserved[0] & FG_KIND_MASK, FG_KIND_REDSTONE);
         assert_eq!((rs.reserved[0] >> REDSTONE_MATH_SHIFT) & REDSTONE_MATH_MASK, REDSTONE_MATH_SIMD);
+        assert_eq!((rs.reserved[0] >> REDSTONE_NEURAL_SHIFT) & REDSTONE_NEURAL_MASK, REDSTONE_NEURAL_ON);
         assert_eq!(rs.reserved[2], 0);
         assert_eq!(rs.reserved[3], 0);
     }
@@ -441,6 +465,27 @@ mod tests {
             assert_eq!((cfg.reserved[0] >> REDSTONE_MATH_SHIFT) & REDSTONE_MATH_MASK, REDSTONE_MATH_M5);
             assert_eq!(cfg.fg_multiplier(), 4);
             assert_eq!(cfg.fg_pacing(), expected, "raw={raw:?}");
+        }
+        for (raw, expected) in [
+            ("0", REDSTONE_NEURAL_OFF),
+            ("off", REDSTONE_NEURAL_OFF),
+            ("1", REDSTONE_NEURAL_ON),
+            ("on", REDSTONE_NEURAL_ON),
+            ("2", REDSTONE_NEURAL_FORCE),
+            ("force", REDSTONE_NEURAL_FORCE),
+            ("3", REDSTONE_NEURAL_WORKER),
+            ("worker", REDSTONE_NEURAL_WORKER),
+        ] {
+            env.insert("HAYT_FG_PACING".to_owned(), "on".to_owned());
+            env.insert("HAYT_FG_MULTIPLIER".to_owned(), "3".to_owned());
+            env.insert("HAYT_REDSTONE_NEURAL".to_owned(), raw.to_owned());
+            let mut cfg = BridgeConfig::from_env_map(&env);
+            cfg.set_redstone_math(REDSTONE_MATH_SIMD);
+            assert_eq!(cfg.reserved[0] & FG_KIND_MASK, FG_KIND_REDSTONE);
+            assert_eq!((cfg.reserved[0] >> REDSTONE_MATH_SHIFT) & REDSTONE_MATH_MASK, REDSTONE_MATH_SIMD);
+            assert_eq!(cfg.fg_multiplier(), 3, "raw={raw:?}");
+            assert_eq!(cfg.fg_pacing(), FG_PACING_ON, "raw={raw:?}");
+            assert_eq!(cfg.redstone_neural(), expected, "raw={raw:?}");
         }
     }
 

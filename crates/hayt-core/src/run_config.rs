@@ -802,6 +802,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_UPSCALER_MODE", category: SettingCategory::UserIntent, default_value: "balanced", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG", category: SettingCategory::UserIntent, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_FG_MULTIPLIER", category: SettingCategory::UserIntent, default_value: "2", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_REDSTONE_NEURAL", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HDR", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_RAYS", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_CROWD_DENSITY", category: SettingCategory::UserIntent, default_value: "0.5", affects_shader_cache: false },
@@ -1931,15 +1932,21 @@ impl ResolvedConfig {
                 .trim()
                 .eq_ignore_ascii_case("redstone")
             {
-                match self.get("HAYT_FG_MULTIPLIER").trim() {
+                let base = match self.get("HAYT_FG_MULTIPLIER").trim() {
                     "3" => "redstone/3x",
                     "4" => "redstone/4x",
                     _ => "redstone",
+                };
+                match self.get("HAYT_REDSTONE_NEURAL").trim() {
+                    "1" => format!("{base}/ane"),
+                    "2" => format!("{base}/ane-force"),
+                    "3" => format!("{base}/ane-worker"),
+                    _ => base.to_owned(),
                 }
             } else if self.get_bool("HAYT_METALFX_FG") {
-                "1"
+                "1".to_owned()
             } else {
-                "0"
+                "0".to_owned()
             },
             if self.get_bool("HAYT_HDR") { "1" } else { "0" },
             self.host.summary(),
@@ -3075,6 +3082,57 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             key: "HAYT_FG_MULTIPLIER".to_owned(),
             message: format!(
                 "HAYT_FG_MULTIPLIER={prev} requires AMD Redstone FG; clamped to 2"
+            ),
+        });
+    }
+
+    // Normalize HAYT_REDSTONE_NEURAL (0=off, 1=on, 2=force, 3=worker) and clamp to 0 when Redstone is not active.
+    if let Some(raw_ane) = entries.get("HAYT_REDSTONE_NEURAL").map(|e| e.value.clone()) {
+        let trimmed = raw_ane.trim();
+        let src = entries["HAYT_REDSTONE_NEURAL"].source.clone();
+        let norm = match trimmed.to_ascii_lowercase().as_str() {
+            "" | "0" | "off" | "false" => "0",
+            "1" | "on" | "true" => "1",
+            "2" | "force" => "2",
+            "3" | "worker" => "3",
+            _ => {
+                set(
+                    &mut entries,
+                    "HAYT_REDSTONE_NEURAL",
+                    "0",
+                    ValueSource::Fallback("invalid-fg-ane"),
+                );
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    key: "HAYT_REDSTONE_NEURAL".to_owned(),
+                    message: format!(
+                        "invalid HAYT_REDSTONE_NEURAL '{trimmed}' (expected off, on, force, or worker); fell back to 0"
+                    ),
+                });
+                "0"
+            }
+        };
+        if norm != raw_ane && !matches!(entries["HAYT_REDSTONE_NEURAL"].source, ValueSource::Fallback(_)) {
+            set(&mut entries, "HAYT_REDSTONE_NEURAL", norm, src);
+        }
+    }
+    if !fg_is_redstone
+        && entries
+            .get("HAYT_REDSTONE_NEURAL")
+            .is_some_and(|e| e.value.trim() != "0")
+    {
+        let prev = entries["HAYT_REDSTONE_NEURAL"].value.clone();
+        set(
+            &mut entries,
+            "HAYT_REDSTONE_NEURAL",
+            "0",
+            ValueSource::Fallback("fg-ane-requires-redstone"),
+        );
+        diagnostics.push(Diagnostic {
+            severity: DiagnosticSeverity::Warning,
+            key: "HAYT_REDSTONE_NEURAL".to_owned(),
+            message: format!(
+                "HAYT_REDSTONE_NEURAL={prev} requires AMD Redstone FG; clamped to 0"
             ),
         });
     }
@@ -4999,6 +5057,50 @@ mod tests {
         assert_eq!(a10.get("HAYT_TRAFFIC_DENSITY"), "0.3");
         assert_eq!(a10.get("HAYT_DRAW_SCALE"), "0.5");
         assert_eq!(a10.get("HAYT_WIRE_OVERLAY"), "1");
+    }
+
+    #[test]
+    fn redstone_neural_normalizes_clamps_and_formats_manifest() {
+        let host = HostCaps {
+            gpu_family: 9,
+            ram_gb: 64,
+            macos_major: 27,
+            redstone_installed: true,
+            ..HostCaps::default()
+        };
+        for (raw, mult, want, want_manifest) in [
+            ("off", "2", "0", " fg=redstone "),
+            ("0", "3", "0", " fg=redstone/3x "),
+            ("on", "2", "1", " fg=redstone/ane "),
+            ("1", "3", "1", " fg=redstone/3x/ane "),
+            ("force", "4", "2", " fg=redstone/4x/ane-force "),
+            ("worker", "3", "3", " fg=redstone/3x/ane-worker "),
+            ("3", "2", "3", " fg=redstone/ane-worker "),
+        ] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+            env.insert("HAYT_FG_MULTIPLIER".to_owned(), mult.to_owned());
+            env.insert("HAYT_REDSTONE_NEURAL".to_owned(), raw.to_owned());
+            let r = resolve(&ResolveInput { host: host.clone(), explicit_env: env, ..Default::default() });
+            assert_eq!(r.get("HAYT_REDSTONE_NEURAL"), want, "raw={raw:?}");
+            assert!(r.manifest_line().contains(want_manifest), "{}", r.manifest_line());
+        }
+
+        // Invalid value warns and falls back to 0.
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        bad_env.insert("HAYT_REDSTONE_NEURAL".to_owned(), "bogus".to_owned());
+        let bad = resolve(&ResolveInput { host: host.clone(), explicit_env: bad_env, ..Default::default() });
+        assert_eq!(bad.get("HAYT_REDSTONE_NEURAL"), "0");
+        assert!(matches!(bad.entries["HAYT_REDSTONE_NEURAL"].source, ValueSource::Fallback(_)));
+
+        // Non-Redstone FG clamps ANE back to 0.
+        let mut mfx_env = BTreeMap::new();
+        mfx_env.insert("HAYT_METALFX_FG".to_owned(), "1".to_owned());
+        mfx_env.insert("HAYT_REDSTONE_NEURAL".to_owned(), "worker".to_owned());
+        let mfx = resolve(&ResolveInput { host: host.clone(), explicit_env: mfx_env, ..Default::default() });
+        assert_eq!(mfx.get("HAYT_REDSTONE_NEURAL"), "0");
+        assert!(matches!(mfx.entries["HAYT_REDSTONE_NEURAL"].source, ValueSource::Fallback(_)));
     }
 
     #[test]

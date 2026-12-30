@@ -481,86 +481,91 @@ static void fg_present_commit(id<MTL4CommandQueue> queue, id<MTL4CommandBuffer> 
 static BOOL fg_present_show_mtl4_at(HaytFGPresent *job, unsigned image, double hold, double at_time,
                                    double deadline, void (^on_shown)(double), double *out_got) API_AVAILABLE(macos(26.0))
 {
-    if (!fg_present_live(job)) return NO;
-    BOOL is_made = (image != FG_PRESENT_REAL);
-    if (is_made && deadline > 0 && CACurrentMediaTime() > deadline) {
-        atomic_fetch_add_explicit(&fg_present_row_dropped_late, 1, memory_order_relaxed);
-        return NO;
-    }
-    id<CAMetalDrawable> drawable = [job->surface nextDrawable];
-    double got_s = CACurrentMediaTime();
-    if (out_got) *out_got = got_s;
-    if (!fg_present_live(job)) return NO;
-    if (is_made && deadline > 0 && got_s > deadline) {
-        atomic_fetch_add_explicit(&fg_present_row_dropped_late, 1, memory_order_relaxed);
-        return NO;
-    }
-
-    id<MTLTexture> picture = job->picture[image], dst = drawable.texture;
-    if (!dst || dst.width != picture.width || dst.height != picture.height || dst.pixelFormat != picture.pixelFormat) {
-        fg_present_fail_job(job, drawable ? @"drawable geometry changed" : @"could not acquire a drawable", NO);
-        return NO;
-    }
-    id<MTL4CommandQueue> queue = fg_present_copy_queue;
-    id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
-    id<MTL4CommandBuffer> cb = [device newCommandBuffer];
-    id<MTLResidencySet> layer_set = job->surface.residencySet;
-    MTL4CommitOptions *options = [MTL4CommitOptions new];
-    if (!allocator || !cb || !layer_set || !options) {
-        fg_present_fail_job(job, @"could not allocate the drawable copy", YES);
-        return NO;
-    }
-    [cb beginCommandBufferWithAllocator:allocator];
-    [cb useResidencySet:job->residency];
-    [cb useResidencySet:layer_set];
-    id<MTL4ArgumentTable> table = fg_present_encode_copy(cb, job->copy, picture, dst);
-    [cb endCommandBuffer];
-    if (!table) {
-        fg_present_fail_job(job, @"could not encode the drawable copy", YES);
-        return NO;
-    }
-
-    // Invalidation and final submission are serialized. A potentially blocking
-    // nextDrawable, an event wait, or a call to AppKit never holds this lock.
-    os_unfair_lock_lock(&fg_present_lock);
-    BOOL live = fg_present_live_locked(job);
-    if (live) {
-        double present_at = at_time;
-        if (present_at > 0) {
-            if (fg_present_last_at > 0 && present_at < fg_present_last_at + 0.002)
-                present_at = fg_present_last_at + 0.002;
-            fg_present_last_at = present_at;
-        } else {
-            fg_present_last_at = 0.0;
+    // Drain autoreleased CAMetalDrawables before returning so a late-skipped
+    // generated frame releases its drawable immediately instead of pinning it
+    // until fg_present_row() returns (which would exhaust CAMetalLayer's 3-drawable pool).
+    @autoreleasepool {
+        if (!fg_present_live(job)) return NO;
+        BOOL is_made = (image != FG_PRESENT_REAL);
+        if (is_made && deadline > 0 && CACurrentMediaTime() > deadline) {
+            atomic_fetch_add_explicit(&fg_present_row_dropped_late, 1, memory_order_relaxed);
+            return NO;
         }
-        fg_present_copies++;
-        // Metal 4 doesn't retain encoded resources. Keep the slot, both residency
-        // sets and the per-copy encoding objects alive through GPU feedback.
-        dispatch_group_enter(job->users);
-        [options addFeedbackHandler:^(id<MTL4CommitFeedback> done) {
-            (void)allocator;
-            (void)cb;
-            (void)table;
-            (void)layer_set;
-            (void)drawable;
-            if (done.error) {
-                fg_present_fail_job(job, done.error.localizedDescription ?: @"copy failed", YES);
-                note_present_error(done.error);
+        id<CAMetalDrawable> drawable = [job->surface nextDrawable];
+        double got_s = CACurrentMediaTime();
+        if (out_got) *out_got = got_s;
+        if (!fg_present_live(job)) return NO;
+        if (is_made && deadline > 0 && got_s > deadline) {
+            atomic_fetch_add_explicit(&fg_present_row_dropped_late, 1, memory_order_relaxed);
+            return NO;
+        }
+
+        id<MTLTexture> picture = job->picture[image], dst = drawable.texture;
+        if (!dst || dst.width != picture.width || dst.height != picture.height || dst.pixelFormat != picture.pixelFormat) {
+            fg_present_fail_job(job, drawable ? @"drawable geometry changed" : @"could not acquire a drawable", NO);
+            return NO;
+        }
+        id<MTL4CommandQueue> queue = fg_present_copy_queue;
+        id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+        id<MTL4CommandBuffer> cb = [device newCommandBuffer];
+        id<MTLResidencySet> layer_set = job->surface.residencySet;
+        MTL4CommitOptions *options = [MTL4CommitOptions new];
+        if (!allocator || !cb || !layer_set || !options) {
+            fg_present_fail_job(job, @"could not allocate the drawable copy", YES);
+            return NO;
+        }
+        [cb beginCommandBufferWithAllocator:allocator];
+        [cb useResidencySet:job->residency];
+        [cb useResidencySet:layer_set];
+        id<MTL4ArgumentTable> table = fg_present_encode_copy(cb, job->copy, picture, dst);
+        [cb endCommandBuffer];
+        if (!table) {
+            fg_present_fail_job(job, @"could not encode the drawable copy", YES);
+            return NO;
+        }
+
+        // Invalidation and final submission are serialized. A potentially blocking
+        // nextDrawable, an event wait, or a call to AppKit never holds this lock.
+        os_unfair_lock_lock(&fg_present_lock);
+        BOOL live = fg_present_live_locked(job);
+        if (live) {
+            double present_at = at_time;
+            if (present_at > 0) {
+                if (fg_present_last_at > 0 && present_at < fg_present_last_at + 0.002)
+                    present_at = fg_present_last_at + 0.002;
+                fg_present_last_at = present_at;
+            } else {
+                fg_present_last_at = 0.0;
             }
-            os_unfair_lock_lock(&fg_present_lock);
-            fg_present_copies--;
-            os_unfair_lock_unlock(&fg_present_lock);
-            dispatch_group_leave(job->users);
-        }];
-        if (on_shown) {
-            void (^cb_shown)(double) = [on_shown copy];
-            [drawable addPresentedHandler:^(id<MTLDrawable> d) { cb_shown(d.presentedTime); }];
+            fg_present_copies++;
+            // Metal 4 doesn't retain encoded resources. Keep the slot, both residency
+            // sets and the per-copy encoding objects alive through GPU feedback.
+            dispatch_group_enter(job->users);
+            [options addFeedbackHandler:^(id<MTL4CommitFeedback> done) {
+                (void)allocator;
+                (void)cb;
+                (void)table;
+                (void)layer_set;
+                (void)drawable;
+                if (done.error) {
+                    fg_present_fail_job(job, done.error.localizedDescription ?: @"copy failed", YES);
+                    note_present_error(done.error);
+                }
+                os_unfair_lock_lock(&fg_present_lock);
+                fg_present_copies--;
+                os_unfair_lock_unlock(&fg_present_lock);
+                dispatch_group_leave(job->users);
+            }];
+            if (on_shown) {
+                void (^cb_shown)(double) = [on_shown copy];
+                [drawable addPresentedHandler:^(id<MTLDrawable> d) { cb_shown(d.presentedTime); }];
+            }
+            if (job->trace) pace_display(drawable, job->frame, is_made);
+            fg_present_commit_at(queue, cb, options, drawable, hold, present_at);
         }
-        if (job->trace) pace_display(drawable, job->frame, is_made);
-        fg_present_commit_at(queue, cb, options, drawable, hold, present_at);
+        os_unfair_lock_unlock(&fg_present_lock);
+        return live;
     }
-    os_unfair_lock_unlock(&fg_present_lock);
-    return live;
 }
 
 static BOOL fg_present_show_mtl4(HaytFGPresent *job, unsigned image, double hold) API_AVAILABLE(macos(26.0))

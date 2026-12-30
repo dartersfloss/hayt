@@ -73,15 +73,20 @@ static void test_order(void)
 @end
 static _Atomic unsigned drawable_calls;
 static _Atomic bool deny_drawable;
+static double drawable_sleep_until[4];
 static dispatch_semaphore_t drawable_blocked, drawable_unblock;
 @implementation PresenterTestLayer
 - (id<CAMetalDrawable>)nextDrawable
 {
-    atomic_fetch_add(&drawable_calls, 1);
+    unsigned call = atomic_fetch_add(&drawable_calls, 1);
     if (atomic_load(&deny_drawable)) {
         dispatch_semaphore_signal(drawable_blocked);
         assert(dispatch_semaphore_wait(drawable_unblock, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
         return nil;
+    }
+    if (call < 4) {
+        double until = drawable_sleep_until[call];
+        while (until > 0.0 && CACurrentMediaTime() < until) usleep(1000);
     }
     return [super nextDrawable];
 }
@@ -587,9 +592,44 @@ static void test_multi_frame_row(PresenterTestLayer *layer)
     assert(made_shown_callbacks == 2);
     assert(atomic_load(&drawable_calls) == 3); // images 1, 2 and real; image 0 skipped
 
+    // 5. Three consecutive post-nextDrawable deadline expirations on a 3-drawable
+    //    CAMetalLayer must release each skipped drawable immediately so FG_PRESENT_REAL
+    //    does not self-deadlock on the layer's 1.0 s nextDrawable timeout.
+    atomic_store(&fg_present_row_shown, 0);
+    atomic_store(&fg_present_row_dropped_late, 0);
+    atomic_store(&drawable_calls, 0);
+    drop = NO;
+    HaytFGPresent *late_job = fg_present_acquire_n(layer, layer.pixelFormat, 3, YES, 3, YES, NO, &drop, NULL);
+    assert(late_job && !drop && late_job->capacity == 4);
+    for (unsigned i = 0; i < 4; i++) {
+        dispatch_group_enter(late_job->users);
+        fg_present_composed(late_job, i, YES);
+    }
+    double now2 = CACurrentMediaTime();
+    double made_at2[3] = { now2 + 0.051, now2 + 0.101, now2 + 0.151 };
+    double made_last2[3] = { now2 + 0.050, now2 + 0.100, now2 + 0.150 };
+    drawable_sleep_until[0] = now2 + 0.055;
+    drawable_sleep_until[1] = now2 + 0.105;
+    drawable_sleep_until[2] = now2 + 0.155;
+    drawable_sleep_until[3] = 0.0;
+    FGPair pair2 = {};
+    pair2.n = 3;
+    u64 t0 = now_ns();
+    dispatch_group_enter(late_job->users);
+    fg_present_row(late_job, 3, made_at2, made_last2, now2 + 0.250, 0.0, pair2, nil, nil);
+    fg_present_producer_done(late_job);
+    drain_slots();
+    u64 elapsed_ns = now_ns() - t0;
+    for (unsigned i = 0; i < 4; i++) drawable_sleep_until[i] = 0.0;
+    assert(!fg_present_failed);
+    assert(atomic_load(&fg_present_row_dropped_late) == 3);
+    assert(atomic_load(&fg_present_row_shown) == 0);
+    assert(atomic_load(&drawable_calls) == 4);
+    assert(elapsed_ns < 700 * NSEC_PER_MSEC);
+
     fg_present_stop(NO);
     for (NSUInteger i = 0; i < FG_PRESENT_SLOTS; i++) assert(!fg_present_slots[i].residency);
-    puts("fg-presenter: multi-frame row (VRR rates, 2x/4x slots, presentAtTime order, late deadline skip) PASS");
+    puts("fg-presenter: multi-frame row (VRR rates, 2x/4x slots, presentAtTime order, late deadline skip, late-drawable release) PASS");
 }
 
 int main(int argc, char **argv)

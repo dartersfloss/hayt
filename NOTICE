@@ -92,10 +92,14 @@ Fetched at setup, not included
 
 Adapted third-party GPL-3.0-or-later code
 -----------------------------------------
-- AMD Redstone frame generation setup/converter (bridge/redstone/), Metal
-  implementation (bridge/metal/redstone*.h), and frame pacing planner
+- AMD Redstone frame generation setup/converter (bridge/redstone/, including
+  experimental ANE Core ML modules coreml.py, neural.py, neural_text.py,
+  neural.sh, engine.sh, and pruefen/test_neural.py), Metal/ANE implementation
+  (bridge/metal/redstone*.h, bridge/metal/fg-neural.h,
+  tools/tests/redstone-turn.sh), and frame pacing planner
   (bridge/metal/fg-pacing.h) are adapted from HybridMac
-  (https://github.com/TheHandsomeShr3k/HybridMac, GPL-3.0-or-later).
+  (https://github.com/TheHandsomeShr3k/HybridMac, commit ed64c63f,
+  GPL-3.0-or-later; ANE Redstone design by 6e656f73 / bobaknabe).
 
 No game files
 -------------

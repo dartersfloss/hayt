@@ -80,6 +80,147 @@ static void run_scenario(double least, double fine, double fps, int most, int ex
     }
 }
 
+static void run_ane_jitter_scenario(void)
+{
+    // 240 Hz VRR display (least = 4.167 ms, fine = 2.083 ms) at 30 FPS with ANE p50=14.1 ms, p95=16.8 ms jitter.
+    const double least = 1.0 / 240.0, fine = 1.0 / 480.0, dt = 1.0 / 30.0;
+    FGPlan s = { .least = least, .fine = fine, .own = 1, .any = 1, .most = 3 };
+    double t = 10.0;
+    int first_4x = -1, known_resets = 0, prev_known = 0;
+    for (int i = 0; i < 300; i++) {
+        double called = t;
+        // Simulate realistic ANE jitter: mostly 13.5..14.8 ms, with periodic 16.5..17.0 ms p95 tail.
+        double lat = (i % 13 == 0) ? 0.0168 : (i % 7 == 0) ? 0.0156 : (0.0138 + 0.0003 * (i % 4));
+        if (i >= 2) {
+            s.sure = called + 0.0180; // rt_done p95 + 1 ms compose
+            s.sure_took = dt;
+        }
+        int ask = plan_many(&s, called);
+        if (ask == 3 && first_4x < 0) first_4x = i;
+        FGPair p = { .many = ask };
+        int planned = plan_pair(&s, &p, called, 0.0, 0, i == 0);
+        p.given = called;
+        p.begun = called + lat - 0.0004;
+        p.ready = called + lat;
+        plan_done(&s, &p);
+
+        if (planned && p.row) {
+            for (int k = 0; k < p.n; k++) {
+                p.got[k] = p.ready;
+                p.was[k] = fmax(p.at[k], p.ready + 0.001);
+            }
+            p.got[PLAN_MOST] = p.ready;
+            p.shown_real = fmax(p.real, (p.n ? p.was[p.n - 1] : p.ready) + least);
+            p.shown_made = p.n ? p.was[0] : p.shown_real;
+        } else if (planned) {
+            p.got[0] = p.ready;
+            p.shown_made = fmax(p.made, p.ready + 0.001);
+            p.shown_real = fmax(p.real, p.shown_made + least);
+        } else {
+            p.shown_made = p.ready + 0.001;
+            p.shown_real = p.shown_made + least;
+        }
+        plan_shown(&s, &p);
+        if (prev_known >= PLAN_KNOWN && s.known < PLAN_KNOWN) known_resets++;
+        prev_known = s.known;
+        t += dt;
+    }
+    assert(first_4x >= 0 && first_4x <= 30);
+    assert(known_resets == 0);
+    assert(s.many == 3);
+    printf("fg-pacing: 240Hz VRR ANE jitter (p50=14.1ms p95=16.8ms) -> 4x at frame %d, resets=%d ok\n",
+           first_4x, known_resets);
+}
+
+static void run_vrr_composited_switch_scenario(void)
+{
+    // 240 Hz VRR display toggling between Direct-to-Display VRR (shown = plan_ask - 1.2 ms, shift=0)
+    // and temporary WindowServer compositing (+1 vblank = +4.167 ms shift on a fixed 240 Hz grid).
+    const double least = 1.0 / 240.0, fine = 1.0 / 480.0, dt = 1.0 / 30.0;
+    FGPlan s = { .least = least, .fine = fine, .own = 1, .any = 1, .most = 3 };
+    double t = 10.0;
+    double grid_base = 10.0;
+    int locked_phase1 = 0, saw_composited_reset = 0, shift_cleared_at = -1, recovered_at = -1;
+
+    for (int i = 0; i < 260; i++) {
+        double called = t;
+        s.sure = called + 0.022;
+        s.sure_took = dt;
+        int ask = plan_many(&s, called);
+        FGPair p = { .many = ask };
+        int planned = plan_pair(&s, &p, called, 0.0, 0, i == 0);
+        p.given = called;
+        p.begun = called + 0.0145;
+        p.ready = called + 0.0150;
+        plan_done(&s, &p);
+
+        const int composited = (i >= 80 && i < 140);
+        if (i == 80) grid_base = s.seen;
+
+        if (planned && p.row) {
+            double prev_t = p.ready + 0.001;
+            for (int k = 0; k < p.n; k++) {
+                p.got[k] = p.ready;
+                double req = plan_ask(&p, p.at[k]);
+                double shown;
+                if (composited) {
+                    double target = req + least;
+                    shown = grid_base + ceil((target - grid_base) / least - 1e-6) * least;
+                } else {
+                    shown = req - 0.0012;
+                }
+                if (shown < prev_t) shown = prev_t;
+                p.was[k] = shown;
+                prev_t = shown + least;
+            }
+            p.got[PLAN_MOST] = p.ready;
+            double req_r = plan_ask(&p, p.real);
+            double shown_r = composited
+                ? (grid_base + ceil((req_r + least - grid_base) / least - 1e-6) * least)
+                : (req_r - 0.0012);
+            if (shown_r < prev_t) shown_r = prev_t;
+            p.shown_real = shown_r;
+            p.shown_made = p.n ? p.was[0] : p.shown_real;
+        } else if (planned) {
+            p.got[0] = p.ready;
+            double req_m = plan_ask(&p, p.made);
+            double req_r = plan_ask(&p, p.real);
+            double shown_m = composited
+                ? (grid_base + ceil((req_m + least - grid_base) / least - 1e-6) * least)
+                : (req_m - 0.0012);
+            if (shown_m < p.ready + 0.001) shown_m = p.ready + 0.001;
+            double shown_r = composited
+                ? (grid_base + ceil((req_r + least - grid_base) / least - 1e-6) * least)
+                : (req_r - 0.0012);
+            if (shown_r < shown_m + least) shown_r = shown_m + least;
+            p.shown_made = shown_m;
+            p.shown_real = shown_r;
+        } else {
+            p.shown_made = p.ready + 0.001;
+            p.shown_real = p.shown_made + least;
+        }
+
+        int prev_known = s.known;
+        plan_shown(&s, &p);
+        if (i < 80 && s.many == 3) locked_phase1 = 1;
+        if (composited && prev_known >= PLAN_KNOWN && s.known == 0) {
+            saw_composited_reset = 1;
+            assert(s.way <= least + 1e-6);
+        }
+        if (i >= 140 && shift_cleared_at < 0 && s.shift < 0.0005) shift_cleared_at = i - 140;
+        if (i >= 140 && recovered_at < 0 && s.many == 3 && s.known >= PLAN_KNOWN) recovered_at = i - 140;
+        t += dt;
+    }
+
+    assert(locked_phase1);
+    assert(saw_composited_reset);
+    assert(shift_cleared_at >= 0 && shift_cleared_at <= 10);
+    assert(recovered_at >= 0 && recovered_at <= 90);
+    assert(s.many == 3);
+    printf("fg-pacing: 240Hz VRR composited<->direct switch -> shift cleared in %d frames, 4x recovered in %d frames ok\n",
+           shift_cleared_at, recovered_at);
+}
+
 int main(void)
 {
     // 60 Hz fixed: 30 fps (2x), 40 fps (no multi-frame pileup).
@@ -96,6 +237,11 @@ int main(void)
 
     // Blind display detection.
     run_scenario(1.0 / 120.0, 1.0 / 120.0, 30.0, 1, 0, 1);
+
+    // 240 Hz VRR with ANE p50->p95 jitter via FGPlan.sure.
+    run_ane_jitter_scenario();
+    // 240 Hz VRR composited (+1 vblank shift) <-> Direct-to-Display VRR recovery.
+    run_vrr_composited_switch_scenario();
     puts("fg-pacing: PASS");
     return 0;
 }

@@ -711,6 +711,9 @@ static NTSTATUS present(void *p)
             if (job) {
                 job->paced_redstone = YES;
                 job->hud_fg_kind = HUD_FG_REDSTONE;
+                if (want_fg && redstone_neural_asked() && redstone_neural()) {
+                    hayt_fn_wait_slot(0.005);
+                }
             }
         } else if (use_mtl4 && ((mfx_fg_enabled && mfx_fg_ok) || mfx_redstone_enabled) && !spacing_enabled() && mtl4_fg_present_available()) {
             job = fg_present_acquire(layer, hdr_present_format(), a->frame, want_fg, before_fg != 0, &drop);
@@ -718,6 +721,7 @@ static NTSTATUS present(void *p)
         // Let already-committed copies schedule their presents before any
         // inline frame on a different GPU queue can overtake them.
         if (drop || (!job && !fg_present_stop(NO))) {
+            if (rs_paced && drop) atomic_fetch_add_explicit(&rs_stat_slot_drop, 1, memory_order_relaxed);
             a->cpu_ns = now_ns() - start;
             if (before_fg) pace_frame(a->frame, a->pipes_left, 0, 0, 0);
             return 0;
@@ -855,7 +859,7 @@ static NTSTATUS present(void *p)
             fg_snap_w = 0;
             fg_snap_h = 0;
             BOOL rs_handled = NO;
-            if (mfx_redstone_enabled && has_snap && src && pipeline && rs_depth[rs_turn] && rs_motion) {
+            if (mfx_redstone_enabled && has_snap && src && pipeline && rs_depth[rs_turn] && rs_motion[rs_motion_turn]) {
                 NSUInteger in_w = snap_w, in_h = snap_h;
                 NSUInteger out_w = src.width, out_h = src.height;
                 MTLPixelFormat rs_net_fmt = rs_hud_net_format(src.pixelFormat);
@@ -975,11 +979,12 @@ static NTSTATUS present(void *p)
                             }
                             int rs_learnt_ready = 0;
                             if (!rs_layered) {
-                                rs_learnt_ready = rs_hud_encode_learn(&rs_hud, cb_interp, fence, src, rs_prev, rs_motion, rs_pair_reset);
+                                rs_learnt_ready = rs_hud_encode_learn(&rs_hud, cb_interp, fence, src, rs_prev, rs_motion[rs_motion_turn], rs_pair_reset);
                             }
                             id<MTLTexture> r_depth = rs_depth[rs_turn];
-                            id<MTLTexture> r_old = (!rs_reset && rs_depth_no[!rs_turn] == rs_depth_used)
-                                ? rs_depth[!rs_turn] : nil;
+                            int r_prev_turn = (rs_turn + 3) % 4;
+                            id<MTLTexture> r_old = (!rs_reset && rs_depth_no[r_prev_turn] == rs_depth_used)
+                                ? rs_depth[r_prev_turn] : nil;
                             int made = 0;
                             if (!rs_layered && !rs_learnt_ready) {
                                 // Advance the real-frame history while HUD learning is still in progress.
@@ -989,13 +994,22 @@ static NTSTATUS present(void *p)
                                 rs_wires_valid = 0;
                                 struct redstone_picture rp = {
                                     .now = rs_wcur, .before = rs_wprev, .depth = r_depth, .depth_before = r_old,
-                                    .motion = rs_motion, .out = rs_net_out, .fence = fence,
+                                    .motion = rs_motion[rs_motion_turn], .out = rs_net_out, .fence = fence,
                                     .fov = fg_snap_fov, .reset = rs_reset, .wires = wbuf,
                                 };
                                 rp.take = redstone_take_args((uint32_t)r_depth.width, (uint32_t)r_depth.height,
                                                              1, 1, fg_snap_near, fg_snap_far, fg_snap_depth_rev);
                                 char make_why[256] = "";
-                                made = redstone_make(cb_interp, &rp, make_why, sizeof make_why);
+                                if (redstone_neural_asked() && redstone_neural()) {
+                                    id<MTLCommandBuffer> cb_ane = [queue commandBuffer];
+                                    struct redstone_picture rp_ane = rp;
+                                    rp_ane.fence = nil;
+                                    double budget_s = fg_ema_dt > 0.0 ? fg_ema_dt : (1.0 / 30.0);
+                                    int ane_got = hayt_fn_run_split(device, cb_ane, &rp_ane, budget_s, make_why, sizeof make_why);
+                                    made = (ane_got == -2) ? redstone_make(cb_interp, &rp, make_why, sizeof make_why) : ane_got;
+                                } else {
+                                    made = redstone_make(cb_interp, &rp, make_why, sizeof make_why);
+                                }
                                 if (made < 0) {
                                     fprintf(stderr, "hayt_metal: AMD Redstone failed on Metal 3 (%s); falling back to MetalFX\n", make_why);
                                     mfx_redstone_enabled = 0;
@@ -1557,7 +1571,7 @@ static NTSTATUS present(void *p)
             struct fps_hud_uniform hud;
             int fg_hud_kind = mfx_redstone_enabled ? HUD_FG_REDSTONE
                 : ((mfx_fg_enabled && mfx_fg_ok) ? HUD_FG_METALFX : HUD_FG_NONE);
-            id<MTLTexture> htex = update_fps_hud(&hud, fg_hud_kind, scaled != nil,
+            id<MTLTexture> htex = update_fps_hud(&hud, fg_hud_kind, scaled != nil, a->pq != 0,
                                                  target.width, viewport.width, viewport.height);
             if (htex) {
                 fg_hud_last = hud;

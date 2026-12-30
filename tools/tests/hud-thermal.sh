@@ -71,7 +71,7 @@ static void save_png_if_requested(const char *name, const uint8_t *bgra, uint32_
     CGColorSpaceRelease(cs);
 }
 
-static void test_state(const char *name, const struct hud_state *st)
+static uint32_t test_state(const char *name, const struct hud_state *st)
 {
     uint8_t *px = NULL;
     uint32_t w = 0, h = 0;
@@ -88,6 +88,7 @@ static void test_state(const char *name, const struct hud_state *st)
     check(bright_rgb > 100, "HUD contains crisp bright glyph pixels");
     save_png_if_requested(name, px, w, h);
     free(px);
+    return w;
 }
 
 int main(void)
@@ -145,7 +146,7 @@ int main(void)
         s3.thermal_level = 1;
         strcpy(s3.upscale_str, "FSR4 LITE-RG");
         s3.upscale_style = HUD_UPSCALE_STYLE_FSR4;
-        test_state("hud-redstone-rg", &s3);
+        uint32_t w_sdr = test_state("hud-redstone-rg", &s3);
 
         struct hud_state s4 = s1;
         strcpy(s4.fps_str, "60.0");
@@ -172,10 +173,21 @@ int main(void)
         strcpy(s5.pipe_right_str, "0:14 · ETA 0:04");
         test_state("hud-compiling", &s5);
 
+        struct hud_state s6 = s3;
+        s6.fg_rs_mult = 4;
+        s6.hdr_state = 2;
+        uint32_t w_hdr = test_state("hud-redstone-hdr-active", &s6);
+        check(w_hdr > w_sdr, "HDR badge widens pill beyond SDR width");
+
+        struct hud_state s7 = s6;
+        s7.hdr_state = 1;
+        uint32_t w_hdr_idle = test_state("hud-redstone-hdr-armed", &s7);
+        check(w_hdr_idle == w_hdr, "armed HDR badge matches active HDR width");
+
         // 4. Compile live Metal shader library from PRESENT_SOURCE
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
-            printf("hud-thermal.sh: ok (live thermal=%d [%s], 5 Retina HUD states rasterized, no Metal device)\n",
+            printf("hud-thermal.sh: ok (live thermal=%d [%s], 7 Retina HUD states rasterized, no Metal device)\n",
                    level, hud_thermal_name(level));
             return 0;
         }
@@ -189,7 +201,7 @@ int main(void)
         check([lib newFunctionWithName:@"fps_hud_vertex"] != nil, "fps_hud_vertex present");
         check([lib newFunctionWithName:@"fps_hud_fragment"] != nil, "fps_hud_fragment present");
 
-        printf("hud-thermal.sh: ok (live thermal=%d [%s], 5 Retina HUD states rasterized, PRESENT_SOURCE compiled)\n",
+        printf("hud-thermal.sh: ok (live thermal=%d [%s], 7 Retina HUD states rasterized, PRESENT_SOURCE compiled)\n",
                level, hud_thermal_name(level));
     }
     return 0;

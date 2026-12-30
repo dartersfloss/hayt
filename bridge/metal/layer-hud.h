@@ -382,6 +382,7 @@ struct hud_state {
     int fg_kind;       // enum hud_fg_kind
     int fg_rs_mult;    // Redstone multiplier (2, 3, or 4)
     int fg_building;   // 1 while Redstone compiles its neural graph in the background
+    int hdr_state;     // 0 SDR/hidden, 1 HDR10 layer on SDR frame, 2 HDR10 PQ active
     int upscale_style; // enum hud_upscale_style
     int upscale_idle;  // 1 when last upscaler has not run recently (menu / paused)
     int fps_tier;      // 0 good (>=28), 1 warn (20..28), 2 bad (<20)
@@ -590,6 +591,17 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     CTLineRef l_runtime = st->runtime_str[0]
         ? hud_make_line(st->runtime_str, f_badge, rt_r, rt_g, rt_b, rt_a, cs_srgb) : NULL;
 
+    CGFloat hdr_r = 1.00, hdr_g = 0.88, hdr_b = 0.42, hdr_a = 0.98;
+    CGFloat hdr_fr = 0.98, hdr_fg = 0.78, hdr_fb = 0.22, hdr_fa = 0.18;
+    CGFloat hdr_sr = 1.00, hdr_sg = 0.84, hdr_sb = 0.34, hdr_sa = 0.48;
+    if (st->hdr_state == 1) {
+        hdr_a *= 0.62;
+        hdr_fa *= 0.55;
+        hdr_sa *= 0.65;
+    }
+    CTLineRef l_hdr = st->hdr_state > 0
+        ? hud_make_line("HDR", f_badge, hdr_r, hdr_g, hdr_b, hdr_a, cs_srgb) : NULL;
+
     CTLineRef l_pipe_l = st->compiling ? hud_make_line(st->pipe_left_str, f_pipe, 1.0, 0.80, 0.30, 0.96, cs_srgb) : NULL;
     CTLineRef l_pipe_r = st->compiling ? hud_make_line(st->pipe_right_str, f_pipe, 0.96, 0.85, 0.56, 0.78, cs_srgb) : NULL;
 
@@ -597,6 +609,7 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     CGFloat w_fg_idle = l_fg_idle ? (hud_line_width(l_fg_idle) + 10.0) : 0.0;
     CGFloat w_f9_cap = hud_line_width(l_f9) + 9.0;
     CGFloat w_hint = w_f9_cap + 4.0 + hud_line_width(l_hide);
+    CGFloat w_hdr_badge = l_hdr ? (hud_line_width(l_hdr) + 10.0) : 0.0;
     CGFloat w_up_badge = l_upscale ? (hud_line_width(l_upscale) + 10.0) : 0.0;
     CGFloat w_rt_badge = l_runtime ? (hud_line_width(l_runtime) + 10.0) : 0.0;
 
@@ -614,7 +627,8 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
         row2_w += 14.0 + hud_line_width(l_heat_k) + 4.5 + 5.5 + 3.5 + hud_line_width(l_heat_v);
     }
     CGFloat badges_w = 0.0;
-    if (l_upscale) badges_w += w_up_badge;
+    if (l_hdr) badges_w += w_hdr_badge;
+    if (l_upscale) badges_w += (badges_w > 0.0 ? 5.0 : 0.0) + w_up_badge;
     if (l_runtime) badges_w += (badges_w > 0.0 ? 5.0 : 0.0) + w_rt_badge;
     if (badges_w > 0.0) {
         row2_w += 14.0 + badges_w;
@@ -646,6 +660,7 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
         if (l_heat_v) CFRelease(l_heat_v);
         if (l_upscale) CFRelease(l_upscale);
         if (l_runtime) CFRelease(l_runtime);
+        if (l_hdr) CFRelease(l_hdr);
         if (l_pipe_l) CFRelease(l_pipe_l);
         if (l_pipe_r) CFRelease(l_pipe_r);
         return 0;
@@ -672,6 +687,7 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
         if (l_heat_v) CFRelease(l_heat_v);
         if (l_upscale) CFRelease(l_upscale);
         if (l_runtime) CFRelease(l_runtime);
+        if (l_hdr) CFRelease(l_hdr);
         if (l_pipe_l) CFRelease(l_pipe_l);
         if (l_pipe_r) CFRelease(l_pipe_r);
         return 0;
@@ -816,6 +832,19 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
         CGContextSetLineWidth(ctx, 1.0 / sc);
         CGContextStrokePath(ctx);
         hud_draw_line(ctx, l_upscale, ux + 5.0, r2_base, h_pt);
+        rx_right = ux - 5.0;
+    }
+    if (l_hdr) {
+        CGFloat hx_b = rx_right - w_hdr_badge;
+        CGRect hr = CGRectMake(hx_b, h_pt - 30.5 - 13.5, w_hdr_badge, 13.5);
+        hud_rounded_rect_path(ctx, hr, 3.5);
+        CGContextSetRGBFillColor(ctx, hdr_fr, hdr_fg, hdr_fb, hdr_fa);
+        CGContextFillPath(ctx);
+        hud_rounded_rect_path(ctx, hr, 3.5);
+        CGContextSetRGBStrokeColor(ctx, hdr_sr, hdr_sg, hdr_sb, hdr_sa);
+        CGContextSetLineWidth(ctx, 1.0 / sc);
+        CGContextStrokePath(ctx);
+        hud_draw_line(ctx, l_hdr, hx_b + 5.0, r2_base, h_pt);
     }
 
     // Optional pipeline compile status row + smooth rounded progress bar.
@@ -860,6 +889,7 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     if (l_heat_v) CFRelease(l_heat_v);
     if (l_upscale) CFRelease(l_upscale);
     if (l_runtime) CFRelease(l_runtime);
+    if (l_hdr) CFRelease(l_hdr);
     if (l_pipe_l) CFRelease(l_pipe_l);
     if (l_pipe_r) CFRelease(l_pipe_r);
 
@@ -1039,7 +1069,7 @@ static float hud_compute_scale(float target_w)
 // Compute HUD metrics, re-rasterizing only when displayed values or scale change (max 5 Hz).
 // Returns the ready-to-bind 1:1 Retina texture and populates `hud` with exact pixel coordinates.
 static id<MTLTexture> update_fps_hud(
-    struct fps_hud_uniform *hud, int fg_armed_kind, int present_scaled,
+    struct fps_hud_uniform *hud, int fg_armed_kind, int present_scaled, int hdr_pq,
     float target_w, float view_w, float view_h)
 {
     static u64 ts[64];
@@ -1150,6 +1180,7 @@ static id<MTLTexture> update_fps_hud(
     if (st.scale_half < 2) st.scale_half = 2;
     st.fg_armed = fg_armed_kind != HUD_FG_NONE ? 1 : 0;
     st.fg_rs_mult = atomic_load_explicit(&hud_fg_rs_mult, memory_order_relaxed);
+    st.hdr_state = hdr_on() ? (hdr_pq ? 2 : 1) : 0;
     st.thermal_level = disp_thermal;
     snprintf(st.runtime_str, sizeof(st.runtime_str), "%s", hud_runtime_label());
     hud_fill_upscaler(&st, now, present_scaled);

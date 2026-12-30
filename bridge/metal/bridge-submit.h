@@ -1109,14 +1109,15 @@ static NTSTATUS submit(void *p)
                             id<MTLTexture> snap_d = nil;
                             id<MTLTexture> snap_m = nil;
                             if (use_rs_snap) {
-                                int turn = rs_turn = !rs_turn;
+                                int turn = rs_turn = (rs_turn + 1) % 4;
+                                int mturn = rs_motion_turn = (rs_motion_turn + 1) % 3;
                                 rs_depth_no[turn] = ++rs_depth_count;
                                 snap_d = mfx_ensure_private_tex(
                                     &rs_depth[turn], &rs_depth_w[turn], &rs_depth_h[turn], &rs_depth_fmt[turn], &rs_depth_usage[turn],
                                     sw, sh, MTLPixelFormatR32Float,
                                     MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
                                 snap_m = mfx_ensure_private_tex(
-                                    &rs_motion, &rs_motion_w, &rs_motion_h, &rs_motion_fmt, &rs_motion_usage,
+                                    &rs_motion[mturn], &rs_motion_w[mturn], &rs_motion_h[mturn], &rs_motion_fmt[mturn], &rs_motion_usage[mturn],
                                     sw, sh, MTLPixelFormatRG16Float,
                                     MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
                             } else {
