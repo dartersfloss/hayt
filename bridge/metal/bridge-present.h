@@ -1571,7 +1571,7 @@ static NTSTATUS present(void *p)
             struct fps_hud_uniform hud;
             int fg_hud_kind = mfx_redstone_enabled ? HUD_FG_REDSTONE
                 : ((mfx_fg_enabled && mfx_fg_ok) ? HUD_FG_METALFX : HUD_FG_NONE);
-            id<MTLTexture> htex = update_fps_hud(&hud, fg_hud_kind, scaled != nil,
+            id<MTLTexture> htex = update_fps_hud(&hud, fg_hud_kind, scaled != nil, a->pq != 0,
                                                  target.width, viewport.width, viewport.height);
             if (htex) {
                 fg_hud_last = hud;
