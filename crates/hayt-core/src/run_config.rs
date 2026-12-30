@@ -577,25 +577,29 @@ fn wine_has_crossarch(wine_dir: &Path) -> bool {
         && wine_dir.join("lib/wine/aarch64-windows/libcrossarchitecture.dll").is_file()
 }
 
+fn is_fsr4_v53_dir(dir: &Path) -> bool {
+    dir.join("src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal").is_file()
+        && dir.join("build/fsr412_native_1080").is_dir()
+        && dir.file_name().and_then(|s| s.to_str()) != Some("fsr4-native-macos-v4.7")
+}
+
 fn detect_fsr4_installed_in(repo_root: &Path) -> bool {
     if let Ok(root) = std::env::var("HAYT_FSR4_ROOT")
         && !root.trim().is_empty()
     {
-        return Path::new(root.trim()).is_dir();
+        return is_fsr4_v53_dir(Path::new(root.trim()));
     }
     let noted = repo_root.join("target/metal-arm64-fsr4/fsr4-root");
     if let Ok(text) = std::fs::read_to_string(noted)
         && let Some(line) = text.lines().next()
         && !line.trim().is_empty()
-        && Path::new(line.trim()).is_dir()
+        && is_fsr4_v53_dir(Path::new(line.trim()))
     {
         return true;
     }
     if let Ok(home) = std::env::var("HOME") {
-        let base = Path::new(&home).join("Library/Application Support");
-        if base.join("Hayt/fsr4-native-macos-v4.7").is_dir()
-            || base.join("fsr4-native-macos").is_dir()
-        {
+        let v53 = Path::new(&home).join("Library/Application Support/Hayt/fsr4-native-macos-v5.3");
+        if is_fsr4_v53_dir(&v53) {
             return true;
         }
     }
@@ -1888,6 +1892,26 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                 ValueSource::HardwarePolicy("upscaler-own"),
             );
         }
+    }
+
+    // Default to FSR 4 v5.3 Lite on Apple 9+ (M3/M4/M5) when v5.3 is installed and
+    // temporal upscaling is selected (M1/M2 keep MetalFX temporal default unless opted in).
+    let fidelityfx_temporal = entries
+        .get("HAYT_FIDELITYFX_METALFX")
+        .is_some_and(|e| e.value.trim().eq_ignore_ascii_case("temporal"));
+    let fsr4_unset = entries.get("HAYT_FSR4").is_none_or(|e| {
+        matches!(
+            e.source,
+            ValueSource::CompiledDefault | ValueSource::HardwarePolicy(_)
+        )
+    });
+    if h.gpu_family >= 9 && h.fsr4_installed && fidelityfx_temporal && fsr4_unset {
+        set(
+            &mut entries,
+            "HAYT_FSR4",
+            "1",
+            ValueSource::HardwarePolicy("apple9+-fsr4-default"),
+        );
     }
 
     // Derive keymap -> one-pad merge
@@ -3296,5 +3320,85 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(pre26.get("HAYT_METALFX_FG"), "0");
+    }
+
+    #[test]
+    fn fsr4_v53_marker_rejects_legacy_v47_tree() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let v47 = tmp.path().join("fsr4-native-macos-v4.7");
+        std::fs::create_dir_all(v47.join("build/fsr412_native_1080")).unwrap();
+        std::fs::create_dir_all(v47.join("src/fsr41x/shaders")).unwrap();
+        assert!(!is_fsr4_v53_dir(&v47));
+
+        let v53 = tmp.path().join("fsr4-native-macos-v5.3");
+        std::fs::create_dir_all(v53.join("build/fsr412_native_1080")).unwrap();
+        std::fs::create_dir_all(v53.join("src/fsr41x/shaders")).unwrap();
+        std::fs::write(v53.join("src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal"), b"").unwrap();
+        assert!(is_fsr4_v53_dir(&v53));
+    }
+
+    #[test]
+    fn fsr4_defaults_on_apple9_plus_when_installed_and_keeps_metalfx_on_apple7_8() {
+        for family in [9, 10] {
+            let resolved = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family: family,
+                    fsr4_installed: true,
+                    ..HostCaps::default()
+                },
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_FSR4"), "1", "apple{family}");
+            assert_eq!(resolved.get("HAYT_FSR4_MODE"), "lite", "apple{family}");
+        }
+        for family in [7, 8] {
+            let resolved = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family: family,
+                    fsr4_installed: true,
+                    ..HostCaps::default()
+                },
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_FSR4"), "0", "apple{family}");
+        }
+        let mut opt_out = BTreeMap::new();
+        opt_out.insert("HAYT_FSR4".to_owned(), "0".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                fsr4_installed: true,
+                ..HostCaps::default()
+            },
+            explicit_env: opt_out,
+            ..Default::default()
+        });
+        assert_eq!(resolved.get("HAYT_FSR4"), "0");
+
+        let mut spatial = BTreeMap::new();
+        spatial.insert("HAYT_FIDELITYFX_METALFX".to_owned(), "spatial".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                fsr4_installed: true,
+                ..HostCaps::default()
+            },
+            explicit_env: spatial,
+            ..Default::default()
+        });
+        assert_eq!(resolved.get("HAYT_FSR4"), "0");
+
+        let mut opt_in = BTreeMap::new();
+        opt_in.insert("HAYT_FSR4".to_owned(), "1".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 8,
+                fsr4_installed: true,
+                ..HostCaps::default()
+            },
+            explicit_env: opt_in,
+            ..Default::default()
+        });
+        assert_eq!(resolved.get("HAYT_FSR4"), "1");
     }
 }

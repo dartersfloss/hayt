@@ -449,14 +449,21 @@ fi
 fsr_noted="$(cat "$ROOT/target/metal-arm64-fsr4/fsr4-root" 2>/dev/null || cat "$ROOT/target/metal-fsr4/fsr4-root" 2>/dev/null || true)"
 fsr_root="${HAYT_FSR4_ROOT:-${fsr_noted:-}}"
 if [[ -z $fsr_root ]]; then
-  for cand in \
-    "$HOME/Library/Application Support/Hayt/fsr4-native-macos-v4.7" \
-    "$HOME/Library/Application Support/fsr4-native-macos"; do
-    [[ -d $cand/src && -d $cand/build/fsr412_native_1080 ]] && { fsr_root="$cand"; break; }
-  done
+  cand="$HOME/Library/Application Support/Hayt/fsr4-native-macos-v5.3"
+  [[ -d $cand/src && -d $cand/build/fsr412_native_1080 ]] && fsr_root="$cand"
+fi
+fsr_just_installed=0
+if [[ -z $fsr_root ]]; then
+  say "setting up FSR 4 v5.3 upscaler (source-only, no full Xcode required)"
+  if sh "$ROOT/bridge/fsr4/install.sh"; then
+    fsr_just_installed=1
+    fsr_root="$(cat "$ROOT/target/metal-arm64-fsr4/fsr4-root" 2>/dev/null || printf '%s' "$HOME/Library/Application Support/Hayt/fsr4-native-macos-v5.3")"
+  else
+    warn "FSR 4 v5.3 setup failed; MetalFX temporal upscales until sh bridge/fsr4/install.sh succeeds"
+  fi
 fi
 fsr_arm64_dll="$ROOT/target/metal-arm64-fsr4/aarch64-windows/hayt_metal.dll"
-if [[ -n $fsr_root && -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 ]] &&
+if [[ $fsr_just_installed -eq 0 && -n $fsr_root && -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 ]] &&
    [[ ! -f $fsr_arm64_dll || tools/macos/build-metal-bridge.sh -nt $fsr_arm64_dll || bridge/fsr4/build.sh -nt $fsr_arm64_dll ||
       bridge/fsr4/simd_kernels.py -nt $fsr_arm64_dll || bridge/fsr4/simd_kernels.metal -nt $fsr_arm64_dll ||
       bridge/fsr4/simd_epilogue.h -nt $fsr_arm64_dll ]]; then
