@@ -59,7 +59,7 @@ struct rt_job {
     int failed, unbegun;                            // the chip lost an act of it; or it was given up before the first act was over, and nobody knows how long the rest would have taken
 };
 // What the log is told of a minute.
-struct rt_sum { double since; int n, shown, late, hurried, none, ready, told; double left, net[2], done, act[3]; float each[RT_MINUTE]; };
+struct rt_sum { double since; int n, shown, late, hurried, none, ready, told; double left, net[2], done, act[3], act1_wait; float each[RT_MINUTE]; };
 struct rt {
     _Atomic int at;
     os_unfair_lock lock;                            // for all below
@@ -226,9 +226,9 @@ static void rt_line(struct rt *t, double now, char *to, size_t room)
         char hurried[40] = "";
         if (s->hurried) snprintf(hurried, sizeof hurried, " (%d of them with too little time)", s->hurried);
         snprintf(to, room, "AMD Redstone over the Neural Engine (%.0f s): %d pictures, %d shown, %d late%s, %d not begun because the one before was not over; done %.2f ms after the chip began (95 of 100 within %.2f), "
-                 "%.2f ms ahead of time; the graphics chip %.2f + %.2f + %.2f = %.2f ms a picture, the networks %.2f + %.2f",
+                 "%.2f ms ahead of time; the graphics chip %.2f + %.2f + %.2f = %.2f ms a picture (wait1 %.2f ms), the networks %.2f + %.2f",
                  now - s->since, s->n, s->shown, s->late, hurried, s->none, s->done * c, k ? (double)s->each[(k * 95 + 99) / 100 - 1] * 1e3 : 0.0, s->left * d,
-                 s->act[0] * c, s->act[1] * c, s->act[2] * c, (s->act[0] + s->act[1] + s->act[2]) * c, s->net[0] * d, s->net[1] * d);
+                 s->act[0] * c, s->act[1] * c, s->act[2] * c, (s->act[0] + s->act[1] + s->act[2]) * c, s->act1_wait * c, s->net[0] * d, s->net[1] * d);
         t->lines++;
     }
     memset(s, 0, sizeof *s);
@@ -448,7 +448,7 @@ static void rt_chip(struct rt *t, double asked, double given, double began)
 }
 
 // All orders of a picture are back: when the chip began with the first act, and what it took for each. `line`: once a minute.
-static void rt_told(struct rt *t, const struct rt_job *j, double began, const double act[3], double now, char *line, size_t room)
+static void rt_told_wait(struct rt *t, const struct rt_job *j, double began, const double act[3], double act1_wait, double now, char *line, size_t room)
 {
     line[0] = 0;
     os_unfair_lock_lock(&t->lock);
@@ -463,8 +463,13 @@ static void rt_told(struct rt *t, const struct rt_job *j, double began, const do
         if (s->told < RT_MINUTE) s->each[s->told] = (float)(j->ready - began);
         s->told++;
         s->done += j->ready - began;
+        s->act1_wait += act1_wait > 0 ? act1_wait : 0;
         for (int i = 0; i < 3; i++) s->act[i] += act[i];
     }
     if (now - s->since >= (t->lines ? 60 : RT_FIRST_LINE) || !t->since) rt_line(t, now, line, room);         // or it has just gone back to the chip
     os_unfair_lock_unlock(&t->lock);
+}
+static void rt_told(struct rt *t, const struct rt_job *j, double began, const double act[3], double now, char *line, size_t room)
+{
+    rt_told_wait(t, j, began, act, 0.0, now, line, room);
 }

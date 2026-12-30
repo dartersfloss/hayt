@@ -209,6 +209,14 @@ private:
         One &m = model[p];
         MLModelConfiguration *with = [MLModelConfiguration new];
         with.computeUnits = on_processor ? MLComputeUnitsCPUOnly : MLComputeUnitsCPUAndNeuralEngine;
+        if (@available(macOS 14.4, *)) {
+            with.optimizationHints.reshapeFrequency = MLReshapeFrequencyHintInfrequent;
+            const char *spec = getenv("HAYT_REDSTONE_NEURAL_SPEC");
+            if (spec && !strcmp(spec, "fast"))
+                with.optimizationHints.specializationStrategy = MLSpecializationStrategyFastPrediction;
+            else
+                with.optimizationHints.specializationStrategy = MLSpecializationStrategyDefault;
+        }
         m.net = [MLModel modelWithContentsOfURL:[NSURL fileURLWithPath:compiled] configuration:with error:&e];
         if (!m.net) { why = "not opened: " + text_of(e); return false; }
         NSString *in = @(told(p).in);

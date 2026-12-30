@@ -341,8 +341,17 @@ double tested_takes(const std::string &files)
         return [ms isKindOfClass:NSNumber.class] && [ms doubleValue] > 0 ? [ms doubleValue] * 1e-3 : 0;
     }
 }
+bool clean_vetoes_neural()
+{
+    const char *e = getenv("HAYT_REDSTONE_CLEAN");
+    return e && !strcmp(e, "1");
+}
 void open_engine(Pictures &with)
 {
+    if (clean_vetoes_neural()) {
+        fprintf(stderr, "hayt_metal: HAYT_REDSTONE_CLEAN=1 disables ANE loading until clean_text ring is active\n");
+        return;
+    }
     const auto began = std::chrono::steady_clock::now();
     const std::string size = std::to_string(with.config.width) + "x" + std::to_string(with.config.height), files = folder + "/neural/" + size;
     std::string why;

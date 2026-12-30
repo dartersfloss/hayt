@@ -499,7 +499,7 @@ static void a_minute(void)
         if (!first) {
             first = i;
             const char *should = "AMD Redstone over the Neural Engine (10 s): 310 pictures, 308 shown, 2 late, 0 not begun because the one before was not over; done 11.21 ms after the chip began (95 of 100 within 13.20), "
-                                 "7.79 ms ahead of time; the graphics chip 0.23 + 0.22 + 0.43 = 0.88 ms a picture, the networks 3.21 + 5.00";
+                                 "7.79 ms ahead of time; the graphics chip 0.23 + 0.22 + 0.43 = 0.88 ms a picture (wait1 0.00 ms), the networks 3.21 + 5.00";
             IS(!strcmp(is, should), "\n  %s\n  and not\n  %s", is, should);
         } else second = i;
     }

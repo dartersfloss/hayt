@@ -38,6 +38,45 @@ static double now() { return double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1
 static double processor() { rusage r; getrusage(RUSAGE_SELF, &r); return double(r.ru_utime.tv_sec + r.ru_stime.tv_sec) * 1e3 + double(r.ru_utime.tv_usec + r.ru_stime.tv_usec) / 1e3; }
 static double held() { task_vm_info_data_t t; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; return task_info(mach_task_self(), TASK_VM_INFO, task_info_t(&t), &n) ? 0 : double(t.phys_footprint) / 1e6; }
 static bool as_json = false;
+static int non_ane_ops_total = -1;
+static int audit_compute_plan(NSString *folder)
+{
+    int total = 0;
+    MLModelConfiguration *cfg = [MLModelConfiguration new];
+    cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+    if (@available(macOS 14.4, *)) {
+        cfg.optimizationHints.reshapeFrequency = MLReshapeFrequencyHintInfrequent;
+        const char *spec = getenv("HAYT_REDSTONE_NEURAL_SPEC");
+        cfg.optimizationHints.specializationStrategy = (spec && !strcmp(spec, "fast"))
+            ? MLSpecializationStrategyFastPrediction : MLSpecializationStrategyDefault;
+        for (int p = 0; p < PARTS; p++) {
+            @autoreleasepool {
+                NSURL *url = [NSURL fileURLWithPath:[folder stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.mlmodelc", told(p).name]]];
+                __block MLComputePlan *plan = nil;
+                __block NSError *err = nil;
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                [MLComputePlan loadContentsOfURL:url configuration:cfg completionHandler:^(MLComputePlan *pl, NSError *e) {
+                    plan = pl; err = e; dispatch_semaphore_signal(sem);
+                }];
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                if (!plan || !plan.modelStructure.program) { total = -1; break; }
+                MLModelStructureProgramFunction *fn = plan.modelStructure.program.functions[@"main"];
+                if (!fn) { total = -1; break; }
+                int bad = 0;
+                for (MLModelStructureProgramOperation *op in fn.block.operations) {
+                    if ([op.operatorName isEqualToString:@"const"]) continue;
+                    MLComputePlanDeviceUsage *usage = [plan computeDeviceUsageForMLProgramOperation:op];
+                    if (!usage || ![usage.preferredComputeDevice isKindOfClass:MLNeuralEngineComputeDevice.class]) {
+                        bad++;
+                        if (!as_json) printf("  CPU-FALLBACK %s: %s (%s)\n", told(p).name, op.operatorName.UTF8String, usage ? usage.preferredComputeDevice.description.UTF8String : "none");
+                    }
+                }
+                total += bad;
+            }
+        }
+    }
+    return total;
+}
 [[noreturn]] static void no(const std::string &why)
 {
     if (as_json) printf("{\"ok\":false,\"why\":\"%s\"}\n", [[@(why.c_str()) stringByReplacingOccurrencesOfString:@"\"" withString:@"'"] UTF8String]);
@@ -124,6 +163,7 @@ int main(int argc, char **argv)
         auto n = std::make_unique<Networks>();
         if (!n->open(folder, w, h, why, on_processor)) no(why);
         const double opened = now() - t0, memory = held() - empty;
+        if (!on_processor) non_ane_ops_total = audit_compute_plan(folder);
         fill(n->in(Look));
         fill(n->in(Blend));
         Times fast, paced;
@@ -171,8 +211,8 @@ int main(int argc, char **argv)
         for (size_t i = 0, n = paced.all.size(); i < 3; i++) if (n >= 3) half = std::min(half, Times::at({ paced.all.begin() + long(i * n / 3), paced.all.begin() + long((i + 1) * n / 3) }, .5));
         const std::string no_good = on_processor ? "" : refused(square, Times::at(fast.all, .5), cost, half);
         const bool good = no_good.empty();
-        if (as_json) printf("{\"ok\":%s,\"ms\":%.2f,\"paced\":%.2f,\"worst\":%.2f,\"processor_ms\":%.2f,\"open_s\":%.2f,\"mb\":%.0f,\"off\":%.2f,\"why\":\"%s\"}\n", good ? "true" : "false", Times::at(fast.all, .5),
-                            half, Times::at(paced.all, 1), cost, opened / 1e3, memory, square, no_good.c_str());
+        if (as_json) printf("{\"ok\":%s,\"ms\":%.2f,\"paced\":%.2f,\"worst\":%.2f,\"processor_ms\":%.2f,\"open_s\":%.2f,\"mb\":%.0f,\"off\":%.2f,\"non_ane_ops\":%d,\"why\":\"%s\"}\n", good ? "true" : "false", Times::at(fast.all, .5),
+                            half, Times::at(paced.all, 1), cost, opened / 1e3, memory, square, non_ane_ops_total, no_good.c_str());
         else {
             printf("%ux%u, %s: opened in %.1f s, %.0f MB\n  one after the other: %.2f ms for a picture", w, h, on_processor ? "on the processor" : "on the Neural Engine", opened / 1e3, memory, Times::at(fast.all, .5));
             printf(", %.2f to find the way and %.2f to blend, %.2f ms of the processor for each", Times::at(fast.part[0], .5), Times::at(fast.part[1], .5), cost);

@@ -60,8 +60,10 @@ static void hayt_fn_finish_part(HaytNeuralJob *a)
     if (atomic_fetch_sub(&a->parts, 1) > 1) return;
     double act[3] = { 0, 0, 0 };
     for (int i = 0; i < 3; i++) act[i] = a->to[i] > a->from[i] ? a->to[i] - a->from[i] : 0;
+    double act1_wait = (a->from[1] > 0 && a->sent_media[1] > 0 && a->from[1] > a->sent_media[1])
+        ? (a->from[1] - a->sent_media[1]) : 0.0;
     char line[900] = "";
-    rt_told(&hayt_fn_turn, &a->job, a->from[0], act, hayt_fn_now(), line, sizeof line);
+    rt_told_wait(&hayt_fn_turn, &a->job, a->from[0], act, act1_wait, hayt_fn_now(), line, sizeof line);
     hayt_fn_log(line);
     a->on_complete = nil;
 }
