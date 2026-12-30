@@ -40,9 +40,10 @@ static void check_variant(id<MTLDevice> dev, id<MTLCommandQueue> q, BOOL hdr)
     assert(lib && !err);
 
     id<MTLComputePipelineState> p_shares = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"rb_shares"] error:&err];
+    id<MTLComputePipelineState> p_shares_neural = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"rb_shares_neural"] error:&err];
     id<MTLComputePipelineState> p_between = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"rb_between"] error:&err];
     id<MTLComputePipelineState> p_first = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"rb_first"] error:&err];
-    assert(p_shares && p_between && p_first && !err);
+    assert(p_shares && p_shares_neural && p_between && p_first && !err);
 
     id<MTLTexture> before = make_tex(dev, fmt, W, H, MTLTextureUsageShaderRead);
     id<MTLTexture> now = make_tex(dev, fmt, W, H, MTLTextureUsageShaderRead);
@@ -57,6 +58,55 @@ static void check_variant(id<MTLDevice> dev, id<MTLCommandQueue> q, BOOL hdr)
     id<MTLTexture> moved_n = make_tex(dev, MTLPixelFormatRG32Uint, MW, MH, MTLTextureUsageShaderRead);
     id<MTLTexture> shares = make_tex(dev, MTLPixelFormatRGBA16Float, (W + 15) / 16 * 4, (H + 15) / 16 * 4,
                                      MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    id<MTLTexture> shares_neural = make_tex(dev, MTLPixelFormatRGBA16Float, shares.width, shares.height,
+                                            MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    id<MTLTexture> neural_planar = make_tex(dev, MTLPixelFormatR16Float, shares.width, shares.height * 5,
+                                            MTLTextureUsageShaderRead);
+
+    // Verify bit-exact parity between rb_shares (packed scratch) and rb_shares_neural (planar R16F IOSurface).
+    {
+        const NSUInteger SW = shares.width, SH = shares.height;
+        std::vector<uint16_t> pbuf((SH + 1) * 962 * 6, 0);
+        std::vector<uint16_t> ptex(SW * SH * 5, 0);
+        for (NSUInteger y = 0; y < SH; y++) {
+            for (NSUInteger x = 0; x < SW; x++) {
+                const __fp16 vals[5] = {
+                    __fp16(0.05f + 0.01f * float((x + y) % 7)),
+                    __fp16(0.10f + 0.02f * float((x * 3 + y) % 5)),
+                    __fp16(0.30f + 0.03f * float((x + y * 2) % 9)),
+                    __fp16(0.20f + 0.01f * float((x * 5 + y * 3) % 11)),
+                    __fp16(0.15f + 0.02f * float((x + y) % 4)),
+                };
+                for (int c = 0; c < 5; c++) {
+                    uint16_t bits = 0;
+                    memcpy(&bits, &vals[c], sizeof bits);
+                    pbuf[((y + 1) * 962 + (x + 1)) * 6 + size_t(c)] = bits;
+                    ptex[(size_t(c) * SH + y) * SW + x] = bits;
+                }
+            }
+        }
+        id<MTLBuffer> pb = [dev newBufferWithBytes:pbuf.data() length:pbuf.size() * 2 options:MTLResourceStorageModeShared];
+        assert(pb);
+        [neural_planar replaceRegion:MTLRegionMake2D(0, 0, SW, SH * 5) mipmapLevel:0 withBytes:ptex.data() bytesPerRow:SW * 2];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        [e setComputePipelineState:p_shares];
+        [e setBuffer:pb offset:0 atIndex:0];
+        [e setTexture:shares atIndex:0];
+        [e dispatchThreads:MTLSizeMake(SW, SH, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [e setComputePipelineState:p_shares_neural];
+        [e setTexture:neural_planar atIndex:0];
+        [e setTexture:shares_neural atIndex:1];
+        [e dispatchThreads:MTLSizeMake(SW, SH, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+        std::vector<uint16_t> out_a(SW * SH * 4), out_b_s(SW * SH * 4);
+        [shares getBytes:out_a.data() bytesPerRow:SW * 8 fromRegion:MTLRegionMake2D(0, 0, SW, SH) mipmapLevel:0];
+        [shares_neural getBytes:out_b_s.data() bytesPerRow:SW * 8 fromRegion:MTLRegionMake2D(0, 0, SW, SH) mipmapLevel:0];
+        assert(out_a == out_b_s);
+    }
 
     const NSUInteger rows = (H + 15) / 16 * 4 + 1;
     std::vector<uint16_t> sbuf_data(rows * 962 * 6, 0);
@@ -144,7 +194,7 @@ static void check_variant(id<MTLDevice> dev, id<MTLCommandQueue> q, BOOL hdr)
             }
         }
     }
-    printf("redstone-times (%s): rb_shares + rb_between(0.25/0.33/0.67/0.75) + rb_first(0.25) PASS\n", hdr ? "HDR" : "SDR");
+    printf("redstone-times (%s): rb_shares == rb_shares_neural + rb_between(0.25/0.33/0.67/0.75) + rb_first(0.25) PASS\n", hdr ? "HDR" : "SDR");
 }
 
 int main(void)

@@ -27,6 +27,19 @@ kernel void rb_shares(const device half *from [[buffer(0)]], texture2d<half, acc
     to.write(half4(s[0] + s[1], s[2] + s[3], s[4], 0.0h), p);
 }
 
+// Same reduction when the second network ran on the Neural Engine (zero-scratch planar R16Float IOSurface, 5 channels stacked vertically).
+kernel void rb_shares_neural(texture2d<half, access::read> from [[texture(0)]], texture2d<half, access::write> to [[texture(1)]], uint2 p [[thread_position_in_grid]])
+{
+    const uint2 S = uint2((RS_W + 15) / 16 * 4, (RS_H + 15) / 16 * 4);
+    if (p.x >= S.x || p.y >= S.y) return;
+    const half s0 = from.read(uint2(p.x, p.y + 0u * S.y)).x;
+    const half s1 = from.read(uint2(p.x, p.y + 1u * S.y)).x;
+    const half s2 = from.read(uint2(p.x, p.y + 2u * S.y)).x;
+    const half s3 = from.read(uint2(p.x, p.y + 3u * S.y)).x;
+    const half s4 = from.read(uint2(p.x, p.y + 4u * S.y)).x;
+    to.write(half4(s0 + s1, s2 + s3, s4, 0.0h), p);
+}
+
 struct Thing { float2 way; float near; bool there; };
 // What lands on this place, how far it has come, and how near it is
 inline Thing thing(texture2d<uint, access::read> from, float2 at)
@@ -228,7 +241,7 @@ kernel void rb_first(texture2d<half> before [[texture(0)]], texture2d<half> now 
 
 // What the step has of its own, for one net.
 struct Times {
-    __strong id<MTLComputePipelineState> shares = nil, between = nil, first = nil;
+    __strong id<MTLComputePipelineState> shares = nil, shares_neural = nil, between = nil, first = nil;
     __strong id<MTLTexture> moved[2] = { nil, nil }, taken = nil;
     std::vector<Step> move[2];                   // the plan's steps that move the picture before (0) and the new one (1) to the middle. Here they move them to another time
     std::vector<uint8_t> amount[2];              // their numbers, and at AMOUNT the part of the motion they go
@@ -302,9 +315,10 @@ inline std::shared_ptr<Times> times_open(const RSNet *net, std::string &why)
             return f ? [net->device newComputePipelineStateWithFunction:f error:&error] : nil;
         };
         t->shares = program(@"rb_shares");
+        t->shares_neural = program(@"rb_shares_neural");
         t->between = program(@"rb_between");
         t->first = program(@"rb_first");
-        for (id<MTLComputePipelineState> p : { t->shares, t->between, t->first })
+        for (id<MTLComputePipelineState> p : { t->shares, t->shares_neural, t->between, t->first })
             if (!p || p.maxTotalThreadsPerThreadgroup < 64) return none("the step for pictures at other times was not made: " + (p ? std::string("this chip runs too few threads at once") : string_of(error)));
         return t;
     }
@@ -313,7 +327,7 @@ inline std::shared_ptr<Times> times_open(const RSNet *net, std::string &why)
 // Puts the picture at `t` between the two real ones of the last rs_encode (or of the last act 0, when act 2 is behind it) into `commands`. false: nothing was put in (`wrong`).
 // middle nil: the one without the networks. It needs no more than what the plan has ahead of them, so it may stand right behind act 0.
 inline bool times_put(const RSNet *net, const Times &times, id<MTLCommandBuffer> commands, float t, id<MTLTexture> before, id<MTLTexture> now, id<MTLTexture> middle, id<MTLTexture> to, id<MTLFence> fence,
-                      const char *&wrong)
+                      const char *&wrong, bool from_neural = false)
 {
     const auto refuse = [&](const char *what) { wrong = what; return false; };
     const Plan &plan = net->plan;
@@ -329,9 +343,16 @@ inline bool times_put(const RSNet *net, const Times &times, id<MTLCommandBuffer>
     e.label = middle ? @"Redstone, at another time" : @"Redstone, without the networks";
     if (fence) [e waitForFence:fence];
     if (middle) {
-        [e setComputePipelineState:times.shares];
-        [e setBuffer:net->buffers[times.scratch] offset:0 atIndex:0];
-        [e setTexture:times.taken atIndex:0];
+        if (from_neural && net->acts_zero_scratch && net->acts_shares_tex >= 0
+            && size_t(net->acts_shares_tex) < net->textures.size() && times.shares_neural) {
+            [e setComputePipelineState:times.shares_neural];
+            [e setTexture:net->textures[size_t(net->acts_shares_tex)] atIndex:0];
+            [e setTexture:times.taken atIndex:1];
+        } else {
+            [e setComputePipelineState:times.shares];
+            [e setBuffer:net->buffers[times.scratch] offset:0 atIndex:0];
+            [e setTexture:times.taken atIndex:0];
+        }
         [e dispatchThreads:MTLSizeMake(times.taken.width, times.taken.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     }
     // This picture's motion and depth have changed places with the ones before for the next picture (passed), and are found there.

@@ -60,8 +60,11 @@ int redstone_make(id<MTLCommandBuffer> commands, const struct redstone_picture *
 // Intermediate-time synthesis (redstone-times.h) for 3x/4x Redstone:
 // 1 ready, 0 compiling in background, -1 refused.
 int redstone_times_ready(MTLPixelFormat format, uint64_t w, uint64_t h);
-// Encodes the picture at `t` (0..1) from `before`, `now`, and `middle` (from redstone_make) into `out`.
+// Encodes the picture at `t` (0..1) from `before`, `now`, and `middle` (from redstone_make or ANE act 2) into `out`.
+// `from_neural` != 0 reads zero-scratch ANE shares from `neural_shares` IOSurface instead of GPU scratch.
 // Returns 1 on success, 0 on failure (`why`).
+int redstone_times_ex(id<MTLCommandBuffer> commands, float t, id<MTLTexture> before, id<MTLTexture> now,
+                      id<MTLTexture> middle, id<MTLTexture> out, id<MTLFence> fence, int from_neural, char *why, size_t room);
 int redstone_times(id<MTLCommandBuffer> commands, float t, id<MTLTexture> before, id<MTLTexture> now,
                    id<MTLTexture> middle, id<MTLTexture> out, id<MTLFence> fence, char *why, size_t room);
 // Async Neural Engine split API (act 0 -> net 0 -> act 1 -> net 1 -> act 2).

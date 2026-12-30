@@ -636,19 +636,25 @@ extern "C" int redstone_times_ready(MTLPixelFormat format, uint64_t w, uint64_t 
     return 0;
 }
 
-extern "C" int redstone_times(id<MTLCommandBuffer> commands, float t, id<MTLTexture> before, id<MTLTexture> now,
-                              id<MTLTexture> middle, id<MTLTexture> out, id<MTLFence> fence, char *why, size_t room)
+extern "C" int redstone_times_ex(id<MTLCommandBuffer> commands, float t, id<MTLTexture> before, id<MTLTexture> now,
+                                 id<MTLTexture> middle, id<MTLTexture> out, id<MTLFence> fence, int from_neural, char *why, size_t room)
 {
     std::shared_ptr<Pictures> with;
     { std::lock_guard<std::mutex> hold(lock); with = made; }
     if (!with || with->timed.load(std::memory_order_acquire) != 2) { say(why, room, "multi-frame synthesis is not ready"); return 0; }
     const char *wrong = "";
-    if (!rsnet::times_put(with->net, *with->times, commands, t, before, now, middle, out, fence, wrong)) {
+    if (!rsnet::times_put(with->net, *with->times, commands, t, before, now, middle, out, fence, wrong, from_neural != 0)) {
         say(why, room, wrong);
         return 0;
     }
     [commands addCompletedHandler:^(id<MTLCommandBuffer>) { (void)with; }];
     return 1;
+}
+
+extern "C" int redstone_times(id<MTLCommandBuffer> commands, float t, id<MTLTexture> before, id<MTLTexture> now,
+                              id<MTLTexture> middle, id<MTLTexture> out, id<MTLFence> fence, char *why, size_t room)
+{
+    return redstone_times_ex(commands, t, before, now, middle, out, fence, 0, why, room);
 }
 
 // ---- Over the Neural Engine ----

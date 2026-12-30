@@ -487,6 +487,7 @@ struct RSNet {
     bool gpu_dormant = false;                    // weights released + scratch marked volatile
     bool acts_zero_scratch = false;              // true when acts reference neither scratch nor weights
     bool acts_has_clean = false;                 // true when acts include rs_clean_other_neural
+    int acts_shares_tex = -1;                    // texture index of neural_shares IOSurface (planar R16F)
     std::vector<bool> acts_buffer_used;          // true for buffers referenced by acts (never mark volatile)
 };
 
@@ -1059,6 +1060,7 @@ inline bool rs_neural_open(RSNet *net, NSString *redstone, NSString *folder, con
         }
         net->programs.insert(net->programs.end(), made.begin(), made.end());
         net->textures.insert(net->textures.end(), seen.begin(), seen.end());
+        net->acts_shares_tex = int(net->textures.size() - 1);
         bool uses_gpu_mem = false, has_clean = false;
         std::vector<bool> buf_used(net->buffers.size(), false);
         const int scratch_idx = find(buffer_names(net->plan), "scratch");
