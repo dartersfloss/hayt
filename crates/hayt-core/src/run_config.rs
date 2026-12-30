@@ -1152,7 +1152,6 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_SMALL_ATOMICS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WAIT_EVENTS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_TEXTURE_RECORDS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_PROBE_SPACING", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_STALE_JOBS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_EMPTY_READS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_FIRST_LEVEL", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },

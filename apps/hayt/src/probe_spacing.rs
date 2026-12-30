@@ -1,10 +1,9 @@
-//! `HAYT_PROBE_SPACING` (default on; `0`, `off`, `false`, or `no` disables):
-//! keeps the limit on the light probes' finest spacing at 32. The title writes
+//! Keeps the limit on the light probes' finest spacing at 32. The title writes
 //! each quality's outcome over that limit, so after the finest GI quality was
 //! chosen once it stays at 8 (16x the probes) until a restart.
 //!
-//! Byte-checked before patching. Adapted from earlier GPL-3.0-or-later
-//! projects (see NOTICE).
+//! Always on and byte-checked before patching. Adapted from earlier
+//! GPL-3.0-or-later projects (see NOTICE).
 
 /// `mov r15d, [rip+04C65C42h]`: the read of the limit.
 #[cfg(any(windows, test))]
@@ -15,26 +14,15 @@ const HAS: [u8; 7] = [0x44, 0x8B, 0x3D, 0x42, 0x5C, 0xC6, 0x04];
 #[cfg(any(windows, test))]
 const GETS: [u8; 7] = [0x41, 0xBF, 32, 0, 0, 0, 0x90];
 
-fn wanted(raw: Option<&str>) -> bool {
-    !matches!(
-        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "no")
-    )
-}
-
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn install(base: usize, size_of_image: usize) {
-    if !wanted(std::env::var("HAYT_PROBE_SPACING").ok().as_deref()) {
-        tracing::info!("HAYT_PROBE_SPACING=0: leaving the probe spacing limit as-is");
-        return;
-    }
     #[cfg(windows)]
     if (LIMIT_READ as usize)
         .checked_add(HAS.len())
         .is_some_and(|end| end <= size_of_image)
         && hayt_loader::patch_code(base as u64, LIMIT_READ, &HAS, &GETS)
     {
-        println!("probe spacing  limit kept at 32 (HAYT_PROBE_SPACING=1)");
+        println!("probe spacing  limit kept at 32");
     } else {
         tracing::warn!("probe spacing: title+{LIMIT_READ:#x} bytes did not match; left as-is");
     }
@@ -45,22 +33,6 @@ pub(super) fn install(base: usize, size_of_image: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hayt_core::run_config::{ResolveInput, resolve};
-
-    #[test]
-    fn registered_and_on_by_default() {
-        assert_eq!(resolve(&ResolveInput::default()).get("HAYT_PROBE_SPACING"), "1");
-    }
-
-    #[test]
-    fn only_a_clear_no_turns_it_off() {
-        for raw in [None, Some(""), Some("1"), Some("on")] {
-            assert!(wanted(raw), "expected on for {raw:?}");
-        }
-        for raw in [Some("0"), Some("off"), Some(" FALSE "), Some("no")] {
-            assert!(!wanted(raw), "expected off for {raw:?}");
-        }
-    }
 
     #[test]
     fn the_read_becomes_a_constant_in_the_same_register() {

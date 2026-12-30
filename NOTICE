@@ -56,7 +56,7 @@ Adapted code
   (https://github.com/TheHandsomeShr3k/HybridMac, GPL-3.0-or-later).
 - apps/hayt/src/probe_spacing.rs: keeping the light probes' spacing limit after
   the finest GI quality, adapted from kali113's `ab/probe-spacing` branch and
-  WinMac PR #754 (GPL-3.0-or-later), adding the `HAYT_PROBE_SPACING` switch.
+  WinMac PR #754 (GPL-3.0-or-later).
 - crates/hayt-gpu/src/metal/memory.rs: the canonical owned buffer over wraps
   (one GPU address per title buffer), adapted from Silica
   (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed for Hayt.
