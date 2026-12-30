@@ -741,7 +741,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_NATIVE_F16", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_AGX_FAST_VALU", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_FSR4_KERNELS", category: SettingCategory::HardwarePolicy, default_value: "hayt", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_METALFX_FG_SPACING", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METALFX_FG_SPACING", category: SettingCategory::HardwarePolicy, default_value: "auto", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_PRESENT_FILTER", category: SettingCategory::HardwarePolicy, default_value: "linear", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_SETTLE", category: SettingCategory::HardwarePolicy, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_FLOW_DIV", category: SettingCategory::HardwarePolicy, default_value: "2", affects_shader_cache: false },
@@ -2316,6 +2316,7 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_NATIVE_ATOMICS"), "1");
                             assert_eq!(resolved.get("HAYT_FSR4_KERNELS"), "hayt");
                             assert_eq!(resolved.get("HAYT_METALFX_FG_SETTLE"), "1");
+                            assert_eq!(resolved.get("HAYT_METALFX_FG_SPACING"), "auto");
                             assert_eq!(resolved.get("HAYT_METALFX_FG_FLOW_DIV"), "4");
                             assert_eq!(resolved.get("HAYT_MTL4_CLAMP_BARRIER"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_DIRECT_INDIRECT_COMPUTE"), "3");

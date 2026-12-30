@@ -1998,11 +1998,18 @@ static BOOL present_mtl4_body_impl(
         }];
         if (!job && !disp_bail_hold && spacing_enabled()) {
             int was_slow = spacing_slow;
-            spacing_slow = spacing_active(was_slow && !disp_reset_fg, fg_ema_dt);
+            int vrr_high = spacing_display_vrr_high_hz();
+            spacing_slow = spacing_active_for(was_slow && !disp_reset_fg, fg_ema_dt, vrr_high);
             if (spacing_slow) {
+                spacing_note_active(vrr_high);
                 disp_half_dt = spacing_pair(drawable_interp, drawable, frame_id, fg_ema_dt, disp_reset_fg || !was_slow);
                 fg_pace_dt = disp_half_dt;
             }
+        } else if (spacing_slow && !spacing_enabled()) {
+            spacing_slow = 0;
+            os_unfair_lock_lock(&spacing_lock);
+            spacing_delay(&spacing, 0, 1);
+            os_unfair_lock_unlock(&spacing_lock);
         }
         if (job) {
             dispatch_group_enter(job->users);

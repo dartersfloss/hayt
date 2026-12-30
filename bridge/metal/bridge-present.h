@@ -1029,6 +1029,26 @@ static NTSTATUS present(void *p)
                                 draw_panels(ienc, iviewport);
                                 [ienc updateFence:fence afterStages:MTLRenderStageFragment];
                                 [ienc endEncoding];
+                                double half_dt = fg_ema_dt * 0.35;
+                                if (half_dt < 0.004) half_dt = 0.004;
+                                if (half_dt > 0.014) half_dt = 0.014;
+                                if (!bail_hold && spacing_enabled()) {
+                                    int was_slow = spacing_slow;
+                                    int vrr_high = spacing_display_vrr_high_hz();
+                                    int rs_spacing_reset = fg_need_reset || rs_reset;
+                                    spacing_slow = spacing_active_for(was_slow && !rs_spacing_reset, fg_ema_dt, vrr_high);
+                                    if (spacing_slow) {
+                                        spacing_note_active(vrr_high);
+                                        half_dt = spacing_pair(drawable_interp, drawable, a->frame, fg_ema_dt,
+                                                               rs_spacing_reset || !was_slow);
+                                    }
+                                } else if (spacing_slow && !spacing_enabled()) {
+                                    spacing_slow = 0;
+                                    os_unfair_lock_lock(&spacing_lock);
+                                    spacing_delay(&spacing, 0, 1);
+                                    os_unfair_lock_unlock(&spacing_lock);
+                                }
+                                if (before_fg) pace_display(drawable_interp, a->frame, 1);
                                 [cb_interp presentDrawable:drawable_interp];
                                 commit_timed(cb_interp);
                                 fg_note_shown_kind(HUD_FG_REDSTONE);
@@ -1043,9 +1063,6 @@ static NTSTATUS present(void *p)
                                 });
                                 fg_need_reset = 0;
                                 rs_prev_layered = (int)rs_layered;
-                                double half_dt = fg_ema_dt * 0.35;
-                                if (half_dt < 0.004) half_dt = 0.004;
-                                if (half_dt > 0.014) half_dt = 0.014;
                                 fg_paced_real = bail_hold ? 0 : 1;
                                 fg_pace_dt = bail_hold ? 0.0 : half_dt;
                                 present_src = split ? src : rs_cur;
@@ -1391,10 +1408,18 @@ static NTSTATUS present(void *p)
                                 }];
                                 if (!bail_hold && spacing_enabled()) {
                                     int was_slow = spacing_slow;
-                                    spacing_slow = spacing_active(was_slow && !reset_fg, fg_ema_dt);
-                                    if (spacing_slow)
+                                    int vrr_high = spacing_display_vrr_high_hz();
+                                    spacing_slow = spacing_active_for(was_slow && !reset_fg, fg_ema_dt, vrr_high);
+                                    if (spacing_slow) {
+                                        spacing_note_active(vrr_high);
                                         half_dt = spacing_pair(drawable_interp, drawable, a->frame, fg_ema_dt,
                                                                reset_fg || !was_slow);
+                                    }
+                                } else if (spacing_slow && !spacing_enabled()) {
+                                    spacing_slow = 0;
+                                    os_unfair_lock_lock(&spacing_lock);
+                                    spacing_delay(&spacing, 0, 1);
+                                    os_unfair_lock_unlock(&spacing_lock);
                                 }
                                 if (before_fg) pace_display(drawable_interp, a->frame, 1);
                                 [cb_interp presentDrawable:drawable_interp];
