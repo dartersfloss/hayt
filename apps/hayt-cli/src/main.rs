@@ -2614,6 +2614,260 @@ fn resolve_safe_mode(safe: bool, safe_full: bool) -> SafeMode {
     }
 }
 
+const REDSTONE_SUPPORTED_SIZES: &[&str] = &[
+    "1280x720",
+    "1664x936",
+    "1728x1080",
+    "1920x1080",
+    "2304x1440",
+    "2560x1440",
+    "2560x1600",
+    "3440x1440",
+    "3840x2160",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedstoneNeuralStatus {
+    Ready,
+    FailedThisHost,
+    NeedsRebuild { stale_build: bool },
+    UnsupportedSize,
+}
+
+fn inspect_redstone_neural_status(
+    redstone_root: &Path,
+    size: &str,
+    chip: &str,
+    build: &str,
+) -> RedstoneNeuralStatus {
+    if !REDSTONE_SUPPORTED_SIZES.contains(&size) {
+        return RedstoneNeuralStatus::UnsupportedSize;
+    }
+    let dir = redstone_root.join("neural").join(size);
+    let mark_path = dir.join("redstone.json");
+    if !mark_path.is_file() || !dir.join("neural.metal").is_file() || !dir.join("plan.json").is_file()
+    {
+        return RedstoneNeuralStatus::NeedsRebuild { stale_build: false };
+    }
+    for part in ["look", "flow2", "flow3", "flow4", "blend"] {
+        if !dir
+            .join(format!("{part}.mlpackage"))
+            .join("Manifest.json")
+            .is_file()
+        {
+            return RedstoneNeuralStatus::NeedsRebuild { stale_build: false };
+        }
+    }
+    let Ok(raw) = std::fs::read_to_string(&mark_path) else {
+        return RedstoneNeuralStatus::NeedsRebuild { stale_build: false };
+    };
+    let Some(tested_body) = extract_json_object_body(&raw, "tested") else {
+        return RedstoneNeuralStatus::NeedsRebuild { stale_build: false };
+    };
+    if tested_body.trim().is_empty() {
+        return RedstoneNeuralStatus::NeedsRebuild { stale_build: false };
+    }
+    let t_chip = extract_json_string_field(tested_body, "chip").unwrap_or_default();
+    let t_build = extract_json_string_field(tested_body, "build").unwrap_or_default();
+    if t_chip != chip || t_build != build {
+        return RedstoneNeuralStatus::NeedsRebuild { stale_build: true };
+    }
+    match extract_json_bool_field(tested_body, "ok") {
+        Some(true) => {
+            let paced_ok = extract_json_f64_field(tested_body, "paced").is_some_and(|ms| ms > 0.0);
+            if paced_ok {
+                RedstoneNeuralStatus::Ready
+            } else {
+                RedstoneNeuralStatus::NeedsRebuild { stale_build: false }
+            }
+        }
+        Some(false) => RedstoneNeuralStatus::FailedThisHost,
+        None => RedstoneNeuralStatus::NeedsRebuild { stale_build: false },
+    }
+}
+
+fn extract_json_object_body<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let rest = &json[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for (idx, ch) in after.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&after[1..idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_json_field_rest<'a>(obj_body: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let pos = obj_body.find(&needle)?;
+    let rest = &obj_body[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    Some(rest[colon + 1..].trim_start())
+}
+
+fn extract_json_string_field(obj_body: &str, key: &str) -> Option<String> {
+    let after = extract_json_field_rest(obj_body, key)?;
+    let inner = after.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut esc = false;
+    for ch in inner.chars() {
+        if esc {
+            out.push(ch);
+            esc = false;
+        } else if ch == '\\' {
+            esc = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn extract_json_bool_field(obj_body: &str, key: &str) -> Option<bool> {
+    let after = extract_json_field_rest(obj_body, key)?;
+    if after.starts_with("true") {
+        Some(true)
+    } else if after.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn extract_json_f64_field(obj_body: &str, key: &str) -> Option<f64> {
+    let after = extract_json_field_rest(obj_body, key)?;
+    let end = after
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')))
+        .unwrap_or(after.len());
+    after[..end].parse::<f64>().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_trim(key: &str) -> Option<String> {
+    let out = Command::new("/usr/sbin/sysctl")
+        .args(["-n", key])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!s.is_empty()).then_some(s)
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_redstone_neural_ready(repo_root: &Path, resolved: &ResolvedConfig) {
+    if resolved.get("HAYT_METALFX_FG").trim() != "redstone" {
+        return;
+    }
+    if matches!(resolved.get("HAYT_REDSTONE_NEURAL").trim(), "" | "0" | "off") {
+        return;
+    }
+    let root_override = {
+        let from_cfg = resolved.get("HAYT_REDSTONE_ROOT").trim();
+        if from_cfg.starts_with('/') {
+            Some(PathBuf::from(from_cfg))
+        } else {
+            std::env::var("HAYT_REDSTONE_ROOT")
+                .ok()
+                .filter(|v| v.starts_with('/'))
+                .map(PathBuf::from)
+        }
+    };
+    let redstone_root = match root_override {
+        Some(p) => p,
+        None => {
+            let Ok(home) = std::env::var("HOME") else {
+                return;
+            };
+            PathBuf::from(home).join("Library/Application Support/Hayt/redstone")
+        }
+    };
+    if !redstone_root.join("plan.json").is_file() || !redstone_root.join("amd/model.bin").is_file() {
+        return;
+    }
+    let size = resolved.get("HAYT_OUTPUT").trim();
+    let (Some(chip), Some(build)) = (
+        sysctl_trim("machdep.cpu.brand_string"),
+        sysctl_trim("kern.osversion"),
+    ) else {
+        return;
+    };
+    match inspect_redstone_neural_status(&redstone_root, size, &chip, &build) {
+        RedstoneNeuralStatus::Ready | RedstoneNeuralStatus::UnsupportedSize => {}
+        RedstoneNeuralStatus::FailedThisHost => {
+            eprintln!(
+                "hayt: AMD Redstone ANE for {size} previously failed verification on this Mac/macOS build; using GPU Redstone"
+            );
+        }
+        RedstoneNeuralStatus::NeedsRebuild { stale_build } => {
+            let neural_sh = repo_root.join("bridge/redstone/neural.sh");
+            if !neural_sh.is_file() {
+                return;
+            }
+            eprintln!(
+                "hayt: preparing AMD Redstone ANE models for {size} (one-time per resolution and macOS build)..."
+            );
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg(&neural_sh)
+                .arg(&redstone_root)
+                .args(["--size", size, "--seconds", "3", "--fps", "30", "--record"]);
+            if stale_build {
+                cmd.arg("--again");
+            }
+            match cmd.status() {
+                Ok(st) if st.success() => {}
+                Ok(st) => {
+                    eprintln!(
+                        "hayt: AMD Redstone ANE verification for {size} exited with {st}; falling back to GPU Redstone"
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "hayt: could not run AMD Redstone ANE setup for {size} ({err}); falling back to GPU Redstone"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ensure_redstone_neural_ready(repo_root: &Path, resolved: &ResolvedConfig) {
+    let _ = (repo_root, resolved);
+}
+
 fn prepare_snap_session(
     manifest_line: &str,
     log_path: Option<&Path>,
@@ -3364,6 +3618,9 @@ fn main() -> Result<ExitCode> {
                 if code != ExitCode::SUCCESS || exit_after {
                     return Ok(code);
                 }
+            }
+            if !dry_run {
+                ensure_redstone_neural_ready(&repo_root, &resolved);
             }
             if resolved.host.runtime == WineRuntime::Arm64Mast {
                 let mast_fw = find_mast_framework(&repo_root);
@@ -5150,5 +5407,71 @@ TeamIdentifier=ABCDE12345
         assert!(moment.contains("hayt-snap: id=snap-01 frames=6 stride=1"));
         assert!(!moment.contains("example"));
         assert!(moment.contains("<redacted-path>"));
+    }
+
+    #[test]
+    fn inspect_redstone_neural_status_covers_ready_stale_failed_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(
+            inspect_redstone_neural_status(root, "800x600", "Apple M5", "26B131"),
+            RedstoneNeuralStatus::UnsupportedSize
+        );
+        assert_eq!(
+            inspect_redstone_neural_status(root, "1280x720", "Apple M5", "26B131"),
+            RedstoneNeuralStatus::NeedsRebuild { stale_build: false }
+        );
+
+        let size_dir = root.join("neural/1280x720");
+        std::fs::create_dir_all(&size_dir).unwrap();
+        std::fs::write(size_dir.join("neural.metal"), "").unwrap();
+        std::fs::write(size_dir.join("plan.json"), "{}").unwrap();
+        for part in ["look", "flow2", "flow3", "flow4", "blend"] {
+            let pkg = size_dir.join(format!("{part}.mlpackage"));
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(pkg.join("Manifest.json"), "{}").unwrap();
+        }
+
+        // Empty tested -> NeedsRebuild { stale_build: false }
+        std::fs::write(size_dir.join("redstone.json"), r#"{"v":1,"tested":{}}"#).unwrap();
+        assert_eq!(
+            inspect_redstone_neural_status(root, "1280x720", "Apple M5", "26B131"),
+            RedstoneNeuralStatus::NeedsRebuild { stale_build: false }
+        );
+
+        // Matching chip/build + ok:true + paced>0 -> Ready
+        std::fs::write(
+            size_dir.join("redstone.json"),
+            r#"{"v":1,"tested":{"ok":true,"chip":"Apple M5","build":"26B131","paced":2.38}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_redstone_neural_status(root, "1280x720", "Apple M5", "26B131"),
+            RedstoneNeuralStatus::Ready
+        );
+
+        // Different macOS build -> NeedsRebuild { stale_build: true }
+        assert_eq!(
+            inspect_redstone_neural_status(root, "1280x720", "Apple M5", "26C100"),
+            RedstoneNeuralStatus::NeedsRebuild { stale_build: true }
+        );
+
+        // Failed on this exact host -> FailedThisHost
+        std::fs::write(
+            size_dir.join("redstone.json"),
+            r#"{"v":1,"tested":{"ok":false,"chip":"Apple M5","build":"26B131"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_redstone_neural_status(root, "1280x720", "Apple M5", "26B131"),
+            RedstoneNeuralStatus::FailedThisHost
+        );
+
+        // Missing package file -> NeedsRebuild { stale_build: false }
+        std::fs::remove_file(size_dir.join("blend.mlpackage/Manifest.json")).unwrap();
+        assert_eq!(
+            inspect_redstone_neural_status(root, "1280x720", "Apple M5", "26B131"),
+            RedstoneNeuralStatus::NeedsRebuild { stale_build: false }
+        );
     }
 }
