@@ -433,9 +433,10 @@ def generate_report(
         )
 
     manifest = parse_manifest(manifest_raw)
-    if manifest.get("fg") == "1":
+    fg_val = (manifest.get("fg") or "").strip().lower()
+    if fg_val and fg_val not in ("0", "false", "off"):
         raise ReportError(
-            "Frame Generation is enabled (fg=1); native FPS benchmark reports require FG OFF."
+            f"Frame Generation is enabled (fg={fg_val}); native FPS benchmark reports require FG OFF."
         )
 
     total_s = max(log_total_duration_seconds(log_path, measured_s), measured_s)

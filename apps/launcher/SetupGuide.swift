@@ -267,7 +267,7 @@ private struct CheckProgressBar: View {
     }
 }
 
-private struct SetupProgressPanel: View {
+struct SetupProgressPanel: View {
     let progress: SetupProgress
     let showSession: () -> Void
 
@@ -331,7 +331,7 @@ struct SetupCompleteBanner: View {
 }
 
 /// Themed in-app confirmation panel replacing native macOS `.alert` popups during setup actions.
-private struct InlineSetupConfirmation: View {
+struct InlineSetupConfirmation: View {
     let title: String
     let message: String
     let confirmLabel: String
@@ -521,7 +521,7 @@ struct PlaySetupCard<Header: View>: View {
             return "This runs ./setup.sh from \(root.path). Only continue if you trust this folder. It installs Mast Framework and builds Hayt’s local runtime and graphics support. Allow about 2 minutes and 4 GB. Keep Hayt open."
         }
         if !s.mastExternalBridgesOK {
-            return "This runs ./setup.sh from \(root.path). Only continue if you trust this folder. It upgrades Mast Framework to 1.0.3+ and builds Hayt’s local runtime and graphics support. Allow about 2 minutes and 4 GB. Keep Hayt open."
+            return "This runs ./setup.sh from \(root.path). Only continue if you trust this folder. It upgrades Mast Framework to \(Settings.recommendedMastVersion)+ and builds Hayt’s local runtime and graphics support. Allow about 2 minutes and 4 GB. Keep Hayt open."
         }
         return "This runs ./setup.sh from \(root.path). Only continue if you trust this folder. Mast is already installed; this finishes building Hayt’s local runtime and Metal graphics support. Allow about 1–2 minutes. Keep Hayt open."
     }
@@ -616,7 +616,8 @@ struct SetupGuide: View {
     /// Recommended Mast Framework runtime: auto-installed signed upstream Mast + native Hayt bridges.
     @ViewBuilder var mast: some View {
         let ready = s.mastReady
-        let needsUpgrade = s.mastInstalled && !s.mastExternalBridgesOK && arm64Info?.signingMatch == nil
+        let fastUpgradeOnly = s.mastInstalled && s.mastExternalBridgesOK && s.mastBridgesInstalled && s.mastNeedsUpgrade
+        let needsUpgrade = s.mastInstalled && ((!s.mastExternalBridgesOK && arm64Info?.signingMatch == nil) || s.mastNeedsUpgrade)
         Panel {
             HStack {
                 Text("Mast Framework").font(.title3.bold())
@@ -628,7 +629,7 @@ struct SetupGuide: View {
                     let mastLabel = !s.mastInstalled ? "Install Mast" : (needsUpgrade ? "Upgrade Mast" : "Finish setup")
                     Button(mastLabel) { confirmMast = true }
                         .buttonStyle(.borderedProminent)
-                        .disabled(s.running || confirmMast || (core?.tools == false) || (core?.brew == false))
+                        .disabled(s.running || confirmMast || (!fastUpgradeOnly && ((core?.tools == false) || (core?.brew == false))))
                 }
             }
             if s.settingUp {
@@ -638,26 +639,36 @@ struct SetupGuide: View {
                 )
             } else {
                 row("Mast Framework installed", s.mastInstalled)
-                row("Compatible Mast version (1.0.3+)", s.mastExternalBridgesOK)
+                if s.mastNeedsUpgrade {
+                    row("Mast \(s.mastInstalledVersion ?? "older") installed (upgrade to \(Settings.recommendedMastVersion)+)", false)
+                } else {
+                    row("Compatible Mast version (\(Settings.recommendedMastVersion)+)", s.mastExternalBridgesOK)
+                }
                 row("Hayt Metal & native ARM64 Mast bridges", s.mastBridgesInstalled)
                 if needsUpgrade {
-                    Text("Installed Mast.app is an older version. Upgrade to Mast 1.0.3+ so Hayt can load its Metal bridge.")
+                    Text("Installed Mast.app is an older version. Upgrade to Mast \(Settings.recommendedMastVersion)+ for the latest compatibility and performance improvements.")
                         .font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text("Downloads Mast Framework 1.0.3+ and builds Hayt’s runtime and Metal bridges. First setup takes about 2 minutes and 4 GB free.")
+                    Text("Downloads Mast Framework \(Settings.recommendedMastVersion)+ and builds Hayt’s runtime and Metal bridges. First setup takes about 2 minutes and 4 GB free.")
                         .font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if confirmMast {
                     InlineSetupConfirmation(
-                        title: ready ? "Reinstall Mast Framework?" : "Install Mast Framework?",
-                        message: "This runs tools/macos/install-mast.sh from \(root.path). It verifies and installs official signed Mast.app, installs minimal Homebrew build tools (rustup, llvm, lld, mingw-w64), builds Hayt’s Mast bridges and x86_64 runtime, and compiles the hayt CLI. Keep Hayt open.",
-                        confirmLabel: ready ? "Run installer" : "Install",
+                        title: ready ? "Reinstall Mast Framework?" : (fastUpgradeOnly ? "Upgrade Mast to \(Settings.recommendedMastVersion)?" : "Install Mast Framework?"),
+                        message: fastUpgradeOnly
+                            ? "This runs tools/macos/install-mast.sh --upgrade-mast-only from \(root.path). It downloads and verifies official signed Mast.app \(Settings.recommendedMastVersion) (about 5 seconds, no Homebrew or Xcode required) without touching your saves or shader cache. Keep Hayt open."
+                            : "This runs tools/macos/install-mast.sh from \(root.path). It verifies and installs official signed Mast.app \(Settings.recommendedMastVersion)+, installs minimal Homebrew build tools (rustup, llvm, lld, mingw-w64), builds Hayt’s Mast bridges and x86_64 runtime, and compiles the hayt CLI. Keep Hayt open.",
+                        confirmLabel: ready ? "Run installer" : (fastUpgradeOnly ? "Upgrade Mast" : "Install"),
                         onCancel: { confirmMast = false },
                         onConfirm: {
                             confirmMast = false
-                            s.installMast()
+                            if fastUpgradeOnly {
+                                s.upgradeMast()
+                            } else {
+                                s.installMast()
+                            }
                         }
                     )
                 }

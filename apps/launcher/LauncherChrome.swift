@@ -306,8 +306,9 @@ struct MemoryFitCard: View {
                                     Button("Unlock in Advanced…") {
                                         onOpenAdvanced()
                                     }
-                                    .buttonStyle(.link)
-                                    .font(.caption)
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .foregroundStyle(.white.opacity(0.84))
                                     .fixedSize()
                                 }
                                 if let fallbackID = warning.fallbackProfileID,
@@ -898,7 +899,7 @@ struct OptionSection: View {
     var onInstallRedstone: (() -> Void)? = nil
 
     var body: some View {
-        let active = Set(s.settings.active.map(\.id))
+        let active = Set(s.settings.activeOptions(redstoneInstalled: s.redstoneInstalled).map(\.id))
         let modCount = s.settings.modifiedCount(in: list)
         let visible = onlyChanged ? list.filter { s.settings.isModified($0.id) } : list
 
@@ -1438,15 +1439,17 @@ struct StickyLaunchBar: View {
     let onPrimaryAction: () -> Void
 
     var body: some View {
-        let fsrBlocked = !s.running && !s.needsSetup && s.fsrUpdateBlocksPlay
-        let memBlocked = !s.running && !s.needsSetup && !fsrBlocked && !s.settings.exe.isEmpty && s.isMemoryHardBlocked
+        let mastBlocked = !s.running && !s.needsSetup && s.mastUpgradeBlocksPlay
+        let fsrBlocked = !s.running && !s.needsSetup && !mastBlocked && s.fsrUpdateBlocksPlay
+        let updateBlocked = mastBlocked || fsrBlocked
+        let memBlocked = !s.running && !s.needsSetup && !updateBlocked && !s.settings.exe.isEmpty && s.isMemoryHardBlocked
         let setupBlocked = s.needsSetup && !s.settingUp && isOnPlayPage && !s.setupPrerequisitesReady
-        let gated = !s.running && !s.needsSetup && !fsrBlocked && !s.settings.exe.isEmpty && !memBlocked && s.prewarmState.showsStatusCard
+        let gated = !s.running && !s.needsSetup && !updateBlocked && !s.settings.exe.isEmpty && !memBlocked && s.prewarmState.showsStatusCard
         let cancelQueued = gated && s.launchAfterPrewarm
         let showSplitMenu = !s.needsSetup && !s.settingUp
         let muted = memBlocked || (gated && !cancelQueued) || setupBlocked
         let statusColor: Color = s.running ? spice
-            : (s.needsSetup || fsrBlocked) ? .orange
+            : (s.needsSetup || updateBlocked) ? .orange
             : s.settings.exe.isEmpty ? .secondary
             : memBlocked ? coralAlert
             : gated ? (s.prewarmState.isWarming ? spiceGlow : .orange)
@@ -1455,6 +1458,7 @@ struct StickyLaunchBar: View {
             if s.settingUp { return "Setting up Hayt…" }
             if s.running { return s.status }
             if s.needsSetup { return "Setup needed" }
+            if mastBlocked { return "Mast \(Settings.recommendedMastVersion) update required" }
             if fsrBlocked { return "FSR 4 v5.3 update required" }
             if s.settings.exe.isEmpty { return "Choose your game" }
             if memBlocked { return "Exceeds memory limit" }
@@ -1482,6 +1486,7 @@ struct StickyLaunchBar: View {
             ? "View log"
             : s.running ? "View session"
             : s.needsSetup ? s.setupActionTitle
+            : mastBlocked ? "Upgrade Mast"
             : fsrBlocked ? "Update FSR 4"
             : s.settings.exe.isEmpty ? "Choose .exe"
             : memBlocked ? "Over RAM limit"
@@ -1490,7 +1495,7 @@ struct StickyLaunchBar: View {
         let buttonIcon: String = s.settingUp
             ? "text.alignleft"
             : s.running ? "waveform"
-            : (s.needsSetup || fsrBlocked) ? "arrow.down.circle.fill"
+            : (s.needsSetup || updateBlocked) ? "arrow.down.circle.fill"
             : s.settings.exe.isEmpty ? "folder.fill"
             : memBlocked ? "exclamationmark.octagon.fill"
             : cancelQueued ? "xmark.circle.fill"
@@ -1711,7 +1716,7 @@ struct SearchResultsView: View {
         let matches = Settings.searchOptions(query)
         let matchMemoryUnlock = !trimmed.isEmpty && Self.memoryUnlockSearchHaystack.localizedCaseInsensitiveContains(trimmed)
         let totalCount = matches.count + (matchMemoryUnlock ? 1 : 0)
-        let active = Set(s.settings.active.map(\.id))
+        let active = Set(s.settings.activeOptions(redstoneInstalled: s.redstoneInstalled).map(\.id))
 
         VStack(alignment: .leading, spacing: 12) {
             HStack {

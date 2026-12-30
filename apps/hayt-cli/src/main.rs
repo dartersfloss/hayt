@@ -161,9 +161,9 @@ enum TopCommand {
         dry_run: bool,
     },
 
-    /// Install an optional local component (`fsr4` or `redstone`).
+    /// Install or upgrade a local component (`fsr4`, `redstone`, or `mast`).
     Install {
-        /// Component to install: `fsr4` or `redstone`.
+        /// Component to install or upgrade: `fsr4`, `redstone`, or `mast`.
         component: String,
         /// Print the installer script path without executing it.
         #[arg(long)]
@@ -358,6 +358,105 @@ fn find_arm64ec_sdk(repo_root: &Path) -> Option<PathBuf> {
         .find(|p| p.join("crt/lib/arm64ec/msvcrt.lib").is_file())
 }
 
+const RECOMMENDED_MAST_VERSION: &str = "1.0.40";
+
+fn parse_numeric_version(raw: &str) -> Option<Vec<u32>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(seg.parse::<u32>().ok()?);
+    }
+    Some(parts)
+}
+
+fn version_is_newer(candidate: &str, current: &str) -> bool {
+    let Some(cand) = parse_numeric_version(candidate) else {
+        return false;
+    };
+    let Some(curr) = parse_numeric_version(current) else {
+        return true;
+    };
+    let max_len = cand.len().max(curr.len());
+    for i in 0..max_len {
+        let a = cand.get(i).copied().unwrap_or(0);
+        let b = curr.get(i).copied().unwrap_or(0);
+        if a != b {
+            return a > b;
+        }
+    }
+    false
+}
+
+fn plist_short_version(plist: &Path) -> Option<String> {
+    if !plist.is_file() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("/usr/libexec/PlistBuddy")
+            .args(["-c", "Print :CFBundleShortVersionString"])
+            .arg(plist)
+            .output()
+            && out.status.success()
+        {
+            let v = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    let text = std::fs::read_to_string(plist).ok()?;
+    let key_idx = text.find("<key>CFBundleShortVersionString</key>")?;
+    let rest = &text[key_idx + "<key>CFBundleShortVersionString</key>".len()..];
+    let s_idx = rest.find("<string>")?;
+    let after = &rest[s_idx + "<string>".len()..];
+    let e_idx = after.find("</string>")?;
+    let v = after[..e_idx].trim();
+    (!v.is_empty()).then(|| v.to_owned())
+}
+
+fn mast_version_for_framework(fw: &Path) -> Option<String> {
+    for anc in fw.ancestors() {
+        if anc.extension().and_then(|e| e.to_str()) == Some("app")
+            && let Some(v) = plist_short_version(&anc.join("Contents/Info.plist"))
+        {
+            return Some(v);
+        }
+    }
+    plist_short_version(&fw.join("Resources/Info.plist"))
+        .or_else(|| plist_short_version(&fw.join("Versions/Current/Resources/Info.plist")))
+}
+
+fn select_newest_mast_framework(candidates: &[PathBuf]) -> Option<PathBuf> {
+    let mut best: Option<(PathBuf, Option<String>)> = None;
+    for cand in candidates {
+        if !mast_cli_bin(cand).is_file() {
+            continue;
+        }
+        let ver = mast_version_for_framework(cand);
+        match &best {
+            None => best = Some((cand.clone(), ver)),
+            Some((_, best_ver)) => {
+                let newer = match (ver.as_deref(), best_ver.as_deref()) {
+                    (Some(v), Some(b)) => version_is_newer(v, b),
+                    (Some(v), None) => parse_numeric_version(v).is_some(),
+                    _ => false,
+                };
+                if newer {
+                    best = Some((cand.clone(), ver));
+                }
+            }
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
 fn find_mast_framework(repo_root: &Path) -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("HAYT_MAST_DIR")
         && !explicit.trim().is_empty()
@@ -375,14 +474,20 @@ fn find_mast_framework(repo_root: &Path) -> Option<PathBuf> {
             return Some(nested_fw);
         }
     }
+    let local = repo_root.join("target/mast/mast.framework");
+    if mast_cli_bin(&local).is_file() {
+        return Some(local);
+    }
     let home = std::env::var("HOME").unwrap_or_default();
-    let candidates = [
-        repo_root.join("target/mast/mast.framework"),
+    let app_candidates = [
         PathBuf::from("/Applications/Mast.app/Contents/Frameworks/mast.framework"),
         PathBuf::from(&home).join("Applications/Mast.app/Contents/Frameworks/mast.framework"),
-        PathBuf::from("/Library/Frameworks/mast.framework"),
     ];
-    candidates.into_iter().find(|p| mast_cli_bin(p).is_file())
+    if let Some(best) = select_newest_mast_framework(&app_candidates) {
+        return Some(best);
+    }
+    let sys_fw = PathBuf::from("/Library/Frameworks/mast.framework");
+    mast_cli_bin(&sys_fw).is_file().then_some(sys_fw)
 }
 
 fn mast_cli_bin(fw: &Path) -> PathBuf {
@@ -399,6 +504,24 @@ fn mast_allows_external_bridges(repo_root: &Path, mast_fw: &Path) -> bool {
         return true;
     }
     hayt_core::run_config::mast_framework_allows_external_bridges(mast_fw)
+}
+
+/// Fail-open version check for stock `Mast.app` installs: returns `Some(installed_ver)`
+/// only when a non-custom, non-local Mast framework has a strictly numeric version
+/// older than `RECOMMENDED_MAST_VERSION`.
+fn stock_mast_upgrade_needed(repo_root: &Path, mast_fw: &Path) -> Option<String> {
+    if std::env::var("HAYT_MAST_DIR")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return None;
+    }
+    if mast_fw.starts_with(repo_root.join("target/mast")) {
+        return None;
+    }
+    let ver = mast_version_for_framework(mast_fw)?;
+    parse_numeric_version(&ver)?;
+    version_is_newer(RECOMMENDED_MAST_VERSION, &ver).then_some(ver)
 }
 
 fn default_host_cache_dir() -> Option<PathBuf> {
@@ -1559,12 +1682,21 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
     let mast_external_bridges_ok = mast
         .as_deref()
         .is_some_and(|fw| mast_allows_external_bridges(repo_root, fw));
+    let mast_version = mast.as_deref().and_then(mast_version_for_framework);
+    let mast_needs_upgrade = mast
+        .as_deref()
+        .and_then(|fw| stock_mast_upgrade_needed(repo_root, fw))
+        .is_some();
     let low_power = low_power_mode_on();
     let chromium = detect_chromium_gpu_helpers();
 
     if as_json {
+        let mast_ver_json = match &mast_version {
+            Some(v) => format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")),
+            None => "null".to_owned(),
+        };
         println!(
-            "{{\n  \"host\": \"{}\",\n  \"gpu_family\": {},\n  \"chip_tier\": \"{}\",\n  \"fanless\": {},\n  \"ram_gb\": {},\n  \"macos_major\": {},\n  \"runtime\": \"{}\",\n  \"arm64_wine\": {},\n  \"mast_framework\": {},\n  \"mast_external_bridges_ok\": {},\n  \"arm64ec_sdk\": {},\n  \"arm64ec_runtime\": {},\n  \"x86_64_runtime\": {},\n  \"llvm_mingw\": {},\n  \"bridge_so\": {},\n  \"bridge_dll\": {},\n  \"mast_bridge\": {},\n  \"mast_native_bridge\": {},\n  \"fsr4_installed\": {},\n  \"low_power_mode\": {},\n  \"chromium_gpu_helpers\": {}\n}}",
+            "{{\n  \"host\": \"{}\",\n  \"gpu_family\": {},\n  \"chip_tier\": \"{}\",\n  \"fanless\": {},\n  \"ram_gb\": {},\n  \"macos_major\": {},\n  \"runtime\": \"{}\",\n  \"arm64_wine\": {},\n  \"mast_framework\": {},\n  \"mast_external_bridges_ok\": {},\n  \"mast_version\": {},\n  \"mast_needs_upgrade\": {},\n  \"arm64ec_sdk\": {},\n  \"arm64ec_runtime\": {},\n  \"x86_64_runtime\": {},\n  \"llvm_mingw\": {},\n  \"bridge_so\": {},\n  \"bridge_dll\": {},\n  \"mast_bridge\": {},\n  \"mast_native_bridge\": {},\n  \"fsr4_installed\": {},\n  \"redstone_installed\": {},\n  \"low_power_mode\": {},\n  \"chromium_gpu_helpers\": {}\n}}",
             host.summary(),
             host.gpu_family,
             host.chip_tier.as_str(),
@@ -1575,6 +1707,8 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
             wine.is_some(),
             mast.is_some(),
             mast_external_bridges_ok,
+            mast_ver_json,
+            mast_needs_upgrade,
             sdk.is_some(),
             rt_exe.is_file(),
             x64_rt_exe.is_file(),
@@ -1584,6 +1718,7 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
             mast_plug.is_file(),
             mast_native_plug.is_file(),
             host.fsr4_installed,
+            host.redstone_installed,
             low_power.map(|b| b.to_string()).unwrap_or_else(|| "null".to_owned()),
             chromium.len(),
         );
@@ -1618,6 +1753,18 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
                 "needs upstream disable-library-validation or local dev signing"
             }
         );
+        if let Some(ver) = &mast_version {
+            println!(
+                "  mast version:    {}",
+                if mast_needs_upgrade {
+                    format!(
+                        "{ver} (OUTDATED — run ./target/release/hayt install mast to upgrade to {RECOMMENDED_MAST_VERSION}+)"
+                    )
+                } else {
+                    format!("{ver} (ok)")
+                }
+            );
+        }
     }
     println!(
         "  arm64ec sdk:     {}",
@@ -1652,7 +1799,19 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
     );
     println!(
         "  fsr4 runtime:    {}",
-        if host.fsr4_installed { "installed" } else { "not installed (optional)" }
+        if host.fsr4_installed {
+            "installed"
+        } else {
+            "not installed (run ./target/release/hayt install fsr4)"
+        }
+    );
+    println!(
+        "  redstone fg:     {}",
+        if host.redstone_installed {
+            "installed"
+        } else {
+            "not installed (run ./target/release/hayt install redstone)"
+        }
     );
     if let Some(lp) = low_power {
         println!(
@@ -2028,6 +2187,32 @@ fn main() -> Result<ExitCode> {
                 let mast_fw = mast_fw.context(
                     "Mast framework not found; install with `brew install --cask metalsharp/tap/mast` or set HAYT_MAST_DIR",
                 )?;
+                if let Some(old_ver) = stock_mast_upgrade_needed(&repo_root, &mast_fw)
+                    && std::env::var("HAYT_ALLOW_OLD_MAST").as_deref() != Ok("1")
+                {
+                    bail!(
+                        "installed Mast.app (v{old_ver}) is older than {RECOMMENDED_MAST_VERSION}; run `./target/release/hayt install mast` to upgrade (or set HAYT_ALLOW_OLD_MAST=1 to override)"
+                    );
+                }
+                if resolved.host.macos_major >= 26 {
+                    let mut missing = Vec::new();
+                    if !resolved.host.fsr4_installed {
+                        missing.push("fsr4");
+                    }
+                    if !resolved.host.redstone_installed {
+                        missing.push("redstone");
+                    }
+                    if !missing.is_empty() {
+                        let cmds = missing
+                            .iter()
+                            .map(|c| format!("./target/release/hayt install {c}"))
+                            .collect::<Vec<_>>()
+                            .join(" / ");
+                        eprintln!(
+                            "hayt: tip: base upgrades available for this Mac ({cmds})"
+                        );
+                    }
+                }
                 let mast_bin = mast_cli_bin(&mast_fw);
                 if !no_build {
                     ensure_metal_bridge(&repo_root, &bridge_dir, is_fsr4, false)?;
@@ -2274,22 +2459,41 @@ fn main() -> Result<ExitCode> {
             )
         }
         TopCommand::Install { component, dry_run } => {
-            let rel = match component.trim().to_ascii_lowercase().as_str() {
-                "fsr4" | "fsr" => "bridge/fsr4/install.sh",
-                "redstone" => "bridge/redstone/install.sh",
-                other => bail!("unknown component '{other}' (expected fsr4 or redstone)"),
+            let norm = component.trim().to_ascii_lowercase();
+            let (shell, rel, extra_args): (&str, &str, &[&str]) = match norm.as_str() {
+                "fsr4" | "fsr" => ("/bin/sh", "bridge/fsr4/install.sh", &[]),
+                "redstone" => ("/bin/sh", "bridge/redstone/install.sh", &[]),
+                "mast" => (
+                    "/bin/zsh",
+                    "tools/macos/install-mast.sh",
+                    &["--upgrade-mast-only"],
+                ),
+                other => bail!("unknown component '{other}' (expected fsr4, redstone, or mast)"),
             };
             let script = repo_root.join(rel);
             if !script.is_file() {
                 bail!("installer script not found at {}", script.display());
             }
             if dry_run {
-                println!("install: component={} script={}", component, script.display());
+                if extra_args.is_empty() {
+                    println!("install: component={} script={}", component, script.display());
+                } else {
+                    println!(
+                        "install: component={} script={} {}",
+                        component,
+                        script.display(),
+                        extra_args.join(" ")
+                    );
+                }
                 return Ok(ExitCode::SUCCESS);
             }
-            let status = Command::new("/bin/sh")
-                .arg(&script)
-                .current_dir(&repo_root)
+            let mut cmd = Command::new(shell);
+            cmd.arg(&script).args(extra_args).current_dir(&repo_root);
+            if norm == "mast" {
+                cmd.env("NONINTERACTIVE", "1")
+                    .env("HAYT_SKIP_LAUNCHER_BUILD", "1");
+            }
+            let status = cmd
                 .status()
                 .with_context(|| format!("running {}", script.display()))?;
             Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
@@ -2551,6 +2755,72 @@ mod tests {
         .unwrap();
         let resolved_root = resolve_fsr4_root(&fake_repo, &bridge_dir, None);
         assert_eq!(resolved_root.as_deref(), Some(fsr_dir.as_path()));
+    }
+
+    #[test]
+    fn select_newest_mast_framework_prefers_higher_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_app = |name: &str, ver: &str| -> PathBuf {
+            let app = tmp.path().join(name);
+            let fw = app.join("Contents/Frameworks/mast.framework");
+            std::fs::create_dir_all(fw.join("Versions/Current/Helpers")).unwrap();
+            std::fs::write(fw.join("Versions/Current/Helpers/mast"), "#!/bin/sh\n").unwrap();
+            let plist = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key><string>{ver}</string></dict></plist>"
+            );
+            std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+            fw
+        };
+        let old_fw = make_app("SystemMast.app", "1.0.3");
+        let new_fw = make_app("UserMast.app", "1.0.40");
+        assert_eq!(
+            select_newest_mast_framework(&[old_fw.clone(), new_fw.clone()]),
+            Some(new_fw.clone())
+        );
+        assert_eq!(
+            select_newest_mast_framework(&[new_fw.clone(), old_fw]),
+            Some(new_fw)
+        );
+    }
+
+    #[test]
+    fn stock_mast_upgrade_needed_blocks_old_and_fails_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_repo = tmp.path().join("repo");
+        let make_app = |rel: &str, ver: Option<&str>| -> PathBuf {
+            let app = tmp.path().join(rel);
+            let fw = app.join("Contents/Frameworks/mast.framework");
+            std::fs::create_dir_all(fw.join("Versions/Current/Helpers")).unwrap();
+            std::fs::write(fw.join("Versions/Current/Helpers/mast"), "#!/bin/sh\n").unwrap();
+            if let Some(v) = ver {
+                let plist = format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key><string>{v}</string></dict></plist>"
+                );
+                std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+            }
+            fw
+        };
+        let old_fw = make_app("OldMast.app", Some("1.0.3"));
+        let new_fw = make_app("NewMast.app", Some("1.0.40"));
+        let dev_ver_fw = make_app("DevMast.app", Some("dev"));
+        let local_fw = make_app("repo/target/mast/LocalMast.app", Some("1.0.3"));
+
+        assert_eq!(
+            stock_mast_upgrade_needed(&fake_repo, &old_fw).as_deref(),
+            Some("1.0.3")
+        );
+        assert_eq!(stock_mast_upgrade_needed(&fake_repo, &new_fw), None);
+        assert_eq!(stock_mast_upgrade_needed(&fake_repo, &dev_ver_fw), None);
+        assert_eq!(stock_mast_upgrade_needed(&fake_repo, &local_fw), None);
+
+        let cli = Cli::try_parse_from(["hayt", "install", "mast", "--dry-run"]).unwrap();
+        match cli.command {
+            TopCommand::Install { component, dry_run } => {
+                assert_eq!(component, "mast");
+                assert!(dry_run);
+            }
+            _ => panic!("expected TopCommand::Install"),
+        }
     }
 
     #[test]

@@ -197,8 +197,10 @@ struct LauncherTests {
         try Data().write(to: fakeFsrRuntime.appendingPathComponent("src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal"))
         precondition(!Settings.fsrInstalled(root: repo, runtime: fakeFsrRuntime))
         precondition(Settings.fsrNeedsUpdate(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "v4.7 install must require update to v5.3")
+        let savedFsrDefaultOnChip = Settings.fsrDefaultOnChip
+        Settings.fsrDefaultOnChip = true
         var fsrGateSettings = Settings(exe: exe.path, folder: temp.path)
-        precondition(fsrGateSettings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "default FSR 4 upscaler must block Play until v5.3 update")
+        precondition(fsrGateSettings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "Apple 9+ default FSR 4 upscaler must block Play until v5.3 update")
         fsrGateSettings.values[upscaler.id] = "fsr4-lite"
         precondition(fsrGateSettings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "explicit FSR 4 choice must block Play until v5.3 update")
         fsrGateSettings.values[upscaler.id] = "temporal"
@@ -216,23 +218,70 @@ struct LauncherTests {
         precondition(!Settings.fsrNeedsUpdate(root: repo, runtime: fakeFsrRuntime, legacyDirs: [fakeFsrV47]), "v5.3 install must clear fsrNeedsUpdate even if old v4.7 folder remains on disk")
         fsrGateSettings.values[upscaler.id] = nil
         precondition(!fsrGateSettings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrRuntime, legacyDirs: [fakeFsrV47]), "v5.3 install must unlock Play")
-        let savedFsrDefaultOnChip = Settings.fsrDefaultOnChip
         Settings.fsrDefaultOnChip = false
         var m1Settings = Settings(exe: exe.path, folder: temp.path)
+        precondition(!m1Settings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "M1/M2 default MetalFX must not block Play on leftover legacy v4.7 folder")
         precondition(m1Settings.upscalerDefault(fsrInstalled: true) == "MetalFX temporal (default)", "M1/M2 must default to MetalFX temporal even when FSR 4 is installed")
         precondition(m1Settings.fsrMode == nil, "M1/M2 default fsrMode must be nil")
         precondition(m1Settings.upscalerChoices.contains { $0.0 == "fsr4-lite" }, "M1/M2 picker must keep FSR 4 Lite selectable")
         m1Settings.values[upscaler.id] = "fsr4-lite"
         precondition(m1Settings.fsrMode == "lite", "M1/M2 explicit FSR 4 Lite choice must still work")
+        precondition(m1Settings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "M1/M2 explicit FSR 4 choice must block Play on legacy v4.7")
         Settings.fsrDefaultOnChip = savedFsrDefaultOnChip
+
         let savedRsDefaultOnChip = Settings.redstoneDefaultOnChip
+        let savedFgSupport = Settings.frameGeneration
+        Settings.frameGeneration = true
         let rsSettings = Settings(exe: exe.path, folder: temp.path)
         Settings.redstoneDefaultOnChip = true
         precondition(rsSettings.frameGenerationDefault(redstoneInstalled: true) == "AMD Redstone (default)")
         precondition(rsSettings.frameGenerationDefault(redstoneInstalled: false) == "MetalFX (default)")
+        precondition(rsSettings.isRedstoneActive(redstoneInstalled: true))
+        precondition(!rsSettings.isRedstoneActive(redstoneInstalled: false))
+        precondition(!rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_METALFX_FG_CLEAN" }, "Redstone default on Apple 9+ must hide MetalFX FG clean-up option")
+        precondition(rsSettings.activeOptions(redstoneInstalled: false).contains { $0.id == "HAYT_METALFX_FG_CLEAN" }, "MetalFX FG default must keep FG clean-up option visible")
         Settings.redstoneDefaultOnChip = false
         precondition(rsSettings.frameGenerationDefault(redstoneInstalled: true) == "MetalFX (default)")
+        precondition(!rsSettings.isRedstoneActive(redstoneInstalled: true))
+        precondition(rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_METALFX_FG_CLEAN" })
         Settings.redstoneDefaultOnChip = savedRsDefaultOnChip
+        Settings.frameGeneration = savedFgSupport
+
+        // 5b. Mast 1.0.40 fail-open version gating & dual-app resolution
+        precondition(Settings.mastVersionLessThan("1.0.3", "1.0.40"))
+        precondition(Settings.mastVersionLessThan("1.0.39", "1.0.40"))
+        precondition(!Settings.mastVersionLessThan("1.0.40", "1.0.40"))
+        precondition(!Settings.mastVersionLessThan("1.0.41", "1.0.40"))
+        precondition(!Settings.mastVersionLessThan("1.1.0", "1.0.40"))
+        precondition(!Settings.mastVersionLessThan("2.0.0", "1.0.40"))
+        precondition(!Settings.mastVersionLessThan("", "1.0.40"), "empty version must fail open")
+        precondition(!Settings.mastVersionLessThan("1.0.40-beta", "1.0.40"), "non-numeric version must fail open")
+        precondition(!Settings.mastVersionLessThan("dev", "1.0.40"), "custom dev version must fail open")
+
+        func makeFakeMastApp(_ name: String, version: String?) throws -> String {
+            let app = temp.appendingPathComponent(name)
+            let fw = app.appendingPathComponent("Contents/Frameworks/mast.framework")
+            let helper = fw.appendingPathComponent("Versions/Current/Helpers/mast")
+            try fm.createDirectory(at: helper.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try "#!/bin/sh\n".write(to: helper, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+            if let version {
+                let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key><string>\(version)</string></dict></plist>"
+                try plist.write(to: app.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
+            }
+            return fw.path
+        }
+        let cleanRepo = temp.appendingPathComponent("clean-repo")
+        try fm.createDirectory(at: cleanRepo, withIntermediateDirectories: true)
+        let oldMastFw = try makeFakeMastApp("OldMast.app", version: "1.0.3")
+        let newMastFw = try makeFakeMastApp("NewMast.app", version: "1.0.40")
+        let noPlistFw = try makeFakeMastApp("NoPlistMast.app", version: nil)
+        precondition(Settings.stockMastAppVersion(root: cleanRepo, systemFrameworkRoots: [oldMastFw]) == "1.0.3")
+        precondition(Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [oldMastFw]), "stock Mast 1.0.3 must require upgrade")
+        precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [newMastFw]), "stock Mast 1.0.40 must not require upgrade")
+        precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [noPlistFw]), "missing Info.plist must fail open")
+        precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [oldMastFw, newMastFw]), "newer Mast 1.0.40 alongside older 1.0.3 must satisfy version gate")
+        precondition(!Settings.mastNeedsUpgrade(root: repo, systemFrameworkRoots: [oldMastFw]), "local target/mast/mast.framework dev build must bypass stock Mast.app gate")
 
         // 6. Live RunConfigBridge JSON decode against real workspace profiles & hayt CLI
         let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)

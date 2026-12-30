@@ -85,6 +85,10 @@ struct Launcher: View {
     @ViewState private var copiedReport = false
     @ViewState private var showReportPreview = false
     @ViewState private var confirmInlineSetup = false
+    @ViewState private var confirmPlayMastUpgrade = false
+    @ViewState private var confirmPlayFSR = false
+    @ViewState private var confirmPlayRedstone = false
+    @AppStorage("dismissedBaseUpgradesV1") private var dismissedBaseUpgrades = false
     @ViewState private var showLaunchActions = false
     @ViewState private var pendingGraphicsCustomScroll = false
     @ViewState private var highlightCoreGraphics = false
@@ -557,6 +561,10 @@ struct Launcher: View {
             if page != .play { navigate(to: .play) }
             else if s.setupPrerequisitesReady { confirmInlineSetup = true }
         }
+        else if s.mastUpgradeBlocksPlay {
+            if page != .play { navigate(to: .play) }
+            confirmPlayMastUpgrade = true
+        }
         else if s.fsrUpdateBlocksPlay { navigate(to: .system) }
         else if s.settings.exe.isEmpty { s.choose("exe") }
         else if let issue = s.settings.problem(root: root) { s.error = issue }
@@ -775,10 +783,18 @@ struct Launcher: View {
                             .lineLimit(1).truncationMode(.middle)
                     }
                     HStack(spacing: 12) {
-                        let fsrBlocked = !s.running && s.fsrUpdateBlocksPlay
-                        let memBlocked = !s.running && !fsrBlocked && !s.settings.exe.isEmpty && s.isMemoryHardBlocked
-                        let gated = !s.running && !fsrBlocked && !s.settings.exe.isEmpty && !memBlocked && s.prewarmState.showsStatusCard
-                        if fsrBlocked {
+                        let mastBlocked = !s.running && s.mastUpgradeBlocksPlay
+                        let fsrBlocked = !s.running && !mastBlocked && s.fsrUpdateBlocksPlay
+                        let updateBlocked = mastBlocked || fsrBlocked
+                        let memBlocked = !s.running && !updateBlocked && !s.settings.exe.isEmpty && s.isMemoryHardBlocked
+                        let gated = !s.running && !updateBlocked && !s.settings.exe.isEmpty && !memBlocked && s.prewarmState.showsStatusCard
+                        if mastBlocked {
+                            Button {
+                                triggerPrimaryAction()
+                            } label: {
+                                Label("Upgrade Mast to play", systemImage: "arrow.down.circle.fill")
+                            }.buttonStyle(Primary())
+                        } else if fsrBlocked {
                             Button {
                                 triggerPrimaryAction()
                             } label: {
@@ -810,7 +826,7 @@ struct Launcher: View {
                                       systemImage: s.running ? "waveform" : s.settings.exe.isEmpty ? "folder.fill" : "play.fill")
                             }.buttonStyle(Primary())
                         }
-                        if !s.running && !fsrBlocked && !s.settings.exe.isEmpty {
+                        if !s.running && !updateBlocked && !s.settings.exe.isEmpty {
                             Button {
                                 if let issue = s.settings.problem(root: root) { s.error = issue }
                                 else {
@@ -836,6 +852,43 @@ struct Launcher: View {
                 .overlay(RoundedRectangle(cornerRadius: 18).stroke(spice.opacity(0.24), lineWidth: 1))
                 .shadow(color: .black.opacity(0.32), radius: 14, x: 0, y: 6)
 
+                if s.mastUpgradeBlocksPlay || (s.settingUp && s.setupKind == .mast) {
+                    Panel {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Label("Mast \(Settings.recommendedMastVersion) update required", systemImage: "exclamationmark.triangle.fill")
+                                .font(.headline).foregroundStyle(spiceGlow)
+                            if s.settingUp && s.setupKind == .mast {
+                                SetupProgressPanel(
+                                    progress: s.setupProgress ?? SetupProgress.parse(kind: .mast, output: s.output),
+                                    showSession: { navigate(to: .session) }
+                                )
+                            } else {
+                                let verNote = s.mastInstalledVersion.map { " (v\($0))" } ?? ""
+                                Text("Your installed Mast.app\(verNote) is older than \(Settings.recommendedMastVersion). Upgrade Mast to get the latest compatibility and performance improvements before playing.")
+                                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                HStack(spacing: 10) {
+                                    Button("Upgrade Mast to \(Settings.recommendedMastVersion)") { confirmPlayMastUpgrade = true }
+                                        .buttonStyle(.borderedProminent)
+                                        .disabled(s.running || confirmPlayMastUpgrade)
+                                }
+                                if confirmPlayMastUpgrade {
+                                    InlineSetupConfirmation(
+                                        title: "Upgrade Mast to \(Settings.recommendedMastVersion)?",
+                                        message: "This runs tools/macos/install-mast.sh --upgrade-mast-only from \(root.path). It downloads and verifies official signed Mast.app \(Settings.recommendedMastVersion) (about 5 seconds, no Homebrew or Xcode required) without touching your saves or shader cache. Quit the game first.",
+                                        confirmLabel: "Upgrade Mast",
+                                        onCancel: { confirmPlayMastUpgrade = false },
+                                        onConfirm: {
+                                            confirmPlayMastUpgrade = false
+                                            s.upgradeMast()
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    .animation(.easeInOut(duration: 0.18), value: confirmPlayMastUpgrade)
+                }
+
                 if s.fsrUpdateBlocksPlay {
                     Panel {
                         VStack(alignment: .leading, spacing: 10) {
@@ -851,6 +904,95 @@ struct Launcher: View {
                             }
                         }
                     }
+                }
+
+                let missingFSR = !s.fsrInstalled && !s.fsrNeedsUpdate
+                let missingRedstone = !s.redstoneInstalled
+                let installingOptional = s.settingUp && (s.setupKind == .fsr || s.setupKind == .redstone)
+                if !s.fsrUpdateBlocksPlay && Settings.frameGeneration
+                    && (installingOptional || (!s.running && !dismissedBaseUpgrades && (missingFSR || missingRedstone))) {
+                    Panel {
+                        VStack(alignment: .leading, spacing: 10) {
+                            let bannerTitle = (missingFSR && missingRedstone)
+                                ? "FSR 4 v5.3 & AMD Redstone available"
+                                : missingFSR
+                                    ? "FSR 4 v5.3 available"
+                                    : "AMD Redstone frame generation available"
+                            Label(bannerTitle, systemImage: "sparkles")
+                                .font(.headline).foregroundStyle(spiceGlow)
+                            if installingOptional {
+                                SetupProgressPanel(
+                                    progress: s.setupProgress ?? SetupProgress.parse(kind: s.setupKind ?? .fsr, output: s.output),
+                                    showSession: { navigate(to: .session) }
+                                )
+                            } else {
+                                let chipNote = Settings.fsrDefaultOnChip
+                                    ? "Once installed they become the default on M3/M4/M5, and MetalFX stays selectable in Graphics."
+                                    : "On M1/M2 MetalFX stays the default for best frame rate, and both become selectable in Graphics."
+                                Text("Now included in Hayt’s base setup (takes seconds, no full Xcode needed). \(chipNote)")
+                                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                HStack(spacing: 10) {
+                                    if missingFSR {
+                                        Button("Install FSR 4 v5.3") {
+                                            confirmPlayRedstone = false
+                                            confirmPlayFSR = true
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .disabled(s.running || confirmPlayFSR)
+                                    }
+                                    if missingRedstone {
+                                        if missingFSR {
+                                            Button("Install AMD Redstone") {
+                                                confirmPlayFSR = false
+                                                confirmPlayRedstone = true
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .disabled(s.running || confirmPlayRedstone)
+                                        } else {
+                                            Button("Install AMD Redstone") {
+                                                confirmPlayFSR = false
+                                                confirmPlayRedstone = true
+                                            }
+                                            .buttonStyle(.borderedProminent)
+                                            .disabled(s.running || confirmPlayRedstone)
+                                        }
+                                    }
+                                    Button("Not now") {
+                                        confirmPlayFSR = false
+                                        confirmPlayRedstone = false
+                                        dismissedBaseUpgrades = true
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                                if confirmPlayFSR {
+                                    InlineSetupConfirmation(
+                                        title: "Install FSR 4 v5.3?",
+                                        message: "This runs bridge/fsr4/install.sh from \(root.path). It downloads the v5.3 Metal port release (74 MB, no full Xcode needed), compiles it for this Mac, and builds Hayt’s FSR 4 Metal bridge. Keep Hayt open.",
+                                        confirmLabel: "Download and install",
+                                        onCancel: { confirmPlayFSR = false },
+                                        onConfirm: {
+                                            confirmPlayFSR = false
+                                            s.installFSR()
+                                        }
+                                    )
+                                }
+                                if confirmPlayRedstone {
+                                    InlineSetupConfirmation(
+                                        title: "Install AMD Redstone?",
+                                        message: "This runs bridge/redstone/install.sh from \(root.path). It downloads AMD’s 35 MiB FidelityFX SDK 2.4.0 DLL (no full Xcode needed), converts the model locally into \(Settings.redstoneDirectory.path), runs a GPU smoke test, and deletes the DLL immediately afterward. Keep Hayt open.",
+                                        confirmLabel: "Download and install",
+                                        onCancel: { confirmPlayRedstone = false },
+                                        onConfirm: {
+                                            confirmPlayRedstone = false
+                                            s.installRedstone()
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    .animation(.easeInOut(duration: 0.18), value: confirmPlayFSR)
+                    .animation(.easeInOut(duration: 0.18), value: confirmPlayRedstone)
                 }
 
                 if !s.running && !s.settings.exe.isEmpty && s.prewarmState.showsStatusCard {
@@ -1265,8 +1407,9 @@ private struct MemoryCrashBanner: View {
                 Button("Unlock in Advanced…") {
                     onOpenAdvanced()
                 }
-                .buttonStyle(.link)
-                .font(.caption)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .foregroundStyle(.white.opacity(0.84))
                 .fixedSize()
             }
             if let fallbackID = warning?.fallbackProfileID,

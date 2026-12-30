@@ -109,8 +109,10 @@ doc_json=$("$CLI_BIN" doctor --json)
 python3 - "$doc_json" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
-for key in ("host", "gpu_family", "ram_gb", "arm64_wine", "low_power_mode", "chromium_gpu_helpers"):
+for key in ("host", "gpu_family", "ram_gb", "arm64_wine", "mast_version", "mast_needs_upgrade", "fsr4_installed", "redstone_installed", "low_power_mode", "chromium_gpu_helpers"):
     assert key in d, f"missing doctor key {key}: {d}"
+assert isinstance(d["redstone_installed"], bool), f"expected bool redstone_installed: {d}"
+assert isinstance(d["mast_needs_upgrade"], bool), f"expected bool mast_needs_upgrade: {d}"
 PY
 
 echo "config-resolver: PASS (9 profiles, Apple 7/9 clamps, Pro RT auto-follow, JSON/TOML/env, --strict, --allow-var, doctor --json)"

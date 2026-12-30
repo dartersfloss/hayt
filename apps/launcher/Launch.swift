@@ -890,6 +890,19 @@ struct Settings: Codable {
         redstoneInstalled && Self.redstoneDefaultOnChip ? "AMD Redstone (default)" : "MetalFX (default)"
     }
 
+    func isRedstoneActive(redstoneInstalled: Bool) -> Bool {
+        values["HAYT_METALFX_FG"] == "redstone"
+            || (values["HAYT_METALFX_FG"] == nil && redstoneInstalled && Self.redstoneDefaultOnChip)
+    }
+
+    func activeOptions(redstoneInstalled: Bool) -> [Option] {
+        var opts = active
+        if isRedstoneActive(redstoneInstalled: redstoneInstalled) {
+            opts.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" }
+        }
+        return opts
+    }
+
     var xboxLayout: Bool { values["HAYT_KEYMAP"] == "xbox" }
 
     var active: [Option] {
@@ -1245,9 +1258,9 @@ struct Settings: Codable {
         return (legacyDirs ?? fsrLegacyDirectories).contains(where: hasLegacyRuntime)
     }
 
-    /// Whether the current Graphics → Upscaler choice uses FSR 4 (including the launcher's default).
+    /// Whether the current Graphics → Upscaler choice uses FSR 4 (including the launcher's default on Apple 9+).
     var wantsFSR4: Bool {
-        guard let choice = values[upscaler.id] else { return true }
+        guard let choice = values[upscaler.id] else { return Self.fsrDefaultOnChip }
         return choice.hasPrefix("fsr4-")
     }
 
@@ -1298,6 +1311,21 @@ struct Settings: Codable {
         p.arguments = [root.appendingPathComponent("tools/macos/install-mast.sh").path]
         var env = baseEnvironment
         env["HAYT_SKIP_LAUNCHER_BUILD"] = "1"
+        env["NONINTERACTIVE"] = "1"
+        p.environment = env
+        return p
+    }
+
+    /// Fast stock Mast.app upgrade (`--upgrade-mast-only`): upgrades `/Applications/Mast.app` (or `~/Applications/Mast.app`)
+    /// to `recommendedMastVersion+` without requiring Homebrew, Rust, Xcode, or bridge rebuilds.
+    static func mastUpgradeProcess(root: URL) -> Process {
+        let p = Process()
+        p.currentDirectoryURL = root
+        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        p.arguments = [root.appendingPathComponent("tools/macos/install-mast.sh").path, "--upgrade-mast-only"]
+        var env = baseEnvironment
+        env["HAYT_SKIP_LAUNCHER_BUILD"] = "1"
+        env["NONINTERACTIVE"] = "1"
         p.environment = env
         return p
     }
@@ -1353,11 +1381,97 @@ struct Settings: Codable {
         return true
     }
 
+    static let recommendedMastVersion = "1.0.40"
+
     static let defaultSystemMastFrameworkRoots: [String] = [
         "/Applications/Mast.app/Contents/Frameworks/mast.framework",
         NSHomeDirectory() + "/Applications/Mast.app/Contents/Frameworks/mast.framework",
         "/Library/Frameworks/mast.framework",
     ]
+
+    /// Fail-open numeric dot-version comparison (`1.0.3 < 1.0.40` => true).
+    /// Missing, empty, or non-numeric strings always return `false` so custom/beta installs are never falsely blocked.
+    static func mastVersionLessThan(_ installed: String, _ wanted: String) -> Bool {
+        func parse(_ raw: String) -> [Int]? {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let segs = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+            var out: [Int] = []
+            for s in segs {
+                guard !s.isEmpty, s.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(s) else { return nil }
+                out.append(n)
+            }
+            return out
+        }
+        guard let lhs = parse(installed), let rhs = parse(wanted) else { return false }
+        let count = max(lhs.count, rhs.count)
+        for i in 0..<count {
+            let a = i < lhs.count ? lhs[i] : 0
+            let b = i < rhs.count ? rhs[i] : 0
+            if a != b { return a < b }
+        }
+        return false
+    }
+
+    private static func plistShortVersion(at url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url),
+              let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let raw = dict["CFBundleShortVersionString"] as? String else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Reads the highest installed stock `Mast.app` version (`CFBundleShortVersionString`).
+    /// Returns `nil` when using a custom `HAYT_MAST_DIR` or locally signed `target/mast/mast.framework`.
+    static func stockMastAppVersion(root: URL, systemFrameworkRoots: [String]? = nil) -> String? {
+        let fm = FileManager.default
+        if systemFrameworkRoots == nil {
+            if let explicit = ProcessInfo.processInfo.environment["HAYT_MAST_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !explicit.isEmpty {
+                return nil
+            }
+        }
+        if fm.isExecutableFile(atPath: root.appendingPathComponent("target/mast/mast.framework/Versions/Current/Helpers/mast").path)
+            || fm.isExecutableFile(atPath: root.appendingPathComponent("target/mast/mast.framework/Helpers/mast").path) {
+            return nil
+        }
+        let sysRoots = systemFrameworkRoots ?? defaultSystemMastFrameworkRoots
+        var best: String? = nil
+        for fwPath in sysRoots {
+            let hasMast = fm.isExecutableFile(atPath: fwPath + "/Versions/Current/Helpers/mast")
+                || fm.isExecutableFile(atPath: fwPath + "/Helpers/mast")
+            guard hasMast else { continue }
+            var ver: String? = nil
+            var cur = URL(fileURLWithPath: fwPath)
+            while cur.path != "/" {
+                if cur.pathExtension == "app" {
+                    ver = plistShortVersion(at: cur.appendingPathComponent("Contents/Info.plist"))
+                    break
+                }
+                cur.deleteLastPathComponent()
+            }
+            if ver == nil {
+                let fwURL = URL(fileURLWithPath: fwPath)
+                ver = plistShortVersion(at: fwURL.appendingPathComponent("Resources/Info.plist"))
+                    ?? plistShortVersion(at: fwURL.appendingPathComponent("Versions/Current/Resources/Info.plist"))
+            }
+            guard let found = ver else { continue }
+            if let existing = best {
+                if mastVersionLessThan(existing, found) { best = found }
+            } else {
+                best = found
+            }
+        }
+        return best
+    }
+
+    /// True when an active stock `Mast.app` installation is strictly older than `recommendedMastVersion`.
+    static func mastNeedsUpgrade(root: URL, systemFrameworkRoots: [String]? = nil) -> Bool {
+        guard let ver = stockMastAppVersion(root: root, systemFrameworkRoots: systemFrameworkRoots) else {
+            return false
+        }
+        return mastVersionLessThan(ver, recommendedMastVersion)
+    }
 
     /// Whether Mast Framework (`mast.framework`) is installed on this Mac or under `target/mast`.
     static func mastInstalled(root: URL, systemFrameworkRoots: [String]? = nil) -> Bool {

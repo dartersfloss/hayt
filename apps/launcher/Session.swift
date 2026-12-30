@@ -16,6 +16,8 @@ struct InstallState: Equatable, Sendable {
     let mastInstalled: Bool
     let mastExternalBridgesOK: Bool
     let mastBridgesInstalled: Bool
+    let mastInstalledVersion: String?
+    let mastNeedsUpgrade: Bool
     let arm64Installed: Bool
     let arm64CrossArch: Bool
     let hasArm64MetalSo: Bool
@@ -36,6 +38,8 @@ struct InstallState: Equatable, Sendable {
         let mastInstalled = Settings.mastInstalled(root: root)
         let mastExternalBridgesOK = Settings.mastSupportsExternalBridges(root: root)
         let mastBridgesInstalled = Settings.mastBridgesInstalled(root: root)
+        let mastInstalledVersion = mastInstalled ? Settings.stockMastAppVersion(root: root) : nil
+        let mastNeedsUpgrade = mastInstalled && Settings.mastNeedsUpgrade(root: root)
         let arm64Installed = Settings.arm64Installed(root: root)
         let arm64CrossArch = Settings.arm64CrossArchInstalled(root: root)
         let hasArm64MetalSo = fm.fileExists(atPath: root.appendingPathComponent("target/metal-arm64/aarch64-unix/hayt_metal.so").path)
@@ -54,6 +58,8 @@ struct InstallState: Equatable, Sendable {
             mastInstalled: mastInstalled,
             mastExternalBridgesOK: mastExternalBridgesOK,
             mastBridgesInstalled: mastBridgesInstalled,
+            mastInstalledVersion: mastInstalledVersion,
+            mastNeedsUpgrade: mastNeedsUpgrade,
             arm64Installed: arm64Installed,
             arm64CrossArch: arm64CrossArch,
             hasArm64MetalSo: hasArm64MetalSo,
@@ -434,7 +440,10 @@ final class Session: ObservableObject {
     var mastInstalled: Bool { installState.mastInstalled }
     var mastExternalBridgesOK: Bool { installState.mastExternalBridgesOK }
     var mastBridgesInstalled: Bool { installState.mastBridgesInstalled }
-    var mastReady: Bool { installState.mastReady }
+    var mastInstalledVersion: String? { installState.mastInstalledVersion }
+    var mastNeedsUpgrade: Bool { installState.mastNeedsUpgrade }
+    var mastUpgradeBlocksPlay: Bool { activeTranslator == "mast" && installState.mastNeedsUpgrade }
+    var mastReady: Bool { installState.mastReady && !installState.mastNeedsUpgrade }
     var arm64Installed: Bool { installState.arm64Installed }
     var arm64CrossArch: Bool { installState.arm64CrossArch }
 
@@ -695,6 +704,10 @@ final class Session: ObservableObject {
         guard !running else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
         if needsSetup { error = "Missing components. See System for setup instructions."; return }
+        if mastUpgradeBlocksPlay {
+            error = "Mast \(Settings.recommendedMastVersion) or newer is required. Upgrade Mast before playing."
+            return
+        }
         if fsrUpdateBlocksPlay {
             error = "FSR 4 v5.3 update required. Reinstall FSR 4 in System, or switch Graphics → Upscaler to MetalFX temporal."
             return
@@ -722,6 +735,12 @@ final class Session: ObservableObject {
     func installMast() {
         guard !running else { return }
         run(Settings.mastSetupProcess(root: root), setup: true, setupKind: .mast)
+    }
+
+    /// Fast stock Mast.app upgrade (`--upgrade-mast-only`) for existing users on Mast < 1.0.40.
+    func upgradeMast() {
+        guard !running else { return }
+        run(Settings.mastUpgradeProcess(root: root), setup: true, setupKind: .mast)
     }
 
     var fsrInstalled: Bool { installState.fsrInstalled }

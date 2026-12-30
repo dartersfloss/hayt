@@ -1525,9 +1525,25 @@ impl ResolvedConfig {
             }
         }
         if fg_low > 0 || fg_high > 0 {
+            let fg_is_redstone = self
+                .get("HAYT_METALFX_FG")
+                .trim()
+                .eq_ignore_ascii_case("redstone");
             let label = match (fg_on, fsr4_active) {
-                (true, true) => "Frame Generation & FSR 4",
-                (true, false) => "MetalFX Frame Generation",
+                (true, true) => {
+                    if fg_is_redstone {
+                        "AMD Redstone FG & FSR 4"
+                    } else {
+                        "Frame Generation & FSR 4"
+                    }
+                }
+                (true, false) => {
+                    if fg_is_redstone {
+                        "AMD Redstone Frame Generation"
+                    } else {
+                        "MetalFX Frame Generation"
+                    }
+                }
                 (false, true) => "FSR 4 upscaler",
                 (false, false) => "Upscaler & Frame Generation",
             };
@@ -1865,7 +1881,17 @@ impl ResolvedConfig {
             self.get("HAYT_UPSCALER"),
             self.get("HAYT_UPSCALER_MODE"),
             self.get("HAYT_RAYS"),
-            if self.get_bool("HAYT_METALFX_FG") { "1" } else { "0" },
+            if self
+                .get("HAYT_METALFX_FG")
+                .trim()
+                .eq_ignore_ascii_case("redstone")
+            {
+                "redstone"
+            } else if self.get_bool("HAYT_METALFX_FG") {
+                "1"
+            } else {
+                "0"
+            },
             if self.get_bool("HAYT_HDR") { "1" } else { "0" },
             self.host.summary(),
             self.override_count(),
@@ -4658,5 +4684,36 @@ mod tests {
         });
         assert_ne!(base.shader_hash(), with_pro.shader_hash());
         assert!(base.format_json().contains("\"shader_hash\": "));
+    }
+
+    #[test]
+    fn redstone_fg_labels_memory_breakdown_and_manifest_line() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env.insert("HAYT_FSR4".to_owned(), "0".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                ram_gb: 64,
+                macos_major: 27,
+                redstone_installed: true,
+                ..HostCaps::default()
+            },
+            explicit_env: env,
+            ..Default::default()
+        });
+        assert!(
+            resolved.manifest_line().contains(" fg=redstone "),
+            "expected fg=redstone in manifest: {}",
+            resolved.manifest_line()
+        );
+        let mem = resolved.memory_estimate();
+        assert!(
+            mem.breakdown
+                .iter()
+                .any(|item| item.id == "upscaler_fg" && item.label == "AMD Redstone Frame Generation"),
+            "expected Redstone memory label: {:?}",
+            mem.breakdown
+        );
     }
 }
