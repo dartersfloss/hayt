@@ -80,6 +80,7 @@ pub enum ValueSource {
     HardwarePolicy(&'static str),
     Profile(String),
     SettingsIni,
+    Workaround(String),
     ExplicitEnv,
     Fallback(&'static str),
 }
@@ -91,6 +92,13 @@ impl ValueSource {
             Self::HardwarePolicy(rule) => format!("hw:{rule}"),
             Self::Profile(name) => format!("profile:{name}"),
             Self::SettingsIni => "settings.ini".to_owned(),
+            Self::Workaround(ver) => {
+                if ver.is_empty() {
+                    "workaround".to_owned()
+                } else {
+                    format!("workaround:{ver}")
+                }
+            }
             Self::ExplicitEnv => "env".to_owned(),
             Self::Fallback(rule) => format!("fallback:{rule}"),
         }
@@ -98,6 +106,30 @@ impl ValueSource {
 
     pub fn is_non_default(&self) -> bool {
         !matches!(self, Self::CompiledDefault)
+    }
+}
+
+/// Safe Mode escalation level for troubleshooting visual or stability regressions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SafeMode {
+    #[default]
+    Off,
+    /// Fast safe mode: reverts active soaking runtime/bridge defaults WITHOUT changing
+    /// any `affects_shader_cache == true` setting (zero shader recompilation).
+    Fast,
+    /// Full safe mode: also reverts shader-cache-affecting optimizations (Metal 3 fallback,
+    /// converter bounds checks, conservative shader codegen). Requires user confirmation.
+    Full,
+}
+
+impl SafeMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Fast => "fast",
+            Self::Full => "full",
+        }
     }
 }
 
@@ -1286,7 +1318,14 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_TRACKPAD_BEHAVIOR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_TRACKPAD_PRESSURE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WATCH", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WORKAROUNDS_FILE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_NO_WORKAROUNDS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
 ];
+
+/// Look up a registered configuration specification by key.
+pub fn registry_spec(key: &str) -> Option<&'static SettingSpec> {
+    REGISTRY.iter().find(|s| s.key == key)
+}
 
 /// One resolved setting value with category and provenance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1304,6 +1343,9 @@ pub struct ResolveInput {
     pub profile_name: Option<String>,
     pub profile_file: Option<ProfileFile>,
     pub settings_ini: BTreeMap<String, String>,
+    /// Persistent saved workarounds (`key -> (value, added_version)`).
+    pub workarounds: BTreeMap<String, (String, String)>,
+    pub safe_mode: SafeMode,
     pub explicit_env: BTreeMap<String, String>,
     pub allow_unknown: BTreeSet<String>,
 }
@@ -1313,6 +1355,7 @@ pub struct ResolveInput {
 pub struct ResolvedConfig {
     pub profile_name: String,
     pub host: HostCaps,
+    pub safe_mode: SafeMode,
     pub entries: BTreeMap<String, ResolvedEntry>,
     pub diagnostics: Vec<Diagnostic>,
     pub intent_hash: String,
@@ -2008,6 +2051,7 @@ impl ResolvedConfig {
         out.push_str(&format!("  \"effective_hash\": {},\n", json_str(&self.effective_hash)));
         out.push_str(&format!("  \"shader_hash\": {},\n", json_str(&self.shader_hash())));
         out.push_str(&format!("  \"manifest\": {},\n", json_str(&self.manifest_line())));
+        out.push_str(&format!("  \"safe_mode\": {},\n", json_str(self.safe_mode.as_str())));
         out.push_str(&format!(
             "  \"host\": {{\"gpu_family\": {}, \"ram_gb\": {}, \"macos_major\": {}, \"runtime\": {}, \"fsr4_installed\": {}, \"redstone_installed\": {}, \"fanless\": {}, \"chip_tier\": {}}},\n",
             self.host.gpu_family,
@@ -2096,7 +2140,7 @@ impl ResolvedConfig {
     }
 }
 
-fn json_str(s: &str) -> String {
+pub(crate) fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -2551,7 +2595,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         }
     }
 
-    // 4. SettingsIni (F10 menu overrides Profile/Defaults, yields to ExplicitEnv)
+    // 4. SettingsIni (F10 menu overrides Profile/Defaults, yields to Workarounds & ExplicitEnv)
     for (k, v) in &input.settings_ini {
         match k.as_str() {
             "frame_generation" => set(&mut entries, "HAYT_METALFX_FG", v, ValueSource::SettingsIni),
@@ -2563,12 +2607,47 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         }
     }
 
+    // 4.5. Persistent user workarounds (shared between CLI and Launcher; yield to SafeMode & ExplicitEnv)
+    let known_keys: BTreeSet<&str> = REGISTRY.iter().map(|s| s.key).collect();
+    for (k, (v, added_ver)) in &input.workarounds {
+        if known_keys.contains(k.as_str()) || input.allow_unknown.contains(k) {
+            set(&mut entries, k, v, ValueSource::Workaround(added_ver.clone()));
+        }
+    }
+
+    // 4.75. Safe Mode escalation (reverts soaking/risky defaults while keeping user intent;
+    // explicit `--set` / env overrides on the same command line still win, and Layer 6 coded
+    // OS/hardware safety fallbacks still run last).
+    if matches!(input.safe_mode, SafeMode::Fast | SafeMode::Full) {
+        for (k, v) in [
+            ("HAYT_METAL_CANONICAL_SPANS", "0"),
+            ("HAYT_METAL_LAZY_RESIDENCY", "0"),
+            ("HAYT_METALFX_FG_SPACING", "0"),
+            ("HAYT_METALFX_FG", "0"),
+            ("HAYT_MTL4_PASS_MERGE", "0"),
+            ("HAYT_MTL4_COMPUTE_LOOKAHEAD", "0"),
+        ] {
+            set(&mut entries, k, v, ValueSource::Fallback("safe-mode"));
+        }
+    }
+    if input.safe_mode == SafeMode::Full {
+        for (k, v) in [
+            ("HAYT_METAL4_CMD", "0"),
+            ("HAYT_METAL_BOUNDS", "1"),
+            ("HAYT_METAL_IR_YIELD", "1"),
+            ("HAYT_NATIVE_ATOMICS", "0"),
+            ("HAYT_NATIVE_F16", "0"),
+            ("HAYT_AGX_FAST_VALU", "0"),
+        ] {
+            set(&mut entries, k, v, ValueSource::Fallback("safe-mode-full"));
+        }
+    }
+
     // 5. ExplicitEnv (with unknown-key typo detection and --allow-var escape hatch)
     let mut allow_unknown = input.allow_unknown.clone();
     if let Some(raw) = input.explicit_env.get("HAYT_ALLOW_UNKNOWN") {
         allow_unknown.extend(parse_allow_unknown(raw));
     }
-    let known_keys: BTreeSet<&str> = REGISTRY.iter().map(|s| s.key).collect();
 
     for (k, v) in &input.explicit_env {
         if !known_keys.contains(k.as_str()) {
@@ -3046,6 +3125,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
     ResolvedConfig {
         profile_name,
         host: input.host.clone(),
+        safe_mode: input.safe_mode,
         entries,
         diagnostics,
         intent_hash,
@@ -3123,6 +3203,7 @@ pub fn resolve_from_process(repo_root: Option<&Path>) -> ResolvedConfig {
         settings_ini: BTreeMap::new(),
         explicit_env,
         allow_unknown: BTreeSet::new(),
+        ..Default::default()
     })
 }
 

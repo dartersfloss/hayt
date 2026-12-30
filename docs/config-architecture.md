@@ -10,6 +10,7 @@ Every run resolves settings in deterministic order (later layers override earlie
 2. **`HardwarePolicy`:** Deterministic rules derived from detected or simulated `HostCaps` (`gpu_family` 7–10, `chip_tier`: `base` / `pro` / `max` / `ultra`, `ram_gb`, `fanless`, `macos_major`, `runtime`: `arm64-crossarch` / `arm64-fex` / `arm64-mast`, `fsr4_installed`, `redstone_installed`). When using the `default` profile, `HardwarePolicy` also chooses the initial console profile, resolution, and lighting tier for the Mac.
 3. **`Profile`:** Declarative `profiles/*.toml` (`default`, `16gb-safe`, `series-s-1080p-rt`, `seriesx-1440p-rt`, `seriesx-1440p-high-rt`, `seriesx-1440p-pro-rt`, `seriesx-4k-rt`, `seriesx-4k-pro-rt`, `bench-seriesx-1440p-nofg`) covering `[intent]` plus optional `[title_set]` and `[experimental_overrides]`.
 4. **`SettingsIni`:** Title-local F10 in-game `settings.ini` preferences when present.
+4.5. **`Workaround` & `SafeMode`:** Shared persistent local workarounds (`workarounds.toml`, applied to both CLI and Launcher unless `--no-workarounds` is passed) and optional Safe Mode escalation (`--safe` reverts soaking runtime defaults without rebuilding shaders; `--safe-full` also reverts Metal 4 / shader-compiler opts after confirmation).
 5. **`ExplicitEnv`:** Explicit CLI flags (`--output`, `--rays`, `--fg`, `--hdr`, `--runtime`, `--set KEY=VAL`) and `HAYT_*` environment variables.
 6. **`Fallback`:** Coded safety and capability fallbacks (always logged, never silent).
 
@@ -54,6 +55,25 @@ hayt config --effective --strict --allow-var HAYT_EXPERIMENTAL_KNOB
 ```
 
 Unknown `HAYT_*` variables produce a Levenshtein typo suggestion and fail under `--strict` unless explicitly opted in via `--allow-var` or `HAYT_ALLOW_UNKNOWN`.
+
+## Diagnostics, Safe Mode, Workarounds & Local Burst Snaps
+
+`crates/hayt-core/src/diagnose.rs` provides a single diagnostic and troubleshooting engine shared by `hayt` CLI and the SwiftUI launcher (`--json`):
+
+```bash
+hayt diagnose                              # Triage ~/.cache/hayt/last-session.log + host health + non-default overrides
+hayt diagnose --symptom water --json       # Filtered soaking-default checks for this Mac
+hayt diagnose --issue                      # Clean-room, text-only GitHub issue draft & pre-filled URL
+hayt run --safe <game.exe>                 # Fast Safe Mode (zero shader cache rebuild)
+hayt run --snap <game.exe>                 # Arm zero-overhead local burst capture; run `hayt snap` while playing
+hayt workaround add HAYT_METAL_CANONICAL_SPANS=0 --reason "water squares"
+hayt workaround list                       # Show active saved workarounds & last-known-good state
+hayt cache reset                           # Confirmed shader/pipeline cache reset (prompts [y/N], or --yes)
+```
+
+- **Surgical single-flag fixes first:** When log triage pinpoints a specific failure (outdated Mast, 16 GB OOM, Redstone init failure, Metal 4 halt, or binary archive corruption), `hayt diagnose` recommends disabling only that single feature rather than jumping straight to Safe Mode.
+- **Confirmed cache resets:** Both `hayt run --reset-cache` (isolated temp cache test) and `hayt cache reset` require explicit confirmation (`[y/N]` or `--yes`) before discarding or bypassing cached shaders/pipelines.
+- **Clean-room boundary:** Local burst PNGs (`hayt run --snap` + `hayt snap`) stay strictly on the user's Mac outside the repository and are never included in `--issue` output.
 
 ## Shader Cache Decoupling & BridgeConfig ABI 42
 
