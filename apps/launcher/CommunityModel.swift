@@ -298,7 +298,7 @@ enum SwitchLine {
 enum ConfigMapping {
     /// The player's own controls: a shared config neither carries nor changes them.
     static let personal: Set<String> = Set(inputOptions.map(\.id)).union(PadOptions.keys)
-        .union(["HAYT_DUALSENSE_SWIPES", "HAYT_MOUSE_PAD", "HAYT_STEER_RAMP"])
+        .union(["HAYT_DUALSENSE_SWIPES", "HAYT_KEYS", "HAYT_MOUSE_PAD", "HAYT_STEER_RAMP"])
 
     /// Switches that describe one machine's install or session, or that the launcher adds by itself.
     static let machine: Set<String> = [

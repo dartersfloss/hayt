@@ -36,7 +36,7 @@ struct Option: Identifiable {
         case "RAYS": "Automatic"
         case "HAYT_PREWARM": "Automatic (default)"
         case "HAYT_KEYMAP": "PC (default)"
-        case "HAYT_KEYS": "On (default)"
+        case "HAYT_KEYS": "Off (default)"
         case "HAYT_WINE_RUNTIME": "Mast Framework (default)"
         case "HAYT_PROFILE": "Default (Auto for this Mac)"
         case "HAYT_FPS_CAP": "Uncapped (default)"
@@ -72,6 +72,23 @@ struct Option: Identifiable {
             let parts = $0.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
             return (parts[0], parts.last!)
         }
+    }
+    init(
+        _ key: String,
+        _ name: String,
+        choices: [(String, String)],
+        _ hint: String = "",
+        detail: String = "",
+        badges: [OptionBadge] = [],
+        controlStyle: OptionControlStyle = .auto
+    ) {
+        id = ["RAYS", "RAYS_PLUS"].contains(key) ? key : "HAYT_" + key
+        self.name = name
+        self.choices = choices
+        self.hint = hint
+        self.detail = detail
+        self.badges = badges
+        self.controlStyle = controlStyle
     }
 }
 
@@ -175,7 +192,10 @@ let coreGraphics = [
 ]
 let quick = [
     Option("SKIP_MOVIES", "Skip movies", "intro:Intro movies|all:All movies",
-           "Skips startup intro videos (or all Bink2 movies) to reach the menu faster. Leave Off to watch normally.")
+           "Skips startup intro videos (or all Bink2 movies) to reach the menu faster. Leave Off to watch normally."),
+    Option("KEYS", "Auto-skip start screens", choices: [("menu:Enter", "On (auto-load save)")],
+           "Automatically presses Enter on startup and menu screens to load straight into your save, then turns off once in game.",
+           detail: "Uses Hayt’s frame-aware menu advance (HAYT_KEYS=menu:Enter) to clear the initial prompt and load straight into your saved game, then disarms permanently as soon as the 3D world renders. Leave Off if you want to stay on the main menu.")
 ]
 let renderQuality = Option("UPSCALER_MODE", "Render quality",
     "quality:Quality|" + (50...66).reversed().filter { $0 != 58 }.map { "\($0)%" }.joined(separator: "|"),
@@ -339,7 +359,6 @@ let controlsPrimary = [
     Option("STICK_DEADZONE", "Stick dead zone", "0|0.05|0.1|0.15|0.2|0.25|0.3")
 ]
 let controlsMore = [
-    Option("KEYS", "Auto-skip startup prompts", ":Off", "Automatically sends Enter at 20, 30, and 40 seconds after launch to pass initial title screens. Choose Off to dismiss them manually."),
     Option("HOST_PADS", "Game controllers", "1:On|0:Off", "Enables macOS-paired DualSense, Xbox, and SDL-compatible controllers."),
     Option("ONE_PAD", "Combine keyboard and controllers", "1:On|0:Off", "On by default so keyboard and controller share player 1. Turn Off to expose separate controller slots."),
     Option("MOUSE_PAD", "Mouse look", "1:On|0:Off", "Maps mouse movement to camera look input."),

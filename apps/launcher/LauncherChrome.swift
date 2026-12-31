@@ -1090,12 +1090,11 @@ struct QuickPerformanceBar: View {
     var onMoreGraphics: () -> Void
 
     @ViewBuilder
-    private func controls(
+    private func primaryControls(
         showFG: Bool,
         fgPaused: Bool,
         fgChoices: [DropdownChoice],
-        capChoices: [DropdownChoice],
-        skipChoices: [DropdownChoice]
+        capChoices: [DropdownChoice]
     ) -> some View {
         if showFG {
             HStack(spacing: 6) {
@@ -1149,7 +1148,10 @@ struct QuickPerformanceBar: View {
             .disabled(s.running)
             .help("Caps your frame rate for steadier pacing. Hayt coordinates frame generation automatically.")
         }
+    }
 
+    @ViewBuilder
+    private func launchControls(skipChoices: [DropdownChoice]) -> some View {
         HStack(spacing: 6) {
             Text("Skip movies")
                 .font(.caption.weight(.semibold))
@@ -1168,6 +1170,19 @@ struct QuickPerformanceBar: View {
             .disabled(s.running)
             .help("Skips startup intro videos (or all Bink2 movies) to reach the menu faster.")
         }
+
+        let autoStartOn = Binding<Bool>(
+            get: { !(s.settings.values["HAYT_KEYS"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty },
+            set: { s.settings.values["HAYT_KEYS"] = $0 ? "menu:Enter" : nil }
+        )
+        Toggle("Auto-load", isOn: autoStartOn)
+            .toggleStyle(.checkbox)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(s.running)
+            .help("Automatically presses Enter on startup and menu screens to load straight into your save, then turns off once in game (HAYT_KEYS=menu:Enter).")
     }
 
     var body: some View {
@@ -1205,29 +1220,29 @@ struct QuickPerformanceBar: View {
 
         let row = ViewThatFits(in: .horizontal) {
             HStack(spacing: 10) {
-                controls(
+                primaryControls(
                     showFG: showFG,
                     fgPaused: fgPaused,
                     fgChoices: fgChoices,
-                    capChoices: capChoices,
-                    skipChoices: skipChoices
+                    capChoices: capChoices
                 )
+                launchControls(skipChoices: skipChoices)
                 Spacer(minLength: 6)
                 moreLink
             }
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
-                    controls(
+                    primaryControls(
                         showFG: showFG,
                         fgPaused: fgPaused,
                         fgChoices: fgChoices,
-                        capChoices: capChoices,
-                        skipChoices: skipChoices
+                        capChoices: capChoices
                     )
                     Spacer(minLength: 0)
                 }
-                HStack {
-                    Spacer()
+                HStack(spacing: 10) {
+                    launchControls(skipChoices: skipChoices)
+                    Spacer(minLength: 6)
                     moreLink
                 }
             }

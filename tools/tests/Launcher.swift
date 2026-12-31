@@ -631,6 +631,17 @@ struct LauncherTests {
         precondition(Settings.searchOptions("intro").contains { $0.option.id == "HAYT_SKIP_MOVIES" && $0.page == .play })
         let skipByKey = Settings.searchOptions("HAYT_SKIP_MOVIES")
         precondition(skipByKey.count == 1 && skipByKey.first?.page == .play)
+        guard let keysOpt = quick.first(where: { $0.id == "HAYT_KEYS" }) else {
+            fatalError("missing HAYT_KEYS in quick")
+        }
+        precondition(keysOpt.defaultLabel == "Off (default)")
+        precondition(keysOpt.choices.first?.0 == "menu:Enter")
+        movieSet.values["HAYT_KEYS"] = "menu:Enter"
+        precondition(movieSet.environment["HAYT_KEYS"] == "menu:Enter")
+        movieSet.selectPreset("seriesx-1440p-rt")
+        precondition(movieSet.values["HAYT_KEYS"] == "menu:Enter", "selectPreset must preserve HAYT_KEYS")
+        let keysByKey = Settings.searchOptions("HAYT_KEYS")
+        precondition(keysByKey.count == 1 && keysByKey.first?.page == .play)
         precondition(Settings.searchOptions("HAYT_WINE_RUNTIME").first?.page == .system)
         precondition(Settings.searchOptions("HAYT_METAL_TEX_MIP_DROP").first?.page == .advanced)
         precondition(Settings.searchOptions("HAYT_METAL_HUD_SCALE").first?.page == .graphics)
