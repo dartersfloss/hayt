@@ -943,6 +943,28 @@ struct Settings: Codable {
         extra.removeValue(forKey: "HAYT_METAL_MESH_PULL")
     }
 
+    /// Pure visibility predicate for the Play-tab M1/M2 compute mesh-pull invite banner.
+    /// Strictly gated to Apple GPU families 7–8 (M1/M2) so Apple 9+ and already-configured
+    /// or dismissed users are never spammed.
+    static func shouldShowMeshPullInvite(
+        gpuFamily: Int?,
+        fallbackApple7Or8: Bool = Settings.isApple7Or8,
+        needsSetup: Bool,
+        running: Bool,
+        settingUp: Bool,
+        hasExe: Bool,
+        meshPullEnabled: Bool,
+        dismissed: Bool
+    ) -> Bool {
+        let onTargetFamily: Bool
+        if let fam = gpuFamily, fam > 0 {
+            onTargetFamily = fam >= 7 && fam <= 8
+        } else {
+            onTargetFamily = fallbackApple7Or8
+        }
+        return onTargetFamily && !needsSetup && !running && !settingUp && hasExe && !meshPullEnabled && !dismissed
+    }
+
     /// The Upscaler choices listed: omit whichever option is already shown as the default entry.
     var upscalerChoices: [(String, String)] {
         Self.fsrDefaultOnChip

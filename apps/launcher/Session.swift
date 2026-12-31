@@ -411,8 +411,16 @@ final class Session: ObservableObject {
     }
 
     var showsMeshPullInviteBanner: Bool {
-        isApple7Or8 && !needsSetup && !running && !settingUp && !settings.exe.isEmpty
-            && !settings.isMeshPullEnabled && !meshPullInviteDismissed
+        Settings.shouldShowMeshPullInvite(
+            gpuFamily: effectiveConfig?.host.gpu_family,
+            fallbackApple7Or8: Settings.isApple7Or8,
+            needsSetup: needsSetup,
+            running: running,
+            settingUp: settingUp,
+            hasExe: !settings.exe.isEmpty,
+            meshPullEnabled: settings.isMeshPullEnabled,
+            dismissed: meshPullInviteDismissed
+        )
     }
 
     var showsMeshPullActiveBanner: Bool {
