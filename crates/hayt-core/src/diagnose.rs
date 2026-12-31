@@ -2062,19 +2062,13 @@ pub fn analyze_session(
     if auto_pipeline_stalls {
         let (title, detail) = if clean_caching_session {
             (
-                format!(
-                    "In-game scene effects cached during play ({} skipped draw(s) across {} window(s))",
-                    log_summary.pipeline_skips_total, log_summary.pipeline_skip_windows
-                ),
-                "Metal compiled new scene-specific pipelines as you entered new areas or effects. That is normal on early runs or after changing graphics settings, and those effects are now saved for future runs (no need to reset your shader cache). You can also run Graphics -> Prepare all pipelines (or `hayt prewarm --mode pipelines <game.exe>`) to prebuild more upfront.".to_owned(),
+                "New in-game effects saved during play".to_owned(),
+                "New areas and visual effects compiled once as you visited them and are now saved for future runs. No need to reset your shader cache — or click Prepare all pipelines to build more upfront.".to_owned(),
             )
         } else {
             (
-                format!(
-                    "In-game pipeline compilation stalls ({} skipped draw(s) across {} window(s))",
-                    log_summary.pipeline_skips_total, log_summary.pipeline_skip_windows
-                ),
-                "New Metal pipelines compiled during play alongside a cache or GPU error. Address the primary cache/GPU finding above first, then run Graphics -> Prepare all pipelines (or `hayt prewarm --mode pipelines <game.exe>`).".to_owned(),
+                "In-game shader compilation stalled during an error".to_owned(),
+                "New effects were compiling alongside a cache or GPU error. Fix the primary error above first, then run Prepare all pipelines.".to_owned(),
             )
         };
         findings.push(DiagnosisFinding {
@@ -2088,10 +2082,7 @@ pub fn analyze_session(
         findings.push(DiagnosisFinding {
             id: "first-run-shader-caching".to_owned(),
             severity: FindingSeverity::Tip,
-            title: format!(
-                "Normal first-run effect caching ({} skipped draw(s))",
-                log_summary.pipeline_skips_total
-            ),
+            title: "Normal first-run effect caching".to_owned(),
             detail: "New scene-specific effects compiled once during play and are now saved in your shader cache, so future visits to those areas will be smoother. Do not reset your shader cache unless you see visual corruption or load errors.".to_owned(),
             rule: "log:first-run-caching".to_owned(),
         });
@@ -2330,19 +2321,15 @@ pub fn analyze_session(
             }
         }
         if !changed_since_last_good.is_empty() {
-            let names: Vec<&str> = changed_since_last_good
-                .iter()
-                .map(|c| c.key.as_str())
-                .collect();
             findings.push(DiagnosisFinding {
                 id: "changed-since-last-good".to_owned(),
                 severity: FindingSeverity::Tip,
                 title: format!(
-                    "{} default(s) changed since your last clean session on v{}",
+                    "{} engine default(s) updated since your last clean session (v{})",
                     changed_since_last_good.len(),
                     lkg.version
                 ),
-                detail: format!("Changed soaking defaults: {}", names.join(", ")),
+                detail: "No action needed if the game runs fine — your next clean session updates this baseline automatically. If a new glitch or crash started after updating, try the marked rollback test in Suggested Fixes below.".to_owned(),
                 rule: "history:last-known-good".to_owned(),
             });
         }
@@ -2542,19 +2529,16 @@ pub fn analyze_session(
                     .unwrap_or_default();
                 format!("Frequent gameplay hitches detected{worst}. Top pacing checks:")
             } else if auto_pipeline_stalls {
-                format!(
-                    "New in-game effects compiled during play ({} skipped draws). They are now saved for future visits, or run Prepare all pipelines to prebuild more upfront.",
-                    log_summary.pipeline_skips_total
-                )
+                "New in-game effects compiled during play. They are now saved for future visits, or run Prepare all pipelines to build more upfront.".to_owned()
             } else {
-                "Session log is clean; defaults changed since your last clean session.".to_owned()
+                "Session log looks clean. An engine default changed since your last clean session — no action needed unless you noticed a new issue (see Suggested Fixes below).".to_owned()
             }
         }
         TriageConfidence::Clean => {
             if log_summary.has_log {
-                "Session log looks clean (0 GPU errors). Pass --symptom <water|flicker|fg|stutter|crash|memory> for guided checks.".to_owned()
+                "Session log looks clean (0 GPU errors). Choose a symptom above if you noticed an issue.".to_owned()
             } else {
-                "No session log found yet. Pass --symptom <water|flicker|fg|stutter|crash|memory> for guided checks.".to_owned()
+                "No session log found yet. Play a session or choose a symptom above for guided checks.".to_owned()
             }
         }
     };
@@ -3104,6 +3088,19 @@ fn is_internal_override_key(key: &str) -> bool {
             | "HAYT_VISUAL_SHOT_FG"
             | "HAYT_HOST_CAPS"
             | "HAYT_METAL_CACHE"
+            | "HAYT_ARM64_TRANSLATOR"
+            | "HAYT_WINE_ARM64"
+            | "HAYT_GPU"
+            | "HAYT_GAME_DIR"
+            | "HAYT_CACHE_DIR"
+            | "HAYT_DATA_DIR"
+            | "HAYT_LAUNCHER_PRESET"
+            | "HAYT_APP"
+            | "HAYT_TITLE_PROFILE"
+            | "HAYT_METAL_HITCH_MS"
+            | "HAYT_DISPLAY_MODE_EXPLICIT"
+            | "HAYT_PREFERRED_DISPLAY_EXPLICIT"
+            | "HAYT_PREFERRED_DISPLAY_NAME"
     )
 }
 
@@ -3964,6 +3961,11 @@ mod tests {
         env.insert("HAYT_REPO_ROOT".to_owned(), "/tmp/repo".to_owned());
         env.insert("HAYT_WORKAROUNDS_FILE".to_owned(), "/tmp/wa.toml".to_owned());
         env.insert("HAYT_VISUAL_SHOT_DIR".to_owned(), "/tmp/snaps".to_owned());
+        env.insert("HAYT_ARM64_TRANSLATOR".to_owned(), "mast".to_owned());
+        env.insert("HAYT_WINE_ARM64".to_owned(), "1".to_owned());
+        env.insert("HAYT_GPU".to_owned(), "metal".to_owned());
+        env.insert("HAYT_GAME_DIR".to_owned(), "Z:\\Users\\tester\\game".to_owned());
+        env.insert("HAYT_CACHE_DIR".to_owned(), "/tmp/cache".to_owned());
         env.insert("HAYT_METAL_CANONICAL_SPANS".to_owned(), "0".to_owned());
         let resolved = resolve(&ResolveInput {
             host: sample_host(9, 64, WineRuntime::Arm64Mast),
