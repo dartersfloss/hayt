@@ -133,6 +133,7 @@ for test_script in \
     tools/tests/fg-ui-split.sh \
     tools/tests/hdr-shadows.sh \
     tools/tests/hud-thermal.sh \
+    tools/tests/thread-qos.sh \
     tools/tests/shadow-backoff.sh \
     tools/tests/tex-census.sh \
     tools/tests/frame-pace.sh \
