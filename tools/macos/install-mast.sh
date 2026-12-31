@@ -573,6 +573,7 @@ if [[ ${HAYT_SKIP_LAUNCHER_BUILD:-0} != 1 ]]; then
   say "building Hayt.app launcher"
   bash "$ROOT/Build Launcher.command" || warn "Hayt.app build failed; you can still launch titles with ./target/release/hayt run --runtime mast"
 fi
+sh "$ROOT/tools/macos/install-app-link.sh" || true
 
 "$ROOT/target/release/hayt" doctor || true
 

@@ -7,9 +7,10 @@ Hayt replaces scattered shell defaults and implicit environment sentinel flags w
 Every run resolves settings in deterministic order (later layers override earlier ones, while coded safety fallbacks always emit diagnostics):
 
 1. **`CompiledDefault`:** Compiled baseline and verified `EngineBaseline` defaults (Direct-AIR 2.7, Metal 4 command/FX/pass merge/compute lookahead, TBDR `MTLStoreActionDontCare`, MetalFX direct output, occlusion queries, AGX shader optimizations, etc.).
-2. **`HardwarePolicy`:** Deterministic rules derived from detected or simulated `HostCaps` (`gpu_family` 7–10, `chip_tier`: `base` / `pro` / `max` / `ultra`, `ram_gb`, `fanless`, `macos_major`, `runtime`: `arm64-crossarch` / `arm64-fex` / `arm64-mast`, `fsr4_installed`). When using the `default` profile, `HardwarePolicy` also chooses the initial console profile, resolution, and lighting tier for the Mac.
+2. **`HardwarePolicy`:** Deterministic rules derived from detected or simulated `HostCaps` (`gpu_family` 7–10, `chip_tier`: `base` / `pro` / `max` / `ultra`, `ram_gb`, `fanless`, `macos_major`, `runtime`: `arm64-crossarch` / `arm64-fex` / `arm64-mast`, `fsr4_installed`, `redstone_installed`). When using the `default` profile, `HardwarePolicy` also chooses the initial console profile, resolution, and lighting tier for the Mac.
 3. **`Profile`:** Declarative `profiles/*.toml` (`default`, `16gb-safe`, `series-s-1080p-rt`, `seriesx-1440p-rt`, `seriesx-1440p-high-rt`, `seriesx-1440p-pro-rt`, `seriesx-4k-rt`, `seriesx-4k-pro-rt`, `bench-seriesx-1440p-nofg`) covering `[intent]` plus optional `[title_set]` and `[experimental_overrides]`.
 4. **`SettingsIni`:** Title-local F10 in-game `settings.ini` preferences when present.
+4.5. **`Workaround` & `SafeMode`:** Shared persistent local workarounds (`workarounds.toml`, applied to both CLI and Launcher unless `--no-workarounds` is passed) and optional Safe Mode escalation (`--safe` reverts soaking runtime defaults without rebuilding shaders; `--safe-full` also reverts Metal 4 / shader-compiler opts after confirmation).
 5. **`ExplicitEnv`:** Explicit CLI flags (`--output`, `--rays`, `--fg`, `--hdr`, `--runtime`, `--set KEY=VAL`) and `HAYT_*` environment variables.
 6. **`Fallback`:** Coded safety and capability fallbacks (always logged, never silent).
 
@@ -20,9 +21,10 @@ Every run resolves settings in deterministic order (later layers override earlie
 | **Apple 7–8 (M1 / M2)** | `HAYT_METAL_BOUNDS=1`, `HAYT_METAL_IR_YIELD=1`, `HAYT_NATIVE_ATOMICS=0`, `HAYT_NATIVE_F16=0`, `HAYT_AGX_FAST_VALU=0`, `HAYT_METAL_RT_TOP_REFIT=0`, `HAYT_FSR4_KERNELS=port`. |
 | **Apple 9 (M3 / M4)** | `HAYT_NATIVE_ATOMICS=1`, `HAYT_NATIVE_F16=1`, `HAYT_AGX_FAST_VALU=1`, `HAYT_FSR4_KERNELS=hayt`, `HAYT_METALFX_FG_SETTLE=1`, `HAYT_METALFX_FG_FLOW_DIV=4`, `HAYT_MTL4_CLAMP_BARRIER=1`, `HAYT_METAL_TARGET_EVICT_ANY=0`, `HAYT_WIRE_OVERLAY=0`. |
 | **Apple 10 (M5+)** | `HAYT_NATIVE_ATOMICS=1`, `HAYT_NATIVE_F16=1`, `HAYT_AGX_FAST_VALU=1`, `HAYT_METALFX_FG_SPACING=1`, `HAYT_METAL_PRESENT_FILTER=metalfx`, `HAYT_METALFX_FG_SETTLE=1`, `HAYT_METAL_TARGET_EVICT_ANY=1`, `HAYT_WIRE_OVERLAY=1`. |
+| **Apple 9+ upscaling & FG defaults** | When **FSR 4 v5.3** and **AMD Redstone** are installed (done automatically by base setup), Apple 9+ (M3–M5) defaults to FSR 4 v5.3 and `HAYT_METALFX_FG=redstone` (`apple9+-redstone-default`, falling back cleanly to MetalFX if missing or on unsupported sizes). Apple 7–8 (M1–M2) stay on MetalFX by default; explicit user choices are always respected. |
 | **<= 18 GB RAM** | `HAYT_METAL_GOVERNOR=1`, `HAYT_METAL_BUF_HEAP_MB=64`, `HAYT_METAL_TEX_HEAP_MB=32`, `HAYT_METAL_KEPT_MIPS_MB=320`, `HAYT_DSTORAGE_MEMCACHE_MB=256`, `HAYT_DSTORAGE_MEMCACHE_ZLIB_MB=128`, `HAYT_METAL_RT_POSITIONS_MB=256`, `HAYT_IDLE_TEXTURE_MEMORY=30`, `HAYT_LEAN_SHADERS=1`, `HAYT_SPILL_SHADERS=1` (`HAYT_DIRECT_TEXTURES=1` on Apple 10 `<= 16 GB`). |
 | **24 GB RAM** | `HAYT_METAL_KEPT_MIPS_MB=1024`, `HAYT_DSTORAGE_MEMCACHE_MB=1024`, `HAYT_DSTORAGE_MEMCACHE_ZLIB_MB=256`, `HAYT_METAL_RT_POSITIONS_MB=512`, `HAYT_IDLE_TEXTURE_MEMORY=30`. |
-| **36 GB RAM** | `HAYT_METAL_TEX_HEAP_MB=64`, `HAYT_METAL_KEPT_MIPS_MB=2048`, `HAYT_DSTORAGE_MEMCACHE_MB=1024`, `HAYT_DSTORAGE_MEMCACHE_ZLIB_MB=512`, `HAYT_METAL_RT_POSITIONS_MB=512`, `HAYT_IDLE_TEXTURE_MEMORY=60`. |
+| **32–36 GB RAM** | `HAYT_METAL_TEX_HEAP_MB=64`, `HAYT_METAL_KEPT_MIPS_MB=2048`, `HAYT_DSTORAGE_MEMCACHE_MB=1024`, `HAYT_DSTORAGE_MEMCACHE_ZLIB_MB=512`, `HAYT_METAL_RT_POSITIONS_MB=512`, `HAYT_IDLE_TEXTURE_MEMORY=60`. |
 | **>= 48 GB RAM** | `HAYT_METAL_TEX_HEAP_MB=64`, `HAYT_METAL_KEPT_MIPS_MB=4096`, `HAYT_DSTORAGE_MEMCACHE_MB=4096`, `HAYT_DSTORAGE_MEMCACHE_ZLIB_MB=1024`, `HAYT_METAL_RT_POSITIONS_MB=512`, `HAYT_IDLE_TEXTURE_MEMORY=60`. |
 | **Series S console profile** | Automatically sets `HAYT_SERIES_S_POOLS=fit` unless explicitly or profile-overridden. |
 | **Hardware-adaptive `default` profile** | Apple 7–8 or `<= 18 GB` → Series S without rays (`720p` fanless, `1080p` active; crowd/traffic/draw `0.3/0.3/0.5`, or `0.4/0.4/0.6` on active 16–18 GB Apple 9+); fanless Air `>= 24 GB` → Series S `720p` (rays & `0.5/0.5/0.7` on Apple 10+, no rays & `0.4/0.4/0.6` on Apple 9); active Base / Apple 9 Pro `>= 24 GB` → Series S `1080p` HW RT (`0.5/0.5/0.7`); active Apple 10+ Pro `24 GB` → Series X `1080p` HW RT (`0.5/0.5/0.7`); active Apple 9+ Max/Ultra `>= 32 GB` or Apple 10+ Pro `>= 36 GB` → Series X `1440p` + Virtual 4K UI + HW RT (`1.0/1.0/1.0`). |
@@ -54,7 +56,26 @@ hayt config --effective --strict --allow-var HAYT_EXPERIMENTAL_KNOB
 
 Unknown `HAYT_*` variables produce a Levenshtein typo suggestion and fail under `--strict` unless explicitly opted in via `--allow-var` or `HAYT_ALLOW_UNKNOWN`.
 
-## Shader Cache Decoupling & BridgeConfig ABI 41
+## Diagnostics, Safe Mode, Workarounds & Local Burst Snaps
+
+`crates/hayt-core/src/diagnose.rs` provides a single diagnostic and troubleshooting engine shared by `hayt` CLI and the SwiftUI launcher (`--json`):
+
+```bash
+hayt diagnose                              # Triage ~/.cache/hayt/last-session.log + host health + non-default overrides
+hayt diagnose --symptom water --json       # Filtered soaking-default checks for this Mac
+hayt diagnose --issue                      # Clean-room, text-only GitHub issue draft & pre-filled URL
+hayt run --safe <game.exe>                 # Fast Safe Mode (zero shader cache rebuild)
+hayt run --snap <game.exe>                 # Arm zero-overhead local burst capture; run `hayt snap` while playing
+hayt workaround add HAYT_METAL_CANONICAL_SPANS=0 --reason "water squares"
+hayt workaround list                       # Show active saved workarounds & last-known-good state
+hayt cache reset                           # Confirmed shader/pipeline cache reset (prompts [y/N], or --yes)
+```
+
+- **Surgical single-flag fixes first:** When log triage pinpoints a specific failure (outdated Mast, 16 GB OOM, Redstone init failure, Metal 4 halt, or binary archive corruption), `hayt diagnose` recommends disabling only that single feature rather than jumping straight to Safe Mode.
+- **Confirmed cache resets:** Both `hayt run --reset-cache` (isolated temp cache test) and `hayt cache reset` require explicit confirmation (`[y/N]` or `--yes`) before discarding or bypassing cached shaders/pipelines.
+- **Clean-room boundary:** Local burst PNGs (`hayt run --snap` + `hayt snap`) stay strictly on the user's Mac outside the repository and are never included in `--issue` output.
+
+## Shader Cache Decoupling & BridgeConfig ABI 42
 
 - `crates/hayt-gpu/src/shader_cache.rs` keys cache buckets on explicit `SHADER_CACHE_FORMAT_VERSION` and `shader_option_bitmask()` rather than `include_bytes!("shader_cache.rs")`, avoiding spurious cache invalidations on unrelated edits.
-- `BridgeConfig` (`crates/hayt-metal-proto/src/config.rs` ↔ `bridge/metal/bridge-config.h`) defines 34 explicit `u64` fields plus `reserved: [u64; 4]` (38 `u64` slots / 304 bytes total, ABI 41) sent to the Metal bridge via `Call::Configure = 31` right before `Call::Init`. Exact struct size and field offsets are verified by `tools/tests/bridge-abi-parity.sh`.
+- `BridgeConfig` (`crates/hayt-metal-proto/src/config.rs` ↔ `bridge/metal/bridge-config.h`) defines 34 explicit `u64` fields plus `reserved: [u64; 4]` (38 `u64` slots / 304 bytes total, ABI 42) sent to the Metal bridge via `Call::Configure = 31` right before `Call::Init`. Exact struct size and field offsets are verified by `tools/tests/bridge-abi-parity.sh`.

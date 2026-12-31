@@ -26,6 +26,11 @@ struct LauncherTests {
     static func main() throws {
         // 1. Custom key validation
         precondition(Settings.validCustomKey("HAYT_OVERRIDE_2"))
+        precondition(Settings.validCustomKey("HAYT_FG"))
+        precondition(Settings.validCustomKey("HAYT_X"))
+        precondition(!Settings.validCustomKey("HAYT_"))
+        precondition(!Settings.validCustomKey("HAYT_a"))
+        precondition(!Settings.validCustomKey("HAYT_!!X"))
         precondition(!Settings.validCustomKey("HAYT_BAD; echo"))
         precondition(!Settings.validCustomKey("PATH"))
 
@@ -239,11 +244,28 @@ struct LauncherTests {
         precondition(rsSettings.isRedstoneActive(redstoneInstalled: true))
         precondition(!rsSettings.isRedstoneActive(redstoneInstalled: false))
         precondition(!rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_METALFX_FG_CLEAN" }, "Redstone default on Apple 9+ must hide MetalFX FG clean-up option")
+        precondition(rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_MULTIPLIER" }, "Redstone default on Apple 9+ must show Frame multiplier")
+        precondition(rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_REDSTONE_NEURAL" }, "Redstone default on Apple 9+ must show Redstone Neural Engine")
         precondition(rsSettings.activeOptions(redstoneInstalled: false).contains { $0.id == "HAYT_METALFX_FG_CLEAN" }, "MetalFX FG default must keep FG clean-up option visible")
+        precondition(!rsSettings.activeOptions(redstoneInstalled: false).contains { $0.id == "HAYT_FG_MULTIPLIER" }, "MetalFX FG default must hide Frame multiplier")
+        precondition(!rsSettings.activeOptions(redstoneInstalled: false).contains { $0.id == "HAYT_REDSTONE_NEURAL" }, "MetalFX FG default must hide Redstone Neural Engine")
+        var rsMultSettings = rsSettings
+        rsMultSettings.values["HAYT_FG_MULTIPLIER"] = "3"
+        rsMultSettings.values["HAYT_REDSTONE_NEURAL"] = "worker"
+        precondition(rsMultSettings.environment["HAYT_FG_MULTIPLIER"] == "3", "Redstone multiplier must pass through environment")
+        precondition(rsMultSettings.environment["HAYT_REDSTONE_NEURAL"] == "worker", "Redstone ANE mode must pass through environment")
+        precondition(rsMultSettings.recipeSummary(effective: nil, fsrInstalled: false, redstoneInstalled: true).contains("Redstone FG · ANE"), "Recipe summary must show ANE when active")
+        rsMultSettings.values["HAYT_METALFX_FG"] = "1"
+        precondition(!rsMultSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_MULTIPLIER" }, "MetalFX FG must hide Frame multiplier")
+        precondition(!rsMultSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_REDSTONE_NEURAL" }, "MetalFX FG must hide Redstone Neural Engine")
+        precondition(rsMultSettings.environment["HAYT_FG_MULTIPLIER"] == nil, "MetalFX FG must omit HAYT_FG_MULTIPLIER")
+        precondition(rsMultSettings.environment["HAYT_REDSTONE_NEURAL"] == nil, "MetalFX FG must omit HAYT_REDSTONE_NEURAL")
         Settings.redstoneDefaultOnChip = false
         precondition(rsSettings.frameGenerationDefault(redstoneInstalled: true) == "MetalFX (default)")
         precondition(!rsSettings.isRedstoneActive(redstoneInstalled: true))
         precondition(rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_METALFX_FG_CLEAN" })
+        precondition(!rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_MULTIPLIER" })
+        precondition(!rsSettings.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_REDSTONE_NEURAL" })
         Settings.redstoneDefaultOnChip = savedRsDefaultOnChip
         Settings.frameGeneration = savedFgSupport
 
@@ -291,6 +313,49 @@ struct LauncherTests {
         )
         precondition(Settings.readPinnedMastVersion(root: bumpedRepo) == "1.0.45", "pinned Mast version must be read dynamically from install-mast.sh")
         precondition(Settings.mastNeedsUpgrade(root: bumpedRepo, systemFrameworkRoots: [newMastFw]), "1.0.40 must require upgrade when install-mast.sh bumps MAST_VERSION to 1.0.45")
+
+        // 5c. /Applications/Hayt.app symlink & moved-copy root resolution
+        let fakeRoot = temp.appendingPathComponent("HaytRoot")
+        let fakeAppInRoot = fakeRoot.appendingPathComponent("Hayt.app")
+        try fm.createDirectory(at: fakeAppInRoot.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        try Data().write(to: fakeRoot.appendingPathComponent(".hayt-root"))
+        try "#!/bin/zsh\n".write(to: fakeRoot.appendingPathComponent("setup.sh"), atomically: true, encoding: .utf8)
+        let fakeAppsDir = temp.appendingPathComponent("FakeApplications")
+        try fm.createDirectory(at: fakeAppsDir, withIntermediateDirectories: true)
+        let fakeSavedRoot = temp.appendingPathComponent("saved-root-path.txt")
+        let symlinkApp = fakeAppsDir.appendingPathComponent("Hayt.app")
+        try fm.createSymbolicLink(at: symlinkApp, withDestinationURL: fakeAppInRoot)
+        precondition(
+            Settings.resolveRoot(bundleURL: symlinkApp, savedRootFile: fakeSavedRoot, persist: false).path == fakeRoot.resolvingSymlinksInPath().path,
+            "Symlinked /Applications/Hayt.app must resolve to real Hayt root"
+        )
+        precondition(
+            Settings.isLinkedInApplications(root: fakeRoot, searchDirs: [fakeAppsDir], savedRootFile: fakeSavedRoot),
+            "Symlinked /Applications/Hayt.app must report inApplications=true"
+        )
+        try fm.removeItem(at: symlinkApp)
+        precondition(
+            !Settings.isLinkedInApplications(root: fakeRoot, searchDirs: [fakeAppsDir], savedRootFile: fakeSavedRoot),
+            "Missing /Applications/Hayt.app must report inApplications=false"
+        )
+        let copiedApp = fakeAppsDir.appendingPathComponent("Hayt.app")
+        try fm.createDirectory(at: copiedApp.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        let appPlist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>dev.hayt.launcher</string></dict></plist>"
+        try appPlist.write(to: copiedApp.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
+        precondition(Settings.saveRootPath(fakeRoot, to: fakeSavedRoot))
+        precondition(
+            Settings.resolveRoot(bundleURL: copiedApp, savedRootFile: fakeSavedRoot, persist: false).path == fakeRoot.resolvingSymlinksInPath().path,
+            "Moved standalone /Applications/Hayt.app must resolve via saved root-path.txt"
+        )
+        precondition(
+            Settings.isLinkedInApplications(root: fakeRoot, searchDirs: [fakeAppsDir], savedRootFile: fakeSavedRoot),
+            "Moved standalone /Applications/Hayt.app pointing at root must report inApplications=true"
+        )
+        let translocatedApp = URL(fileURLWithPath: "/private/var/folders/xx/AppTranslocation/12345/d/Hayt.app")
+        precondition(
+            Settings.resolveRoot(bundleURL: translocatedApp, savedRootFile: fakeSavedRoot, persist: false).path.contains("/AppTranslocation/"),
+            "AppTranslocation path must stay translocated so quarantine guidance still renders"
+        )
 
         // 6. Live RunConfigBridge JSON decode against real workspace profiles & hayt CLI
         let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)

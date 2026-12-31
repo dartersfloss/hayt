@@ -116,7 +116,7 @@ static NSString *ir_cache_key(u64 payload, u64 len, int mode, int dual)
 // function, deduplicated in the in-memory `ir_cache`.
 static _Atomic u64 direct_air_ok, direct_air_fail, direct_air_us;
 
-enum { IR_CACHE_LEAN_CAP = 64 };
+enum { IR_CACHE_LEAN_CAP = 256 };
 
 static int lean_shader_libraries(void)
 {

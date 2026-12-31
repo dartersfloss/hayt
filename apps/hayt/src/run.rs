@@ -909,6 +909,7 @@ pub fn run(
     crate::hooks::first_person(image.base());
     crate::hooks::aim_vignette(image.base());
     crate::hooks::title_settings(image.base());
+    crate::probe_spacing::install(image.base(), image.info().size_of_image as usize);
     let grow_pro_heap = hayt_game::gi_ultra::needs_pro_rt_heap(
         hayt_gpu::pro_look::on(),
         matches!(console, Console::SeriesX),

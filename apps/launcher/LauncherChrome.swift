@@ -347,6 +347,36 @@ struct MemoryFitCard: View {
                             }
                         }
                     }
+
+                    if memoryWarning == nil, let hwAdvisory = HardwareFitAdvisory.evaluate(config: config) {
+                        HStack(alignment: .center, spacing: 10) {
+                            Image(systemName: "cpu")
+                                .font(.callout)
+                                .foregroundStyle(spiceGlow)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(hwAdvisory.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                Text(hwAdvisory.message)
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.86))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            if let onSwitchProfile {
+                                Button(hwAdvisory.buttonTitle) {
+                                    onSwitchProfile(hwAdvisory.targetProfileID)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(spice)
+                                .controlSize(.small)
+                                .fixedSize()
+                            }
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 9)
+                        .background(spice.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(spice.opacity(0.32), lineWidth: 1))
+                    }
                 }
 
                 if expanded {
@@ -812,7 +842,16 @@ struct PresetStrip: View {
             }
             let rays = ["1", "hw"].contains((cfg.env["HAYT_RAYS"] ?? "0").lowercased()) ? "HW RT" : "Stand-in"
             let rawFg = cfg.env["HAYT_METALFX_FG"] ?? "0"
-            let fg = rawFg == "redstone" ? "Redstone" : (rawFg == "1" ? "On" : "Off")
+            let rawMult = cfg.env["HAYT_FG_MULTIPLIER"] ?? "2"
+            let rawAne = (cfg.env["HAYT_REDSTONE_NEURAL"] ?? "0").lowercased()
+            let aneOn = ["1", "2", "3", "on", "force", "worker"].contains(rawAne)
+            let fg: String
+            if rawFg == "redstone" {
+                let base = (rawMult == "3" || rawMult == "4") ? "Redstone \(rawMult)×" : "Redstone"
+                fg = aneOn ? "\(base) · ANE" : base
+            } else {
+                fg = rawFg == "1" ? "On" : "Off"
+            }
             return [("Console", console), ("Output", outShort), ("Lighting", rays), ("Frame Gen", fg)]
         }
         return preset.summary
@@ -1420,6 +1459,13 @@ struct OptionRow: View {
                 return "Auto (\(raw.replacingOccurrences(of: "x", with: " × ")))"
             }
             return opt.defaultLabel
+        case "HAYT_REDSTONE_NEURAL":
+            switch (cfg.env["HAYT_REDSTONE_NEURAL"] ?? "0").lowercased() {
+            case "3", "worker": return "Auto (ANE Worker)"
+            case "1", "on": return "Auto (ANE In-process)"
+            case "2", "force": return "Auto (ANE Force)"
+            default: return "Auto (Off · GPU)"
+            }
         case "RAYS":
             let raw = (cfg.env["HAYT_RAYS"] ?? "0").lowercased()
             return ["1", "hw"].contains(raw) ? "Auto (Hardware rays)" : "Auto (No rays)"
@@ -1477,6 +1523,9 @@ struct StickyLaunchBar: View {
             if s.settingUp {
                 return "Keep Hayt open until setup finishes"
             }
+            if s.running && s.launchPhase.isPreparing {
+                return s.launchPhase.detail
+            }
             if s.needsSetup {
                 return "Complete one-time setup to configure and launch"
             }
@@ -1509,12 +1558,30 @@ struct StickyLaunchBar: View {
         let borderColor: Color = cancelQueued ? spice.opacity(0.45) : .white.opacity(muted ? 0.14 : 0.22)
 
         HStack(spacing: 14) {
-            Circle().fill(statusColor).frame(width: 8, height: 8)
+            if s.running && !s.settingUp && s.launchPhase.isPreparing {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(spiceGlow)
+            } else {
+                Circle().fill(statusColor).frame(width: 8, height: 8)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
                     Text(statusLabel)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.95))
+                    if s.running && !s.settingUp && s.launchPhase.isPreparing {
+                        if let badge = s.launchPhase.badgeText {
+                            Text(badge)
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(spiceGlow)
+                        }
+                        if !s.launchElapsedText.isEmpty {
+                            Text("· \(s.launchElapsedText)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
                         Text("v\(version)")
                             .font(.caption2.monospaced())
@@ -1526,6 +1593,21 @@ struct StickyLaunchBar: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                if s.running && !s.settingUp && s.launchPhase.isPreparing {
+                    if let frac = s.launchPhase.progressFraction {
+                        ProgressView(value: frac)
+                            .progressViewStyle(.linear)
+                            .tint(spice)
+                            .frame(maxWidth: 260)
+                            .padding(.top, 2)
+                    } else {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                            .tint(spice)
+                            .frame(maxWidth: 260)
+                            .padding(.top, 2)
+                    }
+                }
             }
             Spacer()
             HStack(spacing: 0) {
@@ -1624,6 +1706,7 @@ struct LaunchActionsFlyout: View {
     @ObservedObject var updater: Updater
     let onDismiss: () -> Void
     let onBenchmark: () -> Void
+    let onTroubleshoot: () -> Void
     let onPrewarmAll: () -> Void
     let onPrewarmRecent: () -> Void
     let onCopyCommand: () -> Void
@@ -1638,6 +1721,10 @@ struct LaunchActionsFlyout: View {
             FlyoutActionRow(title: "Benchmark (FG Off)", icon: "stopwatch", disabled: !canLaunch) {
                 onDismiss()
                 onBenchmark()
+            }
+            FlyoutActionRow(title: "Troubleshoot & Glitch Capture…", icon: "wrench.and.screwdriver", disabled: false) {
+                onDismiss()
+                onTroubleshoot()
             }
             FlyoutActionRow(title: "Prepare all pipelines", icon: "cpu", disabled: !canPrewarm) {
                 onDismiss()
