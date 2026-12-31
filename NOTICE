@@ -101,6 +101,9 @@ Adapted code
   WinMac_M1_M2 (https://github.com/MarvinCdr/WinMac_M1_M2, GPL-3.0-or-later),
   re-implemented natively for Hayt's Direct-AIR 2.7 compiler and Metal 3/4
   bridge.
+- bridge/metal/dualsense-sticks.h, its use in dualsense.m and
+  tools/tests/dualsense-sticks.sh: a stick that macOS makes the D-pad stays a
+  stick (commits 4386e16, 72c9555).
 
 Included third-party material
 -----------------------------
