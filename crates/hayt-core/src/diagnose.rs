@@ -640,6 +640,7 @@ pub struct SessionLogSummary {
     pub redstone_ane_untested: bool,
     pub redstone_ane_fallbacks: u32,
     pub redstone_ane_busy_total: u32,
+    pub mesh_pull_dropped_total: u32,
     pub snap_markers: Vec<SnapMarker>,
 }
 
@@ -888,6 +889,11 @@ pub fn parse_session_log(
             && let Some(busy) = extract_u32_kv(line, "busy=")
         {
             s.redstone_ane_busy_total = s.redstone_ane_busy_total.saturating_add(busy);
+        }
+        if lower.contains("mesh-pull (5 s):")
+            && let Some(dropped) = extract_u32_kv(line, "dropped=")
+        {
+            s.mesh_pull_dropped_total = s.mesh_pull_dropped_total.saturating_add(dropped);
         }
         if lower.contains("redstone")
             && !lower.contains("falling back to gpu redstone")
@@ -1534,6 +1540,123 @@ pub fn analyze_session(
             ),
             detail: "At 52+ native fps, GPU Redstone has lower latency than Core ML/ANE; consider `--fg-ane off` to avoid worker startup overhead.".to_owned(),
             rule: "config:redstone-ane-high-fps".to_owned(),
+        });
+    }
+
+    // Rule 3c: Opt-in Speed Boost experiments active during a crash, GPU fault, or mesh-pull ring drop
+    let (active_exp_names, active_exp_rollbacks, active_exp_rebuilds_shaders) = {
+        let mut names: Vec<&'static str> = Vec::new();
+        let mut rollbacks: BTreeMap<String, String> = BTreeMap::new();
+        let mut rebuilds = false;
+        let mp = resolved.get("HAYT_METAL_MESH_PULL").trim().to_ascii_lowercase();
+        if matches!(mp.as_str(), "1" | "all" | "depth") {
+            names.push("Faster 3D geometry (Mesh-Pull)");
+            rollbacks.insert("HAYT_METAL_MESH_PULL".to_owned(), "0".to_owned());
+            rebuilds = true;
+        }
+        if resolved.get("HAYT_METAL_RECT_VERTEX").trim() == "1" {
+            names.push("Faster 2D effects & menus");
+            rollbacks.insert("HAYT_METAL_RECT_VERTEX".to_owned(), "0".to_owned());
+            rebuilds = true;
+        }
+        let bounds = resolved.get("HAYT_METAL_BOUNDS").trim().to_ascii_lowercase();
+        if matches!(bounds.as_str(), "nobounds_compute" | "graphics") {
+            names.push("Faster background GPU work");
+            rollbacks.insert(
+                "HAYT_METAL_BOUNDS".to_owned(),
+                if resolved.host.gpu_family <= 8 { "1" } else { "0" }.to_owned(),
+            );
+            rebuilds = true;
+        }
+        let nf = resolved.get("HAYT_NOFENCE").trim();
+        if !nf.is_empty() && nf != "0" {
+            names.push("Faster fog & lighting");
+            rollbacks.insert("HAYT_NOFENCE".to_owned(), "0".to_owned());
+            rebuilds = true;
+        }
+        let rtl = resolved.get("HAYT_MTL4_RT_LANE").trim();
+        if !rtl.is_empty() && rtl != "0" {
+            names.push("Parallel ray-tracing updates");
+            rollbacks.insert("HAYT_MTL4_RT_LANE".to_owned(), "0".to_owned());
+        }
+        if resolved.get("HAYT_FIRST_LEVEL").trim() == "1" {
+            names.push("Lower memory spikes");
+            rollbacks.insert("HAYT_FIRST_LEVEL".to_owned(), "0".to_owned());
+        }
+        (names, rollbacks, rebuilds)
+    };
+    let mesh_pull_active = active_exp_rollbacks.contains_key("HAYT_METAL_MESH_PULL");
+    if log_summary.mesh_pull_dropped_total > 0 && mesh_pull_active {
+        findings.push(DiagnosisFinding {
+            id: "mesh-pull-ring-dropped".to_owned(),
+            severity: FindingSeverity::Warning,
+            title: format!(
+                "Faster 3D geometry (Mesh-Pull) ring overflowed ({} dropped draw(s))",
+                log_summary.mesh_pull_dropped_total
+            ),
+            detail: "The compute mesh-pull scratch ring ran out of room during busy frames. Step down to Safe full / Depth only, or turn Mesh-Pull off.".to_owned(),
+            rule: "log:mesh-pull-ring-dropped".to_owned(),
+        });
+        let mut ov = BTreeMap::new();
+        ov.insert("HAYT_METAL_MESH_PULL".to_owned(), "0".to_owned());
+        push_pinpointed(TroubleshootCandidate {
+            id: "disable-mesh-pull".to_owned(),
+            title: "Turn off Faster 3D geometry (Mesh-Pull)".to_owned(),
+            reason: "Stops mesh-pull scratch ring drops while keeping all other settings intact."
+                .to_owned(),
+            env_overrides: ov,
+            cli_flags: Vec::new(),
+            safe_mode: SafeMode::Off,
+            cache_bypass: false,
+            rebuilds_shaders: true,
+            requires_confirmation: false,
+            confirmation_prompt: None,
+            changed_since_last_good: false,
+            pinpointed: true,
+        });
+    }
+    let experiment_fault_seen = log_summary.gpu_errors_max > 0
+        || log_summary.mtl4_halted
+        || log_summary.mtl4_semaphore_timeout
+        || log_summary.mtl4_queue_recovery_limit
+        || log_summary.mtl4_silent_stall
+        || log_summary.guest_crash_exception.is_some()
+        || log_summary.exit_code.is_some_and(|c| c != 0);
+    if experiment_fault_seen && !active_exp_names.is_empty() {
+        let severity = if log_summary.gpu_errors_max > 0
+            || log_summary.mtl4_halted
+            || log_summary.guest_crash_exception.is_some()
+        {
+            FindingSeverity::Critical
+        } else {
+            FindingSeverity::Warning
+        };
+        findings.push(DiagnosisFinding {
+            id: "active-experiments-fault".to_owned(),
+            severity,
+            title: format!(
+                "Session hit an error while opt-in speed experiments were active ({})",
+                active_exp_names.join(", ")
+            ),
+            detail: "Turn off the active speed experiments and retry to confirm whether one of them caused the crash or GPU error.".to_owned(),
+            rule: "config:active-experiments-fault".to_owned(),
+        });
+        push_pinpointed(TroubleshootCandidate {
+            id: "disable-active-experiments".to_owned(),
+            title: "Turn off active speed experiments".to_owned(),
+            reason: format!(
+                "Disables {} and retries on proven baseline defaults.",
+                active_exp_names.join(", ")
+            ),
+            env_overrides: active_exp_rollbacks,
+            cli_flags: Vec::new(),
+            safe_mode: SafeMode::Off,
+            cache_bypass: false,
+            rebuilds_shaders: active_exp_rebuilds_shaders,
+            requires_confirmation: false,
+            confirmation_prompt: None,
+            changed_since_last_good: false,
+            pinpointed: true,
         });
     }
 
@@ -2845,6 +2968,10 @@ impl DiagnosisReport {
         out.push_str(&format!(
             "    \"redstone_ane_busy_total\": {},\n",
             self.log_summary.redstone_ane_busy_total
+        ));
+        out.push_str(&format!(
+            "    \"mesh_pull_dropped_total\": {},\n",
+            self.log_summary.mesh_pull_dropped_total
         ));
         out.push_str(&format!(
             "    \"snap_markers_count\": {}\n",
@@ -4545,5 +4672,86 @@ mod tests {
                 pair[1].id
             );
         }
+    }
+
+    #[test]
+    fn active_experiments_fault_pinpoints_rollback_and_clean_run_stays_quiet() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_NOFENCE".to_owned(), "1".to_owned());
+        env.insert("HAYT_METAL_RECT_VERTEX".to_owned(), "1".to_owned());
+        env.insert("HAYT_METAL_BOUNDS".to_owned(), "nobounds_compute".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(7, 16, WineRuntime::Arm64Mast),
+            explicit_env: env,
+            ..Default::default()
+        });
+
+        let fault_log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple7/16g/macos27/arm64-mast\n\
+            metal frame summary frame=100 fps=22.0 gpu_ms=40.0 gpu_errors=1 worst_ms=90 hitches=0 skipped=0\n";
+        let fault_report = analyze_session(
+            fault_log,
+            None,
+            Some(1),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(fault_report.confidence, TriageConfidence::Pinpointed);
+        assert!(fault_report.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        let top = &fault_report.candidates[0];
+        assert_eq!(top.id, "disable-active-experiments");
+        assert!(top.rebuilds_shaders);
+        assert_eq!(top.env_overrides.get("HAYT_NOFENCE").map(String::as_str), Some("0"));
+        assert_eq!(top.env_overrides.get("HAYT_METAL_RECT_VERTEX").map(String::as_str), Some("0"));
+        assert_eq!(top.env_overrides.get("HAYT_METAL_BOUNDS").map(String::as_str), Some("1"));
+
+        let clean_log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple7/16g/macos27/arm64-mast\n\
+            metal frame summary frame=100 fps=25.0 gpu_ms=35.0 gpu_errors=0 worst_ms=45 hitches=0 skipped=0\n";
+        let clean_report = analyze_session(
+            clean_log,
+            None,
+            Some(0),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(!clean_report.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        assert!(!clean_report.candidates.iter().any(|c| c.id == "disable-active-experiments"));
+    }
+
+    #[test]
+    fn mesh_pull_ring_drops_pinpoint_disable_mesh_pull() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_METAL_MESH_PULL".to_owned(), "all".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(7, 16, WineRuntime::Arm64Mast),
+            explicit_env: env,
+            ..Default::default()
+        });
+        let log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple7/16g/macos27/arm64-mast\n\
+            hayt_metal: mesh-pull (5 s): draws=4100 groups=82000 peak=255.8/256 MiB dropped=12\n\
+            metal frame summary frame=100 fps=24.0 gpu_ms=38.0 gpu_errors=0 worst_ms=48 hitches=0 skipped=0\n";
+        let report = analyze_session(
+            log,
+            None,
+            Some(0),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(report.log_summary.mesh_pull_dropped_total, 12);
+        assert_eq!(report.confidence, TriageConfidence::Pinpointed);
+        assert!(report.findings.iter().any(|f| f.id == "mesh-pull-ring-dropped"));
+        assert_eq!(report.candidates[0].id, "disable-mesh-pull");
+        assert_eq!(report.candidates[0].env_overrides.get("HAYT_METAL_MESH_PULL").map(String::as_str), Some("0"));
     }
 }
