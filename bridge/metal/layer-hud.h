@@ -639,7 +639,12 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
         ? hud_make_line("HDR", f_badge, hdr_r, hdr_g, hdr_b, hdr_a, cs_srgb) : NULL;
 
     CTLineRef l_pipe_l = st->compiling ? hud_make_line(st->pipe_left_str, f_pipe, 1.0, 0.80, 0.30, 0.96, cs_srgb) : NULL;
-    CTLineRef l_pipe_r = st->compiling ? hud_make_line(st->pipe_right_str, f_pipe, 0.96, 0.85, 0.56, 0.78, cs_srgb) : NULL;
+    int pipe_saved = st->compiling && strcmp(st->pipe_right_str, "Saved") == 0;
+    CTLineRef l_pipe_r = st->compiling
+        ? (pipe_saved
+            ? hud_make_line(st->pipe_right_str, f_pipe, 0.30, 0.91, 0.54, 0.96, cs_srgb)
+            : hud_make_line(st->pipe_right_str, f_pipe, 1.00, 0.42, 0.38, 0.98, cs_srgb))
+        : NULL;
 
     CGFloat w_fg_badge = l_fg_badge ? (hud_line_width(l_fg_badge) + 10.0) : 0.0;
     CGFloat w_fg_idle = l_fg_idle ? (hud_line_width(l_fg_idle) + 10.0) : 0.0;
