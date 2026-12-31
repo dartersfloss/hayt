@@ -2341,11 +2341,11 @@ impl Recording {
         for res in back_colors {
             self.note_texback(res);
         }
-        let has_color = color_meta.iter().any(Option::is_some);
         if crate::pipeline::mesh_pull()
             && !crate::pipeline::pull_all()
             && let Some((_, ref t, ..)) = depth
         {
+            let has_color = color_meta.iter().any(Option::is_some);
             let _ = t.depth_alone(has_color);
         }
         if let Some((_, ref t, _, _, _, _, writes)) = depth {

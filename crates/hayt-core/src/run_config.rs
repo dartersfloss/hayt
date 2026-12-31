@@ -1158,13 +1158,13 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_BUDGET_GB", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_HITCH_MS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_NO_CACHE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_METAL_MESH_PULL", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_METAL_MESH_PULL", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: true },
     SettingSpec { key: "HAYT_METAL_MESH_PULL_MORE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: true },
     SettingSpec { key: "HAYT_METAL_PULL_LEAN", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: true },
-    SettingSpec { key: "HAYT_METAL_MESH_PULL_AHEAD", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_METAL_PULL_ONE_ENC", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_METAL_MESH_PULL_AB", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_METAL_MESH_PULL_MB", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_MESH_PULL_AHEAD", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_PULL_ONE_ENC", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_MESH_PULL_AB", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_MESH_PULL_MB", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TEX_MIP_DROP", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_INIT_PROBE_RAYS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PREWARM", category: SettingCategory::UserIntent, default_value: "auto", affects_shader_cache: false },
@@ -5982,6 +5982,7 @@ mod tests {
 
     #[test]
     fn mesh_pull_switches_are_registered_and_key_cache_correctly() {
+        let default_env = resolve(&ResolveInput::default()).env_map();
         for (key, cache) in [
             ("HAYT_METAL_MESH_PULL", true),
             ("HAYT_METAL_MESH_PULL_MORE", true),
@@ -5996,6 +5997,10 @@ mod tests {
                 .find(|s| s.key == key)
                 .unwrap_or_else(|| panic!("{key} must be registered in REGISTRY"));
             assert_eq!(spec.affects_shader_cache, cache, "{key} cache flag");
+            assert!(
+                !default_env.contains_key(key),
+                "{key} must be omitted from default env_map so baseline runs stay untouched"
+            );
         }
         for gpu_family in [7u32, 9] {
             let mut env = BTreeMap::new();

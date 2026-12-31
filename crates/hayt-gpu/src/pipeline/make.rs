@@ -50,7 +50,7 @@ pub(crate) struct Pending {
     /// The Metal pipeline (`HAYT_GPU=metal`), made where `made` is.
     metal: OnceLock<Option<super::metal::MetalPipeline>>,
     /// Optional compute mesh-pull variant (`HAYT_METAL_MESH_PULL`).
-    pull: OnceLock<Option<super::metal::PullPipeline>>,
+    pull: OnceLock<Option<Box<super::metal::PullPipeline>>>,
     /// A pass over the screen (see [`screen`]).
     screen: bool,
     /// A draw the title makes once (see [`once`]): always routed with screen passes.
@@ -197,9 +197,9 @@ impl Pending {
         }
     }
     /// The compute mesh-pull variant, `None` if ineligible, refused, or panicked.
-    fn new_pull(&self, base: &super::metal::MetalPipeline) -> Option<super::metal::PullPipeline> {
+    fn new_pull(&self, base: &super::metal::MetalPipeline) -> Option<Box<super::metal::PullPipeline>> {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            super::metal::PullPipeline::new(&self.shaders, self.graphics.as_deref(), base)
+            super::metal::PullPipeline::new(&self.shaders, self.graphics.as_deref(), base).map(Box::new)
         })) {
             Ok(p) => p,
             Err(e) => {
@@ -453,7 +453,7 @@ pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeli
 pub(crate) fn ready_pull(p: &Arc<Pending>) -> Option<&super::metal::PullPipeline> {
     let _ = ready(p);
     let base = p.metal.get()?.as_ref()?;
-    p.pull.get_or_init(|| p.new_pull(base)).as_ref()
+    p.pull.get_or_init(|| p.new_pull(base)).as_deref()
 }
 
 /// Starts making `p` now, without waiting for it.
