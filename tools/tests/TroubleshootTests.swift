@@ -359,6 +359,143 @@ private func testHardwareFitAdvisory() {
     expect(HardwareFitAdvisory.evaluate(config: m4_64) == nil, "M4 Max 64 GB should not get overspec advisory")
 }
 
+private func testRedstoneANEDiagnosisDecodingAndSuggestion() {
+    let cleanJSON = """
+    {
+      "confidence": "clean",
+      "headline": "Session log looks clean.",
+      "hayt_version": "0.2.1",
+      "git_short_sha": "82beee98",
+      "host_summary": "apple9/64g/macos27/arm64-mast",
+      "profile": "seriesx-1440p-rt",
+      "manifest_line": "hayt-run: profile=seriesx-1440p-rt",
+      "symptom": null,
+      "log_summary": {
+        "has_log": true,
+        "exit_code": 0,
+        "gpu_errors_max": 0,
+        "mtl4_halted": false,
+        "access_revoked": false,
+        "oom_detected": false,
+        "shader_cache_error": false,
+        "redstone_error": false,
+        "mast_sigbus": false,
+        "guest_crash_exception": null,
+        "ir_misses_total": 0,
+        "gameplay_windows": 12,
+        "hitches_total": 0,
+        "worst_frame_ms": 38,
+        "worst_gameplay_frame_ms": 38,
+        "stutter_windows": 0,
+        "pipeline_skips_total": 0,
+        "pipeline_skip_windows": 0,
+        "gameplay_fps_median": 30.0,
+        "gameplay_gpu_ms_median": 28.6,
+        "redstone_ane_active": false,
+        "redstone_ane_untested": false,
+        "redstone_ane_fallbacks": 0,
+        "redstone_ane_busy_total": 0,
+        "snap_markers_count": 0
+      },
+      "findings": [],
+      "non_default_overrides": [],
+      "changed_since_last_good": [],
+      "candidates": [
+        {
+          "id": "enable-redstone-ane-worker",
+          "title": "Enable AMD Redstone Neural Engine worker (--fg-ane worker)",
+          "reason": "Frees GPU time on GPU-bound Apple 9/10 sessions.",
+          "env_overrides": { "HAYT_REDSTONE_NEURAL": "worker" },
+          "cli_flags": [],
+          "retry_command": "hayt run --set HAYT_REDSTONE_NEURAL=worker <game.exe>",
+          "safe_mode": "off",
+          "cache_bypass": false,
+          "rebuilds_shaders": false,
+          "requires_confirmation": false,
+          "confirmation_prompt": null,
+          "changed_since_last_good": false,
+          "pinpointed": false
+        }
+      ],
+      "snap_summary": null
+    }
+    """
+    let cleanReport = try! TroubleshootBridge.decodeDiagnosis(Data(cleanJSON.utf8))
+    expect(!cleanReport.shouldAutoSurface, "clean ANE suggestion must not auto-surface")
+    expect(cleanReport.log_summary.gameplay_fps_median == 30.0, "fps median must decode")
+    expect(cleanReport.log_summary.gameplay_gpu_ms_median == 28.6, "gpu median must decode")
+    let optCand = cleanReport.candidates.first!
+    expect(optCand.primaryWorkaroundPair?.key == "HAYT_REDSTONE_NEURAL" && optCand.primaryWorkaroundPair?.value == "worker", "primaryWorkaroundPair must expose ANE worker")
+    expect(optCand.toLaunchOptions(armSnap: false).extraOverrides["HAYT_REDSTONE_NEURAL"] == "worker", "toLaunchOptions must pass HAYT_REDSTONE_NEURAL=worker")
+
+    let fbJSON = """
+    {
+      "confidence": "pinpointed",
+      "headline": "Pinpointed ANE fallback",
+      "hayt_version": "0.2.1",
+      "git_short_sha": "82beee98",
+      "host_summary": "apple10/16g/macos27/arm64-mast",
+      "profile": "16gb-safe",
+      "manifest_line": "hayt-run: profile=16gb-safe",
+      "symptom": null,
+      "log_summary": {
+        "has_log": true,
+        "exit_code": 0,
+        "gpu_errors_max": 0,
+        "mtl4_halted": false,
+        "access_revoked": false,
+        "oom_detected": false,
+        "shader_cache_error": false,
+        "redstone_error": false,
+        "mast_sigbus": false,
+        "guest_crash_exception": null,
+        "ir_misses_total": 0,
+        "gameplay_windows": 12,
+        "hitches_total": 0,
+        "worst_frame_ms": 60,
+        "worst_gameplay_frame_ms": 60,
+        "stutter_windows": 0,
+        "pipeline_skips_total": 0,
+        "pipeline_skip_windows": 0,
+        "gameplay_fps_median": 20.7,
+        "gameplay_gpu_ms_median": 35.0,
+        "redstone_ane_active": true,
+        "redstone_ane_untested": false,
+        "redstone_ane_fallbacks": 4,
+        "redstone_ane_busy_total": 0,
+        "snap_markers_count": 0
+      },
+      "findings": [],
+      "non_default_overrides": [],
+      "changed_since_last_good": [],
+      "candidates": [
+        {
+          "id": "redstone-ane-to-gpu",
+          "title": "Keep AMD Redstone on GPU",
+          "reason": "Avoids repeated ANE fallbacks.",
+          "env_overrides": { "HAYT_REDSTONE_NEURAL": "0" },
+          "cli_flags": [],
+          "retry_command": "hayt run --set HAYT_REDSTONE_NEURAL=0 <game.exe>",
+          "safe_mode": "off",
+          "cache_bypass": false,
+          "rebuilds_shaders": false,
+          "requires_confirmation": false,
+          "confirmation_prompt": null,
+          "changed_since_last_good": false,
+          "pinpointed": true
+        }
+      ],
+      "snap_summary": null
+    }
+    """
+    let fbReport = try! TroubleshootBridge.decodeDiagnosis(Data(fbJSON.utf8))
+    expect(fbReport.shouldAutoSurface, "pinpointed ANE fallback must auto-surface")
+    expect(fbReport.log_summary.redstone_ane_active == true, "redstone_ane_active must decode")
+    expect(fbReport.log_summary.redstone_ane_fallbacks == 4, "redstone_ane_fallbacks must decode")
+    let fbCand = fbReport.candidates.first!
+    expect(fbCand.primaryWorkaroundPair?.key == "HAYT_REDSTONE_NEURAL" && fbCand.primaryWorkaroundPair?.value == "0", "fallback candidate must expose HAYT_REDSTONE_NEURAL=0")
+}
+
 @main
 enum TroubleshootTestMain {
     static func main() {
@@ -368,6 +505,7 @@ enum TroubleshootTestMain {
         testLaunchPhaseParsing()
         testStutterAndPipelineAutoSurface()
         testHardwareFitAdvisory()
+        testRedstoneANEDiagnosisDecodingAndSuggestion()
         print("TroubleshootTests: PASS")
     }
 }

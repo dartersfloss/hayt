@@ -54,6 +54,12 @@ struct DiagnosisLogSummaryDTO: Decodable, Equatable {
     let stutter_windows: Int?
     let pipeline_skips_total: Int?
     let pipeline_skip_windows: Int?
+    let gameplay_fps_median: Double?
+    let gameplay_gpu_ms_median: Double?
+    let redstone_ane_active: Bool?
+    let redstone_ane_untested: Bool?
+    let redstone_ane_fallbacks: Int?
+    let redstone_ane_busy_total: Int?
     let snap_markers_count: Int
 }
 

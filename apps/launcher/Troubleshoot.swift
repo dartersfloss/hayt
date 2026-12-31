@@ -408,6 +408,19 @@ struct TroubleshootPage: View {
                                                 tint: hitches >= 3 ? coralAlert : spiceGlow
                                             )
                                         }
+                                        if r.log_summary.redstone_ane_active == true {
+                                            let fbs = r.log_summary.redstone_ane_fallbacks ?? 0
+                                            if fbs > 0 {
+                                                TelemetryChip(
+                                                    text: "ANE fallbacks: \(fbs)",
+                                                    tint: fbs >= 2 ? coralAlert : spiceGlow
+                                                )
+                                            } else {
+                                                TelemetryChip(text: "ANE: Active", tint: ibad)
+                                            }
+                                        } else if r.log_summary.redstone_ane_untested == true {
+                                            TelemetryChip(text: "ANE: Untested", tint: spiceGlow)
+                                        }
                                     }
                                 }
                                 Text(r.headline)
@@ -672,6 +685,9 @@ struct TroubleshootPage: View {
     private func priorityBadge(for cand: TroubleshootCandidateDTO, index: Int) -> (label: String, tint: Color) {
         if cand.pinpointed {
             return ("LIKELY FIX", coralAlert)
+        }
+        if cand.id == "enable-redstone-ane-worker" {
+            return ("OPTIMIZATION", ibad)
         }
         if cand.changed_since_last_good || (cand.safe_mode == "off" && (index < 2 || selectedSymptom != nil)) {
             return ("TRY NEXT", Color.orange)
