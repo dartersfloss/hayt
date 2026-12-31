@@ -874,7 +874,9 @@ final class Session: ObservableObject {
         cancelBackgroundPrewarm()
         prewarmGeneration += 1
         let gen = prewarmGeneration
-        prewarmState = .checking
+        if prewarmState == .idle {
+            prewarmState = .checking
+        }
         let profileName = settings.selectedProfile
         let overrides = settings.launchEnvironment(fsrInstalled: fsrInstalled)
         let hostOverride = "runtime=\(activeTranslator)"

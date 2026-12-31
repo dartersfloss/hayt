@@ -2010,6 +2010,7 @@ struct StickyLaunchBar: View {
                 HStack(spacing: 8) {
                     Text(statusLabel)
                         .font(.subheadline.weight(.semibold))
+                        .monospacedDigit()
                         .foregroundStyle(.white.opacity(0.95))
                     if s.running && !s.settingUp && s.launchPhase.isPreparing {
                         if let badge = s.launchPhase.badgeText {
