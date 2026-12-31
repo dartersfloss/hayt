@@ -1179,7 +1179,19 @@ struct QuickPerformanceBar: View {
             DropdownChoice("redstone", s.redstoneInstalled ? "AMD Redstone" : "AMD Redstone (not installed)", disabled: !s.redstoneInstalled),
             DropdownChoice("0", "Off"),
         ]
-        let capChoices: [DropdownChoice] = [DropdownChoice(nil, "Uncapped")]
+        let capDefaultLabel: String = {
+            if let env = s.effectiveConfig?.env,
+               (env["HAYT_FPS_CAP"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || env["HAYT_FPS_CAP"] == "0",
+               let native = Int((env["HAYT_FRAME_RATE"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines)),
+               native > 0 {
+                let rawFg = (env["HAYT_METALFX_FG"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let fgOn = !rawFg.isEmpty && rawFg != "0" && rawFg != "off" && rawFg != "false"
+                let mult = fgOn ? (rawFg == "redstone" ? (Int(env["HAYT_FG_MULTIPLIER"] ?? "2") ?? 2) : 2) : 1
+                return "Auto (\(native * mult) FPS)"
+            }
+            return "Uncapped"
+        }()
+        let capChoices: [DropdownChoice] = [DropdownChoice(nil, capDefaultLabel)]
             + (allOptions.first(where: { $0.id == "HAYT_FPS_CAP" })?.choices ?? []).map { DropdownChoice($0.0, $0.1) }
         let skipChoices: [DropdownChoice] = [
             DropdownChoice(nil, "Off"),
@@ -1822,6 +1834,28 @@ struct OptionRow: View {
         case "HAYT_OUTPUT":
             if let raw = cfg.env["HAYT_OUTPUT"], !raw.isEmpty {
                 return "Auto (\(raw.replacingOccurrences(of: "x", with: " × ")))"
+            }
+            return opt.defaultLabel
+        case "HAYT_UPSCALER_MODE":
+            let raw = (cfg.env["HAYT_UPSCALER_MODE"] ?? "balanced").trimmingCharacters(in: .whitespacesAndNewlines)
+            switch raw.lowercased() {
+            case "performance", "50%": return "Auto (Performance · 50%)"
+            case "balanced", "58%": return "Auto (Balanced · 58%)"
+            case "quality": return "Auto (Quality)"
+            default: return raw.isEmpty ? opt.defaultLabel : "Auto (\(raw))"
+            }
+        case "HAYT_FPS_CAP":
+            let rawCap = (cfg.env["HAYT_FPS_CAP"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines)
+            if (rawCap.isEmpty || rawCap == "0"),
+               let native = Int((cfg.env["HAYT_FRAME_RATE"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines)),
+               native > 0 {
+                let rawFg = (cfg.env["HAYT_METALFX_FG"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let fgOn = !rawFg.isEmpty && rawFg != "0" && rawFg != "off" && rawFg != "false"
+                if fgOn {
+                    let mult = rawFg == "redstone" ? (Int(cfg.env["HAYT_FG_MULTIPLIER"] ?? "2") ?? 2) : 2
+                    return "Auto (\(native * mult) FPS · \(mult)× FG)"
+                }
+                return "Auto (\(native) FPS)"
             }
             return opt.defaultLabel
         case "HAYT_REDSTONE_NEURAL":

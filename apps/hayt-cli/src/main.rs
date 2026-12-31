@@ -4217,7 +4217,6 @@ mod tests {
         for expected in [
             "default",
             "16gb-safe",
-            "air-thermal-steady",
             "max-fps-720p",
             "max-fps-1080p",
             "performance-1080p-rt",

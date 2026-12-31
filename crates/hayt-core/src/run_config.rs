@@ -1969,6 +1969,11 @@ impl ResolvedConfig {
 
     /// Compact, privacy-safe one-line startup manifest logged on every launch.
     pub fn manifest_line(&self) -> String {
+        let upscaler_label = if self.get_bool("HAYT_FSR4") {
+            "fsr4"
+        } else {
+            self.get("HAYT_UPSCALER")
+        };
         format!(
             "hayt-run: profile={} intent={} effective={} | console={} out={} up={}/{} rays={} fg={} hdr={} | host={} | overrides={} fallbacks={} warnings={}",
             self.profile_name,
@@ -1976,7 +1981,7 @@ impl ResolvedConfig {
             self.effective_hash,
             self.get("HAYT_CONSOLE"),
             self.get("HAYT_OUTPUT"),
-            self.get("HAYT_UPSCALER"),
+            upscaler_label,
             self.get("HAYT_UPSCALER_MODE"),
             self.get("HAYT_RAYS"),
             if self
@@ -2512,6 +2517,10 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             set(&mut entries, "HAYT_CROWD_DENSITY", "0.3", ValueSource::HardwarePolicy(rule));
             set(&mut entries, "HAYT_TRAFFIC_DENSITY", "0.3", ValueSource::HardwarePolicy(rule));
             set(&mut entries, "HAYT_DRAW_SCALE", "0.5", ValueSource::HardwarePolicy(rule));
+            if h.fanless {
+                set(&mut entries, "HAYT_UPSCALER_MODE", "performance", ValueSource::HardwarePolicy(rule));
+                set(&mut entries, "HAYT_FRAME_RATE", "20", ValueSource::HardwarePolicy(rule));
+            }
         } else if h.ram_gb <= 18 {
             let (out, crowd, traffic, draw, rule) = if h.fanless {
                 ("1280x720", "0.3", "0.3", "0.5", "default-16gb-fanless")
@@ -2525,6 +2534,11 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             set(&mut entries, "HAYT_CROWD_DENSITY", crowd, ValueSource::HardwarePolicy(rule));
             set(&mut entries, "HAYT_TRAFFIC_DENSITY", traffic, ValueSource::HardwarePolicy(rule));
             set(&mut entries, "HAYT_DRAW_SCALE", draw, ValueSource::HardwarePolicy(rule));
+            if h.fanless {
+                set(&mut entries, "HAYT_UPSCALER_MODE", "performance", ValueSource::HardwarePolicy(rule));
+                set(&mut entries, "HAYT_FRAME_RATE", "20", ValueSource::HardwarePolicy(rule));
+                set(&mut entries, "HAYT_REDSTONE_NEURAL", "3", ValueSource::HardwarePolicy(rule));
+            }
         } else if h.fanless {
             let (rays, crowd, traffic, draw, rule) = if h.gpu_family >= 10 {
                 ("1", "0.5", "0.5", "0.7", "default-apple10-fanless-rt")
@@ -2538,6 +2552,9 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             set(&mut entries, "HAYT_CROWD_DENSITY", crowd, ValueSource::HardwarePolicy(rule));
             set(&mut entries, "HAYT_TRAFFIC_DENSITY", traffic, ValueSource::HardwarePolicy(rule));
             set(&mut entries, "HAYT_DRAW_SCALE", draw, ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_UPSCALER_MODE", "performance", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_FRAME_RATE", "20", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_REDSTONE_NEURAL", "3", ValueSource::HardwarePolicy(rule));
         } else if (matches!(h.chip_tier, ChipTier::Max | ChipTier::Ultra) && h.ram_gb >= 32)
             || (h.chip_tier == ChipTier::Pro && h.gpu_family >= 10 && h.ram_gb >= 36)
             || (h.chip_tier == ChipTier::Unknown && h.ram_gb >= 36)
@@ -4975,21 +4992,8 @@ mod tests {
 
     #[test]
     fn default_profile_adapts_to_gpu_tier_ram_and_cooling() {
-        let mut wire_overrides = BTreeMap::new();
-        wire_overrides.insert("HAYT_WIRE_OVERLAY".to_owned(), "1".to_owned());
-        wire_overrides.insert("HAYT_WIRE_OVERLAY_ONCE".to_owned(), "1".to_owned());
-        wire_overrides.insert("HAYT_WIRE_OVERLAY_SPREAD".to_owned(), "1".to_owned());
-        let default_pf = ProfileFile {
-            name: "default".to_owned(),
-            intent: UserIntentProfile {
-                upscaler: Some("metalfx".to_owned()),
-                upscaler_mode: Some("balanced".to_owned()),
-                frame_generation: Some(true),
-                ..Default::default()
-            },
-            experimental_overrides: wire_overrides,
-            ..Default::default()
-        };
+        let default_pf: ProfileFile = toml::from_str(include_str!("../../../profiles/default.toml"))
+            .expect("profiles/default.toml must parse cleanly");
 
         let run_for = |gpu_family: u32, ram_gb: u32, chip_tier: ChipTier, fanless: bool| {
             resolve(&ResolveInput {
@@ -5018,6 +5022,10 @@ mod tests {
         assert_eq!(m1_air.get("HAYT_CROWD_DENSITY"), "0.3");
         assert_eq!(m1_air.get("HAYT_TRAFFIC_DENSITY"), "0.3");
         assert_eq!(m1_air.get("HAYT_DRAW_SCALE"), "0.5");
+        assert_eq!(m1_air.get("HAYT_UPSCALER_MODE"), "performance");
+        assert_eq!(m1_air.get("HAYT_FRAME_RATE"), "20");
+        assert_eq!(m1_air.get("HAYT_REDSTONE_NEURAL"), "0");
+        assert!(m1_air.diagnostics.is_empty(), "{:?}", m1_air.diagnostics);
 
         let m2_max = run_for(8, 32, ChipTier::Max, false);
         assert_eq!(m2_max.get("HAYT_CONSOLE"), "series-s");
@@ -5026,6 +5034,8 @@ mod tests {
         assert_eq!(m2_max.get("HAYT_CROWD_DENSITY"), "0.3");
         assert_eq!(m2_max.get("HAYT_TRAFFIC_DENSITY"), "0.3");
         assert_eq!(m2_max.get("HAYT_DRAW_SCALE"), "0.5");
+        assert_eq!(m2_max.get("HAYT_UPSCALER_MODE"), "balanced");
+        assert_eq!(m2_max.get("HAYT_FRAME_RATE"), "0");
 
         // <= 18 GB Apple 9-10: Series S, stand-in lighting, 720p fanless / 1080p active.
         let m5_air_16 = run_for(10, 16, ChipTier::Base, true);
@@ -5035,6 +5045,10 @@ mod tests {
         assert_eq!(m5_air_16.get("HAYT_CROWD_DENSITY"), "0.3");
         assert_eq!(m5_air_16.get("HAYT_TRAFFIC_DENSITY"), "0.3");
         assert_eq!(m5_air_16.get("HAYT_DRAW_SCALE"), "0.5");
+        assert_eq!(m5_air_16.get("HAYT_UPSCALER_MODE"), "performance");
+        assert_eq!(m5_air_16.get("HAYT_FRAME_RATE"), "20");
+        assert_eq!(m5_air_16.get("HAYT_REDSTONE_NEURAL"), "0");
+        assert!(m5_air_16.diagnostics.is_empty(), "{:?}", m5_air_16.diagnostics);
 
         let m4_mini_16 = run_for(9, 16, ChipTier::Base, false);
         assert_eq!(m4_mini_16.get("HAYT_CONSOLE"), "series-s");
@@ -5043,6 +5057,8 @@ mod tests {
         assert_eq!(m4_mini_16.get("HAYT_CROWD_DENSITY"), "0.4");
         assert_eq!(m4_mini_16.get("HAYT_TRAFFIC_DENSITY"), "0.4");
         assert_eq!(m4_mini_16.get("HAYT_DRAW_SCALE"), "0.6");
+        assert_eq!(m4_mini_16.get("HAYT_UPSCALER_MODE"), "balanced");
+        assert_eq!(m4_mini_16.get("HAYT_FRAME_RATE"), "0");
 
         // 18 GB Apple 9 Pro shares conservative <= 18 GB caps (without Apple-10 direct textures).
         let m3_pro_18 = run_for(9, 18, ChipTier::Pro, false);
@@ -5052,13 +5068,16 @@ mod tests {
         assert_eq!(m3_pro_18.get("HAYT_CROWD_DENSITY"), "0.4");
         assert_eq!(m3_pro_18.get("HAYT_TRAFFIC_DENSITY"), "0.4");
         assert_eq!(m3_pro_18.get("HAYT_DRAW_SCALE"), "0.6");
+        assert_eq!(m3_pro_18.get("HAYT_UPSCALER_MODE"), "balanced");
+        assert_eq!(m3_pro_18.get("HAYT_FRAME_RATE"), "0");
         assert_eq!(m3_pro_18.get("HAYT_METAL_GOVERNOR"), "1");
         assert_eq!(m3_pro_18.get("HAYT_METAL_KEPT_MIPS_MB"), "320");
         assert_eq!(m3_pro_18.get("HAYT_LEAN_SHADERS"), "1");
         assert_eq!(m3_pro_18.get("HAYT_SPILL_SHADERS"), "1");
         assert_eq!(m3_pro_18.get("HAYT_DIRECT_TEXTURES"), "0");
 
-        // Fanless >= 24 GB Air: 720p Series S (stand-in on Apple 9, HW RT on Apple 10+).
+        // Fanless >= 24 GB Air: 720p Series S (stand-in on Apple 9, HW RT on Apple 10+),
+        // sharing the fanless thermal-steady 50% scale + 20 FPS native cap.
         let m4_air_24 = run_for(9, 24, ChipTier::Base, true);
         assert_eq!(m4_air_24.get("HAYT_CONSOLE"), "series-s");
         assert_eq!(m4_air_24.get("HAYT_OUTPUT"), "1280x720");
@@ -5066,6 +5085,9 @@ mod tests {
         assert_eq!(m4_air_24.get("HAYT_CROWD_DENSITY"), "0.4");
         assert_eq!(m4_air_24.get("HAYT_TRAFFIC_DENSITY"), "0.4");
         assert_eq!(m4_air_24.get("HAYT_DRAW_SCALE"), "0.6");
+        assert_eq!(m4_air_24.get("HAYT_UPSCALER_MODE"), "performance");
+        assert_eq!(m4_air_24.get("HAYT_FRAME_RATE"), "20");
+        assert!(m4_air_24.diagnostics.is_empty(), "{:?}", m4_air_24.diagnostics);
 
         let m5_air_24 = run_for(10, 24, ChipTier::Base, true);
         assert_eq!(m5_air_24.get("HAYT_CONSOLE"), "series-s");
@@ -5074,6 +5096,17 @@ mod tests {
         assert_eq!(m5_air_24.get("HAYT_CROWD_DENSITY"), "0.5");
         assert_eq!(m5_air_24.get("HAYT_TRAFFIC_DENSITY"), "0.5");
         assert_eq!(m5_air_24.get("HAYT_DRAW_SCALE"), "0.7");
+        assert_eq!(m5_air_24.get("HAYT_UPSCALER_MODE"), "performance");
+        assert_eq!(m5_air_24.get("HAYT_FRAME_RATE"), "20");
+        assert!(m5_air_24.diagnostics.is_empty(), "{:?}", m5_air_24.diagnostics);
+
+        let m5_air_32 = run_for(10, 32, ChipTier::Base, true);
+        assert_eq!(m5_air_32.get("HAYT_CONSOLE"), "series-s");
+        assert_eq!(m5_air_32.get("HAYT_OUTPUT"), "1280x720");
+        assert_eq!(m5_air_32.get("HAYT_RAYS"), "1");
+        assert_eq!(m5_air_32.get("HAYT_UPSCALER_MODE"), "performance");
+        assert_eq!(m5_air_32.get("HAYT_FRAME_RATE"), "20");
+        assert!(m5_air_32.diagnostics.is_empty(), "{:?}", m5_air_32.diagnostics);
 
         // Active Base >= 24 GB & Apple 9 Pro >= 24 GB: Series S 1080p HW RT.
         let m5_base_24 = run_for(10, 24, ChipTier::Base, false);
@@ -5083,6 +5116,8 @@ mod tests {
         assert_eq!(m5_base_24.get("HAYT_CROWD_DENSITY"), "0.5");
         assert_eq!(m5_base_24.get("HAYT_TRAFFIC_DENSITY"), "0.5");
         assert_eq!(m5_base_24.get("HAYT_DRAW_SCALE"), "0.7");
+        assert_eq!(m5_base_24.get("HAYT_UPSCALER_MODE"), "balanced");
+        assert_eq!(m5_base_24.get("HAYT_FRAME_RATE"), "0");
 
         let m4_pro_24 = run_for(9, 24, ChipTier::Pro, false);
         assert_eq!(m4_pro_24.get("HAYT_CONSOLE"), "series-s");
@@ -5091,6 +5126,8 @@ mod tests {
         assert_eq!(m4_pro_24.get("HAYT_CROWD_DENSITY"), "0.5");
         assert_eq!(m4_pro_24.get("HAYT_TRAFFIC_DENSITY"), "0.5");
         assert_eq!(m4_pro_24.get("HAYT_DRAW_SCALE"), "0.7");
+        assert_eq!(m4_pro_24.get("HAYT_UPSCALER_MODE"), "balanced");
+        assert_eq!(m4_pro_24.get("HAYT_FRAME_RATE"), "0");
 
         // Apple 10+ Pro 24 GB: Series X 1080p HW RT (calibrated against 24 GB telemetry: tight but in-budget).
         let m5_pro_24 = run_for(10, 24, ChipTier::Pro, false);
@@ -5101,6 +5138,8 @@ mod tests {
         assert_eq!(m5_pro_24.get("HAYT_CROWD_DENSITY"), "0.5");
         assert_eq!(m5_pro_24.get("HAYT_TRAFFIC_DENSITY"), "0.5");
         assert_eq!(m5_pro_24.get("HAYT_DRAW_SCALE"), "0.7");
+        assert_eq!(m5_pro_24.get("HAYT_UPSCALER_MODE"), "balanced");
+        assert_eq!(m5_pro_24.get("HAYT_FRAME_RATE"), "0");
         assert_eq!(m5_pro_24.get("HAYT_SHADER_CLEAN_PASSES"), "991");
         assert_eq!(m5_pro_24.get("HAYT_METAL_BUF_HEAP_MB"), "128");
         assert_eq!(m5_pro_24.get("HAYT_METAL_KEPT_MIPS_MB"), "512");
@@ -5118,6 +5157,8 @@ mod tests {
         assert_eq!(m5_pro_48.get("HAYT_CROWD_DENSITY"), "1.0");
         assert_eq!(m5_pro_48.get("HAYT_TRAFFIC_DENSITY"), "1.0");
         assert_eq!(m5_pro_48.get("HAYT_DRAW_SCALE"), "1.0");
+        assert_eq!(m5_pro_48.get("HAYT_UPSCALER_MODE"), "balanced");
+        assert_eq!(m5_pro_48.get("HAYT_FRAME_RATE"), "0");
 
         let m4_max_64 = run_for(9, 64, ChipTier::Max, false);
         assert_eq!(m4_max_64.get("HAYT_CONSOLE"), "series-x");
@@ -5670,46 +5711,93 @@ mod tests {
     }
 
     #[test]
-    fn air_thermal_steady_profile_resolves_for_m5_air_and_falls_back_on_apple7() {
-        let pf: ProfileFile = toml::from_str(include_str!("../../../profiles/air-thermal-steady.toml"))
-            .expect("profiles/air-thermal-steady.toml must parse cleanly");
-        assert_eq!(pf.name, "air-thermal-steady");
+    fn fanless_default_profile_thermal_steady_and_overrides() {
+        let pf: ProfileFile = toml::from_str(include_str!("../../../profiles/default.toml"))
+            .expect("profiles/default.toml must parse cleanly");
+        assert_eq!(pf.name, "default");
+
+        let m5_air_host = HostCaps {
+            gpu_family: 10,
+            ram_gb: 16,
+            macos_major: 27,
+            runtime: WineRuntime::Arm64Mast,
+            fsr4_installed: true,
+            redstone_installed: true,
+            fanless: true,
+            chip_tier: ChipTier::Base,
+            ..HostCaps::default()
+        };
 
         let m5_air = resolve(&ResolveInput {
-            host: HostCaps {
-                gpu_family: 10,
-                ram_gb: 16,
-                macos_major: 27,
-                runtime: WineRuntime::Arm64Mast,
-                fsr4_installed: true,
-                redstone_installed: true,
-                fanless: true,
-                chip_tier: ChipTier::Base,
-                ..HostCaps::default()
-            },
+            host: m5_air_host.clone(),
             profile_file: Some(pf.clone()),
             ..Default::default()
         });
         assert_eq!(m5_air.get("HAYT_CONSOLE"), "series-s");
         assert_eq!(m5_air.get("HAYT_OUTPUT"), "1280x720");
-        assert_eq!(m5_air.get("HAYT_UPSCALER"), "fsr4");
-        assert_eq!(m5_air.get("HAYT_UPSCALER_MODE"), "balanced");
+        assert_eq!(m5_air.get("HAYT_FSR4"), "1");
+        assert_eq!(m5_air.get("HAYT_UPSCALER_MODE"), "performance");
         assert_eq!(m5_air.get("HAYT_FRAME_RATE"), "20");
-        assert_eq!(m5_air.get("HAYT_FRAME_BUDGET"), "adaptive");
-        assert_eq!(m5_air.get("HAYT_FRAME_BUDGET_TARGET_FPS"), "20");
-        assert_eq!(m5_air.get("HAYT_FRAME_BUDGET_MIN_PCT"), "50");
-        assert_eq!(m5_air.get("HAYT_FRAME_BUDGET_MAX_PCT"), "58");
+        assert_eq!(m5_air.get("HAYT_FRAME_BUDGET"), "");
         assert_eq!(m5_air.get("HAYT_REDSTONE_NEURAL"), "3");
         assert_eq!(m5_air.get("HAYT_METALFX_FG"), "redstone");
+        assert!(
+            m5_air.manifest_line().contains(" up=fsr4/performance "),
+            "unexpected manifest: {}",
+            m5_air.manifest_line()
+        );
         assert!(m5_air.diagnostics.is_empty(), "unexpected diagnostics: {:?}", m5_air.diagnostics);
 
-        // Apple 7 Air without FSR 4 / Redstone falls back cleanly to MetalFX temporal + ANE off.
+        // 24 GB and 32 GB M5 Air keep HW RT + higher world density while sharing fanless thermal-steady defaults.
+        for ram_gb in [24u32, 32] {
+            let mut host = m5_air_host.clone();
+            host.ram_gb = ram_gb;
+            let r = resolve(&ResolveInput {
+                host,
+                profile_file: Some(pf.clone()),
+                ..Default::default()
+            });
+            assert_eq!(r.get("HAYT_RAYS"), "1", "ram={ram_gb}");
+            assert_eq!(r.get("HAYT_UPSCALER_MODE"), "performance", "ram={ram_gb}");
+            assert_eq!(r.get("HAYT_FRAME_RATE"), "20", "ram={ram_gb}");
+            assert_eq!(r.get("HAYT_METALFX_FG"), "redstone", "ram={ram_gb}");
+            assert_eq!(r.get("HAYT_REDSTONE_NEURAL"), "3", "ram={ram_gb}");
+            assert!(r.diagnostics.is_empty(), "ram={ram_gb} diagnostics: {:?}", r.diagnostics);
+        }
+
+        // Explicit HAYT_FPS_CAP=60 cleanly overrides HardwarePolicy HAYT_FRAME_RATE=20 to 30 native (60 displayed).
+        let mut cap60_env = BTreeMap::new();
+        cap60_env.insert("HAYT_FPS_CAP".to_owned(), "60".to_owned());
+        let cap60 = resolve(&ResolveInput {
+            host: m5_air_host.clone(),
+            profile_file: Some(pf.clone()),
+            explicit_env: cap60_env,
+            ..Default::default()
+        });
+        assert_eq!(cap60.get("HAYT_FRAME_RATE"), "30");
+        assert_eq!(cap60.get("HAYT_METALFX_FG"), "redstone");
+        assert!(cap60.diagnostics.is_empty(), "unexpected diagnostics: {:?}", cap60.diagnostics);
+
+        // Explicit render quality & uncapped frame-rate overrides still win.
+        let mut custom_env = BTreeMap::new();
+        custom_env.insert("HAYT_UPSCALER_MODE".to_owned(), "balanced".to_owned());
+        custom_env.insert("HAYT_FRAME_RATE".to_owned(), "0".to_owned());
+        let custom = resolve(&ResolveInput {
+            host: m5_air_host,
+            profile_file: Some(pf.clone()),
+            explicit_env: custom_env,
+            ..Default::default()
+        });
+        assert_eq!(custom.get("HAYT_UPSCALER_MODE"), "balanced");
+        assert_eq!(custom.get("HAYT_FRAME_RATE"), "0");
+
+        // Apple 7 Air without FSR 4 / Redstone gets 50% + 20 FPS + MetalFX FG + ANE off cleanly.
         let m1_air = resolve(&ResolveInput {
             host: HostCaps {
                 gpu_family: 7,
                 ram_gb: 16,
-                macos_major: 26,
-                runtime: WineRuntime::Arm64CrossArch,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
                 fsr4_installed: false,
                 redstone_installed: false,
                 fanless: true,
@@ -5720,7 +5808,15 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(m1_air.get("HAYT_UPSCALER"), "metalfx");
+        assert_eq!(m1_air.get("HAYT_UPSCALER_MODE"), "performance");
+        assert_eq!(m1_air.get("HAYT_FRAME_RATE"), "20");
         assert_eq!(m1_air.get("HAYT_FSR4"), "0");
         assert_eq!(m1_air.get("HAYT_REDSTONE_NEURAL"), "0");
+        assert!(
+            m1_air.manifest_line().contains(" up=metalfx/performance "),
+            "unexpected manifest: {}",
+            m1_air.manifest_line()
+        );
+        assert!(m1_air.diagnostics.is_empty(), "unexpected diagnostics: {:?}", m1_air.diagnostics);
     }
 }
