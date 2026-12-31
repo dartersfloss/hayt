@@ -1356,6 +1356,12 @@ struct Launcher: View {
                     Text("Changes save automatically for your next start.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if s.settings.keepLog {
+                        Button("Diagnostic logs on") { navigate(to: .troubleshoot) }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                            .foregroundStyle(spiceGlow)
+                    }
                     Spacer()
                     if s.settings.values["HAYT_SETTINGS_MENU"] != "0" {
                         Label("Press F10 in game for quick settings", systemImage: "keyboard")
@@ -1676,20 +1682,6 @@ struct Launcher: View {
             OptionSection(s: s, title: "Memory & power overrides", list: advancedMemoryOptions)
             OptionSection(s: s, title: "Optional & experimental switches", list: advancedExperimental)
             OptionSection(s: s, title: "Diagnostics", list: advancedDiagnostics)
-            Panel {
-                Toggle(isOn: $s.settings.keepLog) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Save session log history")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.white)
-                        Text("Saves a timestamped log of every play session to bench-logs/ for bug reports (off by default). Hayt already keeps your most recent session automatically.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .toggleStyle(.switch)
-            }
             if s.settings.hardwareRays {
                 Text("Hardware rays controls the replacement pack and tracing settings. Conflicting switches are dimmed.").foregroundStyle(ibad)
             }

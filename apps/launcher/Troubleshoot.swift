@@ -655,6 +655,36 @@ struct TroubleshootPage: View {
                             }
                         }
                     }
+
+                    // Diagnostic Logs: opt-in persistent logs + stutter recording (>100 ms)
+                    Panel {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 10) {
+                                Label("Diagnostic Logs", systemImage: "doc.text.magnifyingglass")
+                                    .font(.headline)
+                                    .foregroundStyle(.white)
+                                Spacer()
+                                Button("Show Logs Folder") {
+                                    try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+                                    NSWorkspace.shared.open(logs)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            Toggle(isOn: $s.settings.keepLog) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Save diagnostic logs")
+                                        .font(.callout.weight(.medium))
+                                        .foregroundStyle(.white)
+                                    Text("Keeps full session logs on disk and records frames slower than 100 ms for bug reports. Leave off for normal play.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .toggleStyle(.switch)
+                        }
+                    }
         }
         .onAppear {
             if let existing = s.lastDiagnosis {
