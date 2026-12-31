@@ -101,6 +101,10 @@ Adapted code
   WinMac_M1_M2 (https://github.com/MarvinCdr/WinMac_M1_M2, GPL-3.0-or-later),
   re-implemented natively for Hayt's Direct-AIR 2.7 compiler and Metal 3/4
   bridge.
+- crates/hayt-game/src/gi_ultra.rs (`FULL_BUT_WATER`, `ultra_water`): keeping
+  water reflections at the title's own size, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commits 0fce8718 and 812f4a96,
+  GPL-3.0-or-later), changed for Hayt.
 
 Included third-party material
 -----------------------------

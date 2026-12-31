@@ -42,8 +42,13 @@ pub(super) fn repair(table: &mut [u8]) -> bool {
 const HALF_SIZE: usize = 0x20;
 const HALF: [u8; 12] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
 const FULL: [u8; 12] = [0; 12];
+/// Opaque and see-through surfaces at full size, water (the third switch) at the title's own half size. At full size
+/// the title draws no water reflections and open water is flat and dark (seen on Apple family 10, M5 Pro, only).
+/// From earlier GPL-3.0-or-later projects (see NOTICE).
+const FULL_BUT_WATER: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
 
-/// Clears the half-resolution reflection switches on the three lower quality rows when all four rows match shipped data.
+/// Clears the half-resolution reflection switches on the three lower quality rows, except water's, when all four rows
+/// match shipped data.
 pub(super) fn full_size(table: &mut [u8]) -> bool {
     let at = |row: usize| row * ROW + HALF_SIZE..row * ROW + HALF_SIZE + HALF.len();
     let ranges = |row: usize| {
@@ -60,8 +65,19 @@ pub(super) fn full_size(table: &mut [u8]) -> bool {
     {
         return false;
     }
-    (0..3).for_each(|row| table[at(row)].copy_from_slice(&FULL));
+    (0..3).for_each(|row| table[at(row)].copy_from_slice(&FULL_BUT_WATER));
     true
+}
+
+/// The Ultra row ships with all three switches at full size, so it has no water reflections either: gives its water the
+/// size of the other rows. Nothing unless the switches are as shipped.
+pub(super) fn ultra_water(table: &mut [u8]) -> bool {
+    let at = 3 * ROW + HALF_SIZE;
+    let known = table.len() == SIZE && table[at..at + FULL.len()] == FULL;
+    if known {
+        table[at..at + FULL.len()].copy_from_slice(&FULL_BUT_WATER);
+    }
+    known
 }
 
 /// Per-console heap size table (Series S row at +0x0, Series X row at +0x50, render-target heap 2 at +0x18).
@@ -132,7 +148,7 @@ pub fn install(base: usize, size_of_image: usize, full_reflections: bool, grow_p
         if !full_size(&mut copy) {
             tracing::warn!("gi_ultra: reflection quality table did not match expected layout; leaving resolution unchanged");
         } else if hayt_loader::patch_code(base as u64, TABLE as u32, &orig, &copy) {
-            tracing::info!("gi_ultra: reflections configured for full render resolution (HAYT_FULL_REFLECTIONS=1)");
+            tracing::info!("gi_ultra: reflections configured for full render resolution, water at the title's own (HAYT_FULL_REFLECTIONS=1)");
         } else {
             tracing::warn!("gi_ultra: could not patch reflection quality table");
         }
@@ -144,8 +160,12 @@ pub fn install(base: usize, size_of_image: usize, full_reflections: bool, grow_p
     if !repair(&mut copy) {
         return;
     }
+    let water = ultra_water(&mut copy);
     if hayt_loader::patch_code(base as u64, TABLE as u32, &orig, &copy) {
         tracing::info!("gi_ultra: repaired three zero-length Ultra GI ranges at title+{TABLE:#x}");
+        if water {
+            tracing::info!("gi_ultra: Ultra's water reflections at the size of the other rows");
+        }
     } else {
         tracing::warn!("gi_ultra: could not patch Ultra GI table");
     }
@@ -202,8 +222,9 @@ mod tests {
         let shipped = table;
         assert!(full_size(&mut table));
         for (at, (a, b)) in shipped.iter().zip(&table).enumerate() {
+            // The third of a row's switches is water's and stays as shipped.
             let switch =
-                at / ROW < 3 && (HALF_SIZE..HALF_SIZE + 12).contains(&(at % ROW));
+                at / ROW < 3 && (HALF_SIZE..HALF_SIZE + 8).contains(&(at % ROW));
             assert_eq!(*b, if switch { 0 } else { *a }, "{at:#x}");
         }
         assert!(!full_size(&mut table));
@@ -211,6 +232,21 @@ mod tests {
         let mut other = shipped;
         assert!(repair(&mut other) && full_size(&mut other));
         assert_eq!(other, table);
+    }
+
+    #[test]
+    fn ultra_water_gets_the_size_of_the_other_rows() {
+        let mut table = fixture();
+        assert!(!ultra_water(&mut table), "not the shipped switches");
+        assert_eq!(table, fixture());
+        table[3 * ROW + HALF_SIZE..][..12].copy_from_slice(&FULL);
+        let shipped = table;
+        assert!(ultra_water(&mut table));
+        let changed: Vec<_> = (0..SIZE).filter(|&at| table[at] != shipped[at]).collect();
+        assert_eq!(changed, [3 * ROW + HALF_SIZE + 8]);
+        assert_eq!(table[3 * ROW + HALF_SIZE + 8], 1);
+        assert!(!ultra_water(&mut table), "once");
+        assert!(!ultra_water(&mut table[..SIZE - 1]));
     }
 
     #[test]
