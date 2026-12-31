@@ -596,15 +596,27 @@ struct PresetStrip: View {
     @ObservedObject var s: Session
     var compact: Bool = false
     var onSelectCustom: (() -> Void)? = nil
+    var onMoreGraphics: (() -> Void)? = nil
     @ViewState private var hoveredID: String?
 
     var body: some View {
+        if compact, let onMoreGraphics {
+            Panel {
+                content(unifiedCard: true, onMoreGraphics: onMoreGraphics)
+            }
+        } else {
+            content(unifiedCard: false, onMoreGraphics: nil)
+        }
+    }
+
+    @ViewBuilder
+    private func content(unifiedCard: Bool, onMoreGraphics: (() -> Void)?) -> some View {
         let activeID = (s.settings.activePresetID == "custom" || s.customPresetSelected) ? "custom" : s.settings.activePresetID
         let focusID = hoveredID ?? activeID
         let focusedPreset = curatedPresets.first { $0.id == focusID }
         let hostRamGB = s.effectiveConfig?.host.ram_gb ?? Int(ProcessInfo.processInfo.physicalMemory >> 30)
 
-        VStack(alignment: .leading, spacing: compact ? 8 : 10) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Text("QUALITY PRESET")
                     .font(.caption.bold())
@@ -677,7 +689,7 @@ struct PresetStrip: View {
             let basePresetTitle = curatedPresets.first { $0.id == s.settings.selectedProfile }?.title ?? profileLabel
 
             if compact {
-                HStack(spacing: 8) {
+                let summaryRow = HStack(spacing: 8) {
                     if let preset = focusedPreset {
                         let summaryItems = resolvedSummaryItems(for: preset)
                         Text(preset.title)
@@ -698,7 +710,7 @@ struct PresetStrip: View {
                                 .background(coralAlert.opacity(0.12), in: Capsule())
                         }
                         Spacer(minLength: 6)
-                        if let onSelectCustom {
+                        if !unifiedCard, let onSelectCustom {
                             Button("Customize →") { onSelectCustom() }
                                 .buttonStyle(.link)
                                 .font(.caption)
@@ -719,7 +731,7 @@ struct PresetStrip: View {
                         .buttonStyle(.link)
                         .font(.caption)
                         .fixedSize()
-                        if let onSelectCustom {
+                        if !unifiedCard, let onSelectCustom {
                             Button("Edit in Graphics →") { onSelectCustom() }
                                 .buttonStyle(.link)
                                 .font(.caption)
@@ -734,7 +746,7 @@ struct PresetStrip: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 6)
-                        if let onSelectCustom {
+                        if !unifiedCard, let onSelectCustom {
                             Button("Open Graphics →") { onSelectCustom() }
                                 .buttonStyle(.link)
                                 .font(.caption)
@@ -742,10 +754,20 @@ struct PresetStrip: View {
                         }
                     }
                 }
-                .frame(minHeight: 34)
-                .padding(.horizontal, 12).padding(.vertical, 8)
-                .background(basalt, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(.white.opacity(0.06), lineWidth: 1))
+                if unifiedCard {
+                    summaryRow
+                        .frame(minHeight: 18)
+                    if let onMoreGraphics {
+                        Divider()
+                        QuickPerformanceBar(s: s, embedded: true, onMoreGraphics: onMoreGraphics)
+                    }
+                } else {
+                    summaryRow
+                        .frame(minHeight: 34)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(basalt, in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(.white.opacity(0.06), lineWidth: 1))
+                }
             } else {
                 HStack(spacing: 12) {
                     if let preset = focusedPreset {
@@ -912,6 +934,7 @@ struct PresetStrip: View {
 
 struct QuickPerformanceBar: View {
     @ObservedObject var s: Session
+    var embedded: Bool = false
     var onMoreGraphics: () -> Void
 
     var body: some View {
@@ -926,7 +949,7 @@ struct QuickPerformanceBar: View {
         let capChoices: [DropdownChoice] = [DropdownChoice(nil, "Uncapped")]
             + (allOptions.first(where: { $0.id == "HAYT_FPS_CAP" })?.choices ?? []).map { DropdownChoice($0.0, $0.1) }
 
-        return HStack(spacing: 12) {
+        let row = HStack(spacing: 12) {
             if showFG {
                 HStack(spacing: 7) {
                     Text("Frame gen")
@@ -987,10 +1010,16 @@ struct QuickPerformanceBar: View {
                 .font(.caption)
                 .fixedSize()
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(basalt, in: RoundedRectangle(cornerRadius: 11))
-        .overlay(RoundedRectangle(cornerRadius: 11).stroke(.white.opacity(0.06), lineWidth: 1))
+
+        if embedded {
+            row
+        } else {
+            row
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(basalt, in: RoundedRectangle(cornerRadius: 11))
+                .overlay(RoundedRectangle(cornerRadius: 11).stroke(.white.opacity(0.06), lineWidth: 1))
+        }
     }
 }
 

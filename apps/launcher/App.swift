@@ -1292,8 +1292,7 @@ struct Launcher: View {
                             onOpenAdvanced: { navigate(to: .advanced) }
                         )
                     }
-                    PresetStrip(s: s, compact: true, onSelectCustom: openGraphicsCustom)
-                    QuickPerformanceBar(s: s, onMoreGraphics: openGraphicsDisplay)
+                    PresetStrip(s: s, compact: true, onSelectCustom: openGraphicsCustom, onMoreGraphics: openGraphicsDisplay)
                 }
                 if s.showsMetalWatchCallout {
                     Panel {
