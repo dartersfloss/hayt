@@ -119,6 +119,30 @@ struct BenchmarkReportTests {
         let rsItems = URLComponents(url: rsReport.submitURL(overrideBase: nil)!, resolvingAgainstBaseURL: false)?.queryItems ?? []
         precondition(rsItems.first(where: { $0.name == "fg_mode" })?.value == "FG ON during run, reporting rendered-only native FPS (includes FG GPU cost)")
 
+        // 2c. Suffixed Redstone manifests (ANE worker / 3x multiplier) must still detect .redstone and include variant label
+        for (fgToken, expectedVariant) in [
+            ("redstone/ane-worker", "ANE Worker"),
+            ("redstone/3x/ane-worker", "3x, ANE Worker"),
+        ] {
+            let varLog = """
+            hayt-run: profile=default intent=11112222 effective=33334444 | console=series-s out=1920x1080 up=fsr4/balanced rays=1 fg=\(fgToken) hdr=0 | host=apple10/16g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0
+            \(summaryLine(sec: 10, fps: 22.0, frameMs: 45.4, gpuMs: 40.0))
+            \(summaryLine(sec: 15, fps: 24.0, frameMs: 41.6, gpuMs: 38.0))
+            """
+            let varResult = BenchmarkReport.parse(
+                logText: varLog,
+                telemetry: sampleTelemetry(),
+                hardware: sampleHardware(),
+                build: sampleBuild(),
+                benchmarkModeLaunch: false
+            )
+            guard case .ready(let varReport) = varResult else {
+                fatalError("expected .ready for \(fgToken), got \(varResult)")
+            }
+            precondition(varReport.frameGenMode == .redstone, "expected .redstone for \(fgToken), got \(varReport.frameGenMode)")
+            precondition(varReport.markdown.contains("AMD Redstone FG ON (\(expectedVariant);"), "missing variant '\(expectedVariant)' in: \(varReport.markdown)")
+        }
+
         // 3. Insufficient data when only menu/loading windows are present
         let menuLog = """
         hayt-run: profile=bench-seriesx-1440p-nofg intent=11112222 effective=33334444 | console=series-x out=2560x1440 up=metalfx/balanced rays=1 fg=0 hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0

@@ -212,17 +212,17 @@ struct CommunityPresets: View {
                 }
                 Divider()
                 Text("Or paste a line of switches").font(.headline)
-                Text("Accepts HAYT_* switches as well as prefixed switches from other launchers (remapped automatically).")
+                Text("Updates only the switches you paste and keeps your other settings intact. Accepts HAYT_* switches and prefixed switches from other launchers.")
                     .font(.caption).foregroundStyle(.secondary)
                 TextField("RAYS='1' HAYT_OUTPUT='1920x1080' …", text: $importText, axis: .vertical)
                     .lineLimit(1...4).textFieldStyle(.roundedBorder).font(.system(.caption, design: .monospaced))
                 let importEmpty = importText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 HStack(spacing: 8) {
-                    Button("Import & Apply") { importSwitchLine(applyNow: true) }
+                    Button("Merge into Current") { importSwitchLine(mergeNow: true) }
                         .buttonStyle(.borderedProminent)
                         .tint(spice)
                         .disabled(importEmpty || s.running)
-                    Button("Save") { importSwitchLine(applyNow: false) }
+                    Button("Save as Preset") { importSwitchLine(mergeNow: false) }
                         .disabled(importEmpty)
                 }
             }
@@ -233,7 +233,7 @@ struct CommunityPresets: View {
         }
     }
 
-    private func importSwitchLine(applyNow: Bool) {
+    private func importSwitchLine(mergeNow: Bool) {
         let parsed = SwitchLine.parseDetailed(importText)
         guard !parsed.switches.isEmpty else {
             undoSettings = nil
@@ -245,7 +245,6 @@ struct CommunityPresets: View {
             return
         }
         let name = "Imported " + Date().formatted(date: .abbreviated, time: .shortened)
-        let preset = SavedConfig(name: name, switches: parsed.switches)
         var notes: [String] = []
         if !parsed.remapped.isEmpty {
             let n = parsed.remapped.count
@@ -255,17 +254,29 @@ struct CommunityPresets: View {
             notes.append("skipped unrecognized: \(parsed.skippedSummary)")
         }
         let suffix = notes.isEmpty ? "" : " (\(notes.joined(separator: "; ")))"
-        if applyNow {
+        if mergeNow {
             let previous = s.settings
-            store.save(SavedConfig(name: "Before \(name)", from: previous, backup: true))
-            store.save(preset)
-            s.settings = preset.apply(to: previous)
+            let (merged, appliedCount) = ConfigMapping.merge(parsed.switches, into: previous)
+            guard appliedCount > 0 else {
+                undoSettings = nil
+                store.message = "None of the pasted switches can be merged (paths and controller settings stay local)\(suffix)."
+                return
+            }
+            let backupLabel = "Before Merged " + Date().formatted(date: .abbreviated, time: .shortened)
+            store.save(SavedConfig(name: backupLabel, from: previous, backup: true))
+            s.settings = merged
             undoSettings = previous
-            store.message = "Applied \(parsed.switches.count) switches\(suffix). Your previous settings were backed up below."
+            store.message = "Merged \(appliedCount) \(appliedCount == 1 ? "switch" : "switches") into your current settings\(suffix). Your previous settings were backed up below."
         } else {
             undoSettings = nil
+            let shareableSwitches = parsed.switches.filter { ConfigMapping.shareable($0.key) || $0.key == "HAYT_RAYS" }
+            guard !shareableSwitches.isEmpty else {
+                store.message = "Only local-only switches (such as HAYT_MODS) were found — use Merge into Current to apply them directly\(suffix)."
+                return
+            }
+            let preset = SavedConfig(name: name, switches: shareableSwitches)
             store.save(preset)
-            store.message = "Saved \(parsed.switches.count) switches\(suffix)."
+            store.message = "Saved \(shareableSwitches.count) \(shareableSwitches.count == 1 ? "switch" : "switches") as a preset\(suffix)."
         }
         importText = ""
     }

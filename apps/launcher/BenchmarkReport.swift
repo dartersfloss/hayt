@@ -347,9 +347,27 @@ struct BenchmarkReport: Equatable {
                   !raw.isEmpty else {
                 return .off
             }
-            if raw == "redstone" { return .redstone }
+            if raw == "redstone" || raw.hasPrefix("redstone/") { return .redstone }
             if raw == "0" || raw == "false" || raw == "off" || raw == "no" { return .off }
             return .metalfx
+        }
+
+        static func redstoneVariantLabel(from raw: String?) -> String? {
+            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  raw.hasPrefix("redstone/") else {
+                return nil
+            }
+            let parts = raw.split(separator: "/").dropFirst().compactMap { token -> String? in
+                switch token {
+                case "3x": return "3x"
+                case "4x": return "4x"
+                case "ane": return "ANE"
+                case "ane-force": return "ANE Force"
+                case "ane-worker": return "ANE Worker"
+                default: return nil
+                }
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: ", ")
         }
     }
 
@@ -849,6 +867,14 @@ struct BenchmarkReport: Equatable {
             : "Stock release / unmodified main"
     }
 
+    var frameGenDescription: String {
+        if frameGenMode == .redstone,
+           let variant = FrameGenMode.redstoneVariantLabel(from: manifest?.fg) {
+            return "AMD Redstone FG ON (\(variant); rendered-only native FPS reported; includes FG GPU cost)"
+        }
+        return frameGenMode.description
+    }
+
     var markdown: String {
         let cacheState = warmCache ? "WARM" : "COLD"
         let heading = frameGenMode.isEnabled
@@ -870,7 +896,7 @@ struct BenchmarkReport: Equatable {
         if !visualsLine.isEmpty {
             lines.append("- **Visuals:** \(visualsLine)")
         }
-        lines.append("- **Frame Generation:** \(frameGenMode.description)")
+        lines.append("- **Frame Generation:** \(frameGenDescription)")
         lines.append("- **Cache Status:** \(cacheState)" + (metalShardsRead.map { " (\($0) Metal shards read\(metalCompiler.map { ", \($0)" } ?? ""))" } ?? ""))
         lines.append("")
         lines.append("**Native Performance (\(measuredWindows) measured 5s windows, \(trimmedWarmupWindows) warmup trimmed of \(totalGameplayWindows) total):**")

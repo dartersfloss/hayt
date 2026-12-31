@@ -300,7 +300,7 @@ enum ConfigMapping {
     /// Switches that describe one machine's install or session, or that the launcher adds by itself.
     static let machine: Set<String> = [
         "HAYT_TITLE_PROFILE", "HAYT_GAME_DIR", "HAYT_WINE_ARM64", "HAYT_ARM64_TRANSLATOR",
-        "HAYT_METAL_HITCH_MS", "HAYT_GPU", "RAYS_PLUS", "HAYT_RAYS_PLUS", "BRIDGE_DIR", runtimeKey,
+        "HAYT_METAL_HITCH_MS", "HAYT_GPU", "HAYT_MODS", "RAYS_PLUS", "HAYT_RAYS_PLUS", "BRIDGE_DIR", runtimeKey,
     ]
 
     /// The ARM64 Wine translator choice (CrossArch or FEX) depends on what this Mac has installed: kept on apply.
@@ -326,13 +326,12 @@ enum ConfigMapping {
         return out
     }
 
-    /// Settings with a config's switches in place of the current launch options. The game, its folder, the Wine
-    /// runtime and the player's controls stay as they are.
-    static func apply(_ switches: [String: String], to current: Settings) -> Settings {
-        var out = current
-        out.values = current.values.filter { !shareable($0.key) }
-        out.extra = current.extra.filter { !shareable($0.key) }
-        var rest = switches.filter { shareable($0.key) || $0.key == "HAYT_RAYS" }
+    static func mergeable(_ key: String) -> Bool {
+        shareable(key) || key == "HAYT_RAYS" || key == "HAYT_MODS"
+    }
+
+    private static func applyNormalized(_ switches: [String: String], to out: inout Settings) {
+        var rest = switches
         if let haytRays = rest.removeValue(forKey: "HAYT_RAYS"), rest["RAYS"] == nil {
             rest["RAYS"] = haytRays
         }
@@ -344,22 +343,47 @@ enum ConfigMapping {
         let known = Set(upscaler.choices.map(\.0))
         if let fsr, fsr != "0" {
             let choice = "fsr4-" + (mode ?? "lite")
-            if choice != "fsr4-lite" && known.contains(choice) { out.values[upscaler.id] = choice }
+            if choice == "fsr4-lite" {
+                out.values[upscaler.id] = nil
+            } else if known.contains(choice) {
+                out.values[upscaler.id] = choice
+            }
         } else if let path, known.contains(path), !path.hasPrefix("fsr4-") {
             out.values[upscaler.id] = path
         } else if fsr == "0" {
             out.values[upscaler.id] = "temporal"
         }
 
-        if let quality = rest.removeValue(forKey: renderQuality.id), !["balanced", "58%"].contains(quality) {
-            out.values[renderQuality.id] = quality
+        if let quality = rest.removeValue(forKey: renderQuality.id) {
+            out.values[renderQuality.id] = ["balanced", "58%"].contains(quality) ? nil : quality
         }
 
         let options = Set(allOptions.map(\.id))
         for (key, value) in rest {
             if options.contains(key) { out.values[key] = value } else { out.extra[key] = value }
         }
+    }
+
+    /// Settings with a config's switches in place of the current launch options. The game, its folder, the Wine
+    /// runtime, local mod activation, and the player's controls stay as they are.
+    static func apply(_ switches: [String: String], to current: Settings) -> Settings {
+        var out = current
+        out.values = current.values.filter { !shareable($0.key) }
+        out.extra = current.extra.filter { !shareable($0.key) }
+        let rest = switches.filter { shareable($0.key) || $0.key == "HAYT_RAYS" }
+        applyNormalized(rest, to: &out)
         return out
+    }
+
+    /// Merges only the supplied switches into `current`, keeping all untouched settings intact.
+    /// Accepts local `HAYT_MODS` in addition to shareable switches, while still leaving personal
+    /// controls and machine paths unchanged.
+    static func merge(_ switches: [String: String], into current: Settings) -> (settings: Settings, appliedCount: Int) {
+        let filtered = switches.filter { mergeable($0.key) }
+        guard !filtered.isEmpty else { return (current, 0) }
+        var out = current
+        applyNormalized(filtered, to: &out)
+        return (out, filtered.count)
     }
 }
 
