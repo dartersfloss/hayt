@@ -294,6 +294,13 @@ struct CommunityTests {
         let rvParsed = SwitchLine.parseDetailed("HAYT_METAL_RECT_VERTEX='1'")
         precondition(rvParsed.switches == ["HAYT_METAL_RECT_VERTEX": "1"] && rvParsed.skipped.isEmpty)
 
+        // HAYT_METAL_BOUNDS=nobounds_compute and HAYT_METAL_NULL_GUARD=1 are accepted cleanly by SwitchLine.parseDetailed.
+        let nbParsed = SwitchLine.parseDetailed("HAYT_METAL_BOUNDS='nobounds_compute' HAYT_METAL_NULL_GUARD='1'")
+        precondition(
+            nbParsed.switches == ["HAYT_METAL_BOUNDS": "nobounds_compute", "HAYT_METAL_NULL_GUARD": "1"]
+                && nbParsed.skipped.isEmpty
+        )
+
         print("Community tests passed")
     }
 }

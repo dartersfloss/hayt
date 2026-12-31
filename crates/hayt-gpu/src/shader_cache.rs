@@ -858,6 +858,14 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     } else {
         key
     };
+    let key = if options.air_bounds_graphics_only {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"air bounds graphics only");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.native_atomics && options.air_direct {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -1015,6 +1023,7 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         agx_fast_valu: crate::mac_switches::agx_fast_valu(),
         air_direct: crate::mac_switches::air_direct(),
         air_bounds_check: crate::mac_switches::air_bounds_check(),
+        air_bounds_graphics_only: crate::mac_switches::air_bounds_graphics_only(),
         native_atomics: crate::mac_switches::native_atomics(),
         hair_order: !crate::mac_switches::native_atomics() && crate::mac_switches::hair_order(),
         dual_source: false,
@@ -2310,6 +2319,19 @@ mod tests {
         assert_eq!(
             translation_build(off),
             translation_build(hayt_shader::emit::Options { halves_group_skip: false, ..off })
+        );
+    }
+
+    #[test]
+    fn the_cache_keys_on_air_bounds_graphics_only() {
+        let off = hayt_shader::emit::Options::default();
+        let all = hayt_shader::emit::Options { air_bounds_check: true, ..off };
+        let gfx = hayt_shader::emit::Options { air_bounds_graphics_only: true, ..off };
+        assert_ne!(translation_build(off), translation_build(gfx));
+        assert_ne!(translation_build(all), translation_build(gfx));
+        assert_eq!(
+            translation_build(off),
+            translation_build(hayt_shader::emit::Options { air_bounds_graphics_only: false, ..off })
         );
     }
 }

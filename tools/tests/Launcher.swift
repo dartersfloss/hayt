@@ -401,7 +401,7 @@ struct LauncherTests {
         for opt in proGraphics {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
-        precondition(advancedExperimental.count == 7, "expected 7 curated advanced switches, got \(advancedExperimental.count)")
+        precondition(advancedExperimental.count == 8, "expected 8 curated advanced switches, got \(advancedExperimental.count)")
         for opt in advancedExperimental {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
@@ -862,6 +862,25 @@ struct LauncherTests {
         precondition(!rvSet.isRectVertexEnabled)
         precondition(rvSet.environment["HAYT_METAL_RECT_VERTEX"] == nil, "disabled rect-vertex must be omitted from env")
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex)")
+        // 24. HAYT_METAL_BOUNDS=nobounds_compute + HAYT_METAL_NULL_GUARD isolation (zero baseline env leak)
+        var nbSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(!nbSet.isNoBoundsComputeEnabled)
+        precondition(nbSet.environment["HAYT_METAL_BOUNDS"] == nil, "unset bounds must not leak into env")
+        precondition(nbSet.environment["HAYT_METAL_NULL_GUARD"] == nil, "unset null guard must not leak into env")
+        nbSet.setNoBoundsComputeTestEnabled(true)
+        precondition(nbSet.isNoBoundsComputeEnabled)
+        precondition(nbSet.environment["HAYT_METAL_BOUNDS"] == "nobounds_compute")
+        precondition(nbSet.environment["HAYT_METAL_NULL_GUARD"] == "1")
+        nbSet.setNoBoundsComputeTestEnabled(false)
+        precondition(!nbSet.isNoBoundsComputeEnabled)
+        precondition(nbSet.environment["HAYT_METAL_BOUNDS"] == nil)
+        precondition(nbSet.environment["HAYT_METAL_NULL_GUARD"] == nil)
+        // Manual HAYT_METAL_BOUNDS=0 in extra must not be clobbered when toggle is off.
+        nbSet.extra["HAYT_METAL_BOUNDS"] = "0"
+        precondition(!nbSet.isNoBoundsComputeEnabled)
+        precondition(nbSet.environment["HAYT_METAL_BOUNDS"] == "0")
+        precondition(nbSet.environment["HAYT_METAL_NULL_GUARD"] == nil)
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute)")
     }
 }

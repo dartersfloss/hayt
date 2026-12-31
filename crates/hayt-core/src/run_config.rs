@@ -1100,6 +1100,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_NO_DEPTH_WRITE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_CONSERVATIVE_GRID", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_CONSERVATIVE_GRID_LAYERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "8", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_NULL_GUARD", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HAIR_BLUR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_LOOKUP_ARCHIVES", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_STATS", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -5884,5 +5885,61 @@ mod tests {
             m1_air.manifest_line()
         );
         assert!(m1_air.diagnostics.is_empty(), "unexpected diagnostics: {:?}", m1_air.diagnostics);
+    }
+
+    #[test]
+    fn metal_bounds_graphics_only_and_null_guard_resolve_cleanly() {
+        let m1_host = HostCaps {
+            gpu_family: 7,
+            ram_gb: 16,
+            macos_major: 27,
+            runtime: WineRuntime::Arm64Mast,
+            ..HostCaps::default()
+        };
+        let base_m1 = resolve(&ResolveInput {
+            host: m1_host.clone(),
+            ..Default::default()
+        });
+        assert_eq!(base_m1.get("HAYT_METAL_BOUNDS"), "1");
+        assert_eq!(base_m1.get("HAYT_METAL_NULL_GUARD"), "");
+        assert!(!base_m1.env_map().contains_key("HAYT_METAL_NULL_GUARD"));
+
+        for mode in ["nobounds_compute", "graphics"] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_METAL_BOUNDS".to_owned(), mode.to_owned());
+            env.insert("HAYT_METAL_NULL_GUARD".to_owned(), "1".to_owned());
+            let resolved = resolve(&ResolveInput {
+                host: m1_host.clone(),
+                explicit_env: env,
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_METAL_BOUNDS"), mode);
+            assert_eq!(resolved.get("HAYT_METAL_NULL_GUARD"), "1");
+            assert_eq!(resolved.warning_count(), 0, "unexpected warning for mode {mode}");
+            assert!(!resolved.has_conflicts());
+            assert_ne!(resolved.shader_option_bitmask(), base_m1.shader_option_bitmask());
+        }
+
+        // Setting HAYT_METAL_NULL_GUARD alone does not invalidate shader caches.
+        let base = resolve(&ResolveInput::default());
+        let mut ng_env = BTreeMap::new();
+        ng_env.insert("HAYT_METAL_NULL_GUARD".to_owned(), "1".to_owned());
+        let with_ng = resolve(&ResolveInput {
+            explicit_env: ng_env,
+            ..Default::default()
+        });
+        assert_eq!(with_ng.get("HAYT_METAL_NULL_GUARD"), "1");
+        assert_eq!(with_ng.warning_count(), 0);
+        assert_eq!(with_ng.shader_option_bitmask(), base.shader_option_bitmask());
+
+        // Explicitly disabling all bounds checks on Apple 7/8 still warns.
+        let mut off_env = BTreeMap::new();
+        off_env.insert("HAYT_METAL_BOUNDS".to_owned(), "0".to_owned());
+        let off_m1 = resolve(&ResolveInput {
+            host: m1_host,
+            explicit_env: off_env,
+            ..Default::default()
+        });
+        assert!(off_m1.warning_count() > 0);
     }
 }

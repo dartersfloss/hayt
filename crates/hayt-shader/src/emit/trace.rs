@@ -183,6 +183,7 @@ options! {
     agx_fast_valu,
     air_direct,
     air_bounds_check,
+    air_bounds_graphics_only,
     native_atomics,
     hair_order,
     dual_source,

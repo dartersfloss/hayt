@@ -1155,6 +1155,12 @@ pub struct Options {
     /// Emit explicit per-access heap buffer bounds checks in Direct-AIR when
     /// `HAYT_METAL_BOUNDS` is enabled; `false` matches `HAYT_METAL_BOUNDS=0` on Apple 9/10.
     pub air_bounds_check: bool,
+    /// Emit explicit per-access heap buffer bounds checks in Direct-AIR for
+    /// graphics stages only (`Vs`, `Ps`, `Ms`, fused geometry), omitting them
+    /// from regular compute stages (`Cs`) unless `air_bounds_check` is also set
+    /// (for example selective compute shaders in `HAYT_AIR_BOUNDS_FOR`).
+    /// Mirrors `HAYT_METAL_BOUNDS=nobounds_compute` / `graphics`.
+    pub air_bounds_graphics_only: bool,
     /// Use native hardware 64-bit typed texture `umax`/`umin` atomics when
     /// `air_direct` is enabled instead of `locked_atomic64` spinloops (Apple 9+ only).
     /// Off by default; the shader cache keys on it when paired with `air_direct`.
@@ -1671,21 +1677,32 @@ fn set_halves_report(form: &str, reads: &[&'static str]) {
     HALVES_REPORT.with(|r| *r.borrow_mut() = Some(text));
 }
 
-/// Effective clean-up pass mask for `options`.
+/// Whether Direct-AIR emits per-access heap buffer bounds checks for `stage`.
+fn stage_air_bounds_check(options: Options, stage: HwStage) -> bool {
+    options.air_bounds_check || (options.air_bounds_graphics_only && stage != HwStage::Cs)
+}
+
+/// Effective clean-up pass mask for `options` on `stage`.
 ///
 /// Apple's AGX LLVM backend (`MTLCompilerService`) crashes inside
 /// `DominatorTreeBase<MachineBasicBlock>::eraseNode` / `FPPassManager` when
 /// `clean::JOIN` (`split_joins`, bit 512) combines with `clean::NEED` (64)
 /// and Direct-AIR per-load bounds diamonds (`air_bounds_check`). Dropping
-/// `clean::JOIN` under `air_direct && air_bounds_check` avoids the backend
-/// crash while keeping `NEED`, `FLAT`, `SUPEROPT`, and default
-/// `HAYT_METAL_BOUNDS=0` paths unchanged.
-fn effective_shader_clean(options: Options) -> u32 {
-    if options.air_direct && options.air_bounds_check {
+/// `clean::JOIN` under `air_direct && stage_air_bounds_check` avoids the
+/// backend crash while keeping `NEED`, `FLAT`, `SUPEROPT`, compute stages
+/// under `air_bounds_graphics_only`, and default `HAYT_METAL_BOUNDS=0` paths
+/// unchanged.
+fn effective_shader_clean_for(options: Options, stage: HwStage) -> u32 {
+    if options.air_direct && stage_air_bounds_check(options, stage) {
         options.shader_clean & !clean::JOIN
     } else {
         options.shader_clean
     }
+}
+
+#[cfg(test)]
+fn effective_shader_clean(options: Options) -> u32 {
+    effective_shader_clean_for(options, HwStage::Cs)
 }
 
 fn emit_pruned(
@@ -1695,7 +1712,7 @@ fn emit_pruned(
 ) -> Result<HostShader, ShaderError> {
     // Mac (`Options::shader_clean`): the modules made from here on get the
     // clean-up passes.
-    let _clean = shader::CleanScope::new(effective_shader_clean(options));
+    let _clean = shader::CleanScope::new(effective_shader_clean_for(options, input.native.stage));
     let _counted_loops = shader::CountedLoopsScope::new(options.counted_loops);
     let _no_loop_discard = shader::NoLoopDiscardScope::new(options.no_loop_discard);
     let _meet_together = shader::MeetTogetherScope::new(options.meet_together);
@@ -1817,7 +1834,7 @@ pub fn translate_fused_geom(
         io: &prep.io,
         res: &prep.res,
     };
-    let _clean = shader::CleanScope::new(effective_shader_clean(options));
+    let _clean = shader::CleanScope::new(effective_shader_clean_for(options, HwStage::Vs));
     let host = emit_form_with_fused(&input, options, None, None, Some(geom))?;
     air::extract_hair_part(&host.dxil)
         .map(|h| h.to_vec())
@@ -1979,7 +1996,7 @@ fn emit_form_with_fused(
             dxil_fast_math: options.dxil_fast_math,
             agx_fast_valu: options.agx_fast_valu,
             air_direct: options.air_direct,
-            air_bounds_check: options.air_bounds_check,
+            air_bounds_check: stage_air_bounds_check(options, native.stage),
             native_atomics,
             hair_order,
             dual_source: options.dual_source,

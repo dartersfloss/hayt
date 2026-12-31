@@ -388,16 +388,42 @@ pub(crate) fn air_direct() -> bool {
     true
 }
 
-/// Whether Direct-AIR emits explicit per-access heap buffer bounds checks.
-/// Mirrors `HAYT_METAL_BOUNDS` (`1`, `graphics`, or `nobounds_compute` -> on;
-/// `0` / default on Apple 9/10 -> off).
+/// Parses `HAYT_METAL_BOUNDS` for full-stage (`"1"`) Direct-AIR bounds checks.
+fn parse_air_bounds_all(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("1"))
+}
+
+/// Parses `HAYT_METAL_BOUNDS` for graphics-only (`"graphics"` or
+/// `"nobounds_compute"`) Direct-AIR bounds checks.
+pub(crate) fn parse_air_bounds_graphics_only(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v.eq_ignore_ascii_case("graphics") || v.eq_ignore_ascii_case("nobounds_compute")
+    })
+}
+
+/// Whether Direct-AIR emits explicit per-access heap buffer bounds checks on
+/// all stages (`HAYT_METAL_BOUNDS=1`).
 pub(crate) fn air_bounds_check() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_air_bounds_all(std::env::var("HAYT_METAL_BOUNDS").ok().as_deref()))
+}
+
+/// Whether Direct-AIR keeps explicit per-access heap buffer bounds checks on
+/// graphics stages (and selective shaders via `HAYT_AIR_BOUNDS_FOR`) while
+/// omitting them on regular compute shaders (`HAYT_METAL_BOUNDS=graphics` or
+/// `HAYT_METAL_BOUNDS=nobounds_compute`).
+pub(crate) fn air_bounds_graphics_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        matches!(
-            std::env::var("HAYT_METAL_BOUNDS").ok().as_deref(),
-            Some("1" | "graphics" | "nobounds_compute")
-        )
+        let raw = std::env::var("HAYT_METAL_BOUNDS").ok();
+        let on = parse_air_bounds_graphics_only(raw.as_deref());
+        if on {
+            tracing::info!(
+                mode = raw.as_deref().unwrap_or("").trim(),
+                "HAYT_METAL_BOUNDS: Direct-AIR bounds checks kept on graphics stages and selective shaders, disabled on regular compute shaders"
+            );
+        }
+        on
     })
 }
 
@@ -3205,6 +3231,28 @@ mod metal_rt_tests {
         }
         for off in [Some("0"), Some("off"), Some("24da8a76ee9d2bda")] {
             assert!(!super::air_bounds_built_in(off));
+        }
+    }
+
+    #[test]
+    fn air_bounds_mode_splits_all_stages_from_graphics_only() {
+        for (raw, all, gfx_only) in [
+            (None, false, false),
+            (Some(""), false, false),
+            (Some("0"), false, false),
+            (Some("1"), true, false),
+            (Some(" 1 "), true, false),
+            (Some("graphics"), false, true),
+            (Some("nobounds_compute"), false, true),
+            (Some(" NOBOUNDS_COMPUTE "), false, true),
+            (Some("Graphics"), false, true),
+        ] {
+            assert_eq!(super::parse_air_bounds_all(raw), all, "all for {raw:?}");
+            assert_eq!(
+                super::parse_air_bounds_graphics_only(raw),
+                gfx_only,
+                "graphics_only for {raw:?}"
+            );
         }
     }
 }

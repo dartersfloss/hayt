@@ -1313,23 +1313,36 @@ impl MetalHeap {
         if !sampler {
             // The null views shaders read where a slot holds no buffer view:
             // null raw views with a stand-in for typed accesses (a texture
-            // buffer id 0 faults the GPU).
+            // buffer id 0 faults the GPU). `NULL_BUFFER_VIEW - 1` is the null
+            // raw UAV (`lower/handles.rs`), `NULL_BUFFER_VIEW` the null raw SRV.
             let tbuf_stand_in = stand_in(0).unwrap_or(0);
-            for i in [hayt_shader::emit::NULL_BUFFER_VIEW - 1, hayt_shader::emit::NULL_BUFFER_VIEW] {
+            for (i, unordered) in [
+                (hayt_shader::emit::NULL_BUFFER_VIEW - 1, true),
+                (hayt_shader::emit::NULL_BUFFER_VIEW, false),
+            ] {
                 if (i as usize) < entries_count {
                     // SAFETY: inside both halves.
                     unsafe {
-                        buf_entries.add(i as usize).write(Slot16 { lo: 0, hi: 0 });
+                        buf_entries.add(i as usize).write(Slot16 { lo: pages::null_gpu(unordered), hi: 0 });
                         tex_entries.add(i as usize).write(Slot16 { lo: tbuf_stand_in, hi: 0 });
                     }
                 }
             }
             // Page-table pairs are raw buffer views: give their texture half
-            // the default texture-buffer stand-in and stride 4.
+            // the default texture-buffer stand-in and stride 4. When null guard
+            // is enabled, also point every odd UAV pair slot (including the
+            // null pair's UAV) at scratch so unchecked UAV writes cannot
+            // pollute the shared zeros buffer.
             let pair_end = (count as usize + pages::PAIR_ENTRIES as usize).min(entries_count);
+            let guard_uav = if pages::null_guard() { pages::null_gpu(true) } else { 0 };
             for i in count as usize..pair_end {
-                // SAFETY: inside `tex_entries`.
-                unsafe { tex_entries.add(i).write(Slot16 { lo: tbuf_stand_in, hi: 0 }) };
+                // SAFETY: inside `tex_entries` (and `buf_entries` when `guard_uav != 0`).
+                unsafe {
+                    if guard_uav != 0 && ((i - count as usize) & 1) == 1 {
+                        buf_entries.add(i).write(Slot16 { lo: guard_uav, hi: 0 });
+                    }
+                    tex_entries.add(i).write(Slot16 { lo: tbuf_stand_in, hi: 0 });
+                }
             }
             heap.strides = Ours::new((entries_count * 4).next_multiple_of(1 << 16));
             if let Some(strides) = &heap.strides {
@@ -3236,7 +3249,7 @@ impl MetalHeap {
         buf_inserts: &mut Vec<(u64, u64, CachedBufferView)>,
         timed: bool,
     ) -> bool {
-        let (va, size, words, stride_val, stand_kind, make_kind_idx) =
+        let (va, size, words, stride_val, stand_kind, make_kind_idx, unordered) =
             match super::inline::kind(generation) {
                 super::inline::CONSTANT => {
                     let (addr, sz) = super::inline::constant_address_size(i, generation);
@@ -3247,6 +3260,7 @@ impl MetalHeap {
                         if self.strides.is_some() { 4u32 } else { 0u32 },
                         0u8,
                         1usize,
+                        false,
                     )
                 }
                 super::inline::PLACED => {
@@ -3277,6 +3291,7 @@ impl MetalHeap {
                         if self.strides.is_some() { pmeta.stride_val } else { 0u32 },
                         pmeta.stand_in_kind,
                         5usize,
+                        pmeta.unordered,
                     )
                 }
                 _ => return false,
@@ -3319,7 +3334,7 @@ impl MetalHeap {
                 };
                 (entry, p.wrap_id, p.handle, missed)
             }
-            None => (Entry { gpu: 0, view: stand, metadata: 0 }, 0, 0, va),
+            None => (Entry { gpu: pages::null_gpu(unordered), view: stand, metadata: 0 }, 0, 0, va),
         };
         if let Some(at) = kinds_at {
             MAKE_N[make_kind_idx].fetch_add(1, Ordering::Relaxed);
@@ -4237,7 +4252,7 @@ pub(crate) fn finish_forgotten_slots(batch: DeferredSlots) {
                 if idx < h.keys.len() && h.keys[idx].load(Ordering::Acquire) == FORGOTTEN_KEY {
                     let null_view = h.slot_wrap_nulls[idx].1.load(Ordering::Relaxed);
                     let view = if null_view != 0 { null_view } else { default_stand };
-                    h.set_slot(slot, Entry { view, ..Entry::default() }, Some(([0; 4], 0)), false, None);
+                    h.set_slot(slot, Entry { gpu: pages::null_gpu(false), view, metadata: 0 }, Some(([0; 4], 0)), false, None);
                 }
             }
             pos = end;
@@ -4847,7 +4862,7 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
 fn unwritten(sampler: bool) -> Entry {
     static ENTRIES: std::sync::OnceLock<[Entry; 2]> = std::sync::OnceLock::new();
     let e = ENTRIES.get_or_init(|| {
-        let view = Entry { gpu: 0, view: null_texture(2, 0, false).unwrap_or(0), metadata: 0 };
+        let view = Entry { gpu: pages::null_gpu(false), view: null_texture(2, 0, false).unwrap_or(0), metadata: 0 };
         // D3D12_SAMPLER_DESC: linear, clamp, no bias, anisotropy 1, never,
         // border 0, LOD 0 to max.
         let sampler = sampler_entry([0x15, 3, 3, 3, 0, 1, 1, 0, 0, 0, 0, 0, f32::MAX.to_bits()]);
@@ -4865,7 +4880,7 @@ fn null_view(desc: Option<&[u32; 10]>, unordered: bool) -> Entry {
     let (dxgi, dimension) = desc.map_or((0, 4), |d| (d[0], d[1]));
     // A buffer: no range, and a texture buffer for typed accesses.
     if dimension == 1 {
-        return Entry { view: stand_in(dxgi).unwrap_or(0), ..Entry::default() };
+        return Entry { gpu: pages::null_gpu(unordered), view: stand_in(dxgi).unwrap_or(0), metadata: 0 };
     }
     // Metal texture types by D3D12 view dimension, as `texture_entry`, but
     // 1D as 2D: the title fills empty slots with null 1D views its shaders
@@ -4883,7 +4898,7 @@ fn null_view(desc: Option<&[u32; 10]>, unordered: bool) -> Entry {
         10 => 6,
         _ => 2,
     };
-    Entry { view: null_texture(kind, dxgi, unordered).unwrap_or(0), ..Entry::default() }
+    Entry { gpu: pages::null_gpu(unordered), view: null_texture(kind, dxgi, unordered).unwrap_or(0), metadata: 0 }
 }
 
 /// A 1×1 texture of Metal type `kind` over zeros of ours, of DXGI format
@@ -5500,7 +5515,7 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
             if at + offset != 0 {
                 meta.missed_va = at + offset;
             }
-            Entry::default()
+            Entry { gpu: pages::null_gpu(unordered), ..Entry::default() }
         }
     };
     // What the slot takes when its wrap goes: a stand-in, typed or not.
@@ -6750,7 +6765,7 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
             if address != 0 {
                 meta.missed_va = address;
             }
-            Entry { gpu: 0, view, metadata: 0 }
+            Entry { gpu: pages::null_gpu(false), view, metadata: 0 }
         }
     }
 }

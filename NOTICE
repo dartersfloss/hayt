@@ -79,6 +79,13 @@ Adapted code
   emulation, adapted from earlier GPL-3.0-or-later compatibility-layer
   projects (ZverDVD / `WinMac_M1_M2`), changed for Hayt's Direct-AIR 2.7
   lowering and Metal 4 / Metal 3 command queues.
+- crates/hayt-shader/src/emit/mod.rs, crates/hayt-gpu/src/metal/pages.rs,
+  and crates/hayt-gpu/src/descriptor/metal.rs: stage-aware graphics-only
+  bounds checking (`HAYT_METAL_BOUNDS=nobounds_compute` / `graphics`) and
+  the companion 1 MiB zero/scratch null-buffer descriptor guard
+  (`HAYT_METAL_NULL_GUARD`), adapted from earlier GPL-3.0-or-later
+  compatibility-layer projects (including ZverDVD and MarvinCdr/WinMac_M1_M2)
+  for Hayt's Direct-AIR 2.7 backend and split descriptor heap.
 
 Included third-party material
 -----------------------------
