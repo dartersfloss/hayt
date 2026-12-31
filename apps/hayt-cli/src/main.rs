@@ -2614,6 +2614,7 @@ fn resolve_safe_mode(safe: bool, safe_full: bool) -> SafeMode {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 const REDSTONE_SUPPORTED_SIZES: &[&str] = &[
     "1280x720",
     "1664x936",
@@ -2626,6 +2627,7 @@ const REDSTONE_SUPPORTED_SIZES: &[&str] = &[
     "3840x2160",
 ];
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RedstoneNeuralStatus {
     Ready,
@@ -2634,6 +2636,7 @@ enum RedstoneNeuralStatus {
     UnsupportedSize,
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn inspect_redstone_neural_status(
     redstone_root: &Path,
     size: &str,
@@ -2686,6 +2689,7 @@ fn inspect_redstone_neural_status(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn extract_json_object_body<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("\"{key}\"");
     let pos = json.find(&needle)?;
@@ -2724,6 +2728,7 @@ fn extract_json_object_body<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn extract_json_field_rest<'a>(obj_body: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("\"{key}\"");
     let pos = obj_body.find(&needle)?;
@@ -2732,6 +2737,7 @@ fn extract_json_field_rest<'a>(obj_body: &'a str, key: &str) -> Option<&'a str> 
     Some(rest[colon + 1..].trim_start())
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn extract_json_string_field(obj_body: &str, key: &str) -> Option<String> {
     let after = extract_json_field_rest(obj_body, key)?;
     let inner = after.strip_prefix('"')?;
@@ -2752,6 +2758,7 @@ fn extract_json_string_field(obj_body: &str, key: &str) -> Option<String> {
     None
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn extract_json_bool_field(obj_body: &str, key: &str) -> Option<bool> {
     let after = extract_json_field_rest(obj_body, key)?;
     if after.starts_with("true") {
@@ -2763,6 +2770,7 @@ fn extract_json_bool_field(obj_body: &str, key: &str) -> Option<bool> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn extract_json_f64_field(obj_body: &str, key: &str) -> Option<f64> {
     let after = extract_json_field_rest(obj_body, key)?;
     let end = after
