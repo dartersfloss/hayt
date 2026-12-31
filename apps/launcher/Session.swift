@@ -426,6 +426,11 @@ final class Session: ObservableObject {
         settings.setExperiment(id, enabled: enabled)
     }
 
+    func enableRecommendedExperiments() {
+        let ramGB = effectiveConfig?.host.ram_gb ?? Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024))
+        settings.enableRecommendedExperiments(from: eligibleExperiments, ramGB: ramGB)
+    }
+
     func disableAllExperiments() {
         settings.disableAllExperiments()
     }
@@ -1145,6 +1150,11 @@ final class Session: ObservableObject {
         if fsrUpdateBlocksPlay {
             error = "FSR 4 v5.3 update required. Reinstall FSR 4 in System, or switch Graphics → Upscaler to MetalFX temporal."
             return
+        }
+        if candidate?.id == "disable-active-experiments" {
+            settings.disableAllExperiments()
+        } else if candidate?.id == "disable-mesh-pull" {
+            settings.setMeshPullTestEnabled(false)
         }
         if isMemoryHardBlocked && options.profileOverride != "16gb-safe" && options.extraOverrides["HAYT_RAYS"] != "0" {
             error = "This configuration exceeds your Mac’s GPU memory limit. Switch to a lower-memory profile, or enable Allow launches over memory limit in Advanced."

@@ -1130,6 +1130,21 @@ struct LauncherTests {
             precondition(expOffEnv[k] == nil, "experiment key \(k) leaked after disableAllExperiments()")
         }
 
+        // Shader pre-warm tagging & 1-click "Try all recommended" sizing
+        precondition(ExperimentID.allCases.filter(\.requiresShaderPrewarm) == [.meshPull, .rectVertex, .noBoundsCompute, .noFence])
+        precondition(ExperimentID.allCases.filter { !$0.requiresShaderPrewarm } == [.rtLane, .firstLevel])
+        var recM1 = Settings(exe: exe.path, folder: temp.path)
+        recM1.enableRecommendedExperiments(from: m1_16, ramGB: 16)
+        precondition(recM1.meshPullStep == .lowRAM, "16 GB M1 recommended must pick 256M ring")
+        precondition(recM1.isRectVertexEnabled && recM1.isNoBoundsComputeEnabled && recM1.isNoFenceEnabled)
+        precondition(!recM1.isFirstLevelEnabled, "recommended batch must leave optional pop-in firstLevel off")
+        var recM2 = Settings(exe: exe.path, folder: temp.path)
+        recM2.enableRecommendedExperiments(from: m2_36, ramGB: 36)
+        precondition(recM2.meshPullStep == .full, "36 GB M2 recommended must pick Full ring")
+        var recM4 = Settings(exe: exe.path, folder: temp.path)
+        recM4.enableRecommendedExperiments(from: m4_64_rt, ramGB: 64)
+        precondition(recM4.isNoFenceEnabled && recM4.isRtLaneEnabled && !recM4.isMeshPullEnabled && !recM4.isRectVertexEnabled)
+
         print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull + PreflightFix + ExperimentCard)")
     }
 }

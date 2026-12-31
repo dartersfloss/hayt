@@ -1224,7 +1224,7 @@ struct Launcher: View {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 8) {
                                 Label(
-                                    s.isApple7Or8 ? "M1 / M2 Performance Experiments" : "M3 / M4 / M5 Performance Experiments",
+                                    s.isApple7Or8 ? "Speed Boost Experiments (M1 / M2)" : "Speed Boost Experiments",
                                     systemImage: "flask"
                                 )
                                 .font(.headline)
@@ -1243,6 +1243,11 @@ struct Launcher: View {
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
                                 } else {
+                                    Button("Try all recommended") {
+                                        s.enableRecommendedExperiments()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
                                     Button("Not now") {
                                         s.dismissExperimentCard()
                                     }
@@ -1251,7 +1256,7 @@ struct Launcher: View {
                                     .font(.caption)
                                 }
                             }
-                            Text("Opt-in optimizations tailored for this Mac. Toggle individually to test incrementally—turning any off leaves defaults completely untouched.")
+                            Text("Optional speed-ups tailored to your Mac. Pick everything you want to try before pressing Play—options marked \"Re-preps shaders once\" share one setup pass when enabled together.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1264,13 +1269,17 @@ struct Launcher: View {
                                                 Text(exp.title)
                                                     .font(.subheadline.weight(.semibold))
                                                 TelemetryChip(text: exp.badge, tint: s.settings.isMeshPullEnabled ? ibad : spiceGlow)
+                                                TelemetryChip(
+                                                    text: exp.requiresShaderPrewarm ? "Re-preps shaders once" : "Instant",
+                                                    tint: exp.requiresShaderPrewarm ? spiceGlow : ibad
+                                                )
                                                 Spacer()
                                             }
                                             Text(exp.summary)
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                                 .fixedSize(horizontal: false, vertical: true)
-                                            Picker("Compute Mesh-Pull", selection: Binding<String>(
+                                            Picker("Faster 3D geometry (Mesh-Pull)", selection: Binding<String>(
                                                 get: { s.settings.meshPullStep?.rawValue ?? "off" },
                                                 set: { raw in
                                                     s.selectMeshPullStepOrOff(raw == "off" ? nil : Settings.MeshPullStep(rawValue: raw))
@@ -1284,6 +1293,7 @@ struct Launcher: View {
                                             .pickerStyle(.segmented)
                                             .labelsHidden()
                                         }
+                                        .help(exp.flagTooltip)
                                     } else {
                                         HStack(alignment: .center, spacing: 10) {
                                             VStack(alignment: .leading, spacing: 3) {
@@ -1293,6 +1303,10 @@ struct Launcher: View {
                                                     TelemetryChip(
                                                         text: exp.badge,
                                                         tint: s.settings.isExperimentActive(exp) ? ibad : spiceGlow
+                                                    )
+                                                    TelemetryChip(
+                                                        text: exp.requiresShaderPrewarm ? "Re-preps shaders once" : "Instant",
+                                                        tint: exp.requiresShaderPrewarm ? spiceGlow : ibad
                                                     )
                                                 }
                                                 Text(exp.summary)
@@ -1308,6 +1322,7 @@ struct Launcher: View {
                                             .toggleStyle(.switch)
                                             .labelsHidden()
                                         }
+                                        .help(exp.flagTooltip)
                                     }
                                     if exp != eligible.last {
                                         Divider().opacity(0.25)

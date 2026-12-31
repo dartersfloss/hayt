@@ -715,40 +715,58 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
 
     var title: String {
         switch self {
-        case .meshPull: "Compute Mesh-Pull"
-        case .rectVertex: "Rectangle Vertex Path"
-        case .noBoundsCompute: "Graphics-Only Buffer Bounds"
-        case .noFence: "Volumetric-Light NoFence"
-        case .rtLane: "Async Metal 4 RT Lane"
-        case .firstLevel: "First-Mip Memory Relief"
+        case .meshPull: "Faster 3D geometry (Mesh-Pull)"
+        case .rectVertex: "Faster 2D effects & menus"
+        case .noBoundsCompute: "Faster background GPU work"
+        case .noFence: "Faster fog & lighting"
+        case .rtLane: "Parallel ray-tracing updates"
+        case .firstLevel: "Lower memory spikes"
         }
     }
 
     var badge: String {
         switch self {
-        case .meshPull: "M1/M2 · 4 steps"
-        case .rectVertex: "M1/M2"
-        case .noBoundsCompute: "Studio +34.6% vs full"
-        case .noFence: "Studio +3.0% FPS"
-        case .rtLane: "M3–M5 · RT offload"
-        case .firstLevel: "≤24 GB · RAM relief"
+        case .meshPull: "Big FPS boost"
+        case .rectVertex: "Lighter GPU load"
+        case .noBoundsCompute: "Big FPS boost"
+        case .noFence: "Faster lighting"
+        case .rtLane: "Smoother RT"
+        case .firstLevel: "Saves RAM"
+        }
+    }
+
+    var requiresShaderPrewarm: Bool {
+        switch self {
+        case .meshPull, .rectVertex, .noBoundsCompute, .noFence: true
+        case .rtLane, .firstLevel: false
+        }
+    }
+
+    var flagTooltip: String {
+        switch self {
+        case .meshPull: "HAYT_METAL_MESH_PULL"
+        case .rectVertex: "HAYT_METAL_RECT_VERTEX=1"
+        case .noBoundsCompute: "HAYT_METAL_BOUNDS=nobounds_compute + HAYT_METAL_NULL_GUARD=1"
+        case .noFence: "HAYT_NOFENCE=1"
+        case .rtLane: "HAYT_MTL4_RT_LANE=1"
+        case .firstLevel: "HAYT_FIRST_LEVEL=1"
         }
     }
 
     var summary: String {
         switch self {
         case .meshPull:
-            "Replaces software-emulated mesh shaders with compute + vertex pull. Start on Full; step down to 256M, Safe, or Depth if needed."
+            "Works around missing mesh-shader hardware on M1/M2 for higher FPS. Start on Full; step down to 256M (16 GB) or Safe / Depth if anything looks off."
         case .rectVertex:
-            "Completes rectangle lists in a plain vertex shader instead of mesh/geometry emulation."
+            "Draws flat effects and UI boxes directly instead of emulating console geometry on M1/M2."
         case .noBoundsCompute:
-            "Keeps bounds checks on graphics stages + selective shaders while removing them on regular compute shaders (with 1 MiB null-buffer guard)."
+            "Skips extra safety checks on compute shaders while keeping them on 3D graphics with a memory guard."
         case .noFence:
-            "Re-annotates pre-write heap UAV texture loads in 32 volumetric-light compute shaders as read-only views to avoid AGX texture fences."
+            "Lets fog and light-beam shaders read textures faster without extra GPU waits."
         case .rtLane:
-            "Offloads Metal 4 ray-tracing structure builds onto an async compute lane beside drawing."
+            "Updates ray-tracing scene data in the background while frames draw."
         case .firstLevel:
-            "Defers finer texture mip levels until directly viewed to trim peak RAM spikes during fast travel (may cause brief pop-in)."
+            "Delays full-resolution textures until viewed to cut RAM spikes during fast travel (may cause brief pop-in)."
         }
     }
 }
@@ -1280,6 +1298,19 @@ struct Settings: Codable {
         case .noFence: setNoFenceTestEnabled(enabled)
         case .rtLane: setRtLaneTestEnabled(enabled)
         case .firstLevel: setFirstLevelTestEnabled(enabled)
+        }
+    }
+
+    mutating func enableRecommendedExperiments(from eligible: [ExperimentID], ramGB: Int) {
+        for exp in eligible {
+            switch exp {
+            case .meshPull:
+                selectMeshPullStep((ramGB > 0 && ramGB <= 18) ? .lowRAM : .full)
+            case .rectVertex, .noBoundsCompute, .noFence, .rtLane:
+                setExperiment(exp, enabled: true)
+            case .firstLevel:
+                break
+            }
         }
     }
 
