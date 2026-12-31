@@ -1251,6 +1251,10 @@ static BOOL present_mtl4_body_impl(
                             rs_fg_plan.own = 1;
                             rs_fg_plan.any = (bt_st == 1) ? 1 : 0;
                             rs_fg_plan.most = (rs_mult_eff >= 3) ? (rs_mult_eff - 1) : 1;
+                            unsigned lim_fps = hayt_cfg_frame_rate();
+                            unsigned cap_fps = hayt_cfg_fps_cap();
+                            rs_fg_plan.limit = (lim_fps >= 10u) ? (1.0 / (double)lim_fps) : 0.0;
+                            rs_fg_plan.cap = (cap_fps >= 10u) ? (1.0 / (double)cap_fps) : 0.0;
                             double ane_sure = hayt_fn_estimate_ready(job->called_s, CACurrentMediaTime());
                             if (ane_sure > 0.0) {
                                 rs_fg_plan.sure = ane_sure;

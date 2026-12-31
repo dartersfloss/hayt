@@ -778,6 +778,7 @@ pub struct UserIntentProfile {
     pub traffic_density: Option<String>,
     pub draw_scale: Option<String>,
     pub frame_rate: Option<u32>,
+    pub fps_cap: Option<u32>,
     pub keymap: Option<String>,
     pub retina: Option<bool>,
     pub pro_look: Option<bool>,
@@ -810,6 +811,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_TRAFFIC_DENSITY", category: SettingCategory::UserIntent, default_value: "0.5", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DRAW_SCALE", category: SettingCategory::UserIntent, default_value: "0.7", affects_shader_cache: false },
     SettingSpec { key: "HAYT_FRAME_RATE", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FPS_CAP", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_KEYMAP", category: SettingCategory::UserIntent, default_value: "pc", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RETINA", category: SettingCategory::UserIntent, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_TITLE_SET", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
@@ -2598,6 +2600,9 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         if let Some(v) = i.frame_rate {
             set(&mut entries, "HAYT_FRAME_RATE", &v.to_string(), src.clone());
         }
+        if let Some(v) = i.fps_cap {
+            set(&mut entries, "HAYT_FPS_CAP", &v.to_string(), src.clone());
+        }
         if let Some(v) = &i.keymap {
             set(&mut entries, "HAYT_KEYMAP", v, src.clone());
         }
@@ -2926,6 +2931,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                 ("HAYT_METAL_AMBIENT_LARGE_GROUPS", "1"),
                 ("HAYT_METAL_AMBIENT_DEPTH_CACHE", "1"),
                 ("HAYT_METAL_AMBIENT_UNROLL", "1"),
+                ("HAYT_METAL_INIT_PROBE_RAYS", "1"),
             ] {
                 if not_explicit(&entries, key) {
                     set(&mut entries, key, val, ValueSource::HardwarePolicy("rays-standin"));
@@ -3107,6 +3113,145 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             ),
         });
     }
+
+    // Normalize HAYT_FPS_CAP (player-facing target FPS cap) and coordinate frame generation automatically
+    // so users never have to compute native-vs-generated frame-rate math by hand.
+    let mut normalized_fps_cap: u32 = 0;
+    if let Some(raw_cap) = entries.get("HAYT_FPS_CAP").map(|e| e.value.clone()) {
+        let trimmed = raw_cap.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let src = entries["HAYT_FPS_CAP"].source.clone();
+        if matches!(lower.as_str(), "" | "0" | "off" | "uncapped" | "none" | "false") {
+            if raw_cap != "0" {
+                set(&mut entries, "HAYT_FPS_CAP", "0", src);
+            }
+        } else if let Ok(v) = trimmed.parse::<u32>()
+            && (10..=240).contains(&v)
+        {
+            normalized_fps_cap = v;
+            let norm = v.to_string();
+            if norm != raw_cap {
+                set(&mut entries, "HAYT_FPS_CAP", &norm, src);
+            }
+        } else {
+            set(
+                &mut entries,
+                "HAYT_FPS_CAP",
+                "0",
+                ValueSource::Fallback("invalid-fps-cap"),
+            );
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                key: "HAYT_FPS_CAP".to_owned(),
+                message: format!(
+                    "invalid HAYT_FPS_CAP '{trimmed}' (expected 10..=240 or 0/off); fell back to 0"
+                ),
+            });
+        }
+    }
+
+    if normalized_fps_cap > 0 {
+        let explicit_frame_rate = entries.get("HAYT_FRAME_RATE").is_some_and(|e| {
+            matches!(e.source, ValueSource::ExplicitEnv)
+                && !e.value.trim().is_empty()
+                && e.value.trim() != "0"
+        });
+        if explicit_frame_rate {
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                key: "HAYT_FPS_CAP".to_owned(),
+                message: "explicit HAYT_FRAME_RATE takes precedence over HAYT_FPS_CAP".to_owned(),
+            });
+        } else {
+            let fg_val = entries
+                .get("HAYT_METALFX_FG")
+                .map(|e| e.value.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "0".to_owned());
+            let fg_active = !fg_val.is_empty()
+                && fg_val != "0"
+                && fg_val != "off"
+                && fg_val != "false";
+            let fg_is_redstone_now = fg_val == "redstone";
+            let req_mult: u32 = if !fg_active {
+                1
+            } else if fg_is_redstone_now {
+                entries
+                    .get("HAYT_FG_MULTIPLIER")
+                    .and_then(|e| e.value.trim().parse::<u32>().ok())
+                    .filter(|m| matches!(m, 2 | 3 | 4))
+                    .unwrap_or(2)
+            } else {
+                2
+            };
+            let eff_mult = (1..=req_mult)
+                .rev()
+                .find(|m| normalized_fps_cap / *m >= 30)
+                .unwrap_or(1);
+            let native_fps = (normalized_fps_cap + eff_mult / 2) / eff_mult;
+            if fg_active && eff_mult == 1 {
+                set(
+                    &mut entries,
+                    "HAYT_METALFX_FG",
+                    "0",
+                    ValueSource::HardwarePolicy("fps-cap-native-below-60"),
+                );
+                if entries
+                    .get("HAYT_FG_MULTIPLIER")
+                    .is_some_and(|e| matches!(e.value.trim(), "3" | "4"))
+                {
+                    set(
+                        &mut entries,
+                        "HAYT_FG_MULTIPLIER",
+                        "2",
+                        ValueSource::HardwarePolicy("fps-cap-native-below-60"),
+                    );
+                }
+                if entries
+                    .get("HAYT_REDSTONE_NEURAL")
+                    .is_some_and(|e| !e.value.trim().is_empty() && e.value.trim() != "0")
+                {
+                    set(
+                        &mut entries,
+                        "HAYT_REDSTONE_NEURAL",
+                        "0",
+                        ValueSource::HardwarePolicy("fps-cap-native-below-60"),
+                    );
+                }
+                set(
+                    &mut entries,
+                    "HAYT_FRAME_RATE",
+                    &normalized_fps_cap.to_string(),
+                    ValueSource::HardwarePolicy("fps-cap-native"),
+                );
+            } else if fg_active && eff_mult >= 2 {
+                if eff_mult < req_mult {
+                    set(
+                        &mut entries,
+                        "HAYT_FG_MULTIPLIER",
+                        &eff_mult.to_string(),
+                        ValueSource::HardwarePolicy("fps-cap-fg-multiplier"),
+                    );
+                }
+                set(
+                    &mut entries,
+                    "HAYT_FRAME_RATE",
+                    &native_fps.to_string(),
+                    ValueSource::HardwarePolicy("fps-cap-fg-paced"),
+                );
+            } else {
+                set(
+                    &mut entries,
+                    "HAYT_FRAME_RATE",
+                    &normalized_fps_cap.to_string(),
+                    ValueSource::HardwarePolicy("fps-cap-native"),
+                );
+            }
+        }
+    }
+
+    let fg_is_redstone = entries
+        .get("HAYT_METALFX_FG")
+        .is_some_and(|e| e.value.trim().eq_ignore_ascii_case("redstone"));
 
     // Normalize HAYT_REDSTONE_NEURAL (0=off, 1=on, 2=force, 3=worker) and clamp to 0 when Redstone is not active.
     if let Some(raw_ane) = entries.get("HAYT_REDSTONE_NEURAL").map(|e| e.value.clone()) {
@@ -5288,5 +5433,128 @@ mod tests {
             assert_eq!(r.get("HAYT_REDSTONE_NEURAL"), "0");
             assert!(!r.has_conflicts(), "unexpected diagnostics: {:?}", r.diagnostics);
         }
+    }
+
+    #[test]
+    fn fps_cap_coordinates_frame_generation_and_respects_explicit_frame_rate() {
+        let host = HostCaps {
+            gpu_family: 9,
+            ram_gb: 64,
+            macos_major: 27,
+            redstone_installed: true,
+            ..HostCaps::default()
+        };
+
+        // Below 60 FPS pauses FG, resets multiplier to 2, clears ANE worker, and sets native limit directly.
+        let mut env40 = BTreeMap::new();
+        env40.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env40.insert("HAYT_FG_MULTIPLIER".to_owned(), "3".to_owned());
+        env40.insert("HAYT_REDSTONE_NEURAL".to_owned(), "worker".to_owned());
+        env40.insert("HAYT_FPS_CAP".to_owned(), "40".to_owned());
+        let r40 = resolve(&ResolveInput { host: host.clone(), explicit_env: env40, ..Default::default() });
+        assert_eq!(r40.get("HAYT_FPS_CAP"), "40");
+        assert_eq!(r40.get("HAYT_FRAME_RATE"), "40");
+        assert_eq!(r40.get("HAYT_METALFX_FG"), "0");
+        assert_eq!(r40.get("HAYT_FG_MULTIPLIER"), "2");
+        assert_eq!(r40.get("HAYT_REDSTONE_NEURAL"), "0");
+        assert!(!r40.has_conflicts(), "unexpected diagnostics: {:?}", r40.diagnostics);
+
+        // 60 FPS with 4x requested keeps Redstone at 2x and native 30 FPS.
+        let mut env60 = BTreeMap::new();
+        env60.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env60.insert("HAYT_FG_MULTIPLIER".to_owned(), "4".to_owned());
+        env60.insert("HAYT_FPS_CAP".to_owned(), "60".to_owned());
+        let r60 = resolve(&ResolveInput { host: host.clone(), explicit_env: env60, ..Default::default() });
+        assert_eq!(r60.get("HAYT_METALFX_FG"), "redstone");
+        assert_eq!(r60.get("HAYT_FG_MULTIPLIER"), "2");
+        assert_eq!(r60.get("HAYT_FRAME_RATE"), "30");
+
+        // 80 FPS with 2x paces native 40 FPS.
+        let mut env80 = BTreeMap::new();
+        env80.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env80.insert("HAYT_FPS_CAP".to_owned(), "80".to_owned());
+        let r80 = resolve(&ResolveInput { host: host.clone(), explicit_env: env80, ..Default::default() });
+        assert_eq!(r80.get("HAYT_FRAME_RATE"), "40");
+        assert_eq!(r80.get("HAYT_FG_MULTIPLIER"), "2");
+
+        // 90 FPS with 4x clamps to 3x @ 30 native; with 2x paces 45 native.
+        let mut env90_4 = BTreeMap::new();
+        env90_4.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env90_4.insert("HAYT_FG_MULTIPLIER".to_owned(), "4".to_owned());
+        env90_4.insert("HAYT_FPS_CAP".to_owned(), "90".to_owned());
+        let r90_4 = resolve(&ResolveInput { host: host.clone(), explicit_env: env90_4, ..Default::default() });
+        assert_eq!(r90_4.get("HAYT_FG_MULTIPLIER"), "3");
+        assert_eq!(r90_4.get("HAYT_FRAME_RATE"), "30");
+
+        let mut env90_2 = BTreeMap::new();
+        env90_2.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env90_2.insert("HAYT_FG_MULTIPLIER".to_owned(), "2".to_owned());
+        env90_2.insert("HAYT_FPS_CAP".to_owned(), "90".to_owned());
+        let r90_2 = resolve(&ResolveInput { host: host.clone(), explicit_env: env90_2, ..Default::default() });
+        assert_eq!(r90_2.get("HAYT_FG_MULTIPLIER"), "2");
+        assert_eq!(r90_2.get("HAYT_FRAME_RATE"), "45");
+
+        // 120 FPS keeps 2x/3x/4x at 60/40/30 native.
+        for (mult, want_native) in [("2", "60"), ("3", "40"), ("4", "30")] {
+            let mut env120 = BTreeMap::new();
+            env120.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+            env120.insert("HAYT_FG_MULTIPLIER".to_owned(), mult.to_owned());
+            env120.insert("HAYT_FPS_CAP".to_owned(), "120".to_owned());
+            let r120 = resolve(&ResolveInput { host: host.clone(), explicit_env: env120, ..Default::default() });
+            assert_eq!(r120.get("HAYT_FG_MULTIPLIER"), mult);
+            assert_eq!(r120.get("HAYT_FRAME_RATE"), want_native);
+        }
+
+        // 60 FPS with FG explicitly off stays native 60.
+        let mut env_nofg = BTreeMap::new();
+        env_nofg.insert("HAYT_METALFX_FG".to_owned(), "0".to_owned());
+        env_nofg.insert("HAYT_FPS_CAP".to_owned(), "60".to_owned());
+        let r_nofg = resolve(&ResolveInput { host: host.clone(), explicit_env: env_nofg, ..Default::default() });
+        assert_eq!(r_nofg.get("HAYT_METALFX_FG"), "0");
+        assert_eq!(r_nofg.get("HAYT_FRAME_RATE"), "60");
+
+        // Explicit HAYT_FRAME_RATE takes precedence over HAYT_FPS_CAP.
+        let mut env_explicit = BTreeMap::new();
+        env_explicit.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env_explicit.insert("HAYT_FPS_CAP".to_owned(), "60".to_owned());
+        env_explicit.insert("HAYT_FRAME_RATE".to_owned(), "45".to_owned());
+        let r_exp = resolve(&ResolveInput { host: host.clone(), explicit_env: env_explicit, ..Default::default() });
+        assert_eq!(r_exp.get("HAYT_FRAME_RATE"), "45");
+        assert_eq!(r_exp.get("HAYT_METALFX_FG"), "redstone");
+
+        // Invalid HAYT_FPS_CAP falls back to 0 with warning.
+        for bad_val in ["5", "abc"] {
+            let mut env_bad = BTreeMap::new();
+            env_bad.insert("HAYT_FPS_CAP".to_owned(), bad_val.to_owned());
+            let r_bad = resolve(&ResolveInput { host: host.clone(), explicit_env: env_bad, ..Default::default() });
+            assert_eq!(r_bad.get("HAYT_FPS_CAP"), "0", "bad_val={bad_val:?}");
+            assert!(matches!(r_bad.entries["HAYT_FPS_CAP"].source, ValueSource::Fallback(_)));
+        }
+    }
+
+    #[test]
+    fn no_rt_auto_enables_probe_ray_init_unless_overridden() {
+        let host = HostCaps {
+            gpu_family: 9,
+            ram_gb: 64,
+            macos_major: 27,
+            ..HostCaps::default()
+        };
+
+        let mut no_rt = BTreeMap::new();
+        no_rt.insert("HAYT_RAYS".to_owned(), "0".to_owned());
+        let r_nort = resolve(&ResolveInput { host: host.clone(), explicit_env: no_rt, ..Default::default() });
+        assert_eq!(r_nort.get("HAYT_METAL_INIT_PROBE_RAYS"), "1");
+
+        let mut no_rt_off = BTreeMap::new();
+        no_rt_off.insert("HAYT_RAYS".to_owned(), "0".to_owned());
+        no_rt_off.insert("HAYT_METAL_INIT_PROBE_RAYS".to_owned(), "0".to_owned());
+        let r_off = resolve(&ResolveInput { host: host.clone(), explicit_env: no_rt_off, ..Default::default() });
+        assert_eq!(r_off.get("HAYT_METAL_INIT_PROBE_RAYS"), "0");
+
+        let mut rt_on = BTreeMap::new();
+        rt_on.insert("HAYT_RAYS".to_owned(), "1".to_owned());
+        let r_rt = resolve(&ResolveInput { host, explicit_env: rt_on, ..Default::default() });
+        assert_eq!(r_rt.get("HAYT_METAL_INIT_PROBE_RAYS"), "");
     }
 }

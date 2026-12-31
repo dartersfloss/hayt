@@ -58,6 +58,14 @@ pub const REDSTONE_NEURAL_ON: u64 = 1;
 pub const REDSTONE_NEURAL_FORCE: u64 = 2;
 pub const REDSTONE_NEURAL_WORKER: u64 = 3;
 
+/// Effective native frame-rate limit (`10..=240`, else `0`) encoded in `reserved[0]` byte 5.
+pub const FRAME_RATE_SHIFT: u32 = 40;
+pub const FRAME_RATE_MASK: u64 = 0xff;
+
+/// Player-facing displayed frame-rate cap (`10..=240`, else `0`) encoded in `reserved[0]` byte 6.
+pub const FPS_CAP_SHIFT: u32 = 48;
+pub const FPS_CAP_MASK: u64 = 0xff;
+
 /// Typed resolved Metal bridge configuration transferred across the Wine Unix
 /// call boundary once right before `Call::Init`.
 #[repr(C)]
@@ -233,10 +241,20 @@ impl BridgeConfig {
             Some(s) if s == "3" || s.eq_ignore_ascii_case("worker") => REDSTONE_NEURAL_WORKER,
             _ => REDSTONE_NEURAL_OFF,
         };
+        let fps_in_range = |k: &str| {
+            get(k)
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|v| (10..=240).contains(v))
+                .unwrap_or(0)
+        };
+        let frame_rate = fps_in_range("HAYT_FRAME_RATE");
+        let fps_cap = fps_in_range("HAYT_FPS_CAP");
         let fg_packed = (fg_kind & FG_KIND_MASK)
             | ((fg_multiplier & FG_MULTIPLIER_MASK) << FG_MULTIPLIER_SHIFT)
             | ((fg_pacing & FG_PACING_MASK) << FG_PACING_SHIFT)
-            | ((redstone_neural & REDSTONE_NEURAL_MASK) << REDSTONE_NEURAL_SHIFT);
+            | ((redstone_neural & REDSTONE_NEURAL_MASK) << REDSTONE_NEURAL_SHIFT)
+            | ((frame_rate & FRAME_RATE_MASK) << FRAME_RATE_SHIFT)
+            | ((fps_cap & FPS_CAP_MASK) << FPS_CAP_SHIFT);
         Self {
             version: BRIDGE_CONFIG_VERSION,
             size_bytes: size_of::<Self>() as u64,
@@ -300,6 +318,18 @@ impl BridgeConfig {
     /// Returns the packed Redstone ANE execution mode (`REDSTONE_NEURAL_*`).
     pub fn redstone_neural(&self) -> u64 {
         (self.reserved[0] >> REDSTONE_NEURAL_SHIFT) & REDSTONE_NEURAL_MASK
+    }
+
+    /// Returns the packed effective native frame-rate limit (`10..=240`, or `0` for uncapped).
+    pub fn frame_rate(&self) -> u64 {
+        let v = (self.reserved[0] >> FRAME_RATE_SHIFT) & FRAME_RATE_MASK;
+        if (10..=240).contains(&v) { v } else { 0 }
+    }
+
+    /// Returns the packed displayed frame-rate cap (`10..=240`, or `0` for uncapped).
+    pub fn fps_cap(&self) -> u64 {
+        let v = (self.reserved[0] >> FPS_CAP_SHIFT) & FPS_CAP_MASK;
+        if (10..=240).contains(&v) { v } else { 0 }
     }
 
     /// Canonical layout table (`field=offset`) compared by `tools/tests/bridge-abi-parity.sh`.
@@ -487,6 +517,32 @@ mod tests {
             assert_eq!(cfg.fg_pacing(), FG_PACING_ON, "raw={raw:?}");
             assert_eq!(cfg.redstone_neural(), expected, "raw={raw:?}");
         }
+    }
+
+    #[test]
+    fn bridge_config_packs_frame_rate_and_fps_cap_without_clobbering_flags() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env.insert("HAYT_FG_MULTIPLIER".to_owned(), "3".to_owned());
+        env.insert("HAYT_FG_PACING".to_owned(), "on".to_owned());
+        env.insert("HAYT_REDSTONE_NEURAL".to_owned(), "worker".to_owned());
+        env.insert("HAYT_FRAME_RATE".to_owned(), "30".to_owned());
+        env.insert("HAYT_FPS_CAP".to_owned(), "90".to_owned());
+        let mut cfg = BridgeConfig::from_env_map(&env);
+        cfg.set_redstone_math(REDSTONE_MATH_M5);
+        assert_eq!(cfg.reserved[0] & FG_KIND_MASK, FG_KIND_REDSTONE);
+        assert_eq!((cfg.reserved[0] >> REDSTONE_MATH_SHIFT) & REDSTONE_MATH_MASK, REDSTONE_MATH_M5);
+        assert_eq!(cfg.fg_multiplier(), 3);
+        assert_eq!(cfg.fg_pacing(), FG_PACING_ON);
+        assert_eq!(cfg.redstone_neural(), REDSTONE_NEURAL_WORKER);
+        assert_eq!(cfg.frame_rate(), 30);
+        assert_eq!(cfg.fps_cap(), 90);
+
+        env.insert("HAYT_FRAME_RATE".to_owned(), "5".to_owned());
+        env.insert("HAYT_FPS_CAP".to_owned(), "300".to_owned());
+        let clamped = BridgeConfig::from_env_map(&env);
+        assert_eq!(clamped.frame_rate(), 0);
+        assert_eq!(clamped.fps_cap(), 0);
     }
 
     #[test]
