@@ -106,7 +106,27 @@ int main(void)
         int level = hud_read_thermal_level();
         check(level >= 0 && level <= 4, "live hud_read_thermal_level() in [0, 4]");
 
-        // 3. Rasterize 5 HUD states at 2x Retina scale
+        // 2b. Verify plain-language shader caching row formatting and big-batch ETA gating
+        {
+            char l[40], r[32];
+            hud_format_compiling_row(l, sizeof(l), r, sizeof(r), 12, 5.0);
+            check(strcmp(l, "Caching shaders · 12 left") == 0, "small burst left label");
+            check(strcmp(r, "Temp FPS dip") == 0, "small burst omits ETA");
+
+            hud_format_compiling_row(l, sizeof(l), r, sizeof(r), 120, 0.0);
+            check(strcmp(l, "Caching shaders · 120 left") == 0, "big batch unmeasured left label");
+            check(strcmp(r, "Temp FPS dip") == 0, "big batch without rate omits ETA");
+
+            hud_format_compiling_row(l, sizeof(l), r, sizeof(r), 120, 4.0);
+            check(strcmp(l, "Caching shaders · 120 left") == 0, "big batch left label");
+            check(strcmp(r, "Temp FPS dip · ~0:30") == 0, "big batch with rate shows rough ETA");
+
+            hud_format_compiling_row(l, sizeof(l), r, sizeof(r), 0, 4.0);
+            check(strcmp(l, "Caching shaders · done") == 0, "done tail left label");
+            check(strcmp(r, "Saved") == 0, "done tail right label");
+        }
+
+        // 3. Rasterize HUD states at 2x Retina scale
         const char *out_dir = getenv("HAYT_HUD_TEST_OUT");
         if (out_dir && *out_dir) {
             [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:out_dir]
@@ -169,9 +189,14 @@ int main(void)
         strcpy(s5.upscale_str, "BILINEAR");
         s5.upscale_style = HUD_UPSCALE_STYLE_NEUTRAL;
         strcpy(s5.runtime_str, "FEX");
-        strcpy(s5.pipe_left_str, "Pipelines 42 left · 180 done");
-        strcpy(s5.pipe_right_str, "0:14 · ETA 0:04");
+        hud_format_compiling_row(s5.pipe_left_str, sizeof(s5.pipe_left_str),
+                                 s5.pipe_right_str, sizeof(s5.pipe_right_str), 42, 5.0);
         test_state("hud-compiling", &s5);
+
+        struct hud_state s5b = s5;
+        hud_format_compiling_row(s5b.pipe_left_str, sizeof(s5b.pipe_left_str),
+                                 s5b.pipe_right_str, sizeof(s5b.pipe_right_str), 142, 7.8);
+        test_state("hud-compiling-big-batch", &s5b);
 
         struct hud_state s6 = s3;
         s6.fg_rs_mult = 4;

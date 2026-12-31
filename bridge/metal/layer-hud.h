@@ -485,6 +485,39 @@ static void hud_draw_line(CGContextRef ctx, CTLineRef line, CGFloat x, CGFloat y
     CTLineDraw(line, ctx);
 }
 
+// Plain-language shader-caching row for the in-game FPS HUD.
+// Only appends a rough ETA on large batches (>= 50 queued) once a stable rate exists.
+static void hud_format_compiling_row(
+    char *left, size_t left_sz,
+    char *right, size_t right_sz,
+    uint64_t pipes_left, double rate)
+{
+    if (pipes_left == 0) {
+        snprintf(left, left_sz, "Caching shaders · done");
+        snprintf(right, right_sz, "Saved");
+        return;
+    }
+    snprintf(left, left_sz, "Caching shaders · %llu left", (unsigned long long)pipes_left);
+    if (pipes_left >= 50 && rate > 0.01) {
+        uint64_t s = (uint64_t)((double)pipes_left / rate);
+        if (s < 1) s = 1;
+        char eta[16];
+        if (s >= 3600) {
+            snprintf(eta, sizeof(eta), "%llu:%02llu:%02llu",
+                     (unsigned long long)(s / 3600),
+                     (unsigned long long)((s / 60) % 60),
+                     (unsigned long long)(s % 60));
+        } else {
+            snprintf(eta, sizeof(eta), "%llu:%02llu",
+                     (unsigned long long)(s / 60),
+                     (unsigned long long)(s % 60));
+        }
+        snprintf(right, right_sz, "Temp FPS dip · ~%s", eta);
+    } else {
+        snprintf(right, right_sz, "Temp FPS dip");
+    }
+}
+
 // Rasterize the modern dark-glass Retina FPS/Heat/ms HUD pill into premultiplied BGRA8 pixels.
 // Pure C/CoreGraphics/CoreText: zero AppKit window or main-thread requirements.
 static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, uint32_t *out_w, uint32_t *out_h)
@@ -1254,24 +1287,16 @@ static id<MTLTexture> update_fps_hud(
     if (compiling && sess_start != 0) {
         st.compiling = 1;
         u64 done_s = pipes_done > sess_done0 ? pipes_done - sess_done0 : 0;
-        snprintf(st.pipe_left_str, sizeof(st.pipe_left_str), "Pipelines %llu left · %llu done",
-                 (unsigned long long)pipes_left, (unsigned long long)done_s);
-        u64 spent = (now - sess_start) / 1000000000ull;
         double rate = 0.0;
         if (rate_n >= 4) {
             int newest = (rate_head + 47) % 48, oldest = (rate_head + 48 - rate_n) % 48;
             double dt = (double)(rate_t[newest] - rate_t[oldest]) * 1e-9;
             if (dt > 0.5 && rate_d[newest] >= rate_d[oldest]) rate = (double)(rate_d[newest] - rate_d[oldest]) / dt;
         }
-        char eta[16];
-        if (pipes_left == 0) snprintf(eta, sizeof(eta), "0:00");
-        else if (rate > 0.01) {
-            u64 s = (u64)((double)pipes_left / rate);
-            if (s >= 6000) snprintf(eta, sizeof(eta), "%llu:%02llu:%02llu", s / 3600, s / 60 % 60, s % 60);
-            else snprintf(eta, sizeof(eta), "%llu:%02llu", s / 60, s % 60);
-        } else snprintf(eta, sizeof(eta), "--:--");
-        snprintf(st.pipe_right_str, sizeof(st.pipe_right_str), "%llu:%02llu · ETA %s",
-                 (unsigned long long)(spent / 60), (unsigned long long)(spent % 60), eta);
+        hud_format_compiling_row(
+            st.pipe_left_str, sizeof(st.pipe_left_str),
+            st.pipe_right_str, sizeof(st.pipe_right_str),
+            pipes_left, rate);
         u64 all = done_s + pipes_left;
         double frac = all ? ((double)done_s / (double)all) : 1.0;
         st.bar_permille = (int)lrint(frac * 1000.0);
