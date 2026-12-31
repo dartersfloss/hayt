@@ -214,6 +214,13 @@ struct MemoryFitCard: View {
     @ViewState private var expanded = false
     @ViewState private var copiedManifest = false
 
+    static func hasAlert(config: EffectiveConfig, memoryWarning: MemoryHeadroomWarning?) -> Bool {
+        guard let est = config.memory_estimate else { return false }
+        return memoryWarning != nil
+            || (!est.advice.isEmpty && (est.isExceeds || est.isRisky))
+            || HardwareFitAdvisory.evaluate(config: config) != nil
+    }
+
     @ViewBuilder
     private func advisoryBanners(
         est: EffectiveConfig.MemoryEstimate,
@@ -322,19 +329,14 @@ struct MemoryFitCard: View {
         let staticSeriesSFallback = config.host.ram_gb <= 18 ? "16gb-safe" : "series-s-1080p-rt"
 
         if alertsOnly {
-            if let est {
-                let hasAlert = memoryWarning != nil
-                    || (!est.advice.isEmpty && (est.isExceeds || est.isRisky))
-                    || HardwareFitAdvisory.evaluate(config: config) != nil
-                if hasAlert {
-                    VStack(alignment: .leading, spacing: 8) {
-                        advisoryBanners(
-                            est: est,
-                            tint: tint,
-                            isSeriesX: isSeriesX,
-                            staticSeriesSFallback: staticSeriesSFallback
-                        )
-                    }
+            if let est, Self.hasAlert(config: config, memoryWarning: memoryWarning) {
+                VStack(alignment: .leading, spacing: 8) {
+                    advisoryBanners(
+                        est: est,
+                        tint: tint,
+                        isSeriesX: isSeriesX,
+                        staticSeriesSFallback: staticSeriesSFallback
+                    )
                 }
             }
         } else {
@@ -521,7 +523,7 @@ struct MemoryFitCard: View {
     }
 }
 
-struct HeaderMemoryPill: View {
+struct HeaderMemoryBar: View {
     let config: EffectiveConfig
     let lastPeakRAMGB: Double?
     let memorySnapshot: HostMemorySnapshot
@@ -535,66 +537,115 @@ struct HeaderMemoryPill: View {
         let est = config.memory_estimate
         let tint = est.map(memoryFitTint) ?? ibad
         let hasAlert = memoryWarning != nil || (est?.overflowMB ?? 0) > 0 || memorySnapshot.pressure != .normal
-        let labelText: String = {
-            if let est {
-                let shortRange = est.rangeLabel.replacingOccurrences(of: " GB", with: "")
-                return "\(shortRange) / \(config.host.ram_gb) GB"
-            }
-            return "\(config.host.ram_gb) GB"
-        }()
 
-        Button {
-            showPopover.toggle()
-        } label: {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(tint)
-                    .frame(width: 7, height: 7)
-                Text(labelText)
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.90))
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Circle().fill(tint).frame(width: 8, height: 8)
+                Text(est?.fitHeadline(chipName: MacHardware.chipName, ramGB: config.host.ram_gb) ?? "Tuned for this Mac")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.95))
                     .lineLimit(1)
-                if hasAlert {
-                    Image(systemName: isMemoryHardBlocked ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(isMemoryHardBlocked ? coralAlert : tint)
-                } else if memorySnapshot.lowPowerMode {
-                    Image(systemName: "battery.25")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(spiceGlow)
+                Spacer(minLength: 8)
+                if let est {
+                    Text(est.rangeLabel)
+                        .font(.system(.caption, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(tint)
                 }
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
+                Button {
+                    showPopover.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("Breakdown")
+                        Image(systemName: showPopover ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(basaltRaised, in: Capsule())
-            .overlay(Capsule().stroke(hasAlert ? tint.opacity(0.45) : .white.opacity(0.08), lineWidth: 1))
-        }
-        .buttonStyle(.plain)
-        .help("Estimated memory usage vs unified RAM — click for full breakdown")
-        .popover(isPresented: $showPopover, arrowEdge: .bottom) {
-            MemoryFitCard(
-                config: config,
-                lastPeakRAMGB: lastPeakRAMGB,
-                memorySnapshot: memorySnapshot,
-                memoryWarning: memoryWarning,
-                isMemoryHardBlocked: isMemoryHardBlocked,
-                compact: false,
-                initiallyExpanded: true,
-                onSwitchProfile: { id in
-                    showPopover = false
-                    onSwitchProfile(id)
-                },
-                onOpenAdvanced: {
-                    showPopover = false
-                    onOpenAdvanced()
                 }
-            )
-            .frame(width: 480)
-            .padding(12)
+                .buttonStyle(.plain)
+                .popover(isPresented: $showPopover, arrowEdge: .bottom) {
+                    MemoryFitCard(
+                        config: config,
+                        lastPeakRAMGB: lastPeakRAMGB,
+                        memorySnapshot: memorySnapshot,
+                        memoryWarning: memoryWarning,
+                        isMemoryHardBlocked: isMemoryHardBlocked,
+                        compact: false,
+                        initiallyExpanded: true,
+                        onSwitchProfile: { id in
+                            showPopover = false
+                            onSwitchProfile(id)
+                        },
+                        onOpenAdvanced: {
+                            showPopover = false
+                            onOpenAdvanced()
+                        }
+                    )
+                    .frame(width: 480)
+                    .padding(12)
+                }
+            }
+
+            if let est {
+                let liveAvailGB: Double? = (memorySnapshot.physicalBytes > 0 && memorySnapshot.usedBytes > 0)
+                    ? memorySnapshot.availableGB
+                    : nil
+                MemoryRangeBar(estimate: est, tint: tint, availableGB: liveAvailGB)
+                    .frame(height: 9)
+
+                HStack(spacing: 8) {
+                    Text(String(format: "GPU limit: %.1f GB · Unified RAM: %d GB", est.effectiveBudgetGB, config.host.ram_gb))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if est.overflowMB > 0 {
+                        TelemetryChip(
+                            text: est.isExceeds
+                                ? String(format: "+%.1f GB over limit — likely to crash", est.overflowGB)
+                                : String(format: "+%.1f GB over limit at peak", est.overflowGB),
+                            icon: est.isExceeds ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill",
+                            tint: coralAlert
+                        )
+                    }
+                    if memorySnapshot.pressure != .normal {
+                        TelemetryChip(
+                            text: memorySnapshot.pressure.label,
+                            icon: "exclamationmark.triangle.fill",
+                            tint: memorySnapshot.pressure == .critical ? coralAlert : spiceGlow
+                        )
+                    }
+                    if memorySnapshot.lowPowerMode {
+                        TelemetryChip(
+                            text: "Low Power Mode",
+                            icon: "battery.25",
+                            tint: spiceGlow
+                        )
+                        .help("macOS Low Power Mode is on and will throttle CPU and GPU clocks. Turn it off in System Settings → Battery for full performance.")
+                    }
+                    Spacer(minLength: 4)
+                    if let lastPeakRAMGB, lastPeakRAMGB > 0 {
+                        TelemetryChip(text: String(format: "Last peak: %.1f GB", lastPeakRAMGB), icon: "memorychip")
+                    }
+                }
+            }
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(basalt, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(
+                    LinearGradient(
+                        colors: hasAlert
+                            ? [tint.opacity(0.42), tint.opacity(0.22)]
+                            : [.white.opacity(0.10), .white.opacity(0.03)],
+                        startPoint: .top, endPoint: .bottom
+                    ),
+                    lineWidth: 1
+                )
+        )
+        .shadow(color: .black.opacity(0.20), radius: 8, x: 0, y: 3)
     }
 }
 

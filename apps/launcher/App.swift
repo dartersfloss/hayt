@@ -254,7 +254,7 @@ struct Launcher: View {
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 32).padding(.top, 20).padding(.bottom, 28)
+                            .padding(.horizontal, 32).padding(.top, 14).padding(.bottom, 28)
                         }
                     }
                     .id(page)
@@ -609,22 +609,50 @@ struct Launcher: View {
     }
 
     var header: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 10) {
-                    Text(page.rawValue).font(.system(size: 26, weight: .bold))
-                    if s.profile.isolated {
-                        TelemetryChip(text: "Separate profile", icon: "person.crop.circle", tint: ibad)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 10) {
+                        Text(page.rawValue).font(.system(size: 26, weight: .bold))
+                        if s.profile.isolated {
+                            TelemetryChip(text: "Separate profile", icon: "person.crop.circle", tint: ibad)
+                        }
+                    }
+                    Text(page.subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                }
+                .id(page)
+                .transition(.opacity)
+                .animation(.easeInOut(duration: 0.16), value: page)
+                Spacer()
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("Find a setting", text: $globalSearch)
+                        .textFieldStyle(.plain)
+                        .font(.callout)
+                        .frame(width: 155)
+                    if !globalSearch.isEmpty {
+                        Button { globalSearch = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                Text(page.subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(basaltRaised, in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.08), lineWidth: 1))
+                if page != .troubleshoot && page != .session && page != .presets && page != .play {
+                    Button("Reset all") { reset = true }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                }
             }
-            .id(page)
-            .transition(.opacity)
-            .animation(.easeInOut(duration: 0.16), value: page)
-            Spacer()
             if let cfg = s.effectiveConfig {
-                HeaderMemoryPill(
+                HeaderMemoryBar(
                     config: cfg,
                     lastPeakRAMGB: s.lastSessionPeakRAMGB,
                     memorySnapshot: s.memorySnapshot,
@@ -634,34 +662,8 @@ struct Launcher: View {
                     onOpenAdvanced: { navigate(to: .advanced) }
                 )
             }
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextField("Find a setting", text: $globalSearch)
-                    .textFieldStyle(.plain)
-                    .font(.callout)
-                    .frame(width: 155)
-                if !globalSearch.isEmpty {
-                    Button { globalSearch = "" } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(basaltRaised, in: Capsule())
-            .overlay(Capsule().stroke(.white.opacity(0.08), lineWidth: 1))
-            if page != .troubleshoot && page != .session && page != .presets && page != .play {
-                Button("Reset all") { reset = true }
-                    .buttonStyle(.link)
-                    .font(.caption)
-            }
         }
-        .padding(.top, 34).padding(.horizontal, 32).padding(.bottom, 16)
+        .padding(.top, 18).padding(.horizontal, 32).padding(.bottom, 12)
     }
 
     func triggerPrimaryAction() {
@@ -709,7 +711,8 @@ struct Launcher: View {
         let changedCount = s.settings.modifiedCount(in: allGraphics)
         let screenEffectChanges = s.settings.modifiedCount(in: screenEffects)
         return Group {
-            if let cfg = s.effectiveConfig {
+            if let cfg = s.effectiveConfig,
+               MemoryFitCard.hasAlert(config: cfg, memoryWarning: s.activeMemoryWarning) {
                 MemoryFitCard(
                     config: cfg,
                     lastPeakRAMGB: s.lastSessionPeakRAMGB,
@@ -1292,22 +1295,21 @@ struct Launcher: View {
                         }
                     }
                 }
-                VStack(alignment: .leading, spacing: 12) {
-                    if let cfg = s.effectiveConfig {
-                        MemoryFitCard(
-                            config: cfg,
-                            lastPeakRAMGB: s.lastSessionPeakRAMGB,
-                            memorySnapshot: s.memorySnapshot,
-                            memoryWarning: s.activeMemoryWarning,
-                            isMemoryHardBlocked: s.isMemoryHardBlocked,
-                            compact: true,
-                            alertsOnly: true,
-                            onSwitchProfile: switchPreset,
-                            onOpenAdvanced: { navigate(to: .advanced) }
-                        )
-                    }
-                    PresetStrip(s: s, compact: true, onSelectCustom: openGraphicsCustom, onMoreGraphics: openGraphicsDisplay)
+                if let cfg = s.effectiveConfig,
+                   MemoryFitCard.hasAlert(config: cfg, memoryWarning: s.activeMemoryWarning) {
+                    MemoryFitCard(
+                        config: cfg,
+                        lastPeakRAMGB: s.lastSessionPeakRAMGB,
+                        memorySnapshot: s.memorySnapshot,
+                        memoryWarning: s.activeMemoryWarning,
+                        isMemoryHardBlocked: s.isMemoryHardBlocked,
+                        compact: true,
+                        alertsOnly: true,
+                        onSwitchProfile: switchPreset,
+                        onOpenAdvanced: { navigate(to: .advanced) }
+                    )
                 }
+                PresetStrip(s: s, compact: true, onSelectCustom: openGraphicsCustom, onMoreGraphics: openGraphicsDisplay)
                 if s.showsMetalWatchCallout {
                     Panel {
                         VStack(alignment: .leading, spacing: 10) {
