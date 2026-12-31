@@ -96,7 +96,7 @@ struct CommunityPresets: View {
             id: "perf",
             title: "Performance & Lightweight",
             items: [
-                .init(id: "default", title: "Auto", subtitle: "Tuned automatically for your Mac’s chip, RAM, and cooling.", resolution: "Auto", lighting: "Auto", isRT: false, minRAMGB: nil),
+                .init(id: "default", title: "Auto", subtitle: "Tuned automatically for your Mac’s chip, RAM, and cooling.", resolution: "Mac-tuned", lighting: "", isRT: false, minRAMGB: nil),
                 .init(id: "16gb-safe", title: "16 GB Safe", subtitle: "Lowest memory footprint for 16 GB Macs.", resolution: "720p / 1080p", lighting: "No RT", isRT: false, minRAMGB: nil),
                 .init(id: "max-fps-720p", title: "Max FPS 720p", subtitle: "Highest frame rates for lightweight and fanless Macs.", resolution: "720p", lighting: "No RT", isRT: false, minRAMGB: nil),
                 .init(id: "max-fps-1080p", title: "Max FPS 1080p", subtitle: "High frame rates at 1080p with stand-in lighting.", resolution: "1080p", lighting: "No RT", isRT: false, minRAMGB: nil),
@@ -149,29 +149,33 @@ struct CommunityPresets: View {
                                 HStack(spacing: 6) {
                                     Text(item.title)
                                         .font(.subheadline.weight(.semibold))
-                                    Text(item.resolution)
-                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 6).padding(.vertical, 1)
-                                        .background(basaltRaised, in: Capsule())
-                                    Text(item.lighting)
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(item.isRT ? ibad : .secondary)
-                                        .padding(.horizontal, 6).padding(.vertical, 1)
-                                        .background((item.isRT ? ibad : Color.white).opacity(0.10), in: Capsule())
+                                    if !item.resolution.isEmpty {
+                                        Text(item.resolution)
+                                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
+                                    }
+                                    if !item.lighting.isEmpty {
+                                        Text(item.lighting)
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(item.isRT ? ibad : .secondary)
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background((item.isRT ? ibad : Color.white).opacity(0.10), in: RoundedRectangle(cornerRadius: 4))
+                                    }
                                     if let minRAM = item.minRAMGB, overRAM {
                                         Text("Needs \(minRAM)+ GB")
-                                            .font(.system(size: 10, weight: .semibold))
+                                            .font(.system(size: 10, weight: .medium))
                                             .foregroundStyle(coralAlert)
-                                            .padding(.horizontal, 6).padding(.vertical, 1)
-                                            .background(coralAlert.opacity(0.12), in: Capsule())
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(coralAlert.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
                                     }
                                     if isActive {
                                         Text("Active")
-                                            .font(.system(size: 10, weight: .semibold))
+                                            .font(.system(size: 10, weight: .medium))
                                             .foregroundStyle(spiceGlow)
-                                            .padding(.horizontal, 6).padding(.vertical, 1)
-                                            .background(spice.opacity(0.14), in: Capsule())
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(spice.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
                                     }
                                 }
                                 Text(item.subtitle)
