@@ -148,6 +148,9 @@ pub(crate) enum Indirect<'a> {
     Dispatch { pipeline: Handle, threads: [u64; 3], heaps: (Handle, Handle), arguments: &'a [u8] },
     Mesh { threads: [u64; 3] },
     Geometry { sizes: GeometrySizes, indices: Option<GeometryIndices> },
+    /// Rectangle lists of three vertices each completed by the vertex shader
+    /// into six triangle vertices (`HAYT_METAL_RECT_VERTEX=1`).
+    Rectangles,
 }
 
 /// A render pass attachment: texture, mip level, array slice, load (0 load,
@@ -866,6 +869,7 @@ impl Stream {
                 (2, [pipeline, heaps.0, heaps.1, 0, arguments.len() as u64, threads[0], threads[1], threads[2]])
             }
             Indirect::Mesh { threads } => (3, [threads[0], threads[1], threads[2], 0, 0, 0, 0, 0]),
+            Indirect::Rectangles => (0, [3, 1, 0, 0, 0, 0, 0, 0]),
             Indirect::Geometry { sizes, indices } => match indices {
                 None => (4, [sizes[0], sizes[1], sizes[2], 0, 0, 0, 0, 0]),
                 Some(i) => (5, [sizes[0], sizes[1], sizes[2], if i.wide { 2 } else { 1 }, i.address, 0, 0, 0]),

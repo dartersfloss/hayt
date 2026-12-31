@@ -72,6 +72,13 @@ Adapted code
   (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed for Hayt
   (including `K_RT_LANE=52`/`K_RT_JOIN=53` and `ResourceDescriptorHeap` ray-query
   join marking).
+- crates/hayt-shader/src/emit/bitcode/rect_vertices.rs,
+  crates/hayt-gpu/src/pipeline/metal.rs, crates/hayt-gpu/src/list/metal.rs,
+  and bridge/metal/clamp-source.h (`HAYT_METAL_RECT_VERTEX`): vertex-shader
+  completion of input-layout-free rectangle lists without geometry/mesh
+  emulation, adapted from earlier GPL-3.0-or-later compatibility-layer
+  projects (ZverDVD / `WinMac_M1_M2`), changed for Hayt's Direct-AIR 2.7
+  lowering and Metal 4 / Metal 3 command queues.
 
 Included third-party material
 -----------------------------

@@ -163,6 +163,7 @@ options! {
     meet_together,
     first_lane,
     typed_fuse,
+    rect_vertices,
     thread_counts,
     halves_whole_wave,
     halves_whole_wave_no_lds,

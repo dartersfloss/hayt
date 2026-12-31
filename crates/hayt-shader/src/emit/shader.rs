@@ -2,6 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
+use super::bitcode::rect_vertices::Output;
 use super::bitcode::{Attr, Md, Module, Ty, V, opt, pred};
 use super::container::{self, Binding, Psv, SigElement};
 use crate::native::HwStage;
@@ -15,6 +16,7 @@ thread_local! {
     static MEET_TOGETHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FIRST_LANE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TYPED_FUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECT_VERTICES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(test)]
     pub(crate) static LOST_DISCARD: std::cell::Cell<(bool, usize, usize)> = const { std::cell::Cell::new((false, 0, 0)) };
 }
@@ -40,6 +42,7 @@ bool_scope!(NoLoopDiscardScope, NO_LOOP_DISCARD);
 bool_scope!(MeetTogetherScope, MEET_TOGETHER);
 bool_scope!(FirstLaneScope, FIRST_LANE);
 bool_scope!(TypedFuseScope, TYPED_FUSE);
+bool_scope!(RectVerticesScope, RECT_VERTICES);
 
 /// Gives the programs this thread makes the clean-up passes `passes`
 /// ([`opt`]; `emit::Options::shader_clean`) until it is dropped, when the
@@ -819,6 +822,37 @@ impl Shader {
         h
     }
 
+    /// Runs [`Module::complete_rectangles`] with this shader's signature when
+    /// eligible (`emit::Options::rect_vertices`).
+    fn complete_rectangles(&mut self) {
+        let Some(vertex) = self.inputs.iter().position(|e| e.kind == 1) else {
+            return;
+        };
+        if self.outputs.iter().any(|e| e.row.is_some() && e.half) {
+            return;
+        }
+        let outputs: Vec<Output> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.row.is_some())
+            .map(|(id, e)| Output {
+                id: id as u32,
+                cols: e.cols,
+                float: e.comp == 9,
+            })
+            .collect();
+        let position = self
+            .outputs
+            .iter()
+            .position(|e| e.kind == 3 && e.cols >= 2 && e.comp == 9 && e.row.is_some());
+        let Some(position) = position.and_then(|p| outputs.iter().position(|o| o.id as usize == p))
+        else {
+            return;
+        };
+        let _ = self.m.complete_rectangles(vertex as u32, &outputs, position);
+    }
+
     /// The finished container.
     pub fn finish(self) -> Vec<u8> {
         self.finish_with_air(0, false, false)
@@ -905,6 +939,15 @@ impl Shader {
         }
         if self.typed_fuse {
             self.m.typed_fuse();
+        }
+        if RECT_VERTICES.with(std::cell::Cell::get)
+            && fused_geom.is_none()
+            && !self.pixel
+            && self.threads.is_none()
+            && self.mesh.is_none()
+            && self.gs.is_none()
+        {
+            self.complete_rectangles();
         }
         // The flags of what lowering made, as the module writes it: what only
         // unread values or never-taken edges used is not written.

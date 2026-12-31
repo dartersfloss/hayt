@@ -826,6 +826,14 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     } else {
         key
     };
+    let key = if options.rect_vertices {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"rect vertices 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.agx_fast_valu {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -979,6 +987,8 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         meet_together: crate::mac_switches::meet_together(),
         first_lane: crate::mac_switches::first_lane(),
         typed_fuse: crate::mac_switches::typed_fuse(),
+        // Only for a vertex shader's second translation (`Shader::translate_rectangles`).
+        rect_vertices: false,
         descriptor_as_data: descriptor_as_data(),
         halves_whole_wave: crate::mac_switches::whole_wave(),
         // Per program (`host_shader_with`, `HAYT_HALVES_WHOLE_WAVE_LDS`).
@@ -2279,6 +2289,17 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 1));
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], None, 0));
+    }
+
+    #[test]
+    fn the_cache_keys_on_rect_vertices() {
+        let off = hayt_shader::emit::Options::default();
+        let on = hayt_shader::emit::Options { rect_vertices: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(hayt_shader::emit::Options { rect_vertices: false, ..off })
+        );
     }
 
     #[test]

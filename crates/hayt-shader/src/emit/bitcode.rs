@@ -12,6 +12,9 @@ use crate::structure::Map;
 /// Mac: the clean-up passes over a finished module, off
 /// unless `emit::Options::shader_clean` asks for them.
 pub(crate) mod opt;
+/// `emit::Options::rect_vertices` (`HAYT_METAL_RECT_VERTEX=1`): a vertex
+/// program that completes console rectangle lists directly.
+pub(crate) mod rect_vertices;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(pub(super) u32);

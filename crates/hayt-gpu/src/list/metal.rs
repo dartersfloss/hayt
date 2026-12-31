@@ -826,6 +826,10 @@ pub(crate) struct Recording {
     discarded_subres: Vec<(Handle, SubresRange)>,
     /// Active native Metal occlusion query (`HAYT_METAL_OCCLUSION=1`).
     active_occlusion: Option<(Handle, u32)>,
+    /// `HAYT_METAL_RECT_VERTEX=1`: set before a non-indexed rectangle-list draw
+    /// eligible for the pipeline's `rect_vertex` variant; `bind_draw_rects`
+    /// leaves it `true` only when that variant was actually bound.
+    rect_draw: bool,
 }
 
 impl Default for Recording {
@@ -890,6 +894,7 @@ impl Default for Recording {
             live_pass_writes: Vec::new(),
             discarded_subres: Vec::new(),
             active_occlusion: None,
+            rect_draw: false,
         }
     }
 }
@@ -2584,14 +2589,16 @@ impl Recording {
         }
         let mut ok_stages = true;
         let plain = self.grid_plain(p);
+        let mut rect =
+            std::mem::take(&mut self.rect_draw) && p.rect_vertex.is_some() && plain.is_none();
         for i in 0..n_stages {
             let stage = match p.stages[i].1 {
                 Visibility::Pixel => RenderStage::Fragment,
                 Visibility::Mesh => RenderStage::Mesh,
                 // Geometry emulation runs the vertex program as an object
                 // program (or mesh directly when fused under Direct-AIR).
-                _ if p.fused_geom && plain.is_none() => RenderStage::Mesh,
-                _ if p.geometry.is_some() && plain.is_none() => RenderStage::Object,
+                _ if p.fused_geom && plain.is_none() && !rect => RenderStage::Mesh,
+                _ if p.geometry.is_some() && plain.is_none() && !rect => RenderStage::Object,
                 _ => RenderStage::Vertex,
             };
             let entry = &mut stages[i];
@@ -2605,7 +2612,22 @@ impl Recording {
             self.stage_args = stages;
             return None;
         }
+        if rect && p.handle_for(&self.pass_formats) != p.handle {
+            rect = false;
+            let fallback_stage = if p.fused_geom {
+                RenderStage::Mesh
+            } else {
+                RenderStage::Object
+            };
+            for entry in &mut stages[..n_stages] {
+                if entry.0 == RenderStage::Vertex {
+                    entry.0 = fallback_stage;
+                }
+            }
+        }
+        self.rect_draw = rect;
         if !self.pass() {
+            self.rect_draw = false;
             self.stage_args = stages;
             return None;
         }
@@ -2643,7 +2665,11 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        let rpipe = plain.unwrap_or_else(|| p.handle_for(&self.pass_formats));
+        let rpipe = if rect {
+            p.rect_vertex.unwrap_or(p.handle)
+        } else {
+            plain.unwrap_or_else(|| p.handle_for(&self.pass_formats))
+        };
         if self.pass_rpipe != Some((rpipe, p.depth)) {
             s.render_pipeline(rpipe, p.depth);
             self.pass_rpipe = Some((rpipe, p.depth));
@@ -3430,6 +3456,15 @@ impl Recording {
         })
     }
 
+    /// `HAYT_METAL_RECT_VERTEX=1`: whether a non-indexed rectangle-list draw
+    /// may use the bound pipeline's vertex-completed rectangle variant.
+    fn rectangles_by_vertices(&self) -> bool {
+        self.topology == RECTANGLE_LIST
+            && crate::mac_switches::rect_vertex()
+            && crate::pipeline::metal_pipeline(self.pipeline as This)
+                .is_some_and(|p| p.rect_vertex.is_some())
+    }
+
     /// Whether the draw goes through the pipeline's geometry program (its
     /// sizes), the input being triangles: a rectangle list, or a triangle
     /// list for a pipeline that has one. `None` for other draws; a
@@ -3465,7 +3500,17 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
         let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
             return;
         };
-        if let Some(p) = r.bind_draw() {
+        r.rect_draw = geometry.is_some() && first.is_multiple_of(3) && r.rectangles_by_vertices();
+        let bound = r.bind_draw();
+        if std::mem::take(&mut r.rect_draw) {
+            if bound.is_some() && vertices >= 3 && instances > 0 {
+                r.current
+                    .stream
+                    .draw(3, first / 3 * 6, vertices / 3 * 6, instances, first_instance);
+            }
+            return;
+        }
+        if let Some(p) = bound {
             match geometry {
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
                 None => {
@@ -5461,8 +5506,12 @@ impl Recording {
             },
             _ => None,
         };
-        let Some(p) = self.bind_draw() else { return true };
+        self.rect_draw = kind == 0 && geometry.is_some() && self.rectangles_by_vertices();
+        let bound = self.bind_draw();
+        let rects = std::mem::take(&mut self.rect_draw);
+        let Some(p) = bound else { return true };
         let what = match (kind, geometry, primitive, index) {
+            _ if rects => Indirect::Rectangles,
             (0, Some(sizes), _, _) => Indirect::Geometry { sizes, indices: None },
             (1, Some(sizes), _, Some((_, _, gpu, wide, _, _))) => {
                 Indirect::Geometry { sizes, indices: Some(crate::metal::stream::GeometryIndices { wide, address: gpu }) }

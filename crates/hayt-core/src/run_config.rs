@@ -1183,6 +1183,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_SHADER_REPLACE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SHADER_REPLACE_DIR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_AIR_DIRECT", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_METAL_RECT_VERTEX", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: true },
     SettingSpec { key: "HAYT_AIR_WHY", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_AIR_BOUNDS_FOR", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_MAKEUP_FIX", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
@@ -4041,6 +4042,25 @@ mod tests {
         });
         assert!(!r2.has_conflicts());
         assert_eq!(r2.get("HAYT_MY_PR_EXPERIMENT"), "1");
+    }
+
+    #[test]
+    fn rect_vertex_leaves_default_env_and_shader_bitmask_unchanged() {
+        let base = resolve(&ResolveInput::default());
+        assert!(
+            !base.env_map().contains_key("HAYT_METAL_RECT_VERTEX"),
+            "unset HAYT_METAL_RECT_VERTEX must not leak into default env_map"
+        );
+        let empty = resolve(&ResolveInput {
+            explicit_env: BTreeMap::from([("HAYT_METAL_RECT_VERTEX".to_owned(), String::new())]),
+            ..Default::default()
+        });
+        assert_eq!(base.shader_option_bitmask(), empty.shader_option_bitmask());
+        let on = resolve(&ResolveInput {
+            explicit_env: BTreeMap::from([("HAYT_METAL_RECT_VERTEX".to_owned(), "1".to_owned())]),
+            ..Default::default()
+        });
+        assert_ne!(base.shader_option_bitmask(), on.shader_option_bitmask());
     }
 
     #[test]

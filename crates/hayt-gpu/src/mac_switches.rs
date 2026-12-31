@@ -401,6 +401,23 @@ pub(crate) fn air_bounds_check() -> bool {
     })
 }
 
+/// `HAYT_METAL_RECT_VERTEX=1` (off by default): eligible input-layout-free
+/// rectangle-list vertex shaders complete each rectangle directly into six
+/// triangle vertices instead of running geometry/mesh emulation.
+/// Adapted from earlier GPL-3.0-or-later compatibility-layer projects (see `NOTICE`).
+pub(crate) fn rect_vertex() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("HAYT_METAL_RECT_VERTEX").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "HAYT_METAL_RECT_VERTEX=1: rectangle lists are completed by their vertex programs and drawn as triangles"
+            );
+        }
+        on
+    })
+}
+
 /// Known title shaders that rely on D3D12/console zero-on-out-of-bounds buffer reads:
 /// - Two irradiance-cache compute shaders reading a sentinel out-of-range probe index
 ///   (avoids uninitialized memory polluting indirect bounce light in night/shaded scenes).
