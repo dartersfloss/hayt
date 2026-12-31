@@ -771,6 +771,7 @@ pub struct UserIntentProfile {
     pub upscaler: Option<String>,
     pub upscaler_mode: Option<String>,
     pub frame_generation: Option<bool>,
+    pub fg_ane: Option<String>,
     pub hdr: Option<bool>,
     pub lighting: Option<String>,
     pub crowd_density: Option<String>,
@@ -1545,6 +1546,15 @@ impl ResolvedConfig {
         let mut fg_low = 0i32;
         let mut fg_high = 0i32;
         let fg_on = self.get_bool("HAYT_METALFX_FG");
+        let fg_is_redstone = self
+            .get("HAYT_METALFX_FG")
+            .trim()
+            .eq_ignore_ascii_case("redstone");
+        let ane_mode = if fg_on && fg_is_redstone {
+            self.get("HAYT_REDSTONE_NEURAL").trim()
+        } else {
+            "0"
+        };
         if fg_on {
             if pixels <= px_1080p {
                 fg_low += 300;
@@ -1555,6 +1565,11 @@ impl ResolvedConfig {
             } else {
                 fg_low += 700;
                 fg_high += 1000;
+            }
+            // Out-of-process ANE worker marks host GPU fallback weights dormant while adding ~23 MB worker RSS.
+            if ane_mode == "3" {
+                fg_low = (fg_low - 150).max(120);
+                fg_high = (fg_high - 200).max(200);
             }
         }
         let fsr4_active = self.get_bool("HAYT_FSR4")
@@ -1571,21 +1586,25 @@ impl ResolvedConfig {
             }
         }
         if fg_low > 0 || fg_high > 0 {
-            let fg_is_redstone = self
-                .get("HAYT_METALFX_FG")
-                .trim()
-                .eq_ignore_ascii_case("redstone");
             let label = match (fg_on, fsr4_active) {
                 (true, true) => {
                     if fg_is_redstone {
-                        "AMD Redstone FG & FSR 4"
+                        match ane_mode {
+                            "3" => "AMD Redstone FG (ANE worker) & FSR 4",
+                            "1" | "2" => "AMD Redstone FG (ANE) & FSR 4",
+                            _ => "AMD Redstone FG & FSR 4",
+                        }
                     } else {
                         "Frame Generation & FSR 4"
                     }
                 }
                 (true, false) => {
                     if fg_is_redstone {
-                        "AMD Redstone Frame Generation"
+                        match ane_mode {
+                            "3" => "AMD Redstone FG (ANE worker)",
+                            "1" | "2" => "AMD Redstone FG (ANE)",
+                            _ => "AMD Redstone Frame Generation",
+                        }
                     } else {
                         "MetalFX Frame Generation"
                     }
@@ -2558,6 +2577,9 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         if let Some(v) = i.frame_generation {
             set(&mut entries, "HAYT_METALFX_FG", if v { "1" } else { "0" }, src.clone());
         }
+        if let Some(v) = &i.fg_ane {
+            set(&mut entries, "HAYT_REDSTONE_NEURAL", v, src.clone());
+        }
         if let Some(v) = i.hdr {
             set(&mut entries, "HAYT_HDR", if v { "1" } else { "0" }, src.clone());
         }
@@ -3115,6 +3137,26 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         if norm != raw_ane && !matches!(entries["HAYT_REDSTONE_NEURAL"].source, ValueSource::Fallback(_)) {
             set(&mut entries, "HAYT_REDSTONE_NEURAL", norm, src);
         }
+    }
+    // Profile/policy-level ANE offload is only enabled on Apple 9+ when Redstone FG
+    // is active; explicit user overrides still go through normal validation below.
+    if (!fg_is_redstone || h.gpu_family <= 8)
+        && entries.get("HAYT_REDSTONE_NEURAL").is_some_and(|e| {
+            e.value.trim() != "0"
+                && matches!(
+                    e.source,
+                    ValueSource::CompiledDefault
+                        | ValueSource::HardwarePolicy(_)
+                        | ValueSource::Profile(_)
+                )
+        })
+    {
+        set(
+            &mut entries,
+            "HAYT_REDSTONE_NEURAL",
+            "0",
+            ValueSource::HardwarePolicy("fg-ane-requires-redstone-apple9"),
+        );
     }
     if !fg_is_redstone
         && entries
@@ -5170,6 +5212,81 @@ mod tests {
                     pf.name
                 );
             }
+        }
+    }
+
+    #[test]
+    fn safe_16gb_profile_enables_ane_worker_on_apple9_plus_redstone_and_adjusts_memory_estimate() {
+        let safe_pf: ProfileFile = toml::from_str(include_str!("../../../profiles/16gb-safe.toml"))
+            .expect("profiles/16gb-safe.toml must parse cleanly");
+
+        // Apple 9 and 10 with Redstone installed resolve to ANE worker ("3") with zero warnings.
+        for gpu_family in [9u32, 10] {
+            let r = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb: 16,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    redstone_installed: true,
+                    fanless: gpu_family == 10,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(safe_pf.clone()),
+                ..Default::default()
+            });
+            assert_eq!(r.get("HAYT_METALFX_FG"), "redstone");
+            assert_eq!(r.get("HAYT_REDSTONE_NEURAL"), "3");
+            assert!(r.manifest_line().contains(" fg=redstone/ane-worker "));
+            assert!(!r.has_conflicts(), "unexpected diagnostics: {:?}", r.diagnostics);
+
+            let mem_ane = r.memory_estimate();
+            assert!(
+                mem_ane
+                    .breakdown
+                    .iter()
+                    .any(|b| b.id == "upscaler_fg" && b.label.contains("ANE worker")),
+                "expected ANE worker label in breakdown: {:?}",
+                mem_ane.breakdown
+            );
+
+            // Explicit override back to GPU ("0") must be respected and increase estimated high_mb.
+            let mut env_off = BTreeMap::new();
+            env_off.insert("HAYT_REDSTONE_NEURAL".to_owned(), "0".to_owned());
+            let r_gpu = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb: 16,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    redstone_installed: true,
+                    fanless: gpu_family == 10,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(safe_pf.clone()),
+                explicit_env: env_off,
+                ..Default::default()
+            });
+            assert_eq!(r_gpu.get("HAYT_REDSTONE_NEURAL"), "0");
+            assert!(mem_ane.high_mb < r_gpu.memory_estimate().high_mb);
+        }
+
+        // Apple 7-8 (even if Redstone installed) and Apple 10 without Redstone clamp silently to "0".
+        for (gpu_family, redstone_installed) in [(7u32, true), (8, true), (10, false)] {
+            let r = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb: 16,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    redstone_installed,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(safe_pf.clone()),
+                ..Default::default()
+            });
+            assert_eq!(r.get("HAYT_REDSTONE_NEURAL"), "0");
+            assert!(!r.has_conflicts(), "unexpected diagnostics: {:?}", r.diagnostics);
         }
     }
 }

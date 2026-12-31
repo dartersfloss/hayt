@@ -6,6 +6,7 @@ console = "series-s"
 upscaler = "metalfx"
 upscaler_mode = "balanced"
 frame_generation = true
+fg_ane = "worker"
 lighting = "0"
 crowd_density = "0.3"
 traffic_density = "0.3"
