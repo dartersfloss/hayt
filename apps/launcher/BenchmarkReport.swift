@@ -369,12 +369,23 @@ struct BenchmarkReport: Equatable {
         var fallbacks: String?
     }
 
+    struct RectVertexSummary: Equatable {
+        var made: Int
+        var skipped: Int
+        var errors: Int
+
+        var compactBadge: String {
+            "Rect-Vertex: made=\(made) · skipped=\(skipped) · err=\(errors)"
+        }
+    }
+
     var hardware: BenchmarkHardware
     var build: BuildMeta
     var telemetry: TelemetrySnapshot
     var manifest: Manifest?
     var benchmarkModeLaunch: Bool
     var frameGenMode: FrameGenMode
+    var rectVertex: RectVertexSummary? = nil
 
     static func submissionKey(build: BuildMeta, profile: String) -> String {
         let ver = (build.gitShortSHA?.isEmpty == false) ? build.gitShortSHA! : build.appVersion
@@ -423,6 +434,9 @@ struct BenchmarkReport: Equatable {
     private static let isoRegex = try! NSRegularExpression(pattern: #"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)"#)
     private static let metalCacheRegex = try! NSRegularExpression(
         pattern: #"hayt_metal:\s*shader cache\s+.+?\s+\(compiler=([^,]+),\s*(\d+)\s+(?:shards|pipeline archives) read"#
+    )
+    private static let rectVertexPipelineRegex = try! NSRegularExpression(
+        pattern: #"HAYT_METAL_RECT_VERTEX:\s*a vertex program for its rectangles.*?why=(?:"([^"]+)"|([^\s]+))"#
     )
     private static let manifestRegex = try! NSRegularExpression(pattern: #"hayt-run:\s+.+$"#)
     private static let macUserPathRegex = try! NSRegularExpression(pattern: #"/Users/[^\s,;:'"()\[\]]+"#)
@@ -589,6 +603,10 @@ struct BenchmarkReport: Equatable {
         var irSamples: [IRSample] = []
         var summaries: [FrameSummaryRow] = []
         var cpuRows: [CPUBreakdownRow] = []
+        var rectVertexSeen = false
+        var rectVertexMade = 0
+        var rectVertexSkipped = 0
+        var rectVertexErrors = 0
 
         let cleaned = stripANSI(logText)
         for rawLine in cleaned.split(whereSeparator: \.isNewline) {
@@ -598,8 +616,28 @@ struct BenchmarkReport: Equatable {
             let isIR = line.contains("shaders from the cache and translated so far")
             let isSummary = line.contains("metal frame summary")
             let isCPU = line.contains("metal cpu breakdown")
-            if !(isManifest || isMetalCache || isIR || isSummary || isCPU) {
+            let isRectVertex = line.contains("HAYT_METAL_RECT_VERTEX")
+            if !(isManifest || isMetalCache || isIR || isSummary || isCPU || isRectVertex) {
                 continue
+            }
+
+            if isRectVertex {
+                rectVertexSeen = true
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let match = rectVertexPipelineRegex.firstMatch(in: line, range: range) {
+                    let whyRange = match.range(at: 1).location != NSNotFound ? match.range(at: 1) : match.range(at: 2)
+                    if let r = Range(whyRange, in: line) {
+                        let why = String(line[r])
+                        if why == "made" {
+                            rectVertexMade += 1
+                        } else if why == "not a program for it" {
+                            rectVertexSkipped += 1
+                        } else {
+                            rectVertexErrors += 1
+                        }
+                    }
+                }
+                if !(isManifest || isMetalCache || isIR || isSummary || isCPU) { continue }
             }
 
             if isManifest {
@@ -729,6 +767,10 @@ struct BenchmarkReport: Equatable {
             durationSeconds = Double(measured.count * 5)
         }
 
+        let rectVertexSummary: RectVertexSummary? = rectVertexSeen
+            ? RectVertexSummary(made: rectVertexMade, skipped: rectVertexSkipped, errors: rectVertexErrors)
+            : nil
+
         let report = BenchmarkReport(
             hardware: hardware,
             build: build,
@@ -736,6 +778,7 @@ struct BenchmarkReport: Equatable {
             manifest: manifest,
             benchmarkModeLaunch: benchmarkModeLaunch,
             frameGenMode: fgMode,
+            rectVertex: rectVertexSummary,
             totalGameplayWindows: gameplay.count,
             trimmedWarmupWindows: trimCount,
             measuredWindows: measured.count,
@@ -872,6 +915,9 @@ struct BenchmarkReport: Equatable {
         }
         lines.append("- **Frame Generation:** \(frameGenMode.description)")
         lines.append("- **Cache Status:** \(cacheState)" + (metalShardsRead.map { " (\($0) Metal shards read\(metalCompiler.map { ", \($0)" } ?? ""))" } ?? ""))
+        if let rv = rectVertex {
+            lines.append("- **Rectangle Vertex Path:** active (made=\(rv.made), skipped=\(rv.skipped), errors=\(rv.errors))")
+        }
         lines.append("")
         lines.append("**Native Performance (\(measuredWindows) measured 5s windows, \(trimmedWarmupWindows) warmup trimmed of \(totalGameplayWindows) total):**")
         lines.append("- \(metricsLine)")

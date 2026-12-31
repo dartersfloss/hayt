@@ -290,6 +290,10 @@ struct CommunityTests {
             precondition(eff!.manifest.hasPrefix("hayt-run: profile=seriesx-1440p-rt"))
         }
 
+        // HAYT_METAL_RECT_VERTEX is accepted cleanly by SwitchLine.parseDetailed.
+        let rvParsed = SwitchLine.parseDetailed("HAYT_METAL_RECT_VERTEX='1'")
+        precondition(rvParsed.switches == ["HAYT_METAL_RECT_VERTEX": "1"] && rvParsed.skipped.isEmpty)
+
         print("Community tests passed")
     }
 }

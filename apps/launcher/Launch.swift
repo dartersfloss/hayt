@@ -42,6 +42,7 @@ struct Option: Identifiable {
         case "HAYT_FPS_CAP": "Uncapped (default)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
         case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES": "Off (default)"
+        case "HAYT_METAL_RECT_VERTEX": "Off (default)"
         case "HAYT_DIRECT_TEXTURES", "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS": "Automatic (default)"
         default: "Default"
         }
@@ -395,7 +396,11 @@ let advancedExperimental = [
            controlStyle: .segmented),
     Option("METAL_TILE_SURVEY", "Render-pass tile survey (diagnostic)", "1:On|0:Off",
            "Off by default (diagnostic only). Logs per-pass tile-kind telemetry to the session log for profiling; leave Off during normal play.",
-           badges: [.diagnostic])
+           badges: [.diagnostic]),
+    Option("METAL_RECT_VERTEX", "Rectangles without mesh emulation (M1/M2 test)", "1:On|0:Off",
+           "Off by default (experimental, M1/M2 Apple 7–8). Completes rectangle lists in a plain vertex shader instead of mesh emulation.",
+           detail: "Designed for M1/M2 Macs without dedicated mesh shader hardware. Turning it On triggers a one-time shader pre-warm and records pipeline counts in your session report. Leave Off on M3/M4/M5 (which have hardware mesh shaders).",
+           badges: [.experimental, .retranslatesShaders])
 ]
 let compute = [Option("COMPUTE_PACK", "Compute helpers of your shader folder"), Option("BVH_BRANCH", "Traversal mode", "2:Previous|3:Standard|4:Experimental")]
 let hybrid = [Option("RAYS_PLUS", "Load all replacements")]
@@ -858,6 +863,17 @@ struct Settings: Codable {
         MTLGPUFamily(rawValue: 1009).map(device.supportsFamily) ?? false
     } ?? false
 
+    var isRectVertexEnabled: Bool {
+        let raw = (values["HAYT_METAL_RECT_VERTEX"] ?? extra["HAYT_METAL_RECT_VERTEX"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw == "1"
+    }
+
+    mutating func setRectVertexTestEnabled(_ enabled: Bool) {
+        values["HAYT_METAL_RECT_VERTEX"] = enabled ? "1" : nil
+        extra.removeValue(forKey: "HAYT_METAL_RECT_VERTEX")
+    }
+
     /// The Upscaler choices listed: omit whichever option is already shown as the default entry.
     var upscalerChoices: [(String, String)] {
         Self.fsrDefaultOnChip
@@ -1053,6 +1069,11 @@ struct Settings: Codable {
            (result["HAYT_SHADER_REPLACE_DIR"] ?? "").isEmpty {
             result["HAYT_RAYS"] = "1"
             result.removeValue(forKey: "HAYT_RAYS_PLUS")
+        }
+        if isRectVertexEnabled {
+            result["HAYT_METAL_RECT_VERTEX"] = "1"
+        } else {
+            result.removeValue(forKey: "HAYT_METAL_RECT_VERTEX")
         }
         return result
     }

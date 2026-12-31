@@ -401,7 +401,7 @@ struct LauncherTests {
         for opt in proGraphics {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
-        precondition(advancedExperimental.count == 6, "expected 6 curated advanced switches, got \(advancedExperimental.count)")
+        precondition(advancedExperimental.count == 7, "expected 7 curated advanced switches, got \(advancedExperimental.count)")
         for opt in advancedExperimental {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
@@ -851,6 +851,17 @@ struct LauncherTests {
         precondition(plIndex.detailLine == "Indexing pipelines… · 4s")
         precondition(shScan.detailLine == "Scanning shaders… · 2s")
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps)")
+        // 23. HAYT_METAL_RECT_VERTEX toggle isolation (zero baseline env leak)
+        var rvSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(!rvSet.isRectVertexEnabled)
+        precondition(rvSet.environment["HAYT_METAL_RECT_VERTEX"] == nil, "unset rect-vertex must not leak into env")
+        rvSet.setRectVertexTestEnabled(true)
+        precondition(rvSet.isRectVertexEnabled)
+        precondition(rvSet.environment["HAYT_METAL_RECT_VERTEX"] == "1")
+        rvSet.setRectVertexTestEnabled(false)
+        precondition(!rvSet.isRectVertexEnabled)
+        precondition(rvSet.environment["HAYT_METAL_RECT_VERTEX"] == nil, "disabled rect-vertex must be omitted from env")
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex)")
     }
 }

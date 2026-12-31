@@ -385,6 +385,34 @@ struct BenchmarkReportTests {
         }
         precondition(peakTree >= 16 * 1024 * 1024, "expected grandchild footprint >= 16 MiB, got \(peakTree) bytes")
 
+        // 12. HAYT_METAL_RECT_VERTEX telemetry scraping and markdown output
+        let rvLog = [
+            "hayt-run: profile=16gb-safe intent=abcd1234 effective=ef567890 | console=series-s out=1280x720 up=metalfx/50% rays=0 fg=0 hdr=0 | host=apple7/16g/macos27/arm64-mast | overrides=1 fallbacks=0 warnings=0",
+            "\u{001B}[32mINFO\u{001B}[0m hayt_gpu::mac_switches: HAYT_METAL_RECT_VERTEX=1: rectangle lists are completed by their vertex programs and drawn as triangles",
+            "\u{001B}[32mINFO\u{001B}[0m hayt_gpu::pipeline::metal: HAYT_METAL_RECT_VERTEX: a vertex program for its rectangles shaders=[vertex a, pixel b] why=\"made\"",
+            "\u{001B}[32mINFO\u{001B}[0m hayt_gpu::pipeline::metal: HAYT_METAL_RECT_VERTEX: a vertex program for its rectangles shaders=[vertex c, pixel d] why=\"made\"",
+            "\u{001B}[32mINFO\u{001B}[0m hayt_gpu::pipeline::metal: HAYT_METAL_RECT_VERTEX: a vertex program for its rectangles shaders=[vertex e, pixel f] why=\"not a program for it\"",
+            "\u{001B}[32mINFO\u{001B}[0m hayt_gpu::pipeline::metal: HAYT_METAL_RECT_VERTEX: a vertex program for its rectangles shaders=[vertex g, pixel h] why=\"missing Direct-AIR HAIR payload\"",
+            summaryLine(sec: 5, fps: 30.0, frameMs: 33.3, gpuMs: 30.0),
+            summaryLine(sec: 10, fps: 32.0, frameMs: 31.2, gpuMs: 29.0),
+            summaryLine(sec: 15, fps: 31.0, frameMs: 32.2, gpuMs: 29.5),
+            summaryLine(sec: 20, fps: 31.5, frameMs: 31.7, gpuMs: 29.2),
+            summaryLine(sec: 25, fps: 30.5, frameMs: 32.8, gpuMs: 29.8),
+        ].joined(separator: "\n")
+        let rvParsed = BenchmarkReport.parse(
+            logText: rvLog,
+            telemetry: sampleTelemetry(duration: 25),
+            hardware: sampleHardware(),
+            build: sampleBuild(),
+            benchmarkModeLaunch: true
+        )
+        guard case .ready(let rvReport) = rvParsed else {
+            fatalError("expected .ready rect-vertex report, got \(rvParsed)")
+        }
+        precondition(rvReport.rectVertex == BenchmarkReport.RectVertexSummary(made: 2, skipped: 1, errors: 1))
+        precondition(rvReport.rectVertex?.compactBadge == "Rect-Vertex: made=2 · skipped=1 · err=1")
+        precondition(rvReport.markdown.contains("- **Rectangle Vertex Path:** active (made=2, skipped=1, errors=1)"))
+
         print("BenchmarkReport tests passed")
     }
 }
