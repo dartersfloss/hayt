@@ -120,6 +120,9 @@ Adapted code
   missing from a package folder, adapted from WinMac
   (https://github.com/sahib453/WinMac, commit ab99128 by Coderunner07,
   GPL-3.0-or-later).
+- bridge/metal/dualsense-sticks.h, its use in dualsense.m and
+  tools/tests/dualsense-sticks.sh: a stick that macOS makes the D-pad stays a
+  stick (commits 4386e16, 72c9555).
 
 Included third-party material
 -----------------------------
