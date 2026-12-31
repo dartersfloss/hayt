@@ -387,14 +387,26 @@ struct BenchmarkReport: Equatable {
         var totalGroups: Int
         var totalDropped: Int
         var windows: Int
+        var leanReads: Bool? = nil
+        var clip: Bool? = nil
+        var linked: Bool? = nil
+        var oneEnc: Bool? = nil
 
         var modeLabel: String { mode ?? "on" }
 
+        var stepTag: String {
+            if mode == "depth" { return "depth" }
+            if clip == false && linked == false { return "safe-full" }
+            if ringCapacityMiB == 256 { return "full-256m" }
+            if mode == "all" { return "full" }
+            return modeLabel
+        }
+
         var compactBadge: String {
             if let peak = peakRingMiB, let cap = ringCapacityMiB {
-                return String(format: "Mesh-Pull (%@): peak %.1f/%d MiB · dropped=%d", modeLabel, peak, cap, totalDropped)
+                return String(format: "Mesh-Pull (%@): peak %.1f/%d MiB · dropped=%d", stepTag, peak, cap, totalDropped)
             }
-            return "Mesh-Pull (\(modeLabel)): dropped=\(totalDropped)"
+            return "Mesh-Pull (\(stepTag)): dropped=\(totalDropped)"
         }
     }
 
@@ -462,7 +474,7 @@ struct BenchmarkReport: Equatable {
         pattern: #"HAYT_METAL_MESH_PULL enabled"#
     )
     private static let meshPullRingRegex = try! NSRegularExpression(
-        pattern: #"hayt_metal:\s*HAYT_METAL_MESH_PULL\s+ring=(\d+)\s+MiB"#
+        pattern: #"hayt_metal:\s*HAYT_METAL_MESH_PULL\s+ring=(\d+)\s+MiB(?:.*one_enc=(\d+))?"#
     )
     private static let meshPullWindowRegex = try! NSRegularExpression(
         pattern: #"hayt_metal:\s*mesh-pull\s*\(5\s*s\):\s*draws=(\d+)\s+groups=(\d+)\s+peak=([0-9.]+)/(\d+)\s+MiB\s+dropped=(\d+)"#
@@ -645,6 +657,19 @@ struct BenchmarkReport: Equatable {
         var pullGroups = 0
         var pullDropped = 0
         var pullWindows = 0
+        var pullLeanReads: Bool?
+        var pullClip: Bool?
+        var pullLinked: Bool?
+        var pullOneEnc: Bool?
+
+        func parseBoolFlag(_ raw: String?) -> Bool? {
+            guard let v = raw?.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")).lowercased() else {
+                return nil
+            }
+            if v == "true" || v == "1" { return true }
+            if v == "false" || v == "0" { return false }
+            return nil
+        }
 
         let cleaned = stripANSI(logText)
         for rawLine in cleaned.split(whereSeparator: \.isNewline) {
@@ -688,11 +713,17 @@ struct BenchmarkReport: Equatable {
                         let cleanedMode = rawMode.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
                         if !cleanedMode.isEmpty { pullMode = cleanedMode }
                     }
+                    if let b = parseBoolFlag(pkv["lean_reads"]) { pullLeanReads = b }
+                    if let b = parseBoolFlag(pkv["clip"]) { pullClip = b }
+                    if let b = parseBoolFlag(pkv["linked"]) { pullLinked = b }
                 } else if let m = meshPullRingRegex.firstMatch(in: line, range: range),
                           m.numberOfRanges >= 2,
                           let cr = Range(m.range(at: 1), in: line) {
                     pullSeen = true
                     pullRingMiB = Int(line[cr])
+                    if m.numberOfRanges >= 3, let oe = Range(m.range(at: 2), in: line) {
+                        pullOneEnc = parseBoolFlag(String(line[oe]))
+                    }
                 } else if let m = meshPullWindowRegex.firstMatch(in: line, range: range),
                           m.numberOfRanges >= 6,
                           let dr = Range(m.range(at: 1), in: line),
@@ -851,7 +882,11 @@ struct BenchmarkReport: Equatable {
                 totalDraws: pullDraws,
                 totalGroups: pullGroups,
                 totalDropped: pullDropped,
-                windows: pullWindows
+                windows: pullWindows,
+                leanReads: pullLeanReads,
+                clip: pullClip,
+                linked: pullLinked,
+                oneEnc: pullOneEnc
             )
             : nil
 
@@ -1004,7 +1039,19 @@ struct BenchmarkReport: Equatable {
             lines.append("- **Rectangle Vertex Path:** active (made=\(rv.made), skipped=\(rv.skipped), errors=\(rv.errors))")
         }
         if let mp = meshPull {
-            var parts = ["mode=\(mp.modeLabel)"]
+            var parts = ["mode=\(mp.modeLabel)", "step=\(mp.stepTag)"]
+            let moreTags = [(mp.clip == true ? "clip" : nil), (mp.linked == true ? "linked" : nil)].compactMap { $0 }
+            if !moreTags.isEmpty {
+                parts.append("more=\(moreTags.joined(separator: ","))")
+            } else if mp.clip == false && mp.linked == false {
+                parts.append("more=off")
+            }
+            if mp.leanReads == true {
+                parts.append("lean=reads")
+            }
+            if mp.oneEnc == true {
+                parts.append("one_enc=1")
+            }
             if let peak = mp.peakRingMiB, let cap = mp.ringCapacityMiB {
                 parts.append(String(format: "peak %.1f / %d MiB", peak, cap))
             }
@@ -1058,7 +1105,7 @@ struct BenchmarkReport: Equatable {
 
         let chip = hardware.shortChip.isEmpty ? "Apple Silicon" : hardware.shortChip
         let resTag = manifest?.output ?? "native"
-        let modeTag = meshPull.map { "mesh-pull \($0.modeLabel)" } ?? "baseline off"
+        let modeTag = meshPull.map { "mesh-pull \($0.stepTag)" } ?? "baseline off"
         let title = String(
             format: "[M1/M2 Mesh-Pull Test] %@ / %d GB: %@ — %.2f med native FPS (%@)",
             chip,

@@ -1252,17 +1252,33 @@ struct Launcher: View {
                                 Label("Compute Mesh-Pull test active", systemImage: "cpu")
                                     .font(.headline)
                                     .foregroundStyle(ibad)
-                                TelemetryChip(text: (s.settings.meshPullMode ?? "all").uppercased(), tint: ibad)
+                                TelemetryChip(text: (s.settings.meshPullStep?.shortLabel ?? (s.settings.meshPullMode ?? "all").uppercased()), tint: ibad)
                                 Spacer()
                                 Button("Turn Off") {
                                     s.disableMeshPullTest()
                                 }
                                 .buttonStyle(.bordered)
                             }
-                            Text("Play in-world for at least ~30s (or run Benchmark FG Off), then click Post Mesh-Pull Result on GitHub on the session report card to share your numbers as an issue. Turn Off anytime to run a side-by-side baseline check.")
+                            Text("Start on Full; if 16 GB swaps try 256 MiB, or step down to Safe full / Depth only if you see any visual glitch.")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 8) {
+                                ForEach(Settings.MeshPullStep.allCases) { step in
+                                    let isActive = s.settings.meshPullStep == step
+                                    if isActive {
+                                        Button(step.shortLabel) {
+                                            s.selectMeshPullStep(step)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                    } else {
+                                        Button(step.shortLabel) {
+                                            s.selectMeshPullStep(step)
+                                        }
+                                        .buttonStyle(.bordered)
+                                    }
+                                }
+                            }
                             HStack(spacing: 10) {
                                 Button {
                                     if let issue = s.settings.problem(root: root) { s.error = issue }

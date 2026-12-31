@@ -920,6 +920,34 @@ struct LauncherTests {
         precondition(mpOnEnv["HAYT_METAL_PULL_LEAN"] == "reads")
         precondition(mpOnEnv["HAYT_METAL_PULL_ONE_ENC"] == "1")
 
+        // All 4 incremental step presets emit valid runtime flags (never synthetic UI tokens).
+        mpSet.selectMeshPullStep(.lowRAM)
+        let mp256Env = mpSet.environment
+        precondition(mp256Env["HAYT_METAL_MESH_PULL"] == "all")
+        precondition(mp256Env["HAYT_METAL_MESH_PULL_MORE"] == "clip,linked")
+        precondition(mp256Env["HAYT_METAL_PULL_LEAN"] == "reads")
+        precondition(mp256Env["HAYT_METAL_PULL_ONE_ENC"] == "1")
+        precondition(mp256Env["HAYT_METAL_MESH_PULL_MB"] == "256")
+
+        mpSet.selectMeshPullStep(.safeFull)
+        let mpSafeEnv = mpSet.environment
+        precondition(mpSafeEnv["HAYT_METAL_MESH_PULL"] == "all")
+        precondition(mpSafeEnv["HAYT_METAL_MESH_PULL_MORE"] == nil)
+        precondition(mpSafeEnv["HAYT_METAL_PULL_LEAN"] == "reads")
+        precondition(mpSafeEnv["HAYT_METAL_PULL_ONE_ENC"] == "1")
+        precondition(mpSafeEnv["HAYT_METAL_MESH_PULL_MB"] == nil)
+
+        mpSet.selectMeshPullStep(.depthOnly)
+        let mpDepthEnv = mpSet.environment
+        precondition(mpDepthEnv["HAYT_METAL_MESH_PULL"] == "depth")
+        precondition(mpDepthEnv["HAYT_METAL_MESH_PULL_MORE"] == nil)
+        precondition(mpDepthEnv["HAYT_METAL_PULL_LEAN"] == "reads")
+        precondition(mpDepthEnv["HAYT_METAL_PULL_ONE_ENC"] == "1")
+        precondition(mpDepthEnv["HAYT_METAL_MESH_PULL_MB"] == nil)
+
+        mpSet.selectMeshPullStep(.full)
+        precondition(mpSet.meshPullStep == .full)
+
         // Explicit extra overrides take precedence over companion defaults.
         mpSet.extra["HAYT_METAL_PULL_ONE_ENC"] = "0"
         mpSet.extra["HAYT_METAL_MESH_PULL_MB"] = "256"

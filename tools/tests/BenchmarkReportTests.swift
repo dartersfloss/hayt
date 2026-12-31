@@ -455,9 +455,16 @@ struct BenchmarkReportTests {
         precondition(mp.totalGroups == 180_000, "expected totalGroups=180000, got \(mp.totalGroups)")
         precondition(mp.totalDropped == 2, "expected totalDropped=2, got \(mp.totalDropped)")
         precondition(mp.windows == 2, "expected windows=2, got \(mp.windows)")
-        precondition(mpReport.markdown.contains("- **Compute Mesh-Pull:** active (mode=all, peak 112.2 / 384 MiB, draws=9000, dropped=2)"),
+        precondition(mp.leanReads == true && mp.clip == true && mp.linked == true && mp.oneEnc == true)
+        precondition(mp.stepTag == "full", "expected stepTag=full, got \(mp.stepTag)")
+        precondition(mpReport.markdown.contains("- **Compute Mesh-Pull:** active (mode=all, step=full, more=clip,linked, lean=reads, one_enc=1, peak 112.2 / 384 MiB, draws=9000, dropped=2)"),
                      "unexpected mesh-pull markdown: \(mpReport.markdown)")
         precondition(!mpReport.markdown.contains("/Users/"), "user path leaked in mesh-pull markdown")
+
+        // Verify stepTag classification for all step-down presets.
+        precondition(BenchmarkReport.MeshPullSummary(mode: "all", ringCapacityMiB: 256, peakRingMiB: 90, totalDraws: 1, totalGroups: 1, totalDropped: 0, windows: 1, leanReads: true, clip: true, linked: true, oneEnc: true).stepTag == "full-256m")
+        precondition(BenchmarkReport.MeshPullSummary(mode: "all", ringCapacityMiB: 384, peakRingMiB: 90, totalDraws: 1, totalGroups: 1, totalDropped: 0, windows: 1, leanReads: true, clip: false, linked: false, oneEnc: true).stepTag == "safe-full")
+        precondition(BenchmarkReport.MeshPullSummary(mode: "depth", ringCapacityMiB: 384, peakRingMiB: 40, totalDraws: 1, totalGroups: 1, totalDropped: 0, windows: 1, leanReads: true, clip: false, linked: false, oneEnc: true).stepTag == "depth")
 
         guard let issueURL = mpReport.meshPullIssueURL() else {
             fatalError("expected valid meshPullIssueURL")

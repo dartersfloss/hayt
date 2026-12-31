@@ -410,9 +410,9 @@ let advancedExperimental = [
            detail: "Targets 32 volumetric-light gather compute shaders. Turning it On triggers a one-time shader pre-warm.",
            badges: [.experimental, .retranslatesShaders]),
     Option("METAL_MESH_PULL", "Compute mesh-pull (M1/M2 test)",
-           "all:On — All mesh passes (M1/M2 test)|depth:On — Depth & shadow passes only",
+           "all:Full — All passes + clip/linked (recommended test)|all-256:Full — 256 MiB ring (16 GB low-RAM)|all-safe:Safe full — Plain mesh only (no clip/linked)|depth:Depth & shadows only (safest)",
            "Off by default (experimental, M1/M2 Apple 7–8). Replaces emulated mesh shaders with compute + vertex-pull.",
-           detail: "Designed for M1/M2 Macs without dedicated mesh shader hardware. Turning it On automatically applies the tested companion flags (clip+linked, lean vertex reads, single compute encoder) and triggers a one-time shader pre-warm. Leave Off on M3/M4/M5 (which have hardware mesh shaders).",
+           detail: "Designed for M1/M2 Macs without dedicated mesh shader hardware. Turning it On automatically applies the tested companion flags and triggers a one-time shader pre-warm. Start on Full; step down to 256 MiB, Safe full, or Depth only if needed. Leave Off on M3/M4/M5 (which have hardware mesh shaders).",
            badges: [.experimental, .retranslatesShaders])
 ]
 let compute = [Option("COMPUTE_PACK", "Compute helpers of your shader folder"), Option("BVH_BRANCH", "Traversal mode", "2:Previous|3:Standard|4:Experimental")]
@@ -930,13 +930,74 @@ struct Settings: Codable {
         return hasApple7 && !hasApple9
     } ?? false
 
-    var meshPullMode: String? {
+    /// Incremental compute mesh-pull test steps for M1/M2 (Apple 7–8) testers.
+    enum MeshPullStep: String, CaseIterable, Identifiable {
+        case full = "all"
+        case lowRAM = "all-256"
+        case safeFull = "all-safe"
+        case depthOnly = "depth"
+
+        var id: String { rawValue }
+
+        var label: String {
+            switch self {
+            case .full: "Full (all + clip/linked)"
+            case .lowRAM: "Full — 256 MiB ring (16 GB)"
+            case .safeFull: "Safe full (plain mesh only)"
+            case .depthOnly: "Depth & shadows only"
+            }
+        }
+
+        var shortLabel: String {
+            switch self {
+            case .full: "Full"
+            case .lowRAM: "256 MiB"
+            case .safeFull: "Safe full"
+            case .depthOnly: "Depth only"
+            }
+        }
+
+        var runtimeMode: String {
+            switch self {
+            case .depthOnly: "depth"
+            case .full, .lowRAM, .safeFull: "all"
+            }
+        }
+
+        var more: String? {
+            switch self {
+            case .full, .lowRAM: "clip,linked"
+            case .safeFull, .depthOnly: nil
+            }
+        }
+
+        var ringMB: String? {
+            switch self {
+            case .lowRAM: "256"
+            case .full, .safeFull, .depthOnly: nil
+            }
+        }
+    }
+
+    var meshPullStep: MeshPullStep? {
         let raw = (values["HAYT_METAL_MESH_PULL"] ?? extra["HAYT_METAL_MESH_PULL"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return ["all", "depth", "1"].contains(raw) ? raw : nil
+        return MeshPullStep(rawValue: raw)
+    }
+
+    var meshPullMode: String? {
+        if let step = meshPullStep { return step.runtimeMode }
+        let raw = (values["HAYT_METAL_MESH_PULL"] ?? extra["HAYT_METAL_MESH_PULL"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw == "1" ? "1" : nil
     }
 
     var isMeshPullEnabled: Bool { meshPullMode != nil }
+
+    mutating func selectMeshPullStep(_ step: MeshPullStep) {
+        values["HAYT_METAL_MESH_PULL"] = step.rawValue
+        extra.removeValue(forKey: "HAYT_METAL_MESH_PULL")
+    }
 
     mutating func setMeshPullTestEnabled(_ enabled: Bool, mode: String = "all") {
         values["HAYT_METAL_MESH_PULL"] = enabled ? mode : nil
@@ -1173,13 +1234,19 @@ struct Settings: Codable {
             result.removeValue(forKey: "HAYT_NOFENCE")
         }
         if let mode = meshPullMode {
+            let step = meshPullStep
             result["HAYT_METAL_MESH_PULL"] = mode
-            for (k, v) in [
-                ("HAYT_METAL_MESH_PULL_MORE", "clip,linked"),
-                ("HAYT_METAL_PULL_LEAN", "reads"),
-                ("HAYT_METAL_PULL_ONE_ENC", "1"),
-            ] where (result[k] ?? "").isEmpty {
-                result[k] = v
+            if let more = step?.more, (result["HAYT_METAL_MESH_PULL_MORE"] ?? "").isEmpty {
+                result["HAYT_METAL_MESH_PULL_MORE"] = more
+            }
+            if (result["HAYT_METAL_PULL_LEAN"] ?? "").isEmpty {
+                result["HAYT_METAL_PULL_LEAN"] = "reads"
+            }
+            if (result["HAYT_METAL_PULL_ONE_ENC"] ?? "").isEmpty {
+                result["HAYT_METAL_PULL_ONE_ENC"] = "1"
+            }
+            if let mb = step?.ringMB, (result["HAYT_METAL_MESH_PULL_MB"] ?? "").isEmpty {
+                result["HAYT_METAL_MESH_PULL_MB"] = mb
             }
         } else {
             result.removeValue(forKey: "HAYT_METAL_MESH_PULL")

@@ -427,6 +427,10 @@ final class Session: ObservableObject {
         !needsSetup && !running && !settingUp && !settings.exe.isEmpty && settings.isMeshPullEnabled
     }
 
+    func selectMeshPullStep(_ step: Settings.MeshPullStep) {
+        settings.selectMeshPullStep(step)
+    }
+
     func enableMeshPullTest(mode: String = "all") {
         settings.setMeshPullTestEnabled(true, mode: mode)
     }
