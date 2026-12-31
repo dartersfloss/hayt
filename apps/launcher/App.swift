@@ -92,6 +92,8 @@ struct Launcher: View {
     @ViewState private var showLaunchActions = false
     @ViewState private var pendingGraphicsCustomScroll = false
     @ViewState private var highlightCoreGraphics = false
+    @ViewState private var pendingGraphicsDisplayScroll = false
+    @ViewState private var highlightDisplayOptions = false
     @ViewState private var hoveredPage: Page? = nil
     @ViewState private var hoveredCommunity: String? = nil
     static let radicleRID = "rad:zGeax8ekE8HBitQ4gYkBPx6ihY3P"
@@ -530,10 +532,25 @@ struct Launcher: View {
         }
     }
 
+    private func triggerDisplayHighlight() {
+        highlightDisplayOptions = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) {
+            withAnimation(.easeOut(duration: 0.45)) {
+                highlightDisplayOptions = false
+            }
+        }
+    }
+
     private func openGraphicsCustom() {
         s.customPresetSelected = true
         onlyChangedGraphics = false
         pendingGraphicsCustomScroll = true
+        navigate(to: .graphics)
+    }
+
+    private func openGraphicsDisplay() {
+        onlyChangedGraphics = false
+        pendingGraphicsDisplayScroll = true
         navigate(to: .graphics)
     }
 
@@ -750,7 +767,19 @@ struct Launcher: View {
                 default: EmptyView()
                 }
             }
-            OptionSection(s: s, title: "Display & upscaling", list: display, onlyChanged: onlyChangedGraphics, onInstallFSR: { navigate(to: .system) }, onInstallRedstone: { navigate(to: .system) })
+            OptionSection(s: s, title: "Display & upscaling", list: display, onlyChanged: onlyChangedGraphics, highlighted: highlightDisplayOptions, onInstallFSR: { navigate(to: .system) }, onInstallRedstone: { navigate(to: .system) })
+                .id("graphics-display-controls")
+                .onAppear {
+                    if pendingGraphicsDisplayScroll {
+                        pendingGraphicsDisplayScroll = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                scrollProxy.scrollTo("graphics-display-controls", anchor: .top)
+                            }
+                            triggerDisplayHighlight()
+                        }
+                    }
+                }
             OptionSection(s: s, title: "Overlay & HUD", list: overlayOptions, onlyChanged: onlyChangedGraphics)
             OptionSection(s: s, title: "World detail", list: world, onlyChanged: onlyChangedGraphics)
             OptionSection(s: s, title: "Visual polish", list: visualPolish, onlyChanged: onlyChangedGraphics)
@@ -1263,6 +1292,7 @@ struct Launcher: View {
                         )
                     }
                     PresetStrip(s: s, compact: true, onSelectCustom: openGraphicsCustom)
+                    QuickPerformanceBar(s: s, onMoreGraphics: openGraphicsDisplay)
                 }
                 if s.showsMetalWatchCallout {
                     Panel {

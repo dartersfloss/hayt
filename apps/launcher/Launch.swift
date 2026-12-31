@@ -39,6 +39,7 @@ struct Option: Identifiable {
         case "HAYT_KEYS": "On (default)"
         case "HAYT_WINE_RUNTIME": "Mast Framework (default)"
         case "HAYT_PROFILE": "Default (Auto for this Mac)"
+        case "HAYT_FPS_CAP": "Uncapped (default)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
         case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES": "Off (default)"
         case "HAYT_DIRECT_TEXTURES", "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS": "Automatic (default)"
@@ -164,7 +165,7 @@ let curatedPresets: [IntentPreset] = [
 ]
 
 let runProfile = Option("PROFILE", "Profile",
-    "default:Default (Auto for this Mac)|16gb-safe:16 GB Safe|series-s-1080p-rt:Series S 1080p RT|seriesx-1440p-rt:Series X 1440p RT|seriesx-1440p-high-rt:Series X 1440p High RT|seriesx-1440p-pro-rt:Series X 1440p Pro RT|seriesx-4k-rt:Series X 4K RT|seriesx-4k-pro-rt:Series X 4K Pro RT|bench-seriesx-1440p-nofg:Benchmark 1440p (No FG)",
+    "default:Default (Auto for this Mac)|16gb-safe:16 GB Safe|max-fps-720p:Max FPS 720p (No RT)|max-fps-1080p:Max FPS 1080p (No RT)|performance-1080p-rt:Performance 1080p RT|series-s-1080p-rt:Series S 1080p RT|seriesx-1440p-rt:Series X 1440p RT|seriesx-1440p-high-rt:Series X 1440p High RT|seriesx-1440p-pro-rt:Series X 1440p Pro RT|seriesx-4k-rt:Series X 4K RT|seriesx-4k-pro-rt:Series X 4K Pro RT|bench-seriesx-1440p-nofg:Benchmark 1440p (No FG)",
     "Declarative profile from profiles/*.toml. Default chooses console, resolution, and lighting for your Mac automatically; hardware policy applies to every profile.")
 let coreGraphics = [
     Option("CONSOLE", "Console profile", "series-s:Series S|series-x:Series X", "Series X needs more memory and GPU power.", controlStyle: .segmented),
@@ -251,10 +252,13 @@ let display = [
     upscaler,
     Option("METALFX_FG", "Frame generation", "1:MetalFX|redstone:AMD Redstone|0:Off",
            "Requires macOS 26 and temporal upscaling. On M3, M4, and M5 (Apple 9+), AMD Redstone is the default once installed (falling back to MetalFX if missing or on unsupported sizes); M1 and M2 default to MetalFX."),
-    Option("FG_MULTIPLIER", "Frame multiplier", "2:2× (default)|3:3× (up to 3× on 120 Hz)|4:4× (up to 4× on 120 Hz)",
-           "Generates 1, 2, or 3 frames per real frame with AMD Redstone and even pacing. Best on 120 Hz displays; stays at 2× on 60 Hz above 30 base FPS. Controls still feel like the real frame rate."),
+    Option("FG_MULTIPLIER", "Frame multiplier", "2:2× (Recommended)|3:3× (120 Hz)|4:4× (120 Hz)",
+           "Generates 1, 2, or 3 frames per real frame with AMD Redstone. 2× is recommended for most setups; 3× and 4× are built for 120 Hz displays."),
     Option("REDSTONE_NEURAL", "Redstone Neural Engine", "0:Off (GPU)|worker:ANE Worker (recommended)|1:ANE In-process",
            "Offloads AMD Redstone optical-flow and blend networks to the Apple Neural Engine (Core ML), freeing GPU time on GPU-bound scenes. ANE Worker isolates Core ML in a helper process (~25 MB) so disabling FG reclaims 100% of its memory."),
+    Option("FPS_CAP", "Frame-rate limit", "30:30 FPS|40:40 FPS|45:45 FPS|60:60 FPS|72:72 FPS|80:80 FPS|90:90 FPS|120:120 FPS",
+           "Caps your frame rate for steadier pacing, lower heat, and fewer swings. Hayt coordinates frame generation automatically.",
+           detail: "Below 60 FPS, Hayt pauses frame generation and renders natively at your chosen cap for lower input latency and smooth pacing. At 60 FPS and above with frame generation on, Hayt automatically paces the game so the on-screen frame rate locks cleanly at your target."),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display.", controlStyle: .segmented),
     Option("HDR", "HDR (HDR10)", "1:On|0:Off",
            "Renders HDR10 highlights on displays with HDR (EDR) headroom.",
@@ -911,9 +915,22 @@ struct Settings: Codable {
             || (values["HAYT_METALFX_FG"] == nil && redstoneInstalled && Self.redstoneDefaultOnChip)
     }
 
+    var fpsCapValue: Int? {
+        guard let raw = values["HAYT_FPS_CAP"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let v = Int(raw), (10...240).contains(v) else { return nil }
+        return v
+    }
+
+    var fgPausedByFpsCap: Bool {
+        guard let cap = fpsCapValue else { return false }
+        return cap < 60
+    }
+
     func activeOptions(redstoneInstalled: Bool) -> [Option] {
         var opts = active
-        if isRedstoneActive(redstoneInstalled: redstoneInstalled) {
+        if fgPausedByFpsCap {
+            opts.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" || $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" }
+        } else if isRedstoneActive(redstoneInstalled: redstoneInstalled) {
             opts.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" }
         } else {
             opts.removeAll { $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" }
@@ -938,6 +955,13 @@ struct Settings: Codable {
             || (fsrMode == nil && values[upscaler.id] ?? "temporal" != "temporal") {
             options.removeAll {
                 $0.id.hasPrefix("HAYT_METALFX_FG")
+                    || $0.id == "HAYT_FG_MULTIPLIER"
+                    || $0.id == "HAYT_REDSTONE_NEURAL"
+            }
+        }
+        if fgPausedByFpsCap {
+            options.removeAll {
+                $0.id == "HAYT_METALFX_FG_CLEAN"
                     || $0.id == "HAYT_FG_MULTIPLIER"
                     || $0.id == "HAYT_REDSTONE_NEURAL"
             }
@@ -1219,6 +1243,7 @@ struct Settings: Codable {
         var launch = base.merging(launchEnv) { _, new in new }
         if benchmarkMode && prewarmMode == nil && !prepareRecent {
             launch["HAYT_METALFX_FG"] = "0"
+            launch["HAYT_FPS_CAP"] = "0"
             launch["HAYT_METAL_STATS"] = "1"
             launch["HAYT_METAL_HITCH_MS"] = "100"
             let curRate = (launch["HAYT_FRAME_RATE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2309,11 +2334,15 @@ extension Settings {
         } else {
             upText = "MetalFX"
         }
-        let rawFg = values["HAYT_METALFX_FG"] ?? effective?.env["HAYT_METALFX_FG"] ?? "0"
+        let rawFg = fgPausedByFpsCap
+            ? (effective?.env["HAYT_METALFX_FG"] ?? "0")
+            : (values["HAYT_METALFX_FG"] ?? effective?.env["HAYT_METALFX_FG"] ?? "0")
         let fgText: String
-        if rawFg == "redstone"
-            || (values["HAYT_METALFX_FG"] == nil && effective == nil && isRedstoneActive(redstoneInstalled: redstoneInstalled))
-            || (rawFg == "1" && values["HAYT_METALFX_FG"] == nil && redstoneInstalled && Self.redstoneDefaultOnChip && effective?.env["HAYT_METALFX_FG"] == "redstone") {
+        if fgPausedByFpsCap && (rawFg == "0" || rawFg.isEmpty) {
+            fgText = "FG Off"
+        } else if rawFg == "redstone"
+            || (values["HAYT_METALFX_FG"] == nil && !fgPausedByFpsCap && effective == nil && isRedstoneActive(redstoneInstalled: redstoneInstalled))
+            || (rawFg == "1" && values["HAYT_METALFX_FG"] == nil && !fgPausedByFpsCap && redstoneInstalled && Self.redstoneDefaultOnChip && effective?.env["HAYT_METALFX_FG"] == "redstone") {
             let rawAne = (values["HAYT_REDSTONE_NEURAL"] ?? effective?.env["HAYT_REDSTONE_NEURAL"] ?? "0").lowercased()
             let aneOn = ["1", "2", "3", "on", "force", "worker"].contains(rawAne)
             fgText = aneOn ? "Redstone FG · ANE" : "Redstone FG"
@@ -2327,7 +2356,12 @@ extension Settings {
         if rtRaw.contains("crossarch") { rtShort = "CrossArch" }
         else if rtRaw.contains("fex") { rtShort = "FEX" }
         else { rtShort = "Mast" }
-        return [presetLabel, outText, rayText, upText, fgText, rtShort].joined(separator: " · ")
+        var parts = [presetLabel, outText, rayText, upText, fgText]
+        if let cap = fpsCapValue {
+            parts.append("\(cap) FPS cap")
+        }
+        parts.append(rtShort)
+        return parts.joined(separator: " · ")
     }
 }
 

@@ -908,6 +908,90 @@ struct PresetStrip: View {
     }
 }
 
+struct QuickPerformanceBar: View {
+    @ObservedObject var s: Session
+    var onMoreGraphics: () -> Void
+
+    var body: some View {
+        let showFG = Settings.frameGeneration && s.settings.active.contains(where: { $0.id == "HAYT_METALFX_FG" })
+        let fgPaused = s.settings.fgPausedByFpsCap
+        let fgChoices: [DropdownChoice] = [
+            DropdownChoice(nil, s.settings.frameGenerationDefault(redstoneInstalled: s.redstoneInstalled)),
+            DropdownChoice("1", "MetalFX"),
+            DropdownChoice("redstone", s.redstoneInstalled ? "AMD Redstone" : "AMD Redstone (not installed)", disabled: !s.redstoneInstalled),
+            DropdownChoice("0", "Off"),
+        ]
+        let capChoices: [DropdownChoice] = [DropdownChoice(nil, "Uncapped")]
+            + (allOptions.first(where: { $0.id == "HAYT_FPS_CAP" })?.choices ?? []).map { DropdownChoice($0.0, $0.1) }
+
+        return HStack(spacing: 12) {
+            if showFG {
+                HStack(spacing: 7) {
+                    Text("Frame gen")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                    if fgPaused {
+                        FixedWidthPopUpButton(
+                            items: [DropdownChoice(nil, "Paused (< 60 FPS)")],
+                            selection: nil,
+                            width: 158,
+                            separatorAfterFirst: false,
+                            accessibilityLabel: "Frame generation"
+                        ) { _ in }
+                        .frame(width: 158)
+                        .disabled(true)
+                        .help("Frame generation pauses automatically below 60 FPS.")
+                    } else {
+                        FixedWidthPopUpButton(
+                            items: fgChoices,
+                            selection: s.settings.values["HAYT_METALFX_FG"],
+                            width: 158,
+                            separatorAfterFirst: true,
+                            accessibilityLabel: "Frame generation"
+                        ) { selection in
+                            s.settings.values["HAYT_METALFX_FG"] = selection
+                        }
+                        .frame(width: 158)
+                        .disabled(s.running)
+                        .help("Choose AMD Redstone, MetalFX, or Off. Pauses automatically when FPS cap is below 60.")
+                    }
+                }
+            }
+
+            HStack(spacing: 7) {
+                Text("FPS cap")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                FixedWidthPopUpButton(
+                    items: capChoices,
+                    selection: s.settings.values["HAYT_FPS_CAP"],
+                    width: 128,
+                    separatorAfterFirst: true,
+                    accessibilityLabel: "Frame-rate limit"
+                ) { selection in
+                    s.settings.values["HAYT_FPS_CAP"] = selection
+                }
+                .frame(width: 128)
+                .disabled(s.running)
+                .help("Caps your frame rate for steadier pacing. Hayt coordinates frame generation automatically.")
+            }
+
+            Spacer(minLength: 6)
+
+            Button("More in Graphics →") { onMoreGraphics() }
+                .buttonStyle(.link)
+                .font(.caption)
+                .fixedSize()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(basalt, in: RoundedRectangle(cornerRadius: 11))
+        .overlay(RoundedRectangle(cornerRadius: 11).stroke(.white.opacity(0.06), lineWidth: 1))
+    }
+}
+
 // MARK: - Option Badges, Native Controls, Section Reset
 
 struct OptionBadgePill: View {
@@ -1037,12 +1121,16 @@ struct OptionRow: View {
         opt.id == "HAYT_FULL_REFLECTIONS" && !rtEffective
     }
 
+    private var fgPausedByCap: Bool {
+        opt.id == "HAYT_METALFX_FG" && s.settings.fgPausedByFpsCap
+    }
+
     private var fromProBadge: Bool {
         opt.id == "HAYT_FULL_REFLECTIONS" && proLookEffective && rtEffective && s.settings.values["HAYT_FULL_REFLECTIONS"] == nil
     }
 
     private var rowEnabled: Bool {
-        isEnabled && !hdrBlocked && !hudScaleBlocked && !fullReflectionsBlocked
+        isEnabled && !hdrBlocked && !hudScaleBlocked && !fullReflectionsBlocked && !fgPausedByCap
     }
 
     private var dynamicSliderSuffix: String? {
@@ -1068,6 +1156,34 @@ struct OptionRow: View {
             if hdrBlocked { return "No HDR display detected on this Mac." }
             if hudScaleBlocked { return "Turn on Frame rate and pipeline progress above to adjust overlay size." }
             if fullReflectionsBlocked { return "Requires Hardware or Compute rays." }
+            if fgPausedByCap { return "Paused while Frame-rate limit is below 60 FPS (choose 60 FPS or Uncapped to re-enable)." }
+            if opt.id == "HAYT_FPS_CAP", let cap = s.settings.fpsCapValue {
+                if cap < 60 {
+                    return "Locked at \(cap) FPS — frame generation pauses automatically below 60 FPS for lower latency and steady pacing."
+                }
+                let effFg = (s.effectiveConfig?.env["HAYT_METALFX_FG"] ?? s.settings.values["HAYT_METALFX_FG"] ?? "0").lowercased()
+                let fgOn = !effFg.isEmpty && effFg != "0" && effFg != "off" && effFg != "false"
+                if fgOn {
+                    return "Locked at \(cap) FPS — Hayt coordinates frame generation automatically."
+                }
+                return "Locked at \(cap) FPS natively."
+            }
+            if opt.id == "HAYT_FG_MULTIPLIER" {
+                let sel = s.settings.values["HAYT_FG_MULTIPLIER"] ?? "2"
+                if sel == "3" || sel == "4" {
+                    if s.maxDisplayHz < 100 {
+                        return "Your display is \(s.maxDisplayHz) Hz — 3× and 4× are designed for 120 Hz displays and automatically stay at 2× above 30 base FPS."
+                    }
+                    if let cap = s.settings.fpsCapValue,
+                       let effMult = s.effectiveConfig?.env["HAYT_FG_MULTIPLIER"],
+                       effMult != sel {
+                        return "Using \(effMult)× automatically to match your \(cap) FPS frame-rate limit."
+                    }
+                    if s.settings.fpsCapValue == nil {
+                        return "Works best on 120 Hz displays with steady pacing — try setting Frame-rate limit below (such as 90 or 120 FPS) if frame rate fluctuates."
+                    }
+                }
+            }
             if opt.id == "RAYS" { return s.settings.lightingHint }
             if opt.id == upscaler.id { return s.settings.upscalerHint(fsrInstalled: s.fsrInstalled) }
             if opt.id == wineRuntime.id { return s.settings.runtimeHint(arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch, mastInstalled: s.mastInstalled) }

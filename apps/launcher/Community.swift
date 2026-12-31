@@ -73,10 +73,133 @@ struct CommunityPresets: View {
         }
     }
 
+    // MARK: Built-in presets
+
+    private struct BuiltinPresetEntry: Identifiable {
+        let id: String
+        let title: String
+        let subtitle: String
+        let resolution: String
+        let lighting: String
+        let isRT: Bool
+        let minRAMGB: Int?
+    }
+
+    private struct BuiltinPresetGroup: Identifiable {
+        let id: String
+        let title: String
+        let items: [BuiltinPresetEntry]
+    }
+
+    private static let builtinPresetGroups: [BuiltinPresetGroup] = [
+        BuiltinPresetGroup(
+            id: "perf",
+            title: "Performance & Lightweight",
+            items: [
+                .init(id: "default", title: "Auto", subtitle: "Tuned automatically for your Mac’s chip, RAM, and cooling.", resolution: "Auto", lighting: "Auto", isRT: false, minRAMGB: nil),
+                .init(id: "16gb-safe", title: "16 GB Safe", subtitle: "Lowest memory footprint for 16 GB Macs.", resolution: "720p / 1080p", lighting: "No RT", isRT: false, minRAMGB: nil),
+                .init(id: "max-fps-720p", title: "Max FPS 720p", subtitle: "Highest frame rates for lightweight and fanless Macs.", resolution: "720p", lighting: "No RT", isRT: false, minRAMGB: nil),
+                .init(id: "max-fps-1080p", title: "Max FPS 1080p", subtitle: "High frame rates at 1080p with stand-in lighting.", resolution: "1080p", lighting: "No RT", isRT: false, minRAMGB: nil),
+                .init(id: "performance-1080p-rt", title: "Performance 1080p RT", subtitle: "Lower world density and render scale while keeping hardware RT.", resolution: "1080p", lighting: "HW RT", isRT: true, minRAMGB: nil),
+            ]
+        ),
+        BuiltinPresetGroup(
+            id: "balanced",
+            title: "Balanced & Ray Tracing",
+            items: [
+                .init(id: "series-s-1080p-rt", title: "Balanced RT", subtitle: "Series S 1080p with hardware ray tracing.", resolution: "1080p", lighting: "HW RT", isRT: true, minRAMGB: nil),
+                .init(id: "seriesx-1440p-rt", title: "1440p RT", subtitle: "Validated Series X 1440p with hardware ray tracing.", resolution: "1440p", lighting: "HW RT", isRT: true, minRAMGB: 24),
+                .init(id: "seriesx-1440p-high-rt", title: "1440p High RT", subtitle: "High reflections, GI, RT directional shadows, and 1024×512 water.", resolution: "1440p", lighting: "High RT", isRT: true, minRAMGB: 24),
+            ]
+        ),
+        BuiltinPresetGroup(
+            id: "high",
+            title: "High & 4K Fidelity",
+            items: [
+                .init(id: "seriesx-1440p-pro-rt", title: "Pro Quality", subtitle: "Raised title tiers and full-resolution RT reflections.", resolution: "1440p", lighting: "Pro RT", isRT: true, minRAMGB: 32),
+                .init(id: "seriesx-4k-rt", title: "4K RT", subtitle: "Native 4K Series X output with hardware ray tracing.", resolution: "4K", lighting: "HW RT", isRT: true, minRAMGB: 32),
+                .init(id: "seriesx-4k-pro-rt", title: "4K Pro RT", subtitle: "Native 4K output with Pro title tiers and full-res RT reflections.", resolution: "4K", lighting: "Pro RT", isRT: true, minRAMGB: 32),
+            ]
+        ),
+    ]
+
+    private var builtinPresetsSection: some View {
+        let hostRamGB = s.effectiveConfig?.host.ram_gb ?? MacHardware.ramGB
+        let activeProfile = s.settings.selectedProfile
+        return Panel {
+            HStack(spacing: 8) {
+                Text("Built-in Presets").font(.headline)
+                Spacer()
+                Text("One-click profiles for every tier")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(Self.builtinPresetGroups) { group in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(group.title.uppercased())
+                        .font(.system(size: 10.5, weight: .bold))
+                        .tracking(1.1)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 4)
+                    ForEach(group.items) { item in
+                        let isActive = activeProfile == item.id && s.settings.modifiedOptionIDs.isEmpty
+                        let overRAM = item.minRAMGB.map { hostRamGB > 0 && hostRamGB < $0 } ?? false
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(item.title)
+                                        .font(.subheadline.weight(.semibold))
+                                    Text(item.resolution)
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 6).padding(.vertical, 1)
+                                        .background(basaltRaised, in: Capsule())
+                                    Text(item.lighting)
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(item.isRT ? ibad : .secondary)
+                                        .padding(.horizontal, 6).padding(.vertical, 1)
+                                        .background((item.isRT ? ibad : Color.white).opacity(0.10), in: Capsule())
+                                    if let minRAM = item.minRAMGB, overRAM {
+                                        Text("Needs \(minRAM)+ GB")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(coralAlert)
+                                            .padding(.horizontal, 6).padding(.vertical, 1)
+                                            .background(coralAlert.opacity(0.12), in: Capsule())
+                                    }
+                                    if isActive {
+                                        Text("Active")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(spiceGlow)
+                                            .padding(.horizontal, 6).padding(.vertical, 1)
+                                            .background(spice.opacity(0.14), in: Capsule())
+                                    }
+                                }
+                                Text(item.subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            Button(isActive ? "Active" : "Apply") {
+                                let previous = s.settings
+                                s.selectPreset(item.id)
+                                undoSettings = previous
+                                store.message = "Applied preset “\(item.title)”."
+                            }
+                            .buttonStyle(SecondaryCapsule())
+                            .disabled(s.running || isActive)
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: Saved presets
 
     private var mine: some View {
         VStack(alignment: .leading, spacing: 16) {
+            builtinPresetsSection
             ConfigFiles(s: s)
             Panel {
                 Text("Save the current launch options").font(.headline)
@@ -333,7 +456,7 @@ private struct ConfigFiles: View {
     private static let names = [
         "HAYT_CONSOLE": "主机型号", "HAYT_OUTPUT": "输出分辨率", "RAYS": "光照",
         "HAYT_UPSCALER_MODE": "渲染质量", "HAYT_FIDELITYFX_METALFX": "超分辨率",
-        "HAYT_METALFX_FG": "帧生成", "HAYT_METALFX_FG_CLEAN": "运动修正", "HAYT_METAL_ASPECT_16_9": "宽高比",
+        "HAYT_METALFX_FG": "帧生成", "HAYT_METALFX_FG_CLEAN": "运动修正", "HAYT_FPS_CAP": "帧率上限", "HAYT_METAL_ASPECT_16_9": "宽高比",
         "HAYT_METAL_PRESENT_FILTER": "缩放滤镜", "HAYT_METAL_RETINA": "视网膜分辨率",
         "HAYT_METAL_INIT_PROBE_RAYS": "反射噪点修复", "HAYT_WAIT_FOR_CULL": "场景闪烁修复",
         "HAYT_CROWD_DENSITY": "人群密度", "HAYT_TRAFFIC_DENSITY": "车流密度", "HAYT_DRAW_SCALE": "绘制距离",

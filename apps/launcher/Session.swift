@@ -83,6 +83,7 @@ final class Session: ObservableObject {
     @Published var effectiveConfig: EffectiveConfig?
     @Published var baselineConfig: EffectiveConfig?
     @Published var hasHDRDisplay: Bool = Displays.hasHDRDisplay
+    @Published var maxDisplayHz: Int = Displays.maxDisplayHz
     @Published var connectedDisplays: [ConnectedDisplay] = Displays.connected()
     @Published var installState: InstallState
     @Published var setupPrerequisitesReady = false
@@ -190,6 +191,8 @@ final class Session: ObservableObject {
     func refreshDisplays() {
         let hdr = Displays.hasHDRDisplay
         if hasHDRDisplay != hdr { hasHDRDisplay = hdr }
+        let hz = Displays.maxDisplayHz
+        if maxDisplayHz != hz { maxDisplayHz = hz }
         let displays = Displays.connected()
         if connectedDisplays != displays { connectedDisplays = displays }
     }

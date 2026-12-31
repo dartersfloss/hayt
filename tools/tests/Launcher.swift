@@ -766,6 +766,39 @@ struct LauncherTests {
         let rsProg = SetupProgress.parse(kind: .redstone, output: "redstone: downloading AMD FidelityFX SDK 2.4.0\nredstone: running GPU smoke test (smoke.sh --json)\n")
         precondition(rsProg.stepIndex == 3 && rsProg.totalSteps == 4)
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone)")
+        // 20. Target frame-rate cap (HAYT_FPS_CAP), FG multiplier copy, and new built-in profiles
+        let fpsCapOpt = allOptions.first { $0.id == "HAYT_FPS_CAP" }
+        precondition(fpsCapOpt != nil, "HAYT_FPS_CAP option must be exposed in Graphics")
+        precondition(fpsCapOpt?.defaultLabel == "Uncapped (default)")
+        precondition(!Settings.presetControlledKeys.contains("HAYT_FPS_CAP"), "HAYT_FPS_CAP must survive preset switching")
+
+        let fgMultOpt = allOptions.first { $0.id == "HAYT_FG_MULTIPLIER" }
+        precondition(fgMultOpt != nil)
+        precondition(fgMultOpt!.choices.contains { $0.0 == "2" && $0.1.contains("Recommended") })
+        precondition(!fgMultOpt!.choices.contains { $0.1.localizedCaseInsensitiveContains("experimental") })
+        precondition(!fgMultOpt!.hint.localizedCaseInsensitiveContains("experimental"))
+
+        var capSet = Settings(exe: exe.path, folder: temp.path)
+        capSet.values["HAYT_METALFX_FG"] = "redstone"
+        capSet.values["HAYT_FG_MULTIPLIER"] = "3"
+        capSet.values["HAYT_REDSTONE_NEURAL"] = "worker"
+        capSet.values["HAYT_FPS_CAP"] = "40"
+        precondition(capSet.fgPausedByFpsCap)
+        let capActiveIDs = Set(capSet.activeOptions(redstoneInstalled: true).map(\.id))
+        precondition(capActiveIDs.contains("HAYT_METALFX_FG"), "FG row must stay visible (paused) below 60 FPS")
+        precondition(!capActiveIDs.contains("HAYT_FG_MULTIPLIER"))
+        precondition(!capActiveIDs.contains("HAYT_REDSTONE_NEURAL"))
+        precondition(capSet.recipeSummary(effective: nil, fsrInstalled: false, redstoneInstalled: true).contains("40 FPS cap"))
+        let benchProc = capSet.process(root: repo, benchmarkMode: true)
+        precondition(benchProc.environment?["HAYT_FPS_CAP"] == "0", "benchmark mode must clear HAYT_FPS_CAP")
+        capSet.selectPreset("performance-1080p-rt")
+        precondition(capSet.values["HAYT_FPS_CAP"] == "40", "selectPreset must preserve HAYT_FPS_CAP")
+
+        for profID in ["max-fps-720p", "max-fps-1080p", "performance-1080p-rt"] {
+            precondition(runProfile.choices.contains { $0.0 == profID }, "missing runProfile choice \(profID)")
+            precondition(Settings.recommendedMinRAMGB(forProfile: profID) == nil)
+        }
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap)")
     }
 }
