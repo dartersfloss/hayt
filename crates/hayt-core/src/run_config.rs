@@ -2431,6 +2431,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METALFX_FG_SPACING", "1", ValueSource::HardwarePolicy("apple10-fg"));
         set(&mut entries, "HAYT_METAL_PRESENT_FILTER", "metalfx", ValueSource::HardwarePolicy("apple10-present"));
         set(&mut entries, "HAYT_METALFX_FG_SETTLE", "1", ValueSource::HardwarePolicy("apple10-settle"));
+        set(&mut entries, "HAYT_METALFX_FG_FLOW_DIV", "4", ValueSource::HardwarePolicy("apple10-settle"));
         set(&mut entries, "HAYT_MTL4_CLAMP_BARRIER", "1", ValueSource::HardwarePolicy("apple10-clamp-barrier"));
         set(&mut entries, "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "3", ValueSource::HardwarePolicy("apple10-direct-indirect"));
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple10-native-lod-bias"));
@@ -3083,6 +3084,29 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             "HAYT_WIRE_OVERLAY",
             "0",
             ValueSource::HardwarePolicy("apple7-8-no-wire-overlay"),
+        );
+    }
+
+    // Apple 7-8 (M1/M2) under `16gb-safe`: drop the finest mip level on plain sampled
+    // 2D textures >= 1024 px (`HAYT_METAL_MIP_COPY_WHOLE=1` keeps copied textures whole).
+    // Respects explicit user overrides (`HAYT_METAL_TEX_MIP_DROP=0`) and leaves `default`
+    // and Apple 9+ profiles untouched.
+    if profile_name == "16gb-safe"
+        && h.gpu_family <= 8
+        && entries.get("HAYT_METAL_TEX_MIP_DROP").is_none_or(|e| {
+            matches!(
+                e.source,
+                ValueSource::CompiledDefault
+                    | ValueSource::HardwarePolicy(_)
+                    | ValueSource::Profile(_)
+            )
+        })
+    {
+        set(
+            &mut entries,
+            "HAYT_METAL_TEX_MIP_DROP",
+            "1",
+            ValueSource::HardwarePolicy("apple7-8-16gb-safe-mip-drop"),
         );
     }
 
@@ -5562,6 +5586,81 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(a7_explicit.get("HAYT_WIRE_OVERLAY"), "1");
+
+        // Apple 10+ gets HAYT_METALFX_FG_FLOW_DIV=4 matching Apple 9.
+        let m5_def = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 10,
+                ram_gb: 16,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                ..HostCaps::default()
+            },
+            profile_file: Some(default_pf.clone()),
+            ..Default::default()
+        });
+        assert_eq!(m5_def.get("HAYT_METALFX_FG_FLOW_DIV"), "4");
+
+        // Apple 7-8 `16gb-safe` enables HAYT_METAL_TEX_MIP_DROP=1 by default, leaving `default`,
+        // Apple 9+, and explicit `HAYT_METAL_TEX_MIP_DROP=0` overrides untouched.
+        let safe16_pf: ProfileFile = toml::from_str(include_str!("../../../profiles/16gb-safe.toml"))
+            .expect("profiles/16gb-safe.toml must parse cleanly");
+        for gpu_family in [7u32, 8] {
+            let safe = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb: 16,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(safe16_pf.clone()),
+                ..Default::default()
+            });
+            assert_eq!(safe.get("HAYT_METAL_TEX_MIP_DROP"), "1");
+
+            let def = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb: 16,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(default_pf.clone()),
+                ..Default::default()
+            });
+            assert_eq!(def.get("HAYT_METAL_TEX_MIP_DROP"), "");
+        }
+        let mut mip_off = BTreeMap::new();
+        mip_off.insert("HAYT_METAL_TEX_MIP_DROP".to_owned(), "0".to_owned());
+        let safe_override = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 7,
+                ram_gb: 16,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                ..HostCaps::default()
+            },
+            profile_file: Some(safe16_pf.clone()),
+            explicit_env: mip_off,
+            ..Default::default()
+        });
+        assert_eq!(safe_override.get("HAYT_METAL_TEX_MIP_DROP"), "0");
+        for gpu_family in [9u32, 10] {
+            let safe_modern = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb: 16,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(safe16_pf.clone()),
+                ..Default::default()
+            });
+            assert_eq!(safe_modern.get("HAYT_METAL_TEX_MIP_DROP"), "");
+        }
 
         // Apple 9-10 keep profile wire overlay enabled unchanged.
         for gpu_family in [9u32, 10] {
