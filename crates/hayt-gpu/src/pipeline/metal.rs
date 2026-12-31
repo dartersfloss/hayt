@@ -1549,7 +1549,7 @@ fn pull_arg_offsets(layout: &Layout) -> Option<(u64, u64)> {
 
 /// Whether two pixel shader translations bind identical host inputs/outputs
 /// so the base pipeline's stage-1 argument stream can be reused verbatim.
-fn binds_alike(a: &Shader, b: &Shader) -> bool {
+fn shader_binds_alike(a: &Shader, b: &Shader) -> bool {
     let (Some(ta), Some(tb)) = (a.translated(), b.translated()) else {
         return false;
     };
@@ -1603,7 +1603,7 @@ fn unlinked_pixel(
         opts.hair_order = false;
         cand = cand.retranslate_with(opts).ok()?;
     }
-    binds_alike(base_ps, &cand).then_some(cand)
+    shader_binds_alike(base_ps, &cand).then_some(cand)
 }
 
 static PULL_MADE: AtomicU64 = AtomicU64::new(0);
@@ -1695,6 +1695,7 @@ impl PullPipeline {
             grid_plain: None,
             vertex_slots: 0,
             rect_inputs: Vec::new(),
+            rect_vertex: None,
             static_samplers: vec![compute_samplers],
             barrier_after: false,
             hair_share: None,
