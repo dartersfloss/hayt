@@ -28,7 +28,10 @@ v = data["env"]
 assert v.get("HAYT_RAYS") == "0", f"expected HAYT_RAYS=0 on 16gb-safe, got {v.get('HAYT_RAYS')}"
 assert v.get("HAYT_METALFX_FG") == "0", f"expected FG=0 on macOS 15, got {v.get('HAYT_METALFX_FG')}"
 assert v.get("HAYT_AGX_FAST_VALU") == "0", f"expected AGX_FAST_VALU=0 on apple7, got {v.get('HAYT_AGX_FAST_VALU')}"
-assert v.get("HAYT_DSTORAGE_MEMCACHE_MB") == "256", f"expected 256MB memcache on 16GB, got {v.get('HAYT_DSTORAGE_MEMCACHE_MB')}"
+assert v.get("HAYT_DSTORAGE_MEMCACHE") == "0", f"expected MEMCACHE=0 on 16GB, got {v.get('HAYT_DSTORAGE_MEMCACHE')}"
+assert v.get("HAYT_DSTORAGE_MEMCACHE_ZLIB") == "0", f"expected MEMCACHE_ZLIB=0 on 16GB, got {v.get('HAYT_DSTORAGE_MEMCACHE_ZLIB')}"
+assert v.get("HAYT_DSTORAGE_MEMCACHE_MB") == "0", f"expected 0MB memcache on 16GB, got {v.get('HAYT_DSTORAGE_MEMCACHE_MB')}"
+assert v.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB") == "0", f"expected 0MB zlib memcache on 16GB, got {v.get('HAYT_DSTORAGE_MEMCACHE_ZLIB_MB')}"
 mem = data.get("memory_estimate")
 assert isinstance(mem, dict), f"missing memory_estimate: {data}"
 for key in ("low_mb", "high_mb", "overflow_mb", "working_set_mb", "effective_budget_mb", "host_ram_mb", "status", "headline", "advice", "breakdown"):

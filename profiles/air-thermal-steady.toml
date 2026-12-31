@@ -13,3 +13,7 @@ traffic_density = "0.3"
 draw_scale = "0.5"
 frame_rate = 20
 fg_ane = "worker"
+frame_budget = "adaptive"
+frame_budget_target_fps = 20
+frame_budget_min_pct = 50
+frame_budget_max_pct = 58

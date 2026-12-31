@@ -1198,10 +1198,59 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
     }
 }
 
+const EXEC_PROMOTE_THRESHOLD: u8 = 4;
+const MAX_PROMOTED_EXEC_THREADS: u32 = 4;
+
+fn maybe_promote_execute_thread() {
+    thread_local! {
+        static EXEC_QOS_SEEN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+    let seen = EXEC_QOS_SEEN.with(std::cell::Cell::get);
+    if seen >= EXEC_PROMOTE_THRESHOLD {
+        return;
+    }
+    let next = seen + 1;
+    EXEC_QOS_SEEN.with(|c| c.set(next));
+    if next < EXEC_PROMOTE_THRESHOLD {
+        return;
+    }
+    let Some(target) = crate::list::metal::record_qos_execute_precedence() else {
+        return;
+    };
+    static PROMOTED_EXEC_THREADS: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
+    let slot = PROMOTED_EXEC_THREADS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        (cur < MAX_PROMOTED_EXEC_THREADS).then_some(cur + 1)
+    });
+    if let Ok(slot) = slot {
+        let (ok, qos_err, prev_importance, rt_kr) =
+            super::bridge::promote_current_thread_precedence(target);
+        if ok {
+            tracing::info!(
+                slot,
+                target,
+                prev_importance,
+                rt_kr,
+                "metal: promoted ExecuteCommandLists thread to Mach precedence {target}"
+            );
+        } else {
+            tracing::warn!(
+                slot,
+                target,
+                prev_importance,
+                qos_err,
+                rt_kr,
+                "metal: failed to promote ExecuteCommandLists thread precedence"
+            );
+        }
+    }
+}
+
 /// `ExecuteCommandLists` on queue `queue`: the lists' segments, held in
 /// order behind their waits, then what may run.
 pub(crate) fn execute(queue: This, lists: &[This]) {
     workers();
+    maybe_promote_execute_thread();
     let timed = stats_timing_on();
     if timed {
         EXEC_CALLS.fetch_add(1, Ordering::Relaxed);

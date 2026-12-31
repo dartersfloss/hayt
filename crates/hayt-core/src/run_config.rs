@@ -1043,7 +1043,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_EVICT_MAX_PER_PASS", category: SettingCategory::EngineBaseline, default_value: "128", affects_shader_cache: false },
     SettingSpec { key: "HAYT_RES_REMOVE_LAZY", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_SUBMIT_QOS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_METAL_RECORD_QOS", category: SettingCategory::EngineBaseline, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_RECORD_QOS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_PIN_TABLES", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_PUMP_WRAP_CACHE", category: SettingCategory::EngineBaseline, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_THREAD_PRIORITY_CAP", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_XMEM_WS_TITLE_ONLY", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -1262,6 +1263,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_FRAME_BUDGET_TARGET_FPS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_FRAME_BUDGET_MIN_PCT", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_FRAME_BUDGET_MAX_PCT", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_GRAPHICS_BUDGET_MS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_COMPUTE_BUDGET_MS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_RENDER_SCALE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_RENDER_SIZE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_VIEWED_SCAN", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -1684,8 +1687,17 @@ impl ResolvedConfig {
         }
 
         // 8. DirectStorage & zlib streaming caches (steady-state fraction of cap)
-        let ds_cap = self.get_u64("HAYT_DSTORAGE_MEMCACHE_MB", 1024)
-            + self.get_u64("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", 256);
+        let ds_bc_cap = if self.get("HAYT_DSTORAGE_MEMCACHE") != "0" {
+            self.get_u64("HAYT_DSTORAGE_MEMCACHE_MB", 1024)
+        } else {
+            0
+        };
+        let ds_zlib_cap = if self.get("HAYT_DSTORAGE_MEMCACHE_ZLIB") != "0" {
+            self.get_u64("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", 256)
+        } else {
+            0
+        };
+        let ds_cap = ds_bc_cap + ds_zlib_cap;
         let ds_lo = ((ds_cap * 35) / 100) as i32;
         let ds_hi = ((ds_cap * 65) / 100) as i32;
         if ds_lo > 0 || ds_hi > 0 {
@@ -1817,6 +1829,10 @@ impl ResolvedConfig {
             }
             if !governor_on && tips.len() < 3 {
                 tips.push("turn on Release unused textures");
+            }
+            let pin_tables_on = self.get("HAYT_PIN_TABLES").trim() != "0";
+            if pin_tables_on && tips.len() < 3 {
+                tips.push("set HAYT_PIN_TABLES=0 to free ~32 MB wired RAM");
             }
             if tips.is_empty() {
                 "Close background GPU apps before launching.".to_owned()
@@ -2407,8 +2423,10 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METAL_BUF_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "32", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "320", ValueSource::HardwarePolicy("ram-16gb"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "256", ValueSource::HardwarePolicy("ram-16gb"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "128", ValueSource::HardwarePolicy("ram-16gb"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE", "0", ValueSource::HardwarePolicy("ram-16gb"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB", "0", ValueSource::HardwarePolicy("ram-16gb"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "0", ValueSource::HardwarePolicy("ram-16gb"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "0", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "256", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "30", ValueSource::HardwarePolicy("ram-16gb-idle"));
         if h.gpu_family >= 10 && h.ram_gb <= 18 {
@@ -3455,22 +3473,32 @@ mod tests {
                         if ram_gb <= 16 {
                             assert_eq!(resolved.get("HAYT_METAL_BUF_HEAP_MB"), "64");
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "320");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE"), "0");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB"), "0");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "0");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "0");
                         }
                         assert_eq!(resolved.get("HAYT_METAL_LAZY_STEP_MB"), "4");
                         // Invariant 7: 32+ GB Macs get 64 MiB texture heaps; kept-mip ceiling scales by RAM tier
                         if ram_gb >= 48 {
                             assert_eq!(resolved.get("HAYT_METAL_TEX_HEAP_MB"), "64");
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "4096");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE"), "1");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB"), "1");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "4096");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "1024");
                         } else if ram_gb >= 32 {
                             assert_eq!(resolved.get("HAYT_METAL_TEX_HEAP_MB"), "64");
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "2048");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE"), "1");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB"), "1");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "1024");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "512");
                         } else if ram_gb > 16 {
                             assert_eq!(resolved.get("HAYT_METAL_BUF_HEAP_MB"), "128");
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "512");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE"), "1");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB"), "1");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "512");
                         }
                         // Invariant 8: RAY_EMPTY_PROGRAMS is never enabled by default
@@ -3497,7 +3525,8 @@ mod tests {
                             resolved.get("HAYT_THREAD_PRIORITY_CAP"),
                             if runtime == WineRuntime::Arm64Mast { "0" } else { "1" }
                         );
-                        assert_eq!(resolved.get("HAYT_METAL_RECORD_QOS"), "0");
+                        assert_eq!(resolved.get("HAYT_METAL_RECORD_QOS"), "1");
+                        assert_eq!(resolved.get("HAYT_PIN_TABLES"), "1");
                         assert_eq!(
                             resolved.get("HAYT_METAL_PUMP_WRAP_CACHE"),
                             if runtime == WineRuntime::Arm64Mast { "1" } else { "0" }
@@ -3689,7 +3718,8 @@ mod tests {
             resolved.entries["HAYT_THREAD_PRIORITY_CAP"].source,
             ValueSource::HardwarePolicy("mast-thread-priority")
         );
-        assert_eq!(resolved.get("HAYT_METAL_RECORD_QOS"), "0");
+        assert_eq!(resolved.get("HAYT_METAL_RECORD_QOS"), "1");
+        assert_eq!(resolved.get("HAYT_PIN_TABLES"), "1");
         assert_eq!(resolved.get("HAYT_METAL_PUMP_WRAP_CACHE"), "1");
         assert_eq!(
             resolved.entries["HAYT_METAL_PUMP_WRAP_CACHE"].source,
@@ -3697,7 +3727,8 @@ mod tests {
         );
         let mut explicit_env = BTreeMap::new();
         explicit_env.insert("HAYT_THREAD_PRIORITY_CAP".to_owned(), "1".to_owned());
-        explicit_env.insert("HAYT_METAL_RECORD_QOS".to_owned(), "1".to_owned());
+        explicit_env.insert("HAYT_METAL_RECORD_QOS".to_owned(), "0".to_owned());
+        explicit_env.insert("HAYT_PIN_TABLES".to_owned(), "0".to_owned());
         explicit_env.insert("HAYT_METAL_PUMP_WRAP_CACHE".to_owned(), "0".to_owned());
         let overridden = resolve(&ResolveInput {
             host,
@@ -3709,15 +3740,63 @@ mod tests {
             overridden.entries["HAYT_THREAD_PRIORITY_CAP"].source,
             ValueSource::ExplicitEnv
         );
-        assert_eq!(overridden.get("HAYT_METAL_RECORD_QOS"), "1");
+        assert_eq!(overridden.get("HAYT_METAL_RECORD_QOS"), "0");
         assert_eq!(
             overridden.entries["HAYT_METAL_RECORD_QOS"].source,
+            ValueSource::ExplicitEnv
+        );
+        assert_eq!(overridden.get("HAYT_PIN_TABLES"), "0");
+        assert_eq!(
+            overridden.entries["HAYT_PIN_TABLES"].source,
             ValueSource::ExplicitEnv
         );
         assert_eq!(overridden.get("HAYT_METAL_PUMP_WRAP_CACHE"), "0");
         assert_eq!(
             overridden.entries["HAYT_METAL_PUMP_WRAP_CACHE"].source,
             ValueSource::ExplicitEnv
+        );
+    }
+
+    #[test]
+    fn memory_estimate_mentions_unpin_tables_when_tight_or_risky() {
+        let host = HostCaps {
+            gpu_family: 10,
+            chip_tier: ChipTier::Base,
+            fanless: true,
+            ram_gb: 16,
+            macos_major: 27,
+            runtime: WineRuntime::Arm64Mast,
+            fsr4_installed: true,
+            ..Default::default()
+        };
+        let mut env_on = BTreeMap::new();
+        env_on.insert("HAYT_CONSOLE".to_owned(), "series-x".to_owned());
+        env_on.insert("HAYT_OUTPUT".to_owned(), "2560x1440".to_owned());
+        env_on.insert("HAYT_METAL_TEX_MIP_DROP".to_owned(), "1".to_owned());
+        let est_on = resolve(&ResolveInput {
+            host: host.clone(),
+            explicit_env: env_on.clone(),
+            ..Default::default()
+        })
+        .memory_estimate();
+        assert_ne!(est_on.status, FitStatus::Comfortable);
+        assert!(
+            est_on.advice.contains("HAYT_PIN_TABLES=0"),
+            "expected unpin tip in advice, got: {}",
+            est_on.advice
+        );
+
+        env_on.insert("HAYT_PIN_TABLES".to_owned(), "0".to_owned());
+        let est_off = resolve(&ResolveInput {
+            host,
+            explicit_env: env_on,
+            ..Default::default()
+        })
+        .memory_estimate();
+        assert!(
+            !est_off.advice.contains("HAYT_PIN_TABLES=0"),
+            "expected no unpin tip when already disabled, got: {}",
+            est_off.advice
         );
     }
 
@@ -5346,6 +5425,10 @@ mod tests {
         assert_eq!(m5_air.get("HAYT_UPSCALER"), "fsr4");
         assert_eq!(m5_air.get("HAYT_UPSCALER_MODE"), "balanced");
         assert_eq!(m5_air.get("HAYT_FRAME_RATE"), "20");
+        assert_eq!(m5_air.get("HAYT_FRAME_BUDGET"), "adaptive");
+        assert_eq!(m5_air.get("HAYT_FRAME_BUDGET_TARGET_FPS"), "20");
+        assert_eq!(m5_air.get("HAYT_FRAME_BUDGET_MIN_PCT"), "50");
+        assert_eq!(m5_air.get("HAYT_FRAME_BUDGET_MAX_PCT"), "58");
         assert_eq!(m5_air.get("HAYT_REDSTONE_NEURAL"), "3");
         assert_eq!(m5_air.get("HAYT_METALFX_FG"), "redstone");
         assert!(m5_air.diagnostics.is_empty(), "unexpected diagnostics: {:?}", m5_air.diagnostics);

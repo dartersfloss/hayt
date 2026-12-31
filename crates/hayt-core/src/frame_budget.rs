@@ -185,7 +185,12 @@ impl Control {
             .map(|(_, &c)| c)
             .sum();
         let budget_ms = 1000.0 / self.target_fps;
-        let down_pressure = gpu_ms > budget_ms * 0.98 && fps < self.target_fps - 0.1;
+        let (down_ratio, fps_drop) = if self.target_fps <= 25.0 {
+            (0.88, 0.5)
+        } else {
+            (0.98, 0.1)
+        };
+        let down_pressure = gpu_ms > budget_ms * down_ratio && fps < self.target_fps - fps_drop;
         let up_headroom = gpu_ms > 0.0 && gpu_ms < budget_ms * 0.69 && fps >= self.target_fps - 0.1;
         let can_down = active + 1 < self.tiers.len();
         let can_up = active > 0;
@@ -409,27 +414,27 @@ mod tests {
         assert_eq!((scaled_side(1920, 58), scaled_side(1080, 58)), (1120, 624));
         assert_eq!((scaled_side(1920, 50), scaled_side(1080, 50)), (960, 544));
 
-        // 20 FPS thermal-steady target: budget = 50.0 ms, down > 49.0 ms, up < 34.5 ms.
+        // 20 FPS thermal-steady target: budget = 50.0 ms, down > 44.0 ms & < 19.5 FPS, up < 34.5 ms.
         let mut c = Control::new((1280, 720), vec![58, 50, 44], 20.0);
         c.size(true);
         assert_eq!(c.match_tier_index([736, 416], [1280, 720]), Some(0));
         assert_eq!(c.match_tier_index([640, 368], [1280, 720]), Some(1));
         assert_eq!(c.match_tier_index([560, 320], [1280, 720]), Some(2));
 
-        // 45 ms GPU at 20 FPS target stays at 58%.
+        // 45 ms GPU at 19.5 FPS stays at 58% (not below 19.5).
         c.update(90, &[90, 0, 0], 45.0, 19.5);
         c.update(90, &[90, 0, 0], 45.0, 19.5);
         assert_eq!(c.size(false), (58, false));
 
-        // Two windows > 49 ms and < 19.9 FPS step 58% -> 50%.
-        c.update(85, &[85, 0, 0], 52.0, 17.0);
-        c.update(85, &[85, 0, 0], 52.0, 17.0);
+        // Two hot windows > 44 ms and < 19.5 FPS step 58% -> 50%.
+        c.update(85, &[85, 0, 0], 46.0, 18.9);
+        c.update(85, &[85, 0, 0], 46.0, 18.9);
         assert_eq!(c.size(false), (58, true));
         assert_eq!(c.size(true), (50, false));
 
         // Two more step 50% -> 44%.
-        c.update(85, &[0, 85, 0], 51.0, 18.0);
-        c.update(85, &[0, 85, 0], 51.0, 18.0);
+        c.update(85, &[0, 85, 0], 46.0, 18.5);
+        c.update(85, &[0, 85, 0], 46.0, 18.5);
         assert_eq!(c.size(false), (50, true));
         assert_eq!(c.size(true), (44, false));
 

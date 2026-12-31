@@ -1232,6 +1232,24 @@ pub fn analyze_session(
                 pinpointed: true,
             });
         }
+        if resolved.get("HAYT_PIN_TABLES").trim() != "0" {
+            let mut ov = BTreeMap::new();
+            ov.insert("HAYT_PIN_TABLES".to_owned(), "0".to_owned());
+            push_pinpointed(TroubleshootCandidate {
+                id: "unpin-descriptor-tables".to_owned(),
+                title: "Unpin descriptor tables (HAYT_PIN_TABLES=0)".to_owned(),
+                reason: "Frees ~32 MB of wired RAM when macOS or background apps are competing for unified memory.".to_owned(),
+                env_overrides: ov,
+                cli_flags: Vec::new(),
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: false,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: true,
+            });
+        }
     }
 
     // Rule 3: AMD Redstone FG init/runtime failure
@@ -1690,6 +1708,26 @@ pub fn analyze_session(
                 confirmation_prompt: None,
                 changed_since_last_good: false,
                 pinpointed: true,
+            });
+        }
+        if resolved.get("HAYT_PIN_TABLES").trim() != "0"
+            && seen_candidate_ids.insert("unpin-descriptor-tables".to_owned())
+        {
+            let mut ov = BTreeMap::new();
+            ov.insert("HAYT_PIN_TABLES".to_owned(), "0".to_owned());
+            tip_candidates.push(TroubleshootCandidate {
+                id: "unpin-descriptor-tables".to_owned(),
+                title: "Unpin descriptor tables (HAYT_PIN_TABLES=0)".to_owned(),
+                reason: "Frees ~32 MB of wired RAM when macOS or background apps are competing for unified memory.".to_owned(),
+                env_overrides: ov,
+                cli_flags: Vec::new(),
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: false,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: false,
             });
         }
     }
@@ -3547,5 +3585,59 @@ mod tests {
         assert!(rep_untested.findings.iter().any(|f| f.rule == "log:redstone-ane-untested"));
         assert!(rep_untested.candidates.iter().any(|c| c.id == "redstone-ane"));
         assert!(rep_untested.format_json().contains("\"redstone_ane_untested\": true"));
+    }
+
+    #[test]
+    fn diagnose_offers_unpin_descriptor_tables_on_memory_pressure() {
+        let host = sample_host(10, 16, WineRuntime::Arm64Mast);
+        let oom_log = "XMemAllocDefault: the host heap is out of memory\n";
+        let resolved_on = resolve(&ResolveInput {
+            host: host.clone(),
+            ..Default::default()
+        });
+        assert_eq!(resolved_on.get("HAYT_PIN_TABLES"), "1");
+        let rep_on = analyze_session(
+            oom_log,
+            None,
+            Some(1),
+            &resolved_on,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        let cand = rep_on
+            .candidates
+            .iter()
+            .find(|c| c.id == "unpin-descriptor-tables")
+            .expect("expected unpin-descriptor-tables candidate");
+        assert_eq!(
+            cand.env_overrides.get("HAYT_PIN_TABLES").map(String::as_str),
+            Some("0")
+        );
+
+        let mut env_off = BTreeMap::new();
+        env_off.insert("HAYT_PIN_TABLES".to_owned(), "0".to_owned());
+        let resolved_off = resolve(&ResolveInput {
+            host,
+            explicit_env: env_off,
+            ..Default::default()
+        });
+        let rep_off = analyze_session(
+            oom_log,
+            None,
+            Some(1),
+            &resolved_off,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(
+            !rep_off
+                .candidates
+                .iter()
+                .any(|c| c.id == "unpin-descriptor-tables")
+        );
     }
 }

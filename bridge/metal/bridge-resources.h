@@ -465,6 +465,39 @@ struct thread_qos_args {
 static NTSTATUS set_thread_qos(void *p)
 {
     struct thread_qos_args *a = p;
+    if (a->qos_class == 0 && a->rt_period_ns == 0 && a->relative != 0) {
+        int target = (int)(int64_t)a->relative;
+        if (target < -31) target = -31;
+        if (target > 30) target = 30;
+        thread_act_t mt = pthread_mach_thread_np(pthread_self());
+        thread_precedence_policy_data_t cur = {0};
+        mach_msg_type_number_t cnt = THREAD_PRECEDENCE_POLICY_COUNT;
+        boolean_t get_default = FALSE;
+        kern_return_t gkr = thread_policy_get(
+            mt,
+            THREAD_PRECEDENCE_POLICY,
+            (thread_policy_t)&cur,
+            &cnt,
+            &get_default
+        );
+        a->qos_rc = (gkr == KERN_SUCCESS) ? (u64)(int64_t)cur.importance : (u64)(int64_t)-999;
+        if (gkr == KERN_SUCCESS && (cur.importance >= target || cur.importance < 0)) {
+            a->rt_kr = 0;
+            a->ok = 1;
+            return 0;
+        }
+        thread_precedence_policy_data_t prec;
+        prec.importance = target;
+        kern_return_t kr = thread_policy_set(
+            mt,
+            THREAD_PRECEDENCE_POLICY,
+            (thread_policy_t)&prec,
+            THREAD_PRECEDENCE_POLICY_COUNT
+        );
+        a->rt_kr = (u64)(int64_t)kr;
+        a->ok = (kr == KERN_SUCCESS) ? 1 : 0;
+        return 0;
+    }
     int rc = pthread_set_qos_class_self_np((qos_class_t)a->qos_class, (int)(int64_t)a->relative);
     a->qos_rc = (u64)(int64_t)rc;
     a->rt_kr = 0;
@@ -629,6 +662,43 @@ static NTSTATUS configure_ct(void *p)
     return 0;
 }
 
+// 33: page-aligned mlock (op 0) / munlock (op 1) for hot host metadata tables.
+struct pin_memory_args { u64 op, addr, len, ok, err; };
+static NTSTATUS pin_memory(void *p)
+{
+    struct pin_memory_args *a = p;
+    a->ok = 0;
+    a->err = 0;
+    if (!a->addr || !a->len) {
+        a->ok = 1;
+        return 0;
+    }
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) ps = 16384;
+    uintptr_t page = (uintptr_t)ps;
+    uintptr_t addr = (uintptr_t)a->addr;
+    uintptr_t len = (uintptr_t)a->len;
+    if (addr > UINTPTR_MAX - len) {
+        a->err = (u64)EINVAL;
+        return 0;
+    }
+    uintptr_t raw_end = addr + len;
+    if (raw_end > UINTPTR_MAX - (page - 1)) {
+        a->err = (u64)EINVAL;
+        return 0;
+    }
+    uintptr_t start = addr & ~(page - 1);
+    uintptr_t end = (raw_end + (page - 1)) & ~(page - 1);
+    size_t span = (size_t)(end - start);
+    int rc = (a->op == 1) ? munlock((void *)start, span) : mlock((void *)start, span);
+    if (rc == 0) {
+        a->ok = 1;
+    } else {
+        a->err = (u64)(uint32_t)errno;
+    }
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init_ct,
     nop_ct,
@@ -663,6 +733,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     hdr_display,
     configure_ct,
     window_display,
+    pin_memory,
 };
 
 static int32_t hayt_mast_metal_call(uint32_t code, void *args)
