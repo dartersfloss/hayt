@@ -1567,6 +1567,17 @@ fn run_native_prewarm(
     }
     configure_mast_native_prewarm_cache(&mut cmd, repo_root, resolved, false, no_build)?;
     let status = cmd.status().context("running native offline prewarm")?;
+    if status.success() {
+        if matches!(mode, "pipelines" | "full" | "all" | "recent") {
+            eprintln!(
+                "hayt: offline shader & pipeline prep finished. Some scene-specific effects may still cache once on first sight in game, then stay saved."
+            );
+        } else {
+            eprintln!(
+                "hayt: base shader prep finished. New areas and effects in game will cache their remaining pipelines once on first sight, then stay saved."
+            );
+        }
+    }
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 

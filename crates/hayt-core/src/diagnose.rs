@@ -1927,22 +1927,50 @@ pub fn analyze_session(
             id: "cold-shader-cache".to_owned(),
             severity: FindingSeverity::Tip,
             title: format!("Cold shader cache during play ({misses} IR misses)"),
-            detail: "Run `hayt prewarm <game.exe>` before playing to eliminate shader-translation stutter.".to_owned(),
+            detail: "Run `hayt prewarm <game.exe>` before playing to reduce shader-translation stutter.".to_owned(),
             rule: "log:cold-cache".to_owned(),
         });
     }
 
-    // Rule 8b: Sustained in-game pipeline compilation skips
+    // Rule 8b: In-game pipeline compilation skips (distinguish clean warming vs cache/GPU errors)
+    let clean_caching_session = !log_summary.shader_cache_error
+        && log_summary.gpu_errors_max == 0
+        && !log_summary.mtl4_halted;
     if auto_pipeline_stalls {
+        let (title, detail) = if clean_caching_session {
+            (
+                format!(
+                    "In-game scene effects cached during play ({} skipped draw(s) across {} window(s))",
+                    log_summary.pipeline_skips_total, log_summary.pipeline_skip_windows
+                ),
+                "Metal compiled new scene-specific pipelines as you entered new areas or effects. That is normal on early runs or after changing graphics settings, and those effects are now saved for future runs (no need to reset your shader cache). You can also run Graphics -> Prepare all pipelines (or `hayt prewarm --mode pipelines <game.exe>`) to prebuild more upfront.".to_owned(),
+            )
+        } else {
+            (
+                format!(
+                    "In-game pipeline compilation stalls ({} skipped draw(s) across {} window(s))",
+                    log_summary.pipeline_skips_total, log_summary.pipeline_skip_windows
+                ),
+                "New Metal pipelines compiled during play alongside a cache or GPU error. Address the primary cache/GPU finding above first, then run Graphics -> Prepare all pipelines (or `hayt prewarm --mode pipelines <game.exe>`).".to_owned(),
+            )
+        };
         findings.push(DiagnosisFinding {
             id: "pipeline-compile-skips".to_owned(),
             severity: FindingSeverity::Warning,
-            title: format!(
-                "In-game pipeline compilation stalls ({} skipped draw(s) across {} window(s))",
-                log_summary.pipeline_skips_total, log_summary.pipeline_skip_windows
-            ),
-            detail: "New Metal pipelines compiled during play. Run Graphics -> Prepare all pipelines (or `hayt prewarm --mode pipelines <game.exe>`) before your next launch to eliminate pipeline hitches.".to_owned(),
+            title,
+            detail,
             rule: "log:pipeline-skips".to_owned(),
+        });
+    } else if log_summary.pipeline_skips_total >= 20 && clean_caching_session {
+        findings.push(DiagnosisFinding {
+            id: "first-run-shader-caching".to_owned(),
+            severity: FindingSeverity::Tip,
+            title: format!(
+                "Normal first-run effect caching ({} skipped draw(s))",
+                log_summary.pipeline_skips_total
+            ),
+            detail: "New scene-specific effects compiled once during play and are now saved in your shader cache, so future visits to those areas will be smoother. Do not reset your shader cache unless you see visual corruption or load errors.".to_owned(),
+            rule: "log:first-run-caching".to_owned(),
         });
     }
 
@@ -2392,7 +2420,7 @@ pub fn analyze_session(
                 format!("Frequent gameplay hitches detected{worst}. Top pacing checks:")
             } else if auto_pipeline_stalls {
                 format!(
-                    "In-game pipeline compilation stalls detected ({} skipped draws). Run Prepare all pipelines before playing.",
+                    "New in-game effects compiled during play ({} skipped draws). They are now saved for future visits, or run Prepare all pipelines to prebuild more upfront.",
                     log_summary.pipeline_skips_total
                 )
             } else {
@@ -3857,7 +3885,49 @@ mod tests {
         assert_eq!(clean_report.log_summary.stutter_windows, 0);
         assert_eq!(clean_report.log_summary.pipeline_skips_total, 80);
         assert_eq!(clean_report.log_summary.pipeline_skip_windows, 1);
-        assert!(clean_report.findings.is_empty());
+        assert!(
+            !clean_report
+                .findings
+                .iter()
+                .any(|f| matches!(f.severity, FindingSeverity::Critical | FindingSeverity::Warning))
+        );
+        assert!(clean_report.findings.iter().any(|f| {
+            f.id == "first-run-shader-caching"
+                && f.severity == FindingSeverity::Tip
+                && f.detail.contains("Do not reset your shader cache")
+        }));
+
+        // 1b. Warm cache (0 skips) produces zero findings; shader_cache_error suppresses first-run tip.
+        let warm_log = "\
+            metal frame summary frame=250 fps=30.0 gpu_ms=29.1 gpu_errors=0 worst_ms=42 hitches=0 skipped=0\n";
+        let warm_report = analyze_session(
+            warm_log,
+            None,
+            Some(0),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(warm_report.confidence, TriageConfidence::Clean);
+        assert!(warm_report.findings.is_empty());
+
+        let cache_err_log = "\
+            hayt_metal: MTLBinaryArchive deserialize failed\n\
+            metal frame summary frame=250 fps=30.0 gpu_ms=29.1 gpu_errors=0 worst_ms=56 hitches=0 skipped=60\n";
+        let cache_err_report = analyze_session(
+            cache_err_log,
+            None,
+            Some(0),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(cache_err_report.findings.iter().any(|f| f.id == "shader-cache-error"));
+        assert!(!cache_err_report.findings.iter().any(|f| f.id == "first-run-shader-caching"));
 
         // 2. Active gameplay hitches (3 windows with gpu_ms>=5 and worst_ms>=150) triggers frame-pacing-stutter.
         let hitch_log = "\

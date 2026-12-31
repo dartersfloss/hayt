@@ -78,15 +78,31 @@ struct PostExitTriageCard: View {
 
     var body: some View {
         let top = report.candidates.first
+        let isRoutineCachingOnly = report.log_summary.gpu_errors_max == 0
+            && (report.log_summary.exit_code ?? 0) == 0
+            && report.findings.contains(where: { $0.id == "pipeline-compile-skips" })
+            && !report.findings.contains(where: {
+                $0.severity == "critical"
+                    || $0.id == "frame-pacing-stutter"
+                    || $0.id == "shader-cache-error"
+            })
+        let headerTitle = isRoutineCachingOnly ? "New Scene Effects Cached" : "Session Triage"
+        let headerIcon = isRoutineCachingOnly
+            ? "checkmark.circle.fill"
+            : (report.confidence == "pinpointed" ? "stethoscope" : "exclamationmark.triangle.fill")
+        let headerTint = isRoutineCachingOnly
+            ? ibad
+            : (report.confidence == "pinpointed" ? spiceGlow : coralAlert)
+        let badgeText = isRoutineCachingOnly ? "INFO" : report.confidence.uppercased()
         Panel {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    Label("Session Triage", systemImage: report.confidence == "pinpointed" ? "stethoscope" : "exclamationmark.triangle.fill")
+                    Label(headerTitle, systemImage: headerIcon)
                         .font(.headline)
-                        .foregroundStyle(report.confidence == "pinpointed" ? spiceGlow : coralAlert)
+                        .foregroundStyle(headerTint)
                     TelemetryChip(
-                        text: report.confidence.uppercased(),
-                        tint: report.confidence == "pinpointed" ? spiceGlow : coralAlert
+                        text: badgeText,
+                        tint: headerTint
                     )
                     Spacer()
                     Button("Dismiss") { s.dismissDiagnosis() }
@@ -636,7 +652,7 @@ struct TroubleshootPage: View {
                                     .buttonStyle(.bordered)
                                     .disabled(s.running)
                                 }
-                                Text("Hayt caches translated shaders and Metal pipelines on your Mac so the game starts quickly and avoids stutter. Only reset this cache if you see corrupted graphics, crashes during loading, or after a macOS update breaks cached shaders. Your saves and settings are never touched, and your next launch will take a few extra minutes to rebuild shaders.")
+                                Text("Hayt caches translated shaders and Metal pipelines on your Mac so the game starts quickly and stays smooth. Brief hitches when visiting new areas for the first time are normal and fix themselves once cached; do not reset your shader cache for normal first-run caching. Only reset this cache if you see visual corruption, shader archive load errors, or crashes during loading after a macOS update. Your saves and settings are never touched, and your next launch will re-prepare base shaders before play.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)

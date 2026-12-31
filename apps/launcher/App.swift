@@ -713,6 +713,11 @@ struct Launcher: View {
         let allGraphics = coreGraphics + display + overlayOptions + world + visualPolish + proGraphics + titleQuality + screenEffects
         let changedCount = s.settings.modifiedCount(in: allGraphics)
         let screenEffectChanges = s.settings.modifiedCount(in: screenEffects)
+        let coreShaderChanges = s.settings.modifiedCount(in: coreGraphics.filter { $0.badges.contains(.retranslatesShaders) })
+        let shaderHashChanged = (s.effectiveConfig?.shader_hash != nil
+            && s.baselineConfig?.shader_hash != nil
+            && s.effectiveConfig?.shader_hash != s.baselineConfig?.shader_hash)
+        let shaderCacheSettingChanges = coreShaderChanges + screenEffectChanges
         return Group {
             if let cfg = s.effectiveConfig,
                MemoryFitCard.hasAlert(config: cfg, memoryWarning: s.activeMemoryWarning) {
@@ -774,6 +779,20 @@ struct Launcher: View {
                         }
                     }
                 }
+            if coreShaderChanges > 0 || shaderHashChanged {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                        .foregroundStyle(spiceGlow)
+                    Text("Changing Console profile, Lighting, or Screen effects refreshes your shader cache. Base shaders will re-prepare before launch, and new areas in game will cache their remaining effects once on first sight.")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.90))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                .padding(.horizontal, 12).padding(.vertical, 9)
+                .background(spice.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(spice.opacity(0.32), lineWidth: 1))
+            }
             if !onlyChangedGraphics || s.settings.isModified("RAYS") {
                 switch s.settings.values["RAYS"] {
                 case "compute": OptionSection(s: s, title: nil, list: compute)
@@ -805,11 +824,11 @@ struct Launcher: View {
             OptionSection(s: s, title: "Visual polish", list: visualPolish, onlyChanged: onlyChangedGraphics)
             OptionSection(s: s, title: "Graphics fidelity", list: proGraphics + titleQuality, onlyChanged: onlyChangedGraphics)
             OptionSection(s: s, title: "Screen effects", list: screenEffects, onlyChanged: onlyChangedGraphics)
-            if screenEffectChanges > 0 {
+            if screenEffectChanges > 0 || (shaderCacheSettingChanges > 0 && coreShaderChanges == 0) {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(coralAlert)
-                    Text("Changing Screen effects rebuilds affected post-processing shaders before your next launch. Shader prep will run automatically before Play is ready.")
+                    Text("Changing Console profile, Lighting, or Screen effects refreshes your shader cache. Base shaders will re-prepare before launch, and new areas in game will cache their remaining effects once on first sight.")
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.90))
                         .fixedSize(horizontal: false, vertical: true)
@@ -819,7 +838,7 @@ struct Launcher: View {
                 .background(coralAlert.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(coralAlert.opacity(0.32), lineWidth: 1))
             } else if !onlyChangedGraphics {
-                Text("Leaving a control at Default keeps the active profile’s setting. Screen effect changes rebuild only the shaders that draw that effect on your next start.")
+                Text("Leaving a control at Default keeps the active profile's setting. Settings marked \"Rebuilds shaders\" refresh your shader cache (base prep before launch, plus one-time caching for new scenes in game).")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -1282,6 +1301,25 @@ struct Launcher: View {
 
                 if !s.running && !s.settings.exe.isEmpty && s.prewarmState.showsStatusCard {
                     PrewarmStatusCard(s: s)
+                } else if s.showsFirstRunShaderNote {
+                    Panel {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Label("Base shaders ready", systemImage: "checkmark.circle.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(ibad)
+                                Spacer()
+                                Button("Got it") { s.acknowledgeFirstRunShaderNote() }
+                                    .buttonStyle(.borderless)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text("Your first visit to each new area or effect in game will briefly cache its remaining pipelines once, then stay saved for future runs. No need to reset your shader cache for first-run hitches.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                 }
 
                 if let cfg = s.effectiveConfig, !cfg.fallbacks.isEmpty || !cfg.diagnostics.isEmpty {
@@ -1829,12 +1867,13 @@ private struct PrewarmStatusCard: View {
                         Image(systemName: "sparkles")
                             .foregroundStyle(spiceGlow)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Shader cache needs preparation")
+                            Text("Base shader cache needs preparation")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.white)
-                            Text("Starting automatically in \(secs)s so your game doesn’t stall in-world.")
+                            Text("Starting automatically in \(secs)s so startup is smooth. Scene-specific effects still cache once the first time you see them in game.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer()
                         Button("Prepare now") {
@@ -1882,6 +1921,12 @@ private struct PrewarmStatusCard: View {
                     Text(prog?.detailLine ?? "Scanning shader pack…")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
+                    if prog?.stage != "done" {
+                        Text("Prepares base shaders before launch. After you enter the game, new areas and effects cache once on first sight, then stay smooth.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if s.launchAfterPrewarm {
                         HStack(spacing: 10) {
                             Image(systemName: "hourglass")

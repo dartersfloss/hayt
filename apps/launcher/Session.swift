@@ -5,9 +5,9 @@ let root = Settings.resolveRoot()
 let fm = FileManager.default
 let logs = root.appendingPathComponent("bench-logs")
 let shaderAdvice = """
-Hayt translates shaders from the game’s shader pack before play, pre-warming Metal IR and standalone compute pipelines. The first scan can take a few minutes; later starts skip it when the pack and settings match.
+Before launch: Hayt prepares the game's base shaders and Metal IR offline. The first scan takes a few minutes, and later starts skip it when your graphics settings stay the same.
 
-To avoid in-game pipeline stutters altogether, use Graphics → Prepare all pipelines (or select All pipelines before launch) to prebuild the full Metal pipeline archive outside the game.
+In game: The first time you visit a new area or see a new visual effect, Metal finishes caching its scene-specific pipeline once (brief hitches that disappear on future visits). You can optionally run Graphics -> Prepare all pipelines beforehand to prebuild more upfront, though some first-sight effects still cache in game.
 """
 
 struct InstallState: Equatable, Sendable {
@@ -338,6 +338,7 @@ final class Session: ObservableObject {
     @Published var buildMeta: BuildMeta
     @Published var metalWatchSubmittedKey = ""
     @Published var metalWatchDismissedKey = ""
+    @Published var acknowledgedShaderHashes: [String] = []
     @Published var prewarmState: PrewarmGateState = .idle
     @Published var prewarmMode = "auto"
     @Published var prewarmHasEarlyPipelines = false
@@ -370,6 +371,30 @@ final class Session: ObservableObject {
 
     private var metalWatchDismissedDefaultsKey: String {
         profile.isolated ? "\(profile.key).metalWatchDismissedKey" : "metalWatchDismissedKey"
+    }
+
+    private var acknowledgedShaderHashesDefaultsKey: String {
+        profile.isolated ? "\(profile.key).acknowledgedShaderHashes" : "hayt.acknowledgedShaderHashes"
+    }
+
+    var activeShaderCacheKey: String {
+        (effectiveConfig?.shader_hash).flatMap { $0.isEmpty ? nil : $0 } ?? settings.selectedProfile
+    }
+
+    var showsFirstRunShaderNote: Bool {
+        !running && !settingUp && !needsSetup && !settings.exe.isEmpty
+            && prewarmState == .warm
+            && !acknowledgedShaderHashes.contains(activeShaderCacheKey)
+    }
+
+    func acknowledgeFirstRunShaderNote() {
+        let key = activeShaderCacheKey
+        guard !key.isEmpty, !acknowledgedShaderHashes.contains(key) else { return }
+        acknowledgedShaderHashes.append(key)
+        if acknowledgedShaderHashes.count > 32 {
+            acknowledgedShaderHashes.removeFirst(acknowledgedShaderHashes.count - 32)
+        }
+        defaults.set(acknowledgedShaderHashes, forKey: acknowledgedShaderHashesDefaultsKey)
     }
 
     var currentMetalWatchKey: String {
@@ -513,6 +538,7 @@ final class Session: ObservableObject {
         lastSessionPeakRAMGB = storedPeak > 0 ? storedPeak : nil
         metalWatchSubmittedKey = defaults.string(forKey: profile.isolated ? "\(profile.key).metalWatchSubmittedKey" : "metalWatchSubmittedKey") ?? ""
         metalWatchDismissedKey = defaults.string(forKey: profile.isolated ? "\(profile.key).metalWatchDismissedKey" : "metalWatchDismissedKey") ?? ""
+        acknowledgedShaderHashes = defaults.stringArray(forKey: profile.isolated ? "\(profile.key).acknowledgedShaderHashes" : "hayt.acknowledgedShaderHashes") ?? []
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let detected = BuildMeta.detect(root: root)
             DispatchQueue.main.async {
@@ -1189,6 +1215,7 @@ final class Session: ObservableObject {
                     let wasCancelled = self.launchCancelledByUser
                     self.launchCancelledByUser = false
                     if !wasCancelled, isGameplaySession, let sampler = self.telemetrySampler, let logURL = self.log {
+                        self.acknowledgeFirstRunShaderNote()
                         let finalSnapshot = sampler.finish(rootPid: nil)
                         if finalSnapshot.peakProcessTreeBytes > 0 {
                             let peakGB = Double(finalSnapshot.peakProcessTreeBytes) / 1_073_741_824.0

@@ -658,14 +658,21 @@ struct LauncherTests {
         let sProg = PrewarmProgress.parse(line: "hayt-prewarm: stage=shaders done=1240 total=2500 pct=49 elapsed_s=17")
         precondition(sProg?.stage == "shaders" && sProg?.done == 1240 && sProg?.total == 2500 && sProg?.pct == 49 && sProg?.elapsedSeconds == 17)
         precondition(sProg?.fraction != nil && abs((sProg?.fraction ?? 0) - 0.496) < 0.001)
-        precondition(sProg?.stageTitle == "Preparing shaders & Metal IR")
+        precondition(sProg?.stageTitle == "Preparing base shaders & Metal IR")
 
         let pProg = PrewarmProgress.parse(line: "hayt-prewarm: stage=pipelines done=100 total=200 pct=50 elapsed_s=8")
         precondition(pProg?.stage == "pipelines" && pProg?.stageTitle == "Building Metal pipelines")
 
         let dProg = PrewarmProgress.parse(line: "hayt-prewarm: stage=done warm=1")
         precondition(dProg?.stage == "done" && dProg?.pct == 100 && dProg?.fraction == 1.0)
+        precondition(dProg?.stageTitle == "Base shaders ready")
+        precondition(dProg?.detailLine.contains("first sight") == true)
         precondition(PrewarmProgress.parse(line: "unrelated stderr output") == nil)
+
+        for key in ["HAYT_CONSOLE", "RAYS"] {
+            let opt = coreGraphics.first { $0.id == key }
+            precondition(opt?.badges.contains(.retranslatesShaders) == true, "expected .retranslatesShaders badge on \(key)")
+        }
 
         precondition(!PrewarmGateState.idle.blocksDirectLaunch)
         precondition(!PrewarmGateState.warm.blocksDirectLaunch)

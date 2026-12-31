@@ -168,9 +168,9 @@ let runProfile = Option("PROFILE", "Profile",
     "default:Default (Auto for this Mac)|16gb-safe:16 GB Safe|max-fps-720p:Max FPS 720p (No RT)|max-fps-1080p:Max FPS 1080p (No RT)|performance-1080p-rt:Performance 1080p RT|series-s-1080p-rt:Series S 1080p RT|seriesx-1440p-rt:Series X 1440p RT|seriesx-1440p-high-rt:Series X 1440p High RT|seriesx-1440p-pro-rt:Series X 1440p Pro RT|seriesx-4k-rt:Series X 4K RT|seriesx-4k-pro-rt:Series X 4K Pro RT|bench-seriesx-1440p-nofg:Benchmark 1440p (No FG)",
     "Declarative profile from profiles/*.toml. Default chooses console, resolution, and lighting for your Mac automatically; hardware policy applies to every profile.")
 let coreGraphics = [
-    Option("CONSOLE", "Console profile", "series-s:Series S|series-x:Series X", "Series X needs more memory and GPU power.", controlStyle: .segmented),
+    Option("CONSOLE", "Console profile", "series-s:Series S|series-x:Series X", "Series X needs more memory and GPU power.", badges: [.retranslatesShaders], controlStyle: .segmented),
     Option("OUTPUT", "Output size", "1280x720:1280 × 720|1664x936:1664 × 936|1728x1080:1728 × 1080 (16:10, fills a MacBook screen)|1920x1080:1920 × 1080|2304x1440:2304 × 1440 (16:10, fills a MacBook screen)|2560x1440:2560 × 1440|3840x2160:3840 × 2160", "Series S normally outputs 1920 × 1080. The 16:10 sizes fill a MacBook screen with no black bars; sizes from 2304 × 1440 up need the Series X profile."),
-    Option("RAYS", "Lighting", "0:No rays (fill)|1:Hardware rays|compute:Compute rays|hybrid:Hybrid (experimental)")
+    Option("RAYS", "Lighting", "0:No rays (fill)|1:Hardware rays|compute:Compute rays|hybrid:Hybrid (experimental)", badges: [.retranslatesShaders])
 ]
 let quick = [
     Option("SKIP_MOVIES", "Skip movies", "intro:Intro movies|all:All movies",
@@ -264,8 +264,8 @@ let display = [
            "Renders HDR10 highlights on displays with HDR (EDR) headroom.",
            detail: "Off by default. On an HDR-capable display such as a MacBook Pro XDR screen or HDR external monitor, highlights extend brighter than SDR white. Stays SDR on non-HDR screens. Frame generation + HDR is still experimental; turn HDR off if the picture freezes at startup."),
     Option("PREWARM", "Shader cache", "1:Rescan before launch|full:All pipelines before launch|recent:Recent pipelines before launch|0:Off (compile in-game)",
-           "Automatic prepares shaders offline before launch and skips in milliseconds once warm.",
-           detail: "• Automatic (default): translates shaders and Metal IR offline before play, then skips immediately on future launches.\n• Rescan before launch: forces a fresh shader-pack scan before launching.\n• All pipelines before launch: prebuilds the full Metal pipeline archive upfront to eliminate first-visit pipeline hitches (takes longer once).\n• Recent pipelines before launch: rebuilds only pipelines seen in recent sessions after a shader or driver update.\n• Off (compile in-game): skips offline prep and compiles shaders during gameplay (causes heavy hitching; not recommended).")
+           "Automatic prepares base shaders offline before launch and skips in milliseconds once warm.",
+           detail: "• Automatic (default): prepares base shaders and Metal IR offline before play, then skips immediately on future launches; scene-specific effects still cache once on first sight in game.\n• Rescan before launch: forces a fresh base shader-pack scan before launching.\n• All pipelines before launch: prebuilds more of the Metal pipeline archive upfront to reduce first-visit hitches (takes longer once; some scene-specific effects still cache once in game).\n• Recent pipelines before launch: rebuilds only pipelines seen in recent sessions after a shader or driver update.\n• Off (compile in-game): skips offline prep and compiles shaders during gameplay (causes heavy hitching; not recommended).")
 ]
 let overlayOptions = [
     Option("METAL_FPS_OVERLAY", "Frame rate and pipeline progress", "1:On|0:Off", "Shows live FPS, frame time, and pipeline compile progress in the corner."),

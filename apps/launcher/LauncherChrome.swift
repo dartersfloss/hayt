@@ -1237,6 +1237,13 @@ struct QuickPerformanceBar: View {
 
 struct OptionBadgePill: View {
     let badge: OptionBadge
+    private var tooltip: String {
+        switch badge {
+        case .experimental: return "Experimental setting."
+        case .diagnostic: return "Diagnostic setting for troubleshooting."
+        case .retranslatesShaders: return "Changing this refreshes your shader cache: base shaders re-prepare before launch, and new scenes re-cache once on first sight in game."
+        }
+    }
     var body: some View {
         let tint: Color = switch badge {
         case .experimental: spiceGlow
@@ -1250,6 +1257,7 @@ struct OptionBadgePill: View {
             .padding(.vertical, 2)
             .background(tint.opacity(0.12), in: Capsule())
             .overlay(Capsule().stroke(tint.opacity(0.32), lineWidth: 0.75))
+            .help(tooltip)
     }
 }
 

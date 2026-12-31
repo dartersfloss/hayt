@@ -298,10 +298,10 @@ struct PrewarmProgress: Equatable {
 
     var stageTitle: String {
         switch stage {
-        case "shaders": return "Preparing shaders & Metal IR"
+        case "shaders": return "Preparing base shaders & Metal IR"
         case "pipelines": return "Building Metal pipelines"
-        case "done": return "Shaders ready"
-        default: return "Preparing shaders"
+        case "done": return "Base shaders ready"
+        default: return "Preparing base shaders"
         }
     }
 
@@ -317,7 +317,7 @@ struct PrewarmProgress: Equatable {
     }
 
     var detailLine: String {
-        if stage == "done" { return "Cache ready." }
+        if stage == "done" { return "Base cache ready. New scenes in game cache once on first sight." }
         if total <= 0 {
             let label: String
             switch stage {
