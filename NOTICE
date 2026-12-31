@@ -101,6 +101,11 @@ Adapted code
   WinMac_M1_M2 (https://github.com/MarvinCdr/WinMac_M1_M2, GPL-3.0-or-later),
   re-implemented natively for Hayt's Direct-AIR 2.7 compiler and Metal 3/4
   bridge.
+- bridge/metal/bridge-pipelines.h (`direct_behind`) and its use in
+  bridge-submit.h and mtl4-cmd-submit.h: the first indirect dispatch behind a
+  drain keeps its clamped arguments, adapted from WinMac
+  (https://github.com/sahib453/WinMac, commits 89fe849 and 4731b8f,
+  GPL-3.0-or-later), changed for Hayt: in every mode.
 
 Included third-party material
 -----------------------------
