@@ -584,9 +584,9 @@ final class Session: ObservableObject {
         guard !scanningStorage, !cleaningStorage else { return }
         scanningStorage = true
         let repoRoot = root
-        Task.detached(priority: .userInitiated) { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let report = Settings.probeStorageCleanup(root: repoRoot)
-            await MainActor.run {
+            DispatchQueue.main.async {
                 guard let self else { return }
                 self.storageCleanup = report
                 self.scanningStorage = false
@@ -599,16 +599,21 @@ final class Session: ObservableObject {
         cleaningStorage = true
         storageNotice = nil
         let repoRoot = root
-        Task.detached(priority: .userInitiated) { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Settings.runStorageCleanup(root: repoRoot, includeWineRuntime: includeWineRuntime)
             let updatedState = InstallState.probe(root: repoRoot)
             let updatedReport = Settings.probeStorageCleanup(root: repoRoot) ?? result.report
-            await MainActor.run {
+            DispatchQueue.main.async {
                 guard let self else { return }
                 self.cleaningStorage = false
                 self.installState = updatedState
                 self.storageCleanup = updatedReport
                 if result.ok {
+                    if includeWineRuntime && !updatedState.arm64Installed,
+                       let currentRuntime = self.settings.values[wineRuntime.id],
+                       currentRuntime == "arm64-fex" || currentRuntime == "arm64-crossarch" {
+                        self.settings.values[wineRuntime.id] = nil
+                    }
                     self.storageNotice = result.message
                     self.refreshEffectiveConfig(immediate: true)
                 } else {

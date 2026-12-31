@@ -5756,6 +5756,39 @@ TeamIdentifier=ABCDE12345
         assert!(!cache.join("arm64ec-sdk").exists());
         assert!(target.join("wineprefix-arm64-play/keep").is_file());
         assert!(target.join("mast/keep").is_file());
+
+        // When target/release/hayt is absent, target/debug/hayt must be preserved while
+        // target/debug/deps is still cleaned.
+        std::fs::remove_file(target.join("release/hayt")).unwrap();
+        std::fs::create_dir_all(target.join("debug/deps")).unwrap();
+        std::fs::write(target.join("debug/deps/libbar.rlib"), vec![11u8; 22]).unwrap();
+        std::fs::write(target.join("debug/hayt"), b"debug-cli").unwrap();
+        let inv_dbg = collect_cleanup_inventory(&repo, &cache);
+        assert_eq!(inv_dbg.cargo_build_bytes, 22);
+        let mut items_dbg = inv_dbg.items;
+        let (freed_dbg, errs_dbg) = apply_cleanup(&repo, &cache, &mut items_dbg, false, true, false);
+        assert!(errs_dbg.is_empty(), "unexpected errors: {errs_dbg:?}");
+        assert_eq!(freed_dbg, 22);
+        assert!(target.join("debug/hayt").is_file());
+        assert!(!target.join("debug/deps").exists());
+
+        // Adversarial symlinks pointing at Saves must never follow into or modify Saves.
+        let saves_dir = dir.path().join("Saves");
+        std::fs::create_dir_all(&saves_dir).unwrap();
+        let sentinel = saves_dir.join("important.sav");
+        std::fs::write(&sentinel, b"precious-save-bytes").unwrap();
+        std::fs::create_dir_all(target.join("wine-arm64-build")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&sentinel, target.join("wine-arm64-build/escape.sav"))
+                .unwrap();
+            std::os::unix::fs::symlink(&saves_dir, target.join("launcher-cache")).unwrap();
+        }
+        let mut items_sym = collect_cleanup_inventory(&repo, &cache).items;
+        let (_, errs_sym) = apply_cleanup(&repo, &cache, &mut items_sym, true, false, false);
+        assert!(errs_sym.is_empty(), "unexpected errors: {errs_sym:?}");
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"precious-save-bytes");
+        assert!(saves_dir.is_dir());
     }
 }
 
@@ -5880,11 +5913,22 @@ fn collect_cleanup_inventory(repo_root: &Path, cache_root: &Path) -> CleanupInve
             }
         }
     }
-    push_item(
-        "cargo_build",
-        "Rust debug build directory".to_owned(),
-        repo_target.join("debug"),
-    );
+    if repo_target.join("release/hayt").is_file() {
+        push_item(
+            "cargo_build",
+            "Rust debug build directory".to_owned(),
+            repo_target.join("debug"),
+        );
+    } else {
+        let debug_base = repo_target.join("debug");
+        for sub in ["deps", "build", "incremental", ".fingerprint", "examples"] {
+            push_item(
+                "cargo_build",
+                format!("Rust debug {sub}"),
+                debug_base.join(sub),
+            );
+        }
+    }
 
     for troot in &target_roots {
         for (name, label) in [
@@ -6020,6 +6064,12 @@ fn run_clean(
         && repo_root
             .join("target/metal-arm64/mast-bridges/hayt-native/libhayt_native_mast.dylib")
             .is_file();
+
+    if apply && wine_runtime && !mast_ready {
+        bail!(
+            "refusing to remove ARM64 Wine runtime while Mast Framework is not ready; install Mast first so you keep a working runtime"
+        );
+    }
 
     let (clean_wine_build, clean_cargo_build, clean_wine_runtime) = if !apply {
         (false, false, false)
