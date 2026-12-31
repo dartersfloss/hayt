@@ -346,6 +346,7 @@ static int hayt_fn_submit_async(
     id<MTLSharedEvent> fg_ev, uint64_t fg_done_val, HaytNeuralAbortBox *abort_box,
     id retain_bag, _Atomic uint64_t *error_word,
     int (^encode_post_act2)(id<MTLCommandBuffer> act2_cb, id<MTLFence> act2_fence),
+    void (^commit_cb0)(id<MTLCommandBuffer> cb0),
     int *out_cb0_committed, int *out_turn_busy, char *why, size_t room)
 {
     if (out_cb0_committed) *out_cb0_committed = 0;
@@ -405,7 +406,7 @@ static int hayt_fn_submit_async(
             if (done.status == MTLCommandBufferStatusError && error_word)
                 atomic_fetch_add(error_word, 1);
         }];
-        [cb0 commit];
+        if (commit_cb0) commit_cb0(cb0); else [cb0 commit];
         if (out_cb0_committed) *out_cb0_committed = 1;
         return 0;
     }
@@ -461,7 +462,7 @@ static int hayt_fn_submit_async(
     }
 
     [cb0 addCompletedHandler:^(id<MTLCommandBuffer> d) { hayt_fn_on_back(a, 0, d); }];
-    [cb0 commit];
+    if (commit_cb0) commit_cb0(cb0); else [cb0 commit];
     if (out_cb0_committed) *out_cb0_committed = 1;
     hayt_fn_enqueue(a);
     return 1;

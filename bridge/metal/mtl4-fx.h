@@ -176,6 +176,39 @@ static void mtl4_detach_disp_residency(void)
     }
 }
 
+static void mtl4_refresh_stuck_pres_slots(void)
+{
+    if (@available(macOS 26.0, *)) {
+        int made_ubuf = 0;
+        for (int i = 0; i < MTL4_PRES_RING; i++) {
+            if (mtl4_pres_sem[i] && dispatch_semaphore_wait(mtl4_pres_sem[i], DISPATCH_TIME_NOW) == 0) {
+                dispatch_semaphore_signal(mtl4_pres_sem[i]);
+                continue;
+            }
+            id<MTL4CommandAllocator> na = [device newCommandAllocator];
+            id<MTL4CommandBuffer> nc = [device newCommandBuffer];
+            dispatch_semaphore_t ns = dispatch_semaphore_create(1);
+            id<MTLBuffer> nu = [device newBufferWithLength:MTL4_PRES_UBUF_BYTES
+                                                    options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+            if (na && nc && ns && nu) {
+                if (mtl4_pres_sem[i] && mtl4_retired_queues) {
+                    [mtl4_retired_queues addObject:mtl4_pres_sem[i]];
+                }
+                if (mtl4_pres_ubuf[i] && mtl4_retired_queues) {
+                    [mtl4_retired_queues addObject:mtl4_pres_ubuf[i]];
+                }
+                make_resident(nu);
+                mtl4_pres_alloc[i] = na;
+                mtl4_pres_cb[i] = nc;
+                mtl4_pres_sem[i] = ns;
+                mtl4_pres_ubuf[i] = nu;
+                made_ubuf = 1;
+            }
+        }
+        if (made_ubuf) residency_commit_dirty(NULL);
+    }
+}
+
 static void mtl4_fx_init(void)
 {
     if (!device) return;
@@ -226,6 +259,7 @@ static void mtl4_fx_init(void)
         mtl4_fx_compiler = comp;
         mtl4_disp_queue = dq4;
         mtl4_detach_disp_residency_fn = mtl4_detach_disp_residency;
+        mtl4_refresh_pres_ring_fn = mtl4_refresh_stuck_pres_slots;
         mtl4_disp_fence = df4;
         mtl4_disp_ev = dev_disp_ev;
         atomic_store_explicit(&mtl4_disp_val, 0, memory_order_release);
@@ -1206,6 +1240,11 @@ static BOOL present_mtl4_body_impl(
                         if (rs_disp_wait > 0) [rcb encodeWaitForEvent:mtl4_disp_ev value:rs_disp_wait];
                         hayt_fn_encode_turn_wait(rcb);
                         [rcb encodeWaitForEvent:mtl4_xev value:rs_sync];
+                        void (^commit_rs_cb)(id<MTLCommandBuffer>) = ^(id<MTLCommandBuffer> cb) {
+                            if (rs_disp_wait > 0 && mtl4_disp_ev) hg_rs_wait(mtl4_disp_ev, rs_disp_wait);
+                            if (mtl4_xev) hg_rs_wait(mtl4_xev, rs_sync);
+                            hg_rs_commit(cb);
+                        };
                         if (!rs_layered) {
                             id<MTLBlitCommandEncoder> rbe = [rcb blitCommandEncoder];
                             [rbe copyFromTexture:src toTexture:rs_cur];
@@ -1400,6 +1439,7 @@ static BOOL present_mtl4_body_impl(
                                     ^int(id<MTLCommandBuffer> act2_cb, id<MTLFence> act2_fence) {
                                         return encode_post(act2_cb, act2_fence, 1);
                                     },
+                                    commit_rs_cb,
                                     &ane_cb0_committed, &ane_turn_busy, make_why, sizeof make_why);
                                 if (ane_got == -2) {
                                     rs_stat_ane_fb++;
@@ -1450,7 +1490,7 @@ static BOOL present_mtl4_body_impl(
                                         if (done.status == MTLCommandBufferStatusError && error_word)
                                             atomic_fetch_add(error_word, 1);
                                     }];
-                                    [rcb commit];
+                                    commit_rs_cb(rcb);
                                     mtl4_fg_done_val = rs_done;
                                     fg_async_committed = rs_have_out ? 1 : 0;
                                 } else {
@@ -1461,7 +1501,7 @@ static BOOL present_mtl4_body_impl(
                                         if (done.status == MTLCommandBufferStatusError && error_word)
                                             atomic_fetch_add(error_word, 1);
                                     }];
-                                    [rcb commit];
+                                    commit_rs_cb(rcb);
                                     hg_wait(q4, mtl4_xev, rs_done);
                                 }
                             }

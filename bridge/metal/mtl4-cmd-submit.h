@@ -876,7 +876,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     [_mopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { \
         atomic_fetch_sub(&cb_inflight, 1); \
         mtl4_slow_note("mid", _mid_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime); \
-        atomic_store(&cb_last_done_ns, now_ns()); \
+        u64 _done_ns = now_ns(); \
+        atomic_store(&cb_last_done_ns, _done_ns); \
+        mtl4_note_q4_done(_mid_qgen, _done_ns); \
         int _fb_ok = (fb.error == nil); \
         if (fb.error) { \
             if (error_word) atomic_fetch_add(error_word, 1); \
@@ -893,7 +895,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         dispatch_semaphore_signal(_mid_sem); \
     }]; \
     atomic_fetch_add(&cb_inflight, 1); \
-    atomic_store(&cb_last_commit_ns, now_ns()); \
+    atomic_store(&cb_last_commit_ns, _mid_commit_ns); \
+    mtl4_note_q4_commit(_mid_qgen, _mid_commit_ns); \
     if (cb_wrote_fg_snap && mtl4_fg_done_val > 0 && mtl4_fg_ev) { \
         if (mtl4_fg_ev.signaledValue < mtl4_fg_done_val) { \
             hg_wait(q4, mtl4_fg_ev, mtl4_fg_done_val); \
@@ -4307,7 +4310,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             atomic_fetch_sub(&cb_inflight, 1);
             mtl4_slow_note("submit", end_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
-            atomic_store(&cb_last_done_ns, now_ns());
+            u64 done_ns = now_ns();
+            atomic_store(&cb_last_done_ns, done_ns);
+            mtl4_note_q4_done(cb_qgen, done_ns);
             int fb_ok = (fb.error == nil);
             if (fb.error) {
                 if (error_word) atomic_fetch_add(error_word, 1);
@@ -4327,7 +4332,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         }];
 
         atomic_fetch_add(&cb_inflight, 1);
-        atomic_store(&cb_last_commit_ns, now_ns());
+        atomic_store(&cb_last_commit_ns, end_commit_ns);
+        mtl4_note_q4_commit(cb_qgen, end_commit_ns);
         if (cb_wrote_fg_snap && mtl4_fg_done_val > 0 && mtl4_fg_ev) {
             if (mtl4_fg_ev.signaledValue < mtl4_fg_done_val) {
                 hg_wait(q4, mtl4_fg_ev, mtl4_fg_done_val);
