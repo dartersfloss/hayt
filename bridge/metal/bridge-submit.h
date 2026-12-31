@@ -1764,10 +1764,8 @@ static NTSTATUS submit(void *p)
                             }
                             if (ji > 0) {
                                 COMPUTE
-                                if (compute_dirty) {
-                                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                                    compute_dirty = 0;
-                                }
+                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                compute_dirty = 0;
                                 struct pull_params prm = { (uint32_t)ji, slot_base, slot_end, 0u };
                                 [compute setComputePipelineState:pp];
                                 [compute setBuffer:scratch offset:jobs_off atIndex:0];
