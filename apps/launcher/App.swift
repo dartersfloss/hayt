@@ -623,6 +623,17 @@ struct Launcher: View {
             .transition(.opacity)
             .animation(.easeInOut(duration: 0.16), value: page)
             Spacer()
+            if let cfg = s.effectiveConfig {
+                HeaderMemoryPill(
+                    config: cfg,
+                    lastPeakRAMGB: s.lastSessionPeakRAMGB,
+                    memorySnapshot: s.memorySnapshot,
+                    memoryWarning: s.activeMemoryWarning,
+                    isMemoryHardBlocked: s.isMemoryHardBlocked,
+                    onSwitchProfile: switchPreset,
+                    onOpenAdvanced: { navigate(to: .advanced) }
+                )
+            }
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.caption)
@@ -705,6 +716,8 @@ struct Launcher: View {
                     memorySnapshot: s.memorySnapshot,
                     memoryWarning: s.activeMemoryWarning,
                     isMemoryHardBlocked: s.isMemoryHardBlocked,
+                    compact: true,
+                    alertsOnly: true,
                     onSwitchProfile: switchPreset,
                     onOpenAdvanced: { navigate(to: .advanced) }
                 )
@@ -1288,6 +1301,7 @@ struct Launcher: View {
                             memoryWarning: s.activeMemoryWarning,
                             isMemoryHardBlocked: s.isMemoryHardBlocked,
                             compact: true,
+                            alertsOnly: true,
                             onSwitchProfile: switchPreset,
                             onOpenAdvanced: { navigate(to: .advanced) }
                         )
@@ -1333,16 +1347,16 @@ struct Launcher: View {
                         }
                     }
                 }
-                OptionSection(s: s, title: "Launch preferences", list: quick)
                 HStack(spacing: 12) {
-                    Toggle("Keep session log in bench-logs", isOn: $s.settings.keepLog).toggleStyle(.switch)
+                    Text("Changes save automatically for your next start.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     Spacer()
                     if s.settings.values["HAYT_SETTINGS_MENU"] != "0" {
                         Label("Press F10 in game for quick settings", systemImage: "keyboard")
                             .font(.caption).foregroundStyle(spiceGlow)
                     }
                 }
-                Text("Changes save automatically for your next start.").font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
@@ -1657,6 +1671,20 @@ struct Launcher: View {
             OptionSection(s: s, title: "Memory & power overrides", list: advancedMemoryOptions)
             OptionSection(s: s, title: "Optional & experimental switches", list: advancedExperimental)
             OptionSection(s: s, title: "Diagnostics", list: advancedDiagnostics)
+            Panel {
+                Toggle(isOn: $s.settings.keepLog) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Save session log history")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white)
+                        Text("Saves a timestamped log of every play session to bench-logs/ for bug reports (off by default). Hayt already keeps your most recent session automatically.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .toggleStyle(.switch)
+            }
             if s.settings.hardwareRays {
                 Text("Hardware rays controls the replacement pack and tracing settings. Conflicting switches are dimmed.").foregroundStyle(ibad)
             }

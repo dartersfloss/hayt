@@ -2295,7 +2295,7 @@ extension Settings {
             }
         }
         add([runProfile], .play, "Quality preset")
-        add(quick, .play, "Launch preferences")
+        add(quick, .play, "Quality preset")
         add(coreGraphics, .graphics, "Core graphics")
         add(display, .graphics, "Display & upscaling")
         add(overlayOptions, .graphics, "Overlay & HUD")
