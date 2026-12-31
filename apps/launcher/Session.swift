@@ -397,6 +397,18 @@ final class Session: ObservableObject {
         defaults.set(acknowledgedShaderHashes, forKey: acknowledgedShaderHashesDefaultsKey)
     }
 
+    var preflightFixPlan: Settings.PreflightFixPlan {
+        guard let cfg = effectiveConfig else { return Settings.PreflightFixPlan(keys: []) }
+        return settings.preflightFixPlan(for: cfg)
+    }
+
+    func fixPreflightSettings() {
+        guard let cfg = effectiveConfig else { return }
+        if settings.applyPreflightFix(for: cfg) > 0 {
+            refreshEffectiveConfig(immediate: true)
+        }
+    }
+
     var currentMetalWatchKey: String {
         BenchmarkReport.submissionKey(build: buildMeta, profile: settings.selectedProfile)
     }

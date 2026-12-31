@@ -1045,6 +1045,60 @@ struct Settings: Codable {
         return onTargetFamily && !needsSetup && !running && !settingUp && hasExe && !meshPullEnabled && !dismissed
     }
 
+    /// User-overridden keys implicated by `EffectiveConfig.fallbacks` or `diagnostics`
+    /// that can be cleared in one click to restore safe defaults.
+    struct PreflightFixPlan: Equatable {
+        let keys: [String]
+        var isEmpty: Bool { keys.isEmpty }
+    }
+
+    /// Computes which saved user overrides (`values` / `extra`) triggered pre-flight
+    /// fallbacks or warnings/conflicts. Purely host-forced fallbacks with no user override
+    /// return an empty plan.
+    func preflightFixPlan(for config: EffectiveConfig) -> PreflightFixPlan {
+        var found = Set<String>()
+        func addIfOverridden(_ key: String) {
+            if values[key] != nil || extra[key] != nil {
+                found.insert(key)
+            }
+        }
+        func inspectImplicatedKey(_ key: String) {
+            addIfOverridden(key)
+            if key == "HAYT_UPSCALER" || key == "HAYT_FSR4" {
+                if let choice = values[upscaler.id], choice.hasPrefix("fsr4-") {
+                    found.insert(upscaler.id)
+                }
+                addIfOverridden("HAYT_FSR4_MODE")
+            } else if key == "HAYT_RAYS" {
+                addIfOverridden("RAYS")
+            }
+        }
+        for fb in config.fallbacks {
+            inspectImplicatedKey(fb.key)
+        }
+        for diag in config.diagnostics {
+            if diag.key == "HAYT_FPS_CAP" && diag.message.contains("HAYT_FRAME_RATE") {
+                addIfOverridden("HAYT_FRAME_RATE")
+                continue
+            }
+            inspectImplicatedKey(diag.key)
+        }
+        return PreflightFixPlan(keys: found.sorted())
+    }
+
+    /// Clears saved user overrides identified by `preflightFixPlan(for:)`, returning the number of keys removed.
+    @discardableResult
+    mutating func applyPreflightFix(for config: EffectiveConfig) -> Int {
+        let plan = preflightFixPlan(for: config)
+        var cleared = 0
+        for key in plan.keys {
+            let removedVal = values.removeValue(forKey: key) != nil
+            let removedExtra = extra.removeValue(forKey: key) != nil
+            if removedVal || removedExtra { cleared += 1 }
+        }
+        return cleared
+    }
+
     /// The Upscaler choices listed: omit whichever option is already shown as the default entry.
     var upscalerChoices: [(String, String)] {
         Self.fsrDefaultOnChip

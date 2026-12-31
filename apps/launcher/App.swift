@@ -1324,15 +1324,39 @@ struct Launcher: View {
                 }
 
                 if let cfg = s.effectiveConfig, !cfg.fallbacks.isEmpty || !cfg.diagnostics.isEmpty {
+                    let fixPlan = s.preflightFixPlan
                     Panel {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Label("Pre-flight hardware notes", systemImage: "exclamationmark.triangle.fill")
-                                .font(.headline).foregroundStyle(spiceGlow)
-                            ForEach(cfg.fallbacks) { fb in
-                                Text("Fallback: \(fb.key)=\(fb.value) (\(fb.rule))").font(.callout).foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Label("Pre-flight hardware notes", systemImage: "exclamationmark.triangle.fill")
+                                    .font(.headline).foregroundStyle(spiceGlow)
+                                Spacer()
+                                if !fixPlan.isEmpty {
+                                    Button("Fix settings") {
+                                        s.fixPreflightSettings()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .help("Reset \(fixPlan.keys.joined(separator: ", ")) to safe defaults")
+                                }
+                            }
+                            ForEach(cfg.deduplicatedFallbacks) { fb in
+                                Text("Fallback: \(fb.key)=\(fb.value) (\(fb.rule))")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                             ForEach(cfg.diagnostics) { diag in
-                                Text("\(diag.severity.capitalized) [\(diag.key)]: \(diag.message)").font(.callout).foregroundStyle(.secondary)
+                                Text("\(diag.severity.capitalized) [\(diag.key)]: \(diag.message)")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if !fixPlan.isEmpty {
+                                let n = fixPlan.keys.count
+                                Text("Resets \(n) conflicting \(n == 1 ? "override" : "overrides") to safe defaults.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }

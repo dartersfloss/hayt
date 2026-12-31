@@ -128,6 +128,13 @@ struct EffectiveConfig: Decodable, Equatable {
     let fallbacks: [Fallback]
     let diagnostics: [Diagnostic]
     let memory_estimate: MemoryEstimate?
+
+    /// Fallbacks whose key does not already have a human-readable entry in `diagnostics`,
+    /// preventing duplicate raw-rule + warning lines in Pre-flight hardware notes.
+    var deduplicatedFallbacks: [Fallback] {
+        let diagKeys = Set(diagnostics.map(\.key))
+        return fallbacks.filter { !diagKeys.contains($0.key) }
+    }
 }
 
 /// Bridge between SwiftUI `Hayt.app` and the native Rust `hayt` CLI (`apps/hayt-cli`).

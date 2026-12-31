@@ -1019,6 +1019,76 @@ struct LauncherTests {
         precondition(invite(gpuFamily: nil, fallback: true))
         precondition(!invite(gpuFamily: nil, fallback: false))
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull)")
+        // 27. Pre-flight hardware notes deduplication and one-click Fix settings
+        func makePreflightConfig(
+            fallbacks: [EffectiveConfig.Fallback] = [],
+            diagnostics: [EffectiveConfig.Diagnostic] = []
+        ) -> EffectiveConfig {
+            EffectiveConfig(
+                profile: "default",
+                intent_hash: "11111111",
+                effective_hash: "22222222",
+                shader_hash: "33333333",
+                manifest: "hayt-run: profile=default",
+                host: EffectiveConfig.Host(
+                    gpu_family: 7,
+                    ram_gb: 16,
+                    macos_major: 26,
+                    runtime: "arm64-mast",
+                    fsr4_installed: false,
+                    redstone_installed: false,
+                    fanless: false,
+                    chip_tier: "base"
+                ),
+                env: [:],
+                sources: [:],
+                fallbacks: fallbacks,
+                diagnostics: diagnostics,
+                memory_estimate: nil
+            )
+        }
+        let hostOnlyCfg = makePreflightConfig(
+            fallbacks: [EffectiveConfig.Fallback(key: "HAYT_METAL_MTL4_COMPILER", value: "0", rule: "macos26-mtl4-compiler-crash")],
+            diagnostics: [EffectiveConfig.Diagnostic(severity: "warning", key: "HAYT_METAL_MTL4_COMPILER", message: "forced to 0 on macOS 26")]
+        )
+        precondition(hostOnlyCfg.deduplicatedFallbacks.isEmpty, "fallback with matching diagnostic key must be deduplicated")
+        var pfSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(pfSet.preflightFixPlan(for: hostOnlyCfg).isEmpty, "purely host-forced fallback must not offer Fix settings")
+
+        pfSet.extra["HAYT_STALE_FLAG"] = "1"
+        pfSet.values["HAYT_FG_MULTIPLIER"] = "4"
+        pfSet.values[upscaler.id] = "fsr4-lite"
+        pfSet.values["HAYT_FPS_CAP"] = "60"
+        pfSet.extra["HAYT_FRAME_RATE"] = "40"
+        pfSet.values["HAYT_METAL_BOUNDS"] = "0"
+        let conflictedCfg = makePreflightConfig(
+            fallbacks: [
+                EffectiveConfig.Fallback(key: "HAYT_FG_MULTIPLIER", value: "2", rule: "fg-multiplier-requires-redstone"),
+                EffectiveConfig.Fallback(key: "HAYT_UPSCALER", value: "metalfx", rule: "fsr4-not-installed"),
+                EffectiveConfig.Fallback(key: "HAYT_METAL_MTL4_COMPILER", value: "0", rule: "macos26-mtl4-compiler-crash"),
+            ],
+            diagnostics: [
+                EffectiveConfig.Diagnostic(severity: "conflict", key: "HAYT_STALE_FLAG", message: "unknown variable 'HAYT_STALE_FLAG'"),
+                EffectiveConfig.Diagnostic(severity: "warning", key: "HAYT_FG_MULTIPLIER", message: "requires AMD Redstone FG"),
+                EffectiveConfig.Diagnostic(severity: "warning", key: "HAYT_FPS_CAP", message: "explicit HAYT_FRAME_RATE takes precedence over HAYT_FPS_CAP"),
+                EffectiveConfig.Diagnostic(severity: "warning", key: "HAYT_METAL_BOUNDS", message: "HAYT_METAL_BOUNDS=0 on Apple family 7/8 risks GPU hangs"),
+            ]
+        )
+        let fixPlan = pfSet.preflightFixPlan(for: conflictedCfg)
+        precondition(
+            fixPlan.keys == ["HAYT_FG_MULTIPLIER", "HAYT_FIDELITYFX_METALFX", "HAYT_FRAME_RATE", "HAYT_METAL_BOUNDS", "HAYT_STALE_FLAG"],
+            "unexpected preflight fix keys: \(fixPlan.keys)"
+        )
+        let clearedCount = pfSet.applyPreflightFix(for: conflictedCfg)
+        precondition(clearedCount == 5, "expected 5 cleared keys, got \(clearedCount)")
+        precondition(pfSet.extra["HAYT_STALE_FLAG"] == nil)
+        precondition(pfSet.values["HAYT_FG_MULTIPLIER"] == nil)
+        precondition(pfSet.values[upscaler.id] == nil)
+        precondition(pfSet.extra["HAYT_FRAME_RATE"] == nil)
+        precondition(pfSet.values["HAYT_FPS_CAP"] == "60", "fixing HAYT_FRAME_RATE precedence must preserve user's HAYT_FPS_CAP")
+        precondition(pfSet.values["HAYT_METAL_BOUNDS"] == nil)
+        precondition(pfSet.preflightFixPlan(for: conflictedCfg).isEmpty)
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull + PreflightFix)")
     }
 }
