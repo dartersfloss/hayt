@@ -799,6 +799,36 @@ struct LauncherTests {
             precondition(Settings.recommendedMinRAMGB(forProfile: profID) == nil)
         }
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap)")
+        // 21. Non-destructive Custom preset snapshot capture and restore
+        var customSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(customSet.captureCustomSnapshot() == nil, "clean Auto preset must not capture a Custom snapshot")
+        customSet.selectPreset("seriesx-1440p-rt")
+        precondition(customSet.captureCustomSnapshot() == nil, "clean curated preset must not capture a Custom snapshot")
+        customSet.values["HAYT_PROFILE"] = "seriesx-1440p-high-rt"
+        customSet.values["HAYT_OUTPUT"] = "2304x1440"
+        customSet.values["HAYT_CROWD_DENSITY"] = "0.8"
+        customSet.values["HAYT_FPS_CAP"] = "60"
+        customSet.values["HAYT_KEYMAP"] = "xbox"
+        let snap = customSet.captureCustomSnapshot()
+        precondition(snap != nil, "Custom settings must produce a snapshot")
+        precondition(snap?.profile == "seriesx-1440p-high-rt")
+        precondition(snap?.overrides["HAYT_OUTPUT"] == "2304x1440")
+        precondition(snap?.overrides["HAYT_CROWD_DENSITY"] == "0.8")
+        precondition(snap?.overrides["HAYT_FPS_CAP"] == nil, "non-preset choices stay outside the Custom snapshot")
+
+        // Switch away to Auto, then to 1440p RT, then restore Custom.
+        customSet.selectPreset("default")
+        precondition(customSet.captureCustomSnapshot() == nil)
+        customSet.selectPreset("seriesx-1440p-rt")
+        customSet.values["HAYT_FPS_CAP"] = "40"
+        customSet.restoreCustomSnapshot(snap!)
+        precondition(customSet.activePresetID == "custom")
+        precondition(customSet.selectedProfile == "seriesx-1440p-high-rt")
+        precondition(customSet.values["HAYT_OUTPUT"] == "2304x1440")
+        precondition(customSet.values["HAYT_CROWD_DENSITY"] == "0.8")
+        precondition(customSet.values["HAYT_FPS_CAP"] == "40", "restoreCustomSnapshot must preserve non-preset choices")
+        precondition(customSet.values["HAYT_KEYMAP"] == "xbox")
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore)")
     }
 }

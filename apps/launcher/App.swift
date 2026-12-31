@@ -148,6 +148,7 @@ struct Launcher: View {
                         Button("Reset") {
                             reset = false
                             s.customPresetSelected = false
+                            s.savedCustomSnapshot = nil
                             s.settings = s.profile.reset(s.settings)
                         }
                         .buttonStyle(DestructiveCapsule())

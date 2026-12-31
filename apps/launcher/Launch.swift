@@ -2212,6 +2212,11 @@ struct MemoryHeadroomWarning: Equatable, Sendable {
     }
 }
 
+struct CustomPresetSnapshot: Equatable {
+    let profile: String?
+    let overrides: [String: String]
+}
+
 extension Settings {
     static let presetControlledKeys: Set<String> = [
         "HAYT_CONSOLE", "HAYT_OUTPUT", "RAYS", "HAYT_UPSCALER_MODE",
@@ -2233,6 +2238,24 @@ extension Settings {
             return selectedProfile
         }
         return "custom"
+    }
+
+    /// Captures the active custom base profile and preset-controlled overrides so leaving Custom is non-destructive.
+    func captureCustomSnapshot() -> CustomPresetSnapshot? {
+        guard activePresetID == "custom" else { return nil }
+        let overrides = values.filter { Self.presetControlledKeys.contains($0.key) }
+        return CustomPresetSnapshot(profile: values[runProfile.id], overrides: overrides)
+    }
+
+    /// Restores a previously captured Custom preset while keeping non-preset choices (paths, controls, FPS cap, runtime).
+    mutating func restoreCustomSnapshot(_ snapshot: CustomPresetSnapshot) {
+        values[runProfile.id] = snapshot.profile
+        for key in Self.presetControlledKeys {
+            values.removeValue(forKey: key)
+        }
+        for (key, value) in snapshot.overrides {
+            values[key] = value
+        }
     }
 
     /// Selects a declarative profile and clears graphics/preset overrides while preserving paths, controls, and runtime.

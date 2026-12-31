@@ -663,7 +663,9 @@ struct PresetStrip: View {
                     isSelected: activeID == "custom",
                     isInteractive: true
                 ) {
-                    onSelectCustom?()
+                    if !s.restoreCustomPreset() {
+                        onSelectCustom?()
+                    }
                 }
             }
             .onHover { hovering in
@@ -712,7 +714,7 @@ struct PresetStrip: View {
                             .lineLimit(1)
                         Spacer(minLength: 6)
                         Button("Clear") {
-                            s.selectPreset(s.settings.selectedProfile)
+                            s.selectPreset(s.settings.selectedProfile, clearSavedCustom: true)
                         }
                         .buttonStyle(.link)
                         .font(.caption)
@@ -788,7 +790,7 @@ struct PresetStrip: View {
                         }
                         Spacer()
                         Button("Clear preset overrides") {
-                            s.selectPreset(s.settings.selectedProfile)
+                            s.selectPreset(s.settings.selectedProfile, clearSavedCustom: true)
                         }
                         .buttonStyle(.link)
                         .font(.caption)
