@@ -370,12 +370,18 @@ impl Shader {
                     let keep_rect = self.stage == "vertex"
                         && crate::mac_switches::rect_vertex()
                         && done.is_ok();
+                    let keep_pull = mesh_pull()
+                        && self.stage == "mesh"
+                        && done.as_ref().is_ok_and(|t| {
+                            hayt_shader::emit::mesh_pullable_with(&t.host.dxil, pull_more().0)
+                        });
                     // Spilled containers are already safely on disk and reload in raw_container().
                     if self.spilled.get().is_some()
                         || (!keep_link
                             && !keep_atomic64
                             && !keep_air
                             && !keep_rect
+                            && !keep_pull
                             && !metal::keep_glass_source(self))
                     {
                         *container = Vec::new();
@@ -1140,6 +1146,181 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// `HAYT_METAL_MESH_PULL`: opt-in compute mesh-pull (`1`, `depth`, or `all`).
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn mesh_pull() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("HAYT_METAL_MESH_PULL").unwrap_or_default();
+        let mode = val.trim();
+        let on = matches!(mode, "1" | "all" | "depth");
+        if on {
+            let (clip, linked) = pull_more();
+            tracing::info!(
+                mode,
+                lean_reads = pull_lean_reads(),
+                clip,
+                linked,
+                "HAYT_METAL_MESH_PULL enabled (adapted from earlier GPL-3.0-or-later projects; see NOTICE)"
+            );
+        }
+        on
+    })
+}
+
+/// True when `HAYT_METAL_MESH_PULL=all` (pull color and depth passes, not only depth-only).
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn pull_all() -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    *ALL.get_or_init(|| {
+        std::env::var("HAYT_METAL_MESH_PULL").is_ok_and(|v| v.trim() == "all")
+    })
+}
+
+/// True when `HAYT_METAL_PULL_LEAN=reads` (omit vertex outputs unread by the paired pixel shader).
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn pull_lean_reads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("HAYT_METAL_PULL_LEAN").is_ok_and(|v| v.trim() == "reads")
+    })
+}
+
+/// `HAYT_METAL_MESH_PULL_MORE`: comma-separated `(clip, linked)` opt-ins.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn pull_more() -> (bool, bool) {
+    static MORE: OnceLock<(bool, bool)> = OnceLock::new();
+    *MORE.get_or_init(|| {
+        let raw = std::env::var("HAYT_METAL_MESH_PULL_MORE").unwrap_or_default();
+        let (mut clip, mut linked) = (false, false);
+        for tok in raw.split(',').map(str::trim) {
+            match tok {
+                "clip" => clip = true,
+                "linked" => linked = true,
+                "all" | "1" => {
+                    clip = true;
+                    linked = true;
+                }
+                _ => {}
+            }
+        }
+        (clip, linked)
+    })
+}
+
+/// `HAYT_METAL_MESH_PULL_AB=<seconds>`: live interleaved A/B toggle (even=HW mesh, odd=compute pull).
+#[cfg(windows)]
+pub(crate) fn pull_turn() -> bool {
+    static SECS: OnceLock<u64> = OnceLock::new();
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST_PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let secs = *SECS.get_or_init(|| {
+        std::env::var("HAYT_METAL_MESH_PULL_AB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    });
+    if secs == 0 {
+        return true;
+    }
+    let epoch = EPOCH.get_or_init(std::time::Instant::now);
+    let phase = epoch.elapsed().as_secs() / secs;
+    let on = (phase & 1) == 1;
+    let prev = LAST_PHASE.swap(phase, std::sync::atomic::Ordering::Relaxed);
+    if prev != phase {
+        tracing::info!(
+            phase,
+            secs,
+            mode = if on { "pull" } else { "mesh" },
+            "HAYT_METAL_MESH_PULL_AB phase flip"
+        );
+    }
+    on
+}
+
+/// Compute mesh-pull lowering of a mesh shader: standalone compute `Shader`,
+/// synthesized vertex-pull DXBC container, and vertex byte stride.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) struct Pulled {
+    pub(crate) compute: Arc<Shader>,
+    pub(crate) vertex: Vec<u8>,
+    pub(crate) stride: u32,
+}
+
+/// Re-translates `ms` as a compute mesh-pull shader + synthesized vertex-pull
+/// container, memoized by `(ms.full_hash, keep)`.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn translate_pull(
+    ms: &Arc<Shader>,
+    keep: Option<hayt_shader::emit::PullKeep>,
+) -> Option<Arc<Pulled>> {
+    type PullKey = ([u8; 32], Option<hayt_shader::emit::PullKeep>);
+    static PULLED: Mutex<Option<HashMap<PullKey, Option<Arc<Pulled>>>>> = Mutex::new(None);
+    let key = (ms.full_hash, keep);
+    if let Some(hit) = PULLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&key))
+    {
+        return hit.clone();
+    }
+    let built = (|| {
+        let raw = ms.raw_container()?;
+        let mut opts = ms.options.unwrap_or_else(crate::shader_cache::runtime_options);
+        opts.mesh_pull = true;
+        opts.mesh_pull_clip = pull_more().0;
+        opts.pull_keep = keep;
+        let (done, cached) = translate("mesh", &raw, Some(opts));
+        let mut tr = match done {
+            Ok(tr) => tr,
+            Err(e) => {
+                tracing::debug!(mesh = %ms.hash, error = %e, "mesh-pull translation refused");
+                return None;
+            }
+        };
+        let (stride, vertex, compute_dxil) = hayt_shader::emit::pull_parts(&tr.host.dxil)?;
+        tr.host.dxil = compute_dxil;
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(tr));
+        let compute = Arc::new(Shader {
+            stage: "compute",
+            hash: ms.hash.clone(),
+            full_hash: ms.full_hash,
+            size: ms.size,
+            container: Mutex::new(Vec::new()),
+            spilled: OnceLock::new(),
+            translated: cell,
+            lean_cache_path: OnceLock::new(),
+            lean_dxil: Mutex::new(None),
+            options: Some(opts),
+        });
+        tracing::debug!(
+            mesh = %ms.hash,
+            stride,
+            cached,
+            lean = keep.is_some(),
+            "mesh-pull shader translated"
+        );
+        Some(Arc::new(Pulled { compute, vertex, stride }))
+    })();
+    PULLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(key, built.clone());
+    built
+}
+
+/// The compute mesh-pull variant of a title pipeline, when enabled and on its AB turn.
+#[cfg(windows)]
+pub(crate) fn metal_pull<'a>(this: This) -> Option<&'a metal::PullPipeline> {
+    if this.is_null() || !mesh_pull() || !pull_turn() {
+        return None;
+    }
+    make::ready_pull(&pipeline(this).host)
 }
 
 /// The Metal pipeline of a title pipeline (`HAYT_GPU=metal`).

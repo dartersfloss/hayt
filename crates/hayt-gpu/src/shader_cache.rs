@@ -713,6 +713,20 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     } else {
         key
     };
+    // And compute mesh-pull (`HAYT_METAL_MESH_PULL`, `_MORE=clip`, `_LEAN=reads`); off, nothing.
+    let key = if options.mesh_pull {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"mesh pull");
+        h.update(&[u8::from(options.mesh_pull_clip)]);
+        if let Some(keep) = options.pull_keep {
+            h.update(&[1, keep.count]);
+            h.update(&keep.masks[..usize::from(keep.count).min(keep.masks.len())]);
+        }
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the float shortcuts (`HAYT_FAST_MATH=1`); off, nothing.
     let key = if options.fast_math {
         let mut h = blake3::Hasher::new();
@@ -1037,6 +1051,9 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         hair_order: !crate::mac_switches::native_atomics() && crate::mac_switches::hair_order(),
         dual_source: false,
         reflection_limit: None,
+        mesh_pull: false,
+        mesh_pull_clip: false,
+        pull_keep: None,
         // mac (prep115): `HAYT_READ_MARKS`, `HAYT_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
         no_write_marks: !crate::marks::write_marks(),

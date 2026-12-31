@@ -1507,6 +1507,236 @@ fn binds_alike(a: &hayt_shader::emit::HostShader, b: &hayt_shader::emit::HostSha
             == (b.memory, b.memory_writes, b.view_addresses, b.heap, b.heap_writes, b.view_marks)
 }
 
+/// Compute mesh-pull variant of a mesh `MetalPipeline` (`HAYT_METAL_MESH_PULL`).
+pub(crate) struct PullPipeline {
+    pub(crate) compute: MetalPipeline,
+    pub(crate) render: Handle,
+    pub(crate) record_at: u64,
+    pub(crate) ring_at: u64,
+    pub(crate) stride: u64,
+}
+
+impl Drop for PullPipeline {
+    fn drop(&mut self) {
+        bury_handle(self.render);
+    }
+}
+
+/// Byte offsets of `PULL_RECORD` (`t247`) and `PULL_RING` (`u246`) inside a
+/// lowered compute mesh-pull shader's `top_level_global_ab`.
+fn pull_arg_offsets(layout: &Layout) -> Option<(u64, u64)> {
+    use hayt_shader::emit::root::ParamKind;
+    let mut off = 0u64;
+    let mut record_at = None;
+    let mut ring_at = None;
+    for param in &layout.root.params {
+        if let ParamKind::Constants { dwords } = param.kind {
+            off += u64::from(dwords) * 4;
+            continue;
+        }
+        off = off.next_multiple_of(8);
+        if param.space == hayt_shader::emit::ROOT_CBV_SPACE {
+            if param.kind == ParamKind::Srv && param.register == u32::from(hayt_shader::emit::PULL_RECORD) {
+                record_at = Some(off);
+            } else if param.kind == ParamKind::Uav && param.register == u32::from(hayt_shader::emit::PULL_RING) {
+                ring_at = Some(off);
+            }
+        }
+        off += 8;
+    }
+    Some((record_at?, ring_at?))
+}
+
+/// Whether two pixel shader translations bind identical host inputs/outputs
+/// so the base pipeline's stage-1 argument stream can be reused verbatim.
+fn binds_alike(a: &Shader, b: &Shader) -> bool {
+    let (Some(ta), Some(tb)) = (a.translated(), b.translated()) else {
+        return false;
+    };
+    let (ha, hb) = (&ta.host, &tb.host);
+    ha.user_data == hb.user_data
+        && ha.root_cbvs == hb.root_cbvs
+        && ha.root_srvs == hb.root_srvs
+        && ha.root_uavs == hb.root_uavs
+        && ha.memory == hb.memory
+        && ha.memory_writes == hb.memory_writes
+        && ha.view_addresses == hb.view_addresses
+        && ha.view_marks == hb.view_marks
+        && ha.static_samplers == hb.static_samplers
+        && ha.host_reads == hb.host_reads
+        && ha.heap == hb.heap
+}
+
+/// Standalone pixel shader matching the render pipeline's blend and ROG state
+/// when pulling a mesh+pixel pair that was originally linked under the 32 KiB limit.
+fn unlinked_pixel(
+    orig_ps: &Arc<Shader>,
+    base_ps: &Arc<Shader>,
+    targets: &RenderTargets,
+    ms_dxil: &[u8],
+) -> Option<Arc<Shader>> {
+    let mut cand = super::replaced(orig_ps).unwrap_or_else(|| orig_ps.clone());
+    let ps_dxil = cand.dxil()?;
+    let dual_blend = is_dual_blend(targets.blend[0]);
+    if dual_blend
+        && let Some(h) = direct_hair(&ps_dxil)
+        && !hair_has_dual_source(h)
+    {
+        let mut opts = cand.options.unwrap_or_else(crate::shader_cache::runtime_options);
+        opts.dual_source = true;
+        if let Ok(rep) = cand.retranslate_with(opts)
+            && let Some(tr) = rep.translated()
+            && direct_hair(&tr.host.dxil).is_some_and(hair_has_dual_source)
+        {
+            cand = rep;
+        } else {
+            return None;
+        }
+    }
+    let rog_unsafe = targets.samples > 1
+        || dxil_has_rt_array_index(ms_dxil, hayt_shader::FourCC::OSG1)
+        || cand.dxil().as_deref().is_some_and(|d| dxil_has_rt_array_index(d, hayt_shader::FourCC::ISG1));
+    if rog_unsafe
+        && cand.dxil().as_deref().and_then(direct_hair).is_some_and(hair_uses_rog)
+    {
+        let mut opts = cand.options.unwrap_or_else(crate::shader_cache::runtime_options);
+        opts.hair_order = false;
+        cand = cand.retranslate_with(opts).ok()?;
+    }
+    binds_alike(base_ps, &cand).then_some(cand)
+}
+
+static PULL_MADE: AtomicU64 = AtomicU64::new(0);
+
+impl PullPipeline {
+    /// Builds the compute mesh-pull + vertex-pull render variant for `base`.
+    pub(crate) fn new(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        base: &MetalPipeline,
+    ) -> Option<PullPipeline> {
+        if !base.mesh || base.compute || base.geometry.is_some() || base.vertex_slots != 0 || !base.rect_inputs.is_empty() {
+            return None;
+        }
+        let g = g?;
+        let m = crate::metal::metal()?;
+        let ms = shaders.iter().find(|s| s.stage == "mesh")?;
+        let ps = shaders.iter().find(|s| s.stage == "pixel");
+        if super::replaced(ms).is_some() {
+            return None;
+        }
+        let (allow_clip, allow_linked) = super::pull_more();
+        let is_linked = !Arc::ptr_eq(&base.stages[0].0, ms);
+        if is_linked && !allow_linked {
+            return None;
+        }
+        let ms_dxil = ms.dxil()?;
+        if !hayt_shader::emit::mesh_pullable_with(&ms_dxil, allow_clip) {
+            return None;
+        }
+        let (mut targets, ..) = graphics(g).ok()?;
+        if let Some(share) = base.hair_share && share > 0.0 {
+            targets.blend[0] = crate::metal::hair_blur::blended(targets.blend[0])?;
+        }
+        if glass_limit().is_some()
+            && ps.is_some_and(|p| static_glass(&ms.hash, &p.hash, targets.colors[0], targets.blend[0]))
+        {
+            return None;
+        }
+        let frag_shader = match ps {
+            None => None,
+            Some(_orig_ps) if !is_linked => Some(base.stages.get(1)?.0.clone()),
+            Some(orig_ps) => Some(unlinked_pixel(orig_ps, &base.stages.get(1)?.0, &targets, &ms_dxil)?),
+        };
+        let keep = if super::pull_lean_reads() {
+            let frag_dxil = frag_shader.as_ref().and_then(|s| s.dxil());
+            match hayt_shader::emit::pull_keep(&ms_dxil, frag_dxil.as_deref()) {
+                hayt_shader::emit::PullKept::Lean(k) => Some(k),
+                hayt_shader::emit::PullKept::Whole => None,
+                hayt_shader::emit::PullKept::Refused(why) => {
+                    tracing::debug!(mesh = %ms.hash, why, "mesh-pull lean reads refused; keeping whole vertex");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let pulled = super::translate_pull(ms, keep)?;
+        let cs_tr = pulled.compute.translated()?;
+        let cs_dxil = pulled.compute.dxil()?;
+        let cs_hair = direct_hair(&cs_dxil)?;
+        let vs_hair = direct_hair(&pulled.vertex)?;
+        let cs_layout = super::layout::layout(&[(&cs_tr.host, Visibility::All)], true, true);
+        let (record_at, ring_at) = pull_arg_offsets(&cs_layout)?;
+        let cp = m.compute_pipeline(cs_hair).ok()?;
+        #[cfg(windows)]
+        let compute_samplers = {
+            let s = cs_layout.root.for_stage(Visibility::All).samplers;
+            if s.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&s).unwrap_or(0) }
+        };
+        #[cfg(not(windows))]
+        let compute_samplers = 0;
+        let compute = MetalPipeline {
+            compute: true,
+            mesh: false,
+            handle: cp.handle,
+            render: None,
+            #[cfg(feature = "diagnostics")]
+            render_log: None,
+            threads: cp.threads,
+            depth: 0,
+            raster: Raster::default(),
+            layout: cs_layout,
+            #[cfg(windows)]
+            plans: vec![Default::default()],
+            stages: vec![(pulled.compute.clone(), Visibility::All)],
+            geometry: None,
+            fused_geom: false,
+            grid_plain: None,
+            vertex_slots: 0,
+            rect_inputs: Vec::new(),
+            static_samplers: vec![compute_samplers],
+            barrier_after: false,
+            hair_share: None,
+            overlay_src: Default::default(),
+            overlay: Default::default(),
+            heap_ray_queries: false,
+            heap_only_rtas: false,
+        };
+        let frag_dxil_cow = frag_shader.as_ref().and_then(|s| s.dxil());
+        let frag_hair = match &frag_shader {
+            None => None,
+            Some(_) => Some(direct_hair(frag_dxil_cow.as_deref()?)?),
+        };
+        let rp = match m.render_pipeline(Program::Vertex(vs_hair), frag_hair, &targets, &[]) {
+            Ok(rp) => rp,
+            Err(e) => {
+                tracing::debug!(mesh = %ms.hash, error = %e, "mesh-pull render pipeline refused");
+                return None;
+            }
+        };
+        Shader::release_dxil(&pulled.compute);
+        let n = PULL_MADE.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n.is_multiple_of(64) {
+            tracing::info!(
+                made = n,
+                mesh = %ms.hash,
+                stride = pulled.stride,
+                lean = keep.is_some(),
+                linked = is_linked,
+                "HAYT_METAL_MESH_PULL: pull pipeline made"
+            );
+        }
+        Some(PullPipeline {
+            compute,
+            render: rp.handle,
+            record_at,
+            ring_at,
+            stride: u64::from(pulled.stride),
+        })
+    }
+}
+
 /// Parses a comma-separated list of compute shader hashes for
 /// `HAYT_METAL_BARRIER_AFTER_PIPES` (case-insensitive, trimmed).
 fn parse_barrier_after_pipes(raw: &str) -> std::collections::HashSet<String> {

@@ -1,5 +1,5 @@
 // Typed resolved Metal bridge configuration matching crates/hayt-metal-proto/src/config.rs.
-// Passed once before Call::Init via Call::Configure (entry 31, ABI 42).
+// Passed once before Call::Init via Call::Configure (entry 31, ABI 43).
 // Verified byte-for-byte by tools/tests/bridge-abi-parity.sh.
 #pragma once
 
@@ -8,11 +8,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define HAYT_BRIDGE_ABI_VERSION 42u
+#define HAYT_BRIDGE_ABI_VERSION 43u
 #define HAYT_BRIDGE_CONFIG_VERSION 1u
 
 // Frame generation kind, Redstone math, multiplier, and pacing packed into reserved[0]
-// (ABI 42 unchanged; reserved[2] and reserved[3] are taken).
+// (ABI 43 unchanged; reserved[2] and reserved[3] are taken).
 #define HAYT_FG_KIND_MASK 0xffULL
 #define HAYT_FG_KIND_NONE 0ULL
 #define HAYT_FG_KIND_METALFX 1ULL

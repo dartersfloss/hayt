@@ -103,6 +103,20 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// the buffer view at view-heap index `i` ([`VIEW_STRIDE_BITS`]), with
 /// [`VIEW_INTEGER`] and [`VIEW_SIGNED`] for typed views of integer formats.
 pub const VIEW_STRIDES: u8 = 255;
+/// Root SRV (`t247` in [`ROOT_CBV_SPACE`]) holding the per-draw mesh-pull
+/// record written by the Metal bridge before dispatch: dword 0 is the byte
+/// offset of the draw's first vertex in [`PULL_RING`], dword 1 is the byte
+/// offset of its first primitive's indices, and dword 2 is the draw's first
+/// vertex index from the start of [`PULL_RING`].
+pub const PULL_RECORD: u8 = 247;
+/// Root UAV (compute) / SRV (vertex) `246` in [`ROOT_CBV_SPACE`] referencing
+/// the Metal bridge's mesh-pull scratch ring.
+pub const PULL_RING: u8 = 246;
+/// Byte size of one triangle's three 32-bit indices in [`PULL_RING`].
+pub const PULL_INDEX_BYTES: u32 = 12;
+/// Container part FourCC holding the vertex-pull program inside a lowered
+/// compute mesh-pull container (`emit::pull_parts`).
+pub const PULL_PART: [u8; 4] = *b"VPUL";
 /// The bits of a view-stride table dword holding the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << VIEW_GAP_SHIFT) - 1;
 /// Where, in a view-stride table dword, the gap of a typed buffer view sits
@@ -342,6 +356,9 @@ pub(crate) struct Shader {
     /// Set when lowering emitted a TBDR raster-order-group 64-bit typed texture
     /// atomic (`air_direct` + `hair_order` + `!native_atomics`).
     pub used_hair_order: bool,
+    /// When `true`, emit this compute shader without fast-math binop flags so
+    /// lowered mesh-pull positions match vertex/mesh geometry stages exactly.
+    pub mesh_pull_precise: bool,
 }
 
 impl Shader {
@@ -415,6 +432,7 @@ impl Shader {
             own_reads: OWN_READS.with(std::cell::Cell::get),
             used_native_tex_atomic64: false,
             used_hair_order: false,
+            mesh_pull_precise: false,
         }
     }
 
@@ -1351,7 +1369,7 @@ impl Shader {
             if let Some(threads) = self.threads
                 && self.mesh.is_none()
             {
-                super::air::emit_compute_hair(&self.m, threads, &slots, air_bounds_check)
+                super::air::emit_compute_hair_opts(&self.m, threads, &slots, air_bounds_check, self.mesh_pull_precise)
             } else {
                 let stage = if self.mesh.is_some() {
                     super::air::metallib::StageKind::Mesh

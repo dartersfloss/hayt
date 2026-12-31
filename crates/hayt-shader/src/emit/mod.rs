@@ -386,7 +386,7 @@ pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
     ATOMIC_LOCKS_GAVE_UP_AT, DESC_ENTRY_BYTES, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    NULL_STRUCTURE_VIEW, ROOT_CBV_SPACE, SAMPLER_SPACE, TEX_HEAP_BYTE_OFFSET, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
+    NULL_STRUCTURE_VIEW, PULL_INDEX_BYTES, PULL_PART, PULL_RECORD, PULL_RING, ROOT_CBV_SPACE, SAMPLER_SPACE, TEX_HEAP_BYTE_OFFSET, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
     VIEW_READS, VIEW_READS_VERIFY, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
     VIEW_WRITES, VIEW_WRITES_BYTES,
 };
@@ -1206,6 +1206,15 @@ pub struct Options {
     /// [`VIEW_READS_VERIFY`], so the host can count reads it did not work
     /// out. The shader cache keys on it.
     pub read_marks_verify: bool,
+    /// Lower eligible mesh shaders as compute + vertex-pull (`VPUL` part) for
+    /// Apple GPU families 7–8 (opt-in; see NOTICE). Keys the shader cache.
+    pub mesh_pull: bool,
+    /// With [`Options::mesh_pull`]: allow `SV_ClipDistance` outputs in the
+    /// lowered compute + vertex-pull pair. Keys the shader cache.
+    pub mesh_pull_clip: bool,
+    /// With [`Options::mesh_pull`]: retain only the listed arbitrary vertex
+    /// output channels in [`PULL_RING`] (`HAYT_METAL_PULL_LEAN=reads`).
+    pub pull_keep: Option<PullKeep>,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1329,6 +1338,136 @@ pub fn mesh_outputs(dxil: &[u8]) -> Option<MeshOutputs> {
         }
     };
     Some(MeshOutputs::of(&elements(FourCC::OSG1)?, &elements(FourCC::PSG1)?, half(12), half(14)))
+}
+
+/// Extracts `(vertex_stride_bytes, vertex_container, compute_container)` from a
+/// lowered compute mesh-pull container (`PULL_PART`).
+pub fn pull_parts(dxil: &[u8]) -> Option<(u32, Vec<u8>, Vec<u8>)> {
+    let (data, rest) = lower::mesh::take_part(dxil, &shader::PULL_PART)?;
+    let stride = u32::from_le_bytes(data.get(..4)?.try_into().ok()?);
+    Some((stride, data[4..].to_vec(), rest))
+}
+
+/// Returns whether translated mesh shader `dxil` is eligible for compute mesh-pull.
+pub fn mesh_pullable(dxil: &[u8]) -> bool {
+    mesh_pullable_with(dxil, false)
+}
+
+/// Like [`mesh_pullable`], optionally allowing `SV_ClipDistance` outputs.
+pub fn mesh_pullable_with(dxil: &[u8], clip: bool) -> bool {
+    let Ok(c) = Container::parse(dxil) else {
+        return false;
+    };
+    let elements = |fourcc| -> Option<Vec<container::SigElement>> {
+        match c.part(fourcc) {
+            Some(part) => signature(part.data).ok(),
+            None => Some(Vec::new()),
+        }
+    };
+    mesh_outputs(dxil).is_some()
+        && matches!(
+            (elements(FourCC::OSG1), elements(FourCC::PSG1)),
+            (Some(o), Some(p)) if lower::mesh::pull_refused(&o, &p, clip).is_none()
+        )
+}
+
+/// Per-output kept channel spans for `HAYT_METAL_PULL_LEAN=reads`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PullKeep {
+    pub count: u8,
+    pub masks: [u8; 32],
+}
+
+/// Result of analyzing a paired pixel shader against a mesh-pull vertex program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullKept {
+    Lean(PullKeep),
+    Whole,
+    Refused(&'static str),
+}
+
+impl PullKept {
+    pub fn lean(self) -> Option<PullKeep> {
+        match self {
+            PullKept::Lean(keep) => Some(keep),
+            _ => None,
+        }
+    }
+}
+
+/// Computes which vertex output channels a paired pixel shader actually reads
+/// so the compute mesh-pull form can omit unread channels from [`PULL_RING`].
+pub fn pull_keep(vertex: &[u8], pixel: Option<&[u8]>) -> PullKept {
+    let Some(outputs) = Container::parse(vertex)
+        .ok()
+        .and_then(|c| signature(c.part(FourCC::OSG1)?.data).ok())
+    else {
+        return PullKept::Refused("vertex outputs unreadable");
+    };
+    if outputs.len() > 32 {
+        return PullKept::Refused("more than 32 vertex outputs");
+    }
+    let reads = match pixel {
+        None => lower::KeptOutputs::new(),
+        Some(ps) => {
+            let Ok(c) = Container::parse(ps) else {
+                return PullKept::Refused("pixel container unreadable");
+            };
+            let Some(isg) = c.part(FourCC::ISG1) else {
+                return PullKept::Refused("pixel input signature missing");
+            };
+            let Ok(inputs) = signature(isg.data) else {
+                return PullKept::Refused("pixel input signature unreadable");
+            };
+            if inputs.iter().any(|e| VERTEX_DELTAS.contains(&e.name.as_str())) {
+                return PullKept::Refused("pixel shader reads vertex deltas");
+            }
+            let Ok(reads) = pixel_input_reads(ps) else {
+                return PullKept::Refused("pixel input reads unreadable");
+            };
+            for inp in inputs.iter().filter(|e| e.kind == 0) {
+                let key = (inp.name.to_ascii_uppercase(), inp.index);
+                let used = reads.get(&key).copied().unwrap_or(0);
+                if used == 0 {
+                    continue;
+                }
+                let ok = outputs.iter().any(|o| {
+                    o.kind == 0
+                        && o.row == inp.row
+                        && o.name.eq_ignore_ascii_case(&inp.name)
+                        && o.index == inp.index
+                        && (used >> o.col) & ((1u8 << o.cols) - 1) != 0
+                });
+                if !ok {
+                    return PullKept::Refused("pixel input unmatched in vertex outputs");
+                }
+            }
+            reads
+        }
+    };
+    let mut keep = PullKeep {
+        count: outputs.len() as u8,
+        masks: [0; 32],
+    };
+    let mut less = false;
+    for (k, e) in outputs.iter().enumerate() {
+        let all = lower::mesh::all_channels(e);
+        keep.masks[k] = if e.kind != 0 {
+            all
+        } else {
+            let read = reads
+                .get(&(e.name.to_ascii_uppercase(), e.index))
+                .copied()
+                .unwrap_or(0);
+            lower::mesh::kept_run((read >> e.col) & all)
+        };
+        less |= keep.masks[k] != all;
+    }
+    if less {
+        PullKept::Lean(keep)
+    } else {
+        PullKept::Whole
+    }
 }
 
 struct Prepared<'a> {
@@ -2011,6 +2150,9 @@ fn emit_form_with_fused(
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
+            mesh_pull: options.mesh_pull,
+            mesh_pull_clip: options.mesh_pull_clip,
+            pull_keep: options.pull_keep,
         },
     };
     let mut killed: Option<(structure::Structured, resource::Resources)> = None;

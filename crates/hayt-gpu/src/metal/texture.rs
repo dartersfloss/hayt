@@ -173,6 +173,9 @@ pub(crate) struct MetalTexture {
     /// Set when `remove_slot` resets a non-`u8::MAX` `min_viewed_mip` on
     /// `live_slots == 0`.
     ever_reset_min_mip: AtomicBool,
+    /// Tracks whether this depth texture has only ever been bound without color
+    /// targets (`0` unseen, `1` depth-only so far, `2` paired with color — sticky).
+    depth_alone_state: AtomicU8,
     /// Set once `refresh_now` encounters an unwatched region under
     /// `HAYT_TEX_MIP_HYGIENE=1` so recurring copy sources promote once to
     /// full-chain tracking instead of re-hashing on every copy.
@@ -2913,6 +2916,7 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, want: Option<u32>, car
         uploaded_min_mip: AtomicU8::new(u8::MAX),
         skipped_dead_untried: AtomicBool::new(false),
         ever_reset_min_mip: AtomicBool::new(false),
+        depth_alone_state: AtomicU8::new(0),
         copied_unwatched: AtomicBool::new(false),
         last_used: AtomicU64::new(crate::frame::current()),
         est_bytes,
@@ -4332,6 +4336,7 @@ impl MetalTexture {
                         uploaded_min_mip: AtomicU8::new(0),
                         skipped_dead_untried: AtomicBool::new(false),
                         ever_reset_min_mip: AtomicBool::new(false),
+        depth_alone_state: AtomicU8::new(0),
                         copied_unwatched: AtomicBool::new(false),
                         last_used: AtomicU64::new(0),
                         est_bytes: 0,
@@ -4629,6 +4634,22 @@ impl MetalTexture {
             }
         }
         taken
+    }
+
+    /// Tracks whether this depth texture has only ever been bound without color
+    /// targets (`0` unseen, `1` depth-only so far, `2` paired with color — sticky).
+    /// Used by `HAYT_METAL_MESH_PULL=depth` so depth-only shadow passes are pulled
+    /// without risking Z-fighting against depth-`EQUAL` color passes on the main
+    /// depth target.
+    pub(crate) fn depth_alone(&self, has_color: bool) -> bool {
+        if has_color {
+            self.depth_alone_state.store(2, Ordering::Relaxed);
+            return false;
+        }
+        match self.depth_alone_state.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => true,
+            Err(cur) => cur != 2,
+        }
     }
 
     /// The GPU wrote the texture (a copy into it): mark it GPU-written so
@@ -6095,6 +6116,7 @@ pub(crate) mod tests {
             uploaded_min_mip: AtomicU8::new(0),
             skipped_dead_untried: AtomicBool::new(false),
             ever_reset_min_mip: AtomicBool::new(false),
+        depth_alone_state: AtomicU8::new(0),
             copied_unwatched: AtomicBool::new(false),
             needs_mip_upload: AtomicBool::new(false),
             last_clamp: AtomicU8::new(u8::MAX),
@@ -6165,6 +6187,7 @@ pub(crate) mod tests {
             uploaded_min_mip: AtomicU8::new(uploaded_min_mip),
             skipped_dead_untried: AtomicBool::new(false),
             ever_reset_min_mip: AtomicBool::new(false),
+        depth_alone_state: AtomicU8::new(0),
             copied_unwatched: AtomicBool::new(false),
             last_used: AtomicU64::new(0),
             est_bytes,

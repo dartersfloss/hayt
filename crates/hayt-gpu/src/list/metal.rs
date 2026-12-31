@@ -1900,6 +1900,7 @@ impl Recording {
                 Address::ViewAddresses => vh.view_addresses,
                 Address::Marks => vh.marks,
                 Address::ViewWrites => crate::metal::pages::view_writes().unwrap_or(0),
+                Address::Pull => 0,
                 Address::Nothing => 0,
             };
             // 8-byte entries at 8-byte offsets, as the converter lays them out after an odd count of constants.
@@ -2340,6 +2341,13 @@ impl Recording {
         for res in back_colors {
             self.note_texback(res);
         }
+        let has_color = color_meta.iter().any(Option::is_some);
+        if crate::pipeline::mesh_pull()
+            && !crate::pipeline::pull_all()
+            && let Some((_, ref t, ..)) = depth
+        {
+            let _ = t.depth_alone(has_color);
+        }
         if let Some((_, ref t, _, _, _, _, writes)) = depth {
             self.use_depth_twin(t, crate::metal::texture::DEPTH, writes);
         }
@@ -2551,7 +2559,33 @@ impl Recording {
 
     /// Records the draw's state and arguments; false if it cannot draw.
     fn bind_draw(&mut self) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
-        self.bind_draw_rects(None)
+        self.bind_draw_with(None, false).map(|(p, _)| p)
+    }
+
+    /// Records a mesh draw's state and arguments, selecting its compute
+    /// mesh-pull variant when `pullable` and eligible.
+    fn bind_mesh(&mut self, pullable: bool) -> Option<(&'static crate::pipeline::metal::MetalPipeline, bool)> {
+        self.bind_draw_with(None, pullable)
+    }
+
+    /// Returns the active compute mesh-pull variant for `p`, gating non-`all`
+    /// modes to depth-only passes whose target has never been paired with color.
+    fn pull_variant(&self, p: &crate::pipeline::metal::MetalPipeline) -> Option<&'static crate::pipeline::metal::PullPipeline> {
+        if !p.mesh {
+            return None;
+        }
+        let q = crate::pipeline::metal_pull(self.pipeline as This)?;
+        if !crate::pipeline::pull_all() {
+            if self.colors.iter().any(Option::is_some) {
+                return None;
+            }
+            let d = self.depth?;
+            let (_, t, ..) = attachment(&d, true)?;
+            if !t.depth_alone(false) {
+                return None;
+            }
+        }
+        Some(q)
     }
 
     /// `HAYT_WIRE_OVERLAY`: keeps a wire draw of `p` (its non-fragment arguments as just bound, and the draw
@@ -2579,7 +2613,16 @@ impl Recording {
     /// expands per-vertex input-layout rectangle buffers (`p.rect_inputs`) into shared
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
     fn bind_draw_rects(&mut self, expand: Option<(u32, u32)>) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
+        self.bind_draw_with(expand, false).map(|(p, _)| p)
+    }
+
+    fn bind_draw_with(
+        &mut self,
+        expand: Option<(u32, u32)>,
+        pullable: bool,
+    ) -> Option<(&'static crate::pipeline::metal::MetalPipeline, bool)> {
         let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute && p.hair_share != Some(0.0))?;
+        let mut pull = if pullable && expand.is_none() { self.pull_variant(p) } else { None };
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();
@@ -2603,7 +2646,8 @@ impl Recording {
             };
             let entry = &mut stages[i];
             entry.0 = stage;
-            if !self.arguments_into(p, i, false, &mut entry.1, &mut entry.2) {
+            let src = if i == 0 && let Some(q) = pull { &q.compute } else { p };
+            if !self.arguments_into(src, i, false, &mut entry.1, &mut entry.2) {
                 ok_stages = false;
                 break;
             }
@@ -2630,6 +2674,16 @@ impl Recording {
             self.rect_draw = false;
             self.stage_args = stages;
             return None;
+        }
+        // If render-target format retargeting selects a different PSO, fall back
+        // to the original mesh pipeline for this draw.
+        if pull.is_some() && p.handle_for(&self.pass_formats) != p.handle {
+            pull = None;
+            let entry = &mut stages[0];
+            if !self.arguments_into(p, 0, false, &mut entry.1, &mut entry.2) {
+                self.stage_args = stages;
+                return None;
+            }
         }
         // Prepare any expanded rectangle vertex buffers before writing into stream.
         let mut expanded_slots: Vec<(u32, Handle, u64, u32)> = Vec::new();
@@ -2665,7 +2719,9 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        let rpipe = if rect {
+        let rpipe = if let Some(q) = pull {
+            q.render
+        } else if rect {
             p.rect_vertex.unwrap_or(p.handle)
         } else {
             plain.unwrap_or_else(|| p.handle_for(&self.pass_formats))
@@ -2751,9 +2807,14 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        for (stage, args, fixes) in &stages[..n_stages] {
-            s.args(*stage, heaps, args);
-            s.fix_bytes(fixes);
+        for (i, (stage, args, fixes)) in stages[..n_stages].iter().enumerate() {
+            if i == 0 && let Some(q) = pull {
+                s.pull_args(heaps, args, q.record_at, q.ring_at, q.compute.handle, q.stride, q.compute.threads);
+                s.fix_bytes(fixes);
+            } else {
+                s.args(*stage, heaps, args);
+                s.fix_bytes(fixes);
+            }
         }
         self.stage_args = stages;
         if crate::ambient_estimate::on()
@@ -2762,7 +2823,7 @@ impl Recording {
         {
             crate::ambient_estimate::metal_sky_drawn(sky.resource);
         }
-        Some(p)
+        Some((p, pull.is_some()))
     }
 
     /// ActivateRays normally initializes this buffer before EvaluateRayRequests
@@ -3568,9 +3629,9 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_masked(this);
     with(this, |r| {
         r.counted.0 += 1;
-        if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
+        if let Some((p, pulled)) = r.bind_mesh(y == 1 && z == 1).filter(|(p, _)| p.mesh) {
             let emit = |s: &mut crate::metal::Stream| s.draw_mesh([x, y, z], p.threads);
-            if !r.capture_wire(p, &emit) {
+            if pulled || !r.capture_wire(p, &emit) {
                 emit(&mut r.current.stream);
             }
         }
@@ -5507,9 +5568,10 @@ impl Recording {
             _ => None,
         };
         self.rect_draw = kind == 0 && geometry.is_some() && self.rectangles_by_vertices();
-        let bound = self.bind_draw();
+        let pullable = kind == 3 && max == 1 && counted.is_none();
+        let bound = self.bind_mesh(pullable);
         let rects = std::mem::take(&mut self.rect_draw);
-        let Some(p) = bound else { return true };
+        let Some((p, pulled)) = bound else { return true };
         let what = match (kind, geometry, primitive, index) {
             _ if rects => Indirect::Rectangles,
             (0, Some(sizes), _, _) => Indirect::Geometry { sizes, indices: None },
@@ -5536,7 +5598,7 @@ impl Recording {
             }
         };
         emit(&mut self.current.stream);
-        if geometry.is_none() {
+        if geometry.is_none() && !pulled {
             self.capture_wire(p, &emit);
         }
         true

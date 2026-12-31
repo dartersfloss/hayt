@@ -46,7 +46,7 @@ pub(crate) mod lds_rounds;
 pub(crate) mod lds_waits;
 mod loops;
 mod mac;
-mod mesh;
+pub(super) mod mesh;
 mod quad_swap;
 mod thread_counts;
 mod together;
@@ -564,6 +564,8 @@ struct Lower<'a> {
     root_memory: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh-pull: `(ring, vertex_byte, index_byte, first_vertex)` made in entry block.
+    pull: Option<(V, V, V, V)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: Set<usize>,
     /// Group barriers before these instructions (index = length: at the
@@ -1284,6 +1286,7 @@ impl<'a> Lower<'a> {
             loop_exits: HashMap::new(),
             round16: round16(p),
             mode16: Some(0),
+            pull: None,
         }
     }
 
@@ -1842,7 +1845,29 @@ impl<'a> Lower<'a> {
                     mesh::renumber_rows(&mut self.s.outputs, keep);
                 }
                 let ud_dwords = user_data.iter().map(|u| u.index + 1).max().unwrap_or(0);
-                self.s.finish_with_air_full(ud_dwords, self.x.mac.air_direct, self.x.mac.air_bounds_check, self.x.mac.dual_source, self.x.mac.fused_geom)
+                if self.x.mac.mesh_pull && self.s.mesh.is_some() {
+                    let (_, stride) = mesh::pull_places(&self.s.outputs, self.x.mac.pull_keep.as_ref());
+                    let vertex = mesh::pull_vertex_program(
+                        &self.s.outputs,
+                        self.x.mac.pull_keep.as_ref(),
+                        self.x.mac.air_direct,
+                        self.x.mac.air_bounds_check,
+                    );
+                    self.s.mesh = None;
+                    self.s.outputs.clear();
+                    self.s.prims.clear();
+                    self.s.mesh_pull_precise = true;
+                    let compute = self.s.finish_with_air_full(
+                        ud_dwords,
+                        self.x.mac.air_direct,
+                        self.x.mac.air_bounds_check,
+                        self.x.mac.dual_source,
+                        None,
+                    );
+                    mesh::with_pull_part(&compute, stride, &vertex)
+                } else {
+                    self.s.finish_with_air_full(ud_dwords, self.x.mac.air_direct, self.x.mac.air_bounds_check, self.x.mac.dual_source, self.x.mac.fused_geom)
+                }
             },
             user_data,
             samplers: self.samplers,

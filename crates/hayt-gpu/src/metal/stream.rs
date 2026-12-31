@@ -107,6 +107,8 @@ pub(crate) enum Kind {
     RtLane = 52,
     /// `HAYT_MTL4_RT_LANE`: waits for any structure work running beside the stream.
     RtJoin = 53,
+    /// `HAYT_METAL_MESH_PULL`: compute mesh-pull arguments preceding a pulled mesh draw ([`Stream::pull_args`]).
+    PullArgs = 54,
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -1148,6 +1150,40 @@ impl Stream {
         let at = self.keep(arguments);
         self.patches.push((self.words.len() + 2, at));
         self.push(Kind::Args, &[stage as u64, 0, arguments.len() as u64, heaps.0, heaps.1]);
+    }
+
+    /// `HAYT_METAL_MESH_PULL`: lowered compute form's root arguments, heaps,
+    /// byte offsets where the bridge patches record/ring GPU addresses, compute
+    /// pipeline handle, vertex stride, and threadgroup size.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pull_args(
+        &mut self,
+        heaps: (Handle, Handle),
+        arguments: &[u8],
+        record_at: u64,
+        ring_at: u64,
+        compute: Handle,
+        stride: u64,
+        threads: [u64; 3],
+    ) {
+        let at = self.keep(arguments);
+        self.patches.push((self.words.len() + 1, at));
+        self.push(
+            Kind::PullArgs,
+            &[
+                0,
+                arguments.len() as u64,
+                heaps.0,
+                heaps.1,
+                record_at,
+                ring_at,
+                compute,
+                stride,
+                threads[0],
+                threads[1],
+                threads[2],
+            ],
+        );
     }
 
     /// Non-indexed draw: `MTLPrimitiveType`, first vertex, vertices,

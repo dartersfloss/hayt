@@ -1021,10 +1021,12 @@ enum {
     K_CHARACTER_GRAPH = 51, // character-graph.h
     K_RT_LANE = 52, // HAYT_MTL4_RT_LANE: word count | (wide << 32) of commands that may run beside what follows
     K_RT_JOIN = 53, // HAYT_MTL4_RT_LANE: wait for any structure work running beside the stream
+    K_PULL_ARGS = 54, // mesh-pull.h
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 #include "occlusion-query.h"
 #include "character-graph.h"
+#include "mesh-pull.h"
 
 #include "fg-ui-split.h"
 

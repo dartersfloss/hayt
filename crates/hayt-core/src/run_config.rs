@@ -1158,6 +1158,13 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_BUDGET_GB", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_HITCH_MS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_NO_CACHE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_MESH_PULL", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_METAL_MESH_PULL_MORE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_METAL_PULL_LEAN", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_METAL_MESH_PULL_AHEAD", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_PULL_ONE_ENC", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_MESH_PULL_AB", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_MESH_PULL_MB", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TEX_MIP_DROP", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_INIT_PROBE_RAYS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PREWARM", category: SettingCategory::UserIntent, default_value: "auto", affects_shader_cache: false },
@@ -5971,5 +5978,48 @@ mod tests {
         assert_eq!(r_all.warning_count(), 0);
         assert!(!r_all.has_conflicts());
         assert_ne!(r_all.shader_option_bitmask(), r1.shader_option_bitmask());
+    }
+
+    #[test]
+    fn mesh_pull_switches_are_registered_and_key_cache_correctly() {
+        for (key, cache) in [
+            ("HAYT_METAL_MESH_PULL", true),
+            ("HAYT_METAL_MESH_PULL_MORE", true),
+            ("HAYT_METAL_PULL_LEAN", true),
+            ("HAYT_METAL_MESH_PULL_AHEAD", false),
+            ("HAYT_METAL_PULL_ONE_ENC", false),
+            ("HAYT_METAL_MESH_PULL_AB", false),
+            ("HAYT_METAL_MESH_PULL_MB", false),
+        ] {
+            let spec = REGISTRY
+                .iter()
+                .find(|s| s.key == key)
+                .unwrap_or_else(|| panic!("{key} must be registered in REGISTRY"));
+            assert_eq!(spec.affects_shader_cache, cache, "{key} cache flag");
+        }
+        for gpu_family in [7u32, 9] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_METAL_MESH_PULL".to_owned(), "all".to_owned());
+            env.insert("HAYT_METAL_MESH_PULL_MORE".to_owned(), "clip,linked".to_owned());
+            env.insert("HAYT_METAL_PULL_LEAN".to_owned(), "reads".to_owned());
+            env.insert("HAYT_METAL_PULL_ONE_ENC".to_owned(), "1".to_owned());
+            env.insert("HAYT_METAL_MESH_PULL_AB".to_owned(), "20".to_owned());
+            env.insert("HAYT_METAL_MESH_PULL_MB".to_owned(), "384".to_owned());
+            let r = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb: 16,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    ..HostCaps::default()
+                },
+                explicit_env: env,
+                ..Default::default()
+            });
+            assert_eq!(r.get("HAYT_METAL_MESH_PULL"), "all");
+            assert_eq!(r.get("HAYT_METAL_MESH_PULL_MORE"), "clip,linked");
+            assert_eq!(r.get("HAYT_METAL_PULL_LEAN"), "reads");
+            assert!(!r.has_conflicts(), "unexpected diagnostics: {:?}", r.diagnostics);
+        }
     }
 }
