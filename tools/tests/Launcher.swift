@@ -796,8 +796,57 @@ struct LauncherTests {
         // 20. Target frame-rate cap (HAYT_FPS_CAP), FG multiplier copy, and new built-in profiles
         let fpsCapOpt = allOptions.first { $0.id == "HAYT_FPS_CAP" }
         precondition(fpsCapOpt != nil, "HAYT_FPS_CAP option must be exposed in Graphics")
-        precondition(fpsCapOpt?.defaultLabel == "Uncapped (default)")
+        precondition(fpsCapOpt?.defaultLabel == "Game default (30 native)")
+        precondition(fpsCapOpt?.choices.contains { $0.0 == "uncapped" } == true, "HAYT_FPS_CAP must expose uncapped choice")
         precondition(!Settings.presetControlledKeys.contains("HAYT_FPS_CAP"), "HAYT_FPS_CAP must survive preset switching")
+
+        var uncapSet = Settings(exe: exe.path, folder: temp.path)
+        uncapSet.values["HAYT_METALFX_FG"] = "redstone"
+        uncapSet.values["HAYT_FPS_CAP"] = "uncapped"
+        precondition(uncapSet.fpsCapUncapped)
+        precondition(!uncapSet.fgPausedByFpsCap)
+        precondition(uncapSet.recipeSummary(effective: nil, fsrInstalled: false, redstoneInstalled: true).contains("Uncapped FPS"))
+
+        // 20b. Legacy SDK loader parsing and CrossArch guard copy
+        let legacyOtool = """
+        Load command 10
+              cmd LC_BUILD_VERSION
+          cmdsize 32
+         platform 1
+            minos 12.0
+              sdk 12.3
+        Load command 11
+        """
+        let modernOtool = """
+        Load command 11
+              cmd LC_BUILD_VERSION
+          cmdsize 32
+         platform 1
+            minos 27.2
+              sdk 27.2
+        Load command 12
+        """
+        precondition(Settings.parseLoaderSdkMajor(otoolOutput: legacyOtool) == 12)
+        precondition(Settings.parseLoaderSdkMajor(otoolOutput: modernOtool) == 27)
+        precondition(Settings.parseLoaderSdkMajor(otoolOutput: "is not an object file\n") == nil)
+        precondition(
+            uncapSet.runtimeLabel("arm64-crossarch", "Apple CrossArch", arm64Installed: true, crossArch: true, mastInstalled: true, legacyLoader: true).contains("SDK 13+"),
+            "legacy loader must label CrossArch as needing SDK 13+ loader"
+        )
+        precondition(
+            uncapSet.runtimeHint(arm64Installed: true, crossArch: true, mastInstalled: false, legacyLoader: true).contains("FEX-darwin"),
+            "legacy loader hint must explain FEX-only support"
+        )
+
+        // 20c. Storage cleanup report decoding and byte formatting
+        precondition(Settings.formatByteCount(0) == "0 MB")
+        precondition(Settings.formatByteCount(512 * 1_048_576) == "512 MB")
+        precondition(Settings.formatByteCount(12_884_901_888) == "12.0 GB")
+        let cleanJSON = """
+        {"applied":false,"mast_ready":true,"build_bytes":1073741824,"wine_build_bytes":536870912,"cargo_build_bytes":536870912,"wine_runtime_bytes":2147483648,"freed_bytes":0,"items":[{"category":"wine_build","label":"Wine build dir","path":"/tmp/x","bytes":536870912,"removed":false}],"errors":[]}
+        """.data(using: .utf8)!
+        let decodedClean = try JSONDecoder().decode(StorageCleanupReport.self, from: cleanJSON)
+        precondition(decodedClean.build_bytes == 1_073_741_824 && decodedClean.wine_runtime_bytes == 2_147_483_648 && decodedClean.items.count == 1)
 
         let fgMultOpt = allOptions.first { $0.id == "HAYT_FG_MULTIPLIER" }
         precondition(fgMultOpt != nil)

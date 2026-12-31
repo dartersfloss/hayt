@@ -20,6 +20,7 @@ struct InstallState: Equatable, Sendable {
     let mastNeedsUpgrade: Bool
     let arm64Installed: Bool
     let arm64CrossArch: Bool
+    let arm64LegacyLoader: Bool
     let hasArm64MetalSo: Bool
     let fsrInstalled: Bool
     let fsrNeedsUpdate: Bool
@@ -43,6 +44,7 @@ struct InstallState: Equatable, Sendable {
         let mastNeedsUpgrade = mastInstalled && Settings.mastNeedsUpgrade(root: root)
         let arm64Installed = Settings.arm64Installed(root: root)
         let arm64CrossArch = Settings.arm64CrossArchInstalled(root: root)
+        let arm64LegacyLoader = Settings.arm64CrossArchBlockedByLegacyLoader(root: root)
         let hasArm64MetalSo = fm.fileExists(atPath: root.appendingPathComponent("target/metal-arm64/aarch64-unix/hayt_metal.so").path)
         let fsrInstalled = Settings.fsrInstalled(root: root)
         let fsrNeedsUpdate = fsrInstalled ? false : Settings.fsrNeedsUpdate(root: root)
@@ -51,7 +53,7 @@ struct InstallState: Equatable, Sendable {
         let inApplications = Settings.isLinkedInApplications(root: root)
         let preferredTranslator: String = {
             if mastExternalBridgesOK { return "mast" }
-            if arm64Installed { return arm64CrossArch ? "crossarch" : "fex" }
+            if arm64Installed { return (arm64CrossArch && !arm64LegacyLoader) ? "crossarch" : "fex" }
             return "mast"
         }()
         return InstallState(
@@ -64,6 +66,7 @@ struct InstallState: Equatable, Sendable {
             mastNeedsUpgrade: mastNeedsUpgrade,
             arm64Installed: arm64Installed,
             arm64CrossArch: arm64CrossArch,
+            arm64LegacyLoader: arm64LegacyLoader,
             hasArm64MetalSo: hasArm64MetalSo,
             fsrInstalled: fsrInstalled,
             fsrNeedsUpdate: fsrNeedsUpdate,
@@ -331,6 +334,10 @@ final class Session: ObservableObject {
     @Published var lastTroubleshootCandidate: TroubleshootCandidateDTO?
     @Published var lastSnapStatus: String?
     @Published var cacheResetNotice: String?
+    @Published var storageCleanup: StorageCleanupReport?
+    @Published var scanningStorage = false
+    @Published var cleaningStorage = false
+    @Published var storageNotice: String?
     @Published var launchPhase: LaunchPhase = .starting
     @Published var launchElapsedText = ""
     private var launchStartedAt: Date?
@@ -573,6 +580,44 @@ final class Session: ObservableObject {
         }
     }
 
+    func refreshStorageCleanup() {
+        guard !scanningStorage, !cleaningStorage else { return }
+        scanningStorage = true
+        let repoRoot = root
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let report = Settings.probeStorageCleanup(root: repoRoot)
+            await MainActor.run {
+                guard let self else { return }
+                self.storageCleanup = report
+                self.scanningStorage = false
+            }
+        }
+    }
+
+    func cleanStorage(includeWineRuntime: Bool) {
+        guard !running, !cleaningStorage else { return }
+        cleaningStorage = true
+        storageNotice = nil
+        let repoRoot = root
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = Settings.runStorageCleanup(root: repoRoot, includeWineRuntime: includeWineRuntime)
+            let updatedState = InstallState.probe(root: repoRoot)
+            let updatedReport = Settings.probeStorageCleanup(root: repoRoot) ?? result.report
+            await MainActor.run {
+                guard let self else { return }
+                self.cleaningStorage = false
+                self.installState = updatedState
+                self.storageCleanup = updatedReport
+                if result.ok {
+                    self.storageNotice = result.message
+                    self.refreshEffectiveConfig(immediate: true)
+                } else {
+                    self.error = result.message
+                }
+            }
+        }
+    }
+
     var showsMetalWatchCallout: Bool {
         !needsSetup && !running && !settingUp && !settings.exe.isEmpty
             && !showsMetalWatchPostSessionBanner
@@ -734,6 +779,7 @@ final class Session: ObservableObject {
     var mastReady: Bool { installState.mastReady && !installState.mastNeedsUpgrade }
     var arm64Installed: Bool { installState.arm64Installed }
     var arm64CrossArch: Bool { installState.arm64CrossArch }
+    var arm64LegacyLoader: Bool { installState.arm64LegacyLoader }
 
     var needsSetup: Bool { checks.contains { !$0.1 } }
 
