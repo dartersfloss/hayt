@@ -1548,6 +1548,12 @@ pub fn analyze_session(
         let mut names: Vec<&'static str> = Vec::new();
         let mut rollbacks: BTreeMap<String, String> = BTreeMap::new();
         let mut rebuilds = false;
+        let is_opt_in = |key: &str| {
+            resolved
+                .entries
+                .get(key)
+                .is_some_and(|e| matches!(e.source, ValueSource::ExplicitEnv | ValueSource::Workaround(_)))
+        };
         let mp = resolved.get("HAYT_METAL_MESH_PULL").trim().to_ascii_lowercase();
         if matches!(mp.as_str(), "1" | "all" | "depth") {
             names.push("Faster 3D geometry (Mesh-Pull)");
@@ -1568,6 +1574,29 @@ pub fn analyze_session(
             );
             rebuilds = true;
         }
+        if resolved.host.gpu_family <= 8 {
+            let f16_on = is_opt_in("HAYT_NATIVE_F16") && resolved.get("HAYT_NATIVE_F16").trim() == "1";
+            let valu_on = is_opt_in("HAYT_AGX_FAST_VALU") && resolved.get("HAYT_AGX_FAST_VALU").trim() == "1";
+            if f16_on || valu_on {
+                names.push("Faster 16-bit GPU math");
+                rollbacks.insert("HAYT_NATIVE_F16".to_owned(), "0".to_owned());
+                rollbacks.insert("HAYT_AGX_FAST_VALU".to_owned(), "0".to_owned());
+                rebuilds = true;
+            }
+            let dic = resolved.get("HAYT_METAL_DIRECT_INDIRECT_COMPUTE").trim();
+            if is_opt_in("HAYT_METAL_DIRECT_INDIRECT_COMPUTE") && !dic.is_empty() && dic != "0" {
+                names.push("Faster GPU compute dispatch");
+                rollbacks.insert("HAYT_METAL_DIRECT_INDIRECT_COMPUTE".to_owned(), "0".to_owned());
+            }
+            if is_opt_in("HAYT_MTL4_CLAMP_BARRIER") && resolved.get("HAYT_MTL4_CLAMP_BARRIER").trim() == "1" {
+                names.push("Lighter Metal 4 barriers");
+                rollbacks.insert("HAYT_MTL4_CLAMP_BARRIER".to_owned(), "0".to_owned());
+            }
+            if is_opt_in("HAYT_METAL_NATIVE_LOD_BIAS") && resolved.get("HAYT_METAL_NATIVE_LOD_BIAS").trim() == "1" {
+                names.push("Native texture sharpness math");
+                rollbacks.insert("HAYT_METAL_NATIVE_LOD_BIAS".to_owned(), "0".to_owned());
+            }
+        }
         let nf = resolved.get("HAYT_NOFENCE").trim();
         if !nf.is_empty() && nf != "0" {
             names.push("Faster fog & lighting");
@@ -1578,6 +1607,16 @@ pub fn analyze_session(
         if !rtl.is_empty() && rtl != "0" {
             names.push("Parallel ray-tracing updates");
             rollbacks.insert("HAYT_MTL4_RT_LANE".to_owned(), "0".to_owned());
+        }
+        if resolved.host.gpu_family <= 9 {
+            if is_opt_in("HAYT_DIRECT_TEXTURES") && resolved.get("HAYT_DIRECT_TEXTURES").trim() == "1" {
+                names.push("Direct texture memory");
+                rollbacks.insert("HAYT_DIRECT_TEXTURES".to_owned(), "0".to_owned());
+            }
+            if is_opt_in("HAYT_METAL_TARGET_EVICT_ANY") && resolved.get("HAYT_METAL_TARGET_EVICT_ANY").trim() == "1" {
+                names.push("Free idle render targets");
+                rollbacks.insert("HAYT_METAL_TARGET_EVICT_ANY".to_owned(), "0".to_owned());
+            }
         }
         if resolved.get("HAYT_FIRST_LEVEL").trim() == "1" {
             names.push("Lower memory spikes");
@@ -4755,5 +4794,55 @@ mod tests {
         assert!(report.findings.iter().any(|f| f.id == "mesh-pull-ring-dropped"));
         assert_eq!(report.candidates[0].id, "disable-mesh-pull");
         assert_eq!(report.candidates[0].env_overrides.get("HAYT_METAL_MESH_PULL").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn cross_family_opt_in_experiments_only_trigger_rollback_where_not_default() {
+        let fault_log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple7/16g/macos27/arm64-mast\n\
+            metal frame summary frame=100 fps=22.0 gpu_ms=40.0 gpu_errors=1 worst_ms=60 hitches=0 skipped=0\n";
+
+        // 1. Apple 7 with opt-in HAYT_NATIVE_F16=1 -> pinpoints rollback with shader rebuild.
+        let mut a7_env = BTreeMap::new();
+        a7_env.insert("HAYT_NATIVE_F16".to_owned(), "1".to_owned());
+        let a7_res = resolve(&ResolveInput {
+            host: sample_host(7, 16, WineRuntime::Arm64Mast),
+            explicit_env: a7_env,
+            ..Default::default()
+        });
+        let a7_rep = analyze_session(fault_log, None, Some(0), &a7_res, &sample_health(), &WorkaroundsFile::default(), None, None);
+        assert!(a7_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        assert_eq!(a7_rep.candidates[0].id, "disable-active-experiments");
+        assert!(a7_rep.candidates[0].rebuilds_shaders);
+        assert_eq!(a7_rep.candidates[0].env_overrides.get("HAYT_NATIVE_F16").map(String::as_str), Some("0"));
+
+        // 2. Apple 9 with DEFAULT HAYT_NATIVE_F16=1 -> must NOT flag active-experiments-fault.
+        let a9_def = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            ..Default::default()
+        });
+        let a9_def_rep = analyze_session(fault_log, None, Some(0), &a9_def, &sample_health(), &WorkaroundsFile::default(), None, None);
+        assert!(!a9_def_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+
+        // 3. Apple 9 with opt-in HAYT_DIRECT_TEXTURES=1 -> pinpoints rollback (no shader rebuild).
+        let mut a9_dt_env = BTreeMap::new();
+        a9_dt_env.insert("HAYT_DIRECT_TEXTURES".to_owned(), "1".to_owned());
+        let a9_dt_res = resolve(&ResolveInput {
+            host: sample_host(9, 24, WineRuntime::Arm64Mast),
+            explicit_env: a9_dt_env,
+            ..Default::default()
+        });
+        let a9_dt_rep = analyze_session(fault_log, None, Some(0), &a9_dt_res, &sample_health(), &WorkaroundsFile::default(), None, None);
+        assert!(a9_dt_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        assert!(!a9_dt_rep.candidates[0].rebuilds_shaders);
+        assert_eq!(a9_dt_rep.candidates[0].env_overrides.get("HAYT_DIRECT_TEXTURES").map(String::as_str), Some("0"));
+
+        // 4. Apple 10 16 GB where HAYT_DIRECT_TEXTURES=1 is default -> must NOT flag active-experiments-fault.
+        let a10_def = resolve(&ResolveInput {
+            host: sample_host(10, 16, WineRuntime::Arm64Mast),
+            ..Default::default()
+        });
+        let a10_def_rep = analyze_session(fault_log, None, Some(0), &a10_def, &sample_health(), &WorkaroundsFile::default(), None, None);
+        assert!(!a10_def_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
     }
 }

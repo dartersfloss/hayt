@@ -702,13 +702,19 @@ struct TroubleshootLaunchOptions: Equatable {
     var extraOverrides: [String: String] = [:] // temporary --set KEY=VAL overrides
 }
 
-/// Hardware-targeted opt-in experiments surfaced in the unified Play-screen Experiment Card.
+/// Hardware-targeted opt-in tests surfaced in the unified Play-screen Speed Boost Tests card.
 enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
     case meshPull = "mesh-pull"
     case rectVertex = "rect-vertex"
     case noBoundsCompute = "bounds-gfx"
+    case nativeF16Valu = "native-f16"
+    case directIndirectCompute = "direct-indirect"
+    case clampBarrier = "clamp-barrier"
+    case nativeLodBias = "native-lod-bias"
     case noFence = "nofence"
     case rtLane = "rt-lane"
+    case directTextures = "direct-textures"
+    case targetEvictAny = "target-evict-any"
     case firstLevel = "first-level"
 
     var id: String { rawValue }
@@ -718,27 +724,32 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .meshPull: "Faster 3D geometry (Mesh-Pull)"
         case .rectVertex: "Faster 2D effects & menus"
         case .noBoundsCompute: "Faster background GPU work"
+        case .nativeF16Valu: "Faster 16-bit GPU math"
+        case .directIndirectCompute: "Faster GPU compute dispatch"
+        case .clampBarrier: "Lighter Metal 4 barriers"
+        case .nativeLodBias: "Native texture sharpness math"
         case .noFence: "Faster fog & lighting"
         case .rtLane: "Parallel ray-tracing updates"
+        case .directTextures: "Direct texture memory"
+        case .targetEvictAny: "Free idle render targets"
         case .firstLevel: "Lower memory spikes"
         }
     }
 
     var badge: String {
         switch self {
-        case .meshPull: "Big FPS boost"
-        case .rectVertex: "Lighter GPU load"
-        case .noBoundsCompute: "Big FPS boost"
+        case .meshPull, .noBoundsCompute, .nativeF16Valu: "Big FPS boost"
+        case .rectVertex, .directIndirectCompute, .clampBarrier, .nativeLodBias: "Lighter GPU load"
         case .noFence: "Faster lighting"
         case .rtLane: "Smoother RT"
-        case .firstLevel: "Saves RAM"
+        case .directTextures, .targetEvictAny, .firstLevel: "Saves RAM"
         }
     }
 
     var requiresShaderPrewarm: Bool {
         switch self {
-        case .meshPull, .rectVertex, .noBoundsCompute, .noFence: true
-        case .rtLane, .firstLevel: false
+        case .meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence: true
+        case .directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane, .directTextures, .targetEvictAny, .firstLevel: false
         }
     }
 
@@ -747,8 +758,14 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .meshPull: "HAYT_METAL_MESH_PULL"
         case .rectVertex: "HAYT_METAL_RECT_VERTEX=1"
         case .noBoundsCompute: "HAYT_METAL_BOUNDS=nobounds_compute + HAYT_METAL_NULL_GUARD=1"
+        case .nativeF16Valu: "HAYT_NATIVE_F16=1 + HAYT_AGX_FAST_VALU=1"
+        case .directIndirectCompute: "HAYT_METAL_DIRECT_INDIRECT_COMPUTE=3"
+        case .clampBarrier: "HAYT_MTL4_CLAMP_BARRIER=1"
+        case .nativeLodBias: "HAYT_METAL_NATIVE_LOD_BIAS=1"
         case .noFence: "HAYT_NOFENCE=1"
         case .rtLane: "HAYT_MTL4_RT_LANE=1"
+        case .directTextures: "HAYT_DIRECT_TEXTURES=1"
+        case .targetEvictAny: "HAYT_METAL_TARGET_EVICT_ANY=1"
         case .firstLevel: "HAYT_FIRST_LEVEL=1"
         }
     }
@@ -761,18 +778,30 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
             "Draws flat effects and UI boxes directly instead of emulating console geometry on M1/M2."
         case .noBoundsCompute:
             "Skips extra safety checks on compute shaders while keeping them on 3D graphics with a memory guard."
+        case .nativeF16Valu:
+            "Uses native M1/M2 half-float GPU math and vector ALU paths (default on M3–M5)."
+        case .directIndirectCompute:
+            "Dispatches indirect compute directly on the GPU without extra staging overhead (default on M3–M5)."
+        case .clampBarrier:
+            "Uses lighter Metal 4 stage barriers on clamp passes (default on M3–M5, macOS 26+)."
+        case .nativeLodBias:
+            "Uses Metal 4 hardware sampler LOD bias instead of manual shader math (default on M3–M5, macOS 26+)."
         case .noFence:
             "Lets fog and light-beam shaders read textures faster without extra GPU waits."
         case .rtLane:
             "Updates ray-tracing scene data in the background while frames draw."
+        case .directTextures:
+            "Reads textures directly from game memory instead of duplicating them in Metal (default on 16–24 GB M5)."
+        case .targetEvictAny:
+            "Releases unused render targets across cutscenes and new areas to curb RAM pile-up (default on M5)."
         case .firstLevel:
             "Delays full-resolution textures until viewed to cut RAM spikes during fast travel (may cause brief pop-in)."
         }
     }
 }
 
-/// Pure hardware gating policy for the unified Play-screen Experiment Card.
-/// Keeps Apple 7–8 experiments strictly off Apple 9+ Macs and vice versa.
+/// Pure hardware gating policy for the unified Play-screen Speed Boost Tests card.
+/// Keeps Apple 7–8, Apple 9, and Apple 10 tests strictly scoped to chips where they are not yet defaults.
 enum ExperimentCatalog {
     static func eligible(
         gpuFamily: Int?,
@@ -783,12 +812,15 @@ enum ExperimentCatalog {
     ) -> [ExperimentID] {
         let isApple7Or8: Bool
         let isApple9Plus: Bool
+        let isApple7To9: Bool
         if let fam = gpuFamily, fam > 0 {
             isApple7Or8 = fam >= 7 && fam <= 8
             isApple9Plus = fam >= 9
+            isApple7To9 = fam >= 7 && fam <= 9
         } else {
             isApple7Or8 = fallbackApple7Or8
             isApple9Plus = !fallbackApple7Or8
+            isApple7To9 = fallbackApple7Or8 || !Settings.fsrNative
         }
 
         var list: [ExperimentID] = []
@@ -796,10 +828,20 @@ enum ExperimentCatalog {
             list.append(.meshPull)
             list.append(.rectVertex)
             list.append(.noBoundsCompute)
+            list.append(.nativeF16Valu)
+            list.append(.directIndirectCompute)
+            if macosMajor >= 26 {
+                list.append(.clampBarrier)
+                list.append(.nativeLodBias)
+            }
         }
         list.append(.noFence)
         if isApple9Plus && macosMajor >= 26 && raysEnabled {
             list.append(.rtLane)
+        }
+        if isApple7To9 && ramGB > 0 && ramGB <= 24 {
+            list.append(.directTextures)
+            list.append(.targetEvictAny)
         }
         if ramGB > 0 && ramGB <= 24 {
             list.append(.firstLevel)
@@ -1233,6 +1275,106 @@ struct Settings: Codable {
         extra.removeValue(forKey: "HAYT_MTL4_RT_LANE")
     }
 
+    var isNativeF16ValuEnabled: Bool {
+        let f16 = (values["HAYT_NATIVE_F16"] ?? extra["HAYT_NATIVE_F16"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let valu = (values["HAYT_AGX_FAST_VALU"] ?? extra["HAYT_AGX_FAST_VALU"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return f16 == "1" || valu == "1"
+    }
+
+    mutating func setNativeF16ValuTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_NATIVE_F16"] = "1"
+            values["HAYT_AGX_FAST_VALU"] = "1"
+            extra.removeValue(forKey: "HAYT_NATIVE_F16")
+            extra.removeValue(forKey: "HAYT_AGX_FAST_VALU")
+        } else {
+            if values["HAYT_NATIVE_F16"] == "1" { values.removeValue(forKey: "HAYT_NATIVE_F16") }
+            if values["HAYT_AGX_FAST_VALU"] == "1" { values.removeValue(forKey: "HAYT_AGX_FAST_VALU") }
+            if extra["HAYT_NATIVE_F16"] == "1" { extra.removeValue(forKey: "HAYT_NATIVE_F16") }
+            if extra["HAYT_AGX_FAST_VALU"] == "1" { extra.removeValue(forKey: "HAYT_AGX_FAST_VALU") }
+        }
+    }
+
+    var isDirectIndirectComputeEnabled: Bool {
+        let raw = (values["HAYT_METAL_DIRECT_INDIRECT_COMPUTE"] ?? extra["HAYT_METAL_DIRECT_INDIRECT_COMPUTE"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return !raw.isEmpty && raw != "0"
+    }
+
+    mutating func setDirectIndirectComputeTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_METAL_DIRECT_INDIRECT_COMPUTE"] = "3"
+            extra.removeValue(forKey: "HAYT_METAL_DIRECT_INDIRECT_COMPUTE")
+        } else {
+            if let v = values["HAYT_METAL_DIRECT_INDIRECT_COMPUTE"], v != "0" { values.removeValue(forKey: "HAYT_METAL_DIRECT_INDIRECT_COMPUTE") }
+            if let v = extra["HAYT_METAL_DIRECT_INDIRECT_COMPUTE"], v != "0" { extra.removeValue(forKey: "HAYT_METAL_DIRECT_INDIRECT_COMPUTE") }
+        }
+    }
+
+    var isClampBarrierEnabled: Bool {
+        let raw = (values["HAYT_MTL4_CLAMP_BARRIER"] ?? extra["HAYT_MTL4_CLAMP_BARRIER"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw == "1"
+    }
+
+    mutating func setClampBarrierTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_MTL4_CLAMP_BARRIER"] = "1"
+            extra.removeValue(forKey: "HAYT_MTL4_CLAMP_BARRIER")
+        } else {
+            if values["HAYT_MTL4_CLAMP_BARRIER"] == "1" { values.removeValue(forKey: "HAYT_MTL4_CLAMP_BARRIER") }
+            if extra["HAYT_MTL4_CLAMP_BARRIER"] == "1" { extra.removeValue(forKey: "HAYT_MTL4_CLAMP_BARRIER") }
+        }
+    }
+
+    var isNativeLodBiasEnabled: Bool {
+        let raw = (values["HAYT_METAL_NATIVE_LOD_BIAS"] ?? extra["HAYT_METAL_NATIVE_LOD_BIAS"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw == "1"
+    }
+
+    mutating func setNativeLodBiasTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_METAL_NATIVE_LOD_BIAS"] = "1"
+            extra.removeValue(forKey: "HAYT_METAL_NATIVE_LOD_BIAS")
+        } else {
+            if values["HAYT_METAL_NATIVE_LOD_BIAS"] == "1" { values.removeValue(forKey: "HAYT_METAL_NATIVE_LOD_BIAS") }
+            if extra["HAYT_METAL_NATIVE_LOD_BIAS"] == "1" { extra.removeValue(forKey: "HAYT_METAL_NATIVE_LOD_BIAS") }
+        }
+    }
+
+    var isDirectTexturesEnabled: Bool {
+        let raw = (values["HAYT_DIRECT_TEXTURES"] ?? extra["HAYT_DIRECT_TEXTURES"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw == "1"
+    }
+
+    mutating func setDirectTexturesTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_DIRECT_TEXTURES"] = "1"
+            extra.removeValue(forKey: "HAYT_DIRECT_TEXTURES")
+        } else {
+            if values["HAYT_DIRECT_TEXTURES"] == "1" { values.removeValue(forKey: "HAYT_DIRECT_TEXTURES") }
+            if extra["HAYT_DIRECT_TEXTURES"] == "1" { extra.removeValue(forKey: "HAYT_DIRECT_TEXTURES") }
+        }
+    }
+
+    var isTargetEvictAnyEnabled: Bool {
+        let raw = (values["HAYT_METAL_TARGET_EVICT_ANY"] ?? extra["HAYT_METAL_TARGET_EVICT_ANY"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw == "1"
+    }
+
+    mutating func setTargetEvictAnyTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_METAL_TARGET_EVICT_ANY"] = "1"
+            extra.removeValue(forKey: "HAYT_METAL_TARGET_EVICT_ANY")
+        } else {
+            if values["HAYT_METAL_TARGET_EVICT_ANY"] == "1" { values.removeValue(forKey: "HAYT_METAL_TARGET_EVICT_ANY") }
+            if extra["HAYT_METAL_TARGET_EVICT_ANY"] == "1" { extra.removeValue(forKey: "HAYT_METAL_TARGET_EVICT_ANY") }
+        }
+    }
+
     var isFirstLevelEnabled: Bool {
         let raw = (values["HAYT_FIRST_LEVEL"] ?? extra["HAYT_FIRST_LEVEL"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1256,8 +1398,14 @@ struct Settings: Codable {
         case .meshPull: isMeshPullEnabled
         case .rectVertex: isRectVertexEnabled
         case .noBoundsCompute: isNoBoundsComputeEnabled
+        case .nativeF16Valu: isNativeF16ValuEnabled
+        case .directIndirectCompute: isDirectIndirectComputeEnabled
+        case .clampBarrier: isClampBarrierEnabled
+        case .nativeLodBias: isNativeLodBiasEnabled
         case .noFence: isNoFenceEnabled
         case .rtLane: isRtLaneEnabled
+        case .directTextures: isDirectTexturesEnabled
+        case .targetEvictAny: isTargetEvictAnyEnabled
         case .firstLevel: isFirstLevelEnabled
         }
     }
@@ -1284,8 +1432,14 @@ struct Settings: Codable {
         }
         if isRectVertexEnabled { tags.append("rect-vertex") }
         if isNoBoundsComputeEnabled { tags.append("bounds-gfx") }
+        if isNativeF16ValuEnabled { tags.append("native-f16") }
+        if isDirectIndirectComputeEnabled { tags.append("direct-indirect") }
+        if isClampBarrierEnabled { tags.append("clamp-barrier") }
+        if isNativeLodBiasEnabled { tags.append("native-lod-bias") }
         if isNoFenceEnabled { tags.append("nofence") }
         if isRtLaneEnabled { tags.append("rt-lane") }
+        if isDirectTexturesEnabled { tags.append("direct-textures") }
+        if isTargetEvictAnyEnabled { tags.append("target-evict-any") }
         if isFirstLevelEnabled { tags.append("first-level") }
         return tags
     }
@@ -1295,8 +1449,14 @@ struct Settings: Codable {
         case .meshPull: setMeshPullTestEnabled(enabled)
         case .rectVertex: setRectVertexTestEnabled(enabled)
         case .noBoundsCompute: setNoBoundsComputeTestEnabled(enabled)
+        case .nativeF16Valu: setNativeF16ValuTestEnabled(enabled)
+        case .directIndirectCompute: setDirectIndirectComputeTestEnabled(enabled)
+        case .clampBarrier: setClampBarrierTestEnabled(enabled)
+        case .nativeLodBias: setNativeLodBiasTestEnabled(enabled)
         case .noFence: setNoFenceTestEnabled(enabled)
         case .rtLane: setRtLaneTestEnabled(enabled)
+        case .directTextures: setDirectTexturesTestEnabled(enabled)
+        case .targetEvictAny: setTargetEvictAnyTestEnabled(enabled)
         case .firstLevel: setFirstLevelTestEnabled(enabled)
         }
     }
@@ -1306,7 +1466,9 @@ struct Settings: Codable {
             switch exp {
             case .meshPull:
                 selectMeshPullStep((ramGB > 0 && ramGB <= 18) ? .lowRAM : .full)
-            case .rectVertex, .noBoundsCompute, .noFence, .rtLane:
+            case .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute,
+                 .clampBarrier, .nativeLodBias, .noFence, .rtLane,
+                 .directTextures, .targetEvictAny:
                 setExperiment(exp, enabled: true)
             case .firstLevel:
                 break
@@ -1527,6 +1689,29 @@ struct Settings: Codable {
         }
         if isNoBoundsComputeEnabled && result["HAYT_METAL_NULL_GUARD"] == nil {
             result["HAYT_METAL_NULL_GUARD"] = "1"
+        }
+        if isNativeF16ValuEnabled {
+            if values["HAYT_NATIVE_F16"] == "1" || extra["HAYT_NATIVE_F16"] == "1" {
+                result["HAYT_NATIVE_F16"] = "1"
+            }
+            if values["HAYT_AGX_FAST_VALU"] == "1" || extra["HAYT_AGX_FAST_VALU"] == "1" {
+                result["HAYT_AGX_FAST_VALU"] = "1"
+            }
+        }
+        if isDirectIndirectComputeEnabled {
+            result["HAYT_METAL_DIRECT_INDIRECT_COMPUTE"] = values["HAYT_METAL_DIRECT_INDIRECT_COMPUTE"] ?? extra["HAYT_METAL_DIRECT_INDIRECT_COMPUTE"] ?? "3"
+        }
+        if isClampBarrierEnabled {
+            result["HAYT_MTL4_CLAMP_BARRIER"] = "1"
+        }
+        if isNativeLodBiasEnabled {
+            result["HAYT_METAL_NATIVE_LOD_BIAS"] = "1"
+        }
+        if isDirectTexturesEnabled {
+            result["HAYT_DIRECT_TEXTURES"] = "1"
+        }
+        if isTargetEvictAnyEnabled {
+            result["HAYT_METAL_TARGET_EVICT_ANY"] = "1"
         }
         if !isNoFenceEnabled {
             result.removeValue(forKey: "HAYT_NOFENCE")

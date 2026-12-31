@@ -1259,7 +1259,7 @@ struct Launcher: View {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 8) {
                                 Label(
-                                    s.isApple7Or8 ? "Speed Boost Tests (M1 / M2)" : "Speed Boost Tests",
+                                    s.isApple7Or8 ? "Speed Boost Tests (M1 / M2)" : ((s.effectiveConfig?.host.gpu_family == 9) ? "Speed Boost Tests (M3 / M4)" : "Speed Boost Tests"),
                                     systemImage: "flask"
                                 )
                                 .font(.headline)
@@ -1432,21 +1432,32 @@ struct Launcher: View {
                                 )
                             }
                             if report.hasActiveExperiments {
-                                HStack(spacing: 8) {
-                                    if let mp = report.meshPull {
-                                        TelemetryChip(text: mp.compactBadge, icon: "cpu", tint: ibad)
-                                    }
-                                    if let rv = report.rectVertex {
-                                        TelemetryChip(text: rv.compactBadge, tint: ibad)
-                                    }
-                                    if report.noBoundsComputeActive {
-                                        TelemetryChip(text: "Bounds: Gfx only", tint: ibad)
-                                    }
-                                    if let nf = report.noFenceShaders {
-                                        TelemetryChip(text: nf > 0 ? "NoFence (\(nf))" : "NoFence", tint: ibad)
-                                    }
-                                    if let rt = report.rtLaneMode {
-                                        TelemetryChip(text: rt == "2" ? "RT Lane (wide)" : "RT Lane", tint: ibad)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        if let mp = report.meshPull {
+                                            TelemetryChip(text: mp.compactBadge, icon: "cpu", tint: ibad)
+                                        }
+                                        if let rv = report.rectVertex {
+                                            TelemetryChip(text: rv.compactBadge, tint: ibad)
+                                        }
+                                        if report.noBoundsComputeActive {
+                                            TelemetryChip(text: "Bounds: Gfx only", tint: ibad)
+                                        }
+                                        if let nf = report.noFenceShaders {
+                                            TelemetryChip(text: nf > 0 ? "NoFence (\(nf))" : "NoFence", tint: ibad)
+                                        }
+                                        if let rt = report.rtLaneMode {
+                                            TelemetryChip(text: rt == "2" ? "RT Lane (wide)" : "RT Lane", tint: ibad)
+                                        }
+                                        ForEach(report.activeExperimentTags.filter {
+                                            !$0.hasPrefix("mesh-pull")
+                                                && $0 != "rect-vertex"
+                                                && $0 != "bounds-gfx"
+                                                && $0 != "nofence"
+                                                && $0 != "rt-lane"
+                                        }, id: \.self) { tag in
+                                            TelemetryChip(text: tag, tint: ibad)
+                                        }
                                     }
                                 }
                             }

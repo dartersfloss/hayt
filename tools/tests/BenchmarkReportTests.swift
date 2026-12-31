@@ -522,7 +522,7 @@ struct BenchmarkReportTests {
             hardware: m1Hardware,
             build: sampleBuild(),
             benchmarkModeLaunch: true,
-            launchedExperiments: ["first-level"]
+            launchedExperiments: ["native-f16", "direct-textures", "first-level"]
         )
         guard case .ready(let multiReport) = multiParsed else {
             fatalError("expected .ready multi-experiment report, got \(multiParsed)")
@@ -531,8 +531,8 @@ struct BenchmarkReportTests {
         precondition(multiReport.noFenceShaders == 2, "expected 2 nofence shaders, got \(String(describing: multiReport.noFenceShaders))")
         precondition(multiReport.rtLaneMode == "1")
         precondition(multiReport.hasActiveExperiments)
-        precondition(multiReport.activeExperimentTags == ["bounds-gfx", "nofence", "rt-lane", "first-level"], "unexpected tags: \(multiReport.activeExperimentTags)")
-        precondition(multiReport.markdown.contains("- **Active Experiments:** bounds-gfx, nofence (2 shaders), rt-lane, first-level"))
+        precondition(multiReport.activeExperimentTags == ["bounds-gfx", "nofence", "rt-lane", "native-f16", "direct-textures", "first-level"], "unexpected tags: \(multiReport.activeExperimentTags)")
+        precondition(multiReport.markdown.contains("- **Active Experiments:** bounds-gfx, nofence (2 shaders), rt-lane, native-f16, direct-textures, first-level"))
         guard let expURL = multiReport.experimentIssueURL() else {
             fatalError("expected valid experimentIssueURL")
         }
