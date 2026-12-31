@@ -60,6 +60,11 @@ Adapted code
 - crates/hayt-gpu/src/metal/memory.rs: the canonical owned buffer over wraps
   (one GPU address per title buffer), adapted from Silica
   (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed for Hayt.
+- bridge/metal/rt-index-batch.h and bridge/metal/mtl4-cmd-submit.h: batching
+  compatible plain and packed format-53 ray-tracing index decodes (with 64-bit
+  source offsets) on Metal 4, adapted from Silica PR #3
+  (https://github.com/Silica01/Silica/pull/3, GPL-3.0-or-later), changed for
+  Hayt.
 
 Included third-party material
 -----------------------------

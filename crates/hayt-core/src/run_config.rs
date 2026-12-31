@@ -1297,6 +1297,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_LIGHTING_OPT", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: true },
     SettingSpec { key: "HAYT_METAL_RT_ASK_PERCENT", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_CLAMP_PLAIN", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_RT_INDEX_BATCH", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_OVERLAP", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_POOL_REST", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_REBUILD_EVERY", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },

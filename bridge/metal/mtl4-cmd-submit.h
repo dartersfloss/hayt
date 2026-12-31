@@ -6,6 +6,9 @@
 // Included by tools/macos/build-metal-bridge.sh immediately before submit().
 
 #if HAYT_HAVE_MTL4
+#ifdef HAYT_HAVE_RT_DIAG
+#include "rt-index-batch.h"
+#endif
 
 #ifndef GT_ACCEL
 #define GT_ACCEL 0xACCE10ull
@@ -387,6 +390,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const int clamp_barrier = mtl4_clamp_barrier_on();
         const int gt_level = gt_env_level();
         const int gt_split = (gt_level >= 2);
+#ifdef HAYT_HAVE_RT_DIAG
+        unsigned index_blocked = 0;
+        const int batch_indices = rt_index_enabled() && rt_overlap && !rt_split && !gt_level &&
+            !profile_cpu && !error_encoders();
+#endif
 
         static int serial_compute = -1;
         if (serial_compute < 0) {
@@ -3058,12 +3066,41 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     (uint32_t)o[5], (uint32_t)o[6], (uint32_t)(o[2] & 15),
                     (uint32_t)(dlimit > 0x3fffffffull ? 0x3fffffffull : dlimit), (uint32_t)o[7]
                 };
-                M4_GT_OWN(GT_DECODE + o[0]);
+                u64 tag = GT_DECODE + o[0], end = o[4] + 12 * dthreads;
+                u64 groups = (dthreads + 63) / 64, width = 64, table = 0;
+#ifdef HAYT_HAVE_RT_DIAG
+                if (batch_indices && (o[0] == 0 || o[0] == 2 || o[0] == 3) &&
+                    o[5] <= (o[0] == 0 ? RT_INDEX_PACKED_TRIANGLES : RT_INDEX_TRIANGLES) &&
+                    !(index_blocked & (1u << o[0])) &&
+                    header == (K_RT_DECODE | (10ull << 16)) && tlab_cap >= want_tlab) {
+                    if (a->words - at >= 20 && w[at + 10] == header && w[at + 11] == o[0] && w[at + 14] == o[3]) {
+                        RTIndexPlan plan = rt_index_batch(w + at, a->words - at, tlab_ptr, tlab_gpu,
+                                                          tlab_cap, &tlab_used, &table, &dp, &index_blocked);
+                        if (table) {
+                            tag += 8;
+                            groups = plan.groups;
+                            width = plan.width;
+                            end = plan.end;
+                            len = 10 * plan.jobs;
+                            atomic_fetch_add_explicit(&rt_index_batches_n, 1, memory_order_relaxed);
+                            atomic_fetch_add_explicit(&rt_index_jobs_batched, plan.jobs, memory_order_relaxed);
+                            if (o[0] == 0) {
+                                atomic_fetch_add_explicit(&rt_index_packed_batches_n, 1, memory_order_relaxed);
+                                atomic_fetch_add_explicit(&rt_index_packed_jobs_batched, plan.jobs, memory_order_relaxed);
+                            }
+                        }
+                    }
+                }
+                if (!table && o[0] == 0) {
+                    atomic_fetch_add_explicit(&rt_index_pass0_scalar_n, 1, memory_order_relaxed);
+                }
+#endif
+                M4_GT_OWN(tag);
                 M4_PREP_DISPATCH();
                 if (!ok) break;
-                M4_GT_OWNED(GT_DECODE + o[0]);
-                int independent = rt_overlap && rt_independent(&rt_run, GT_DECODE + o[0], o[3],
-                    o[4], o[4] + 12 * dthreads, o[1] == o[3]);
+                M4_GT_OWNED(tag);
+                int independent = rt_overlap && rt_independent(&rt_run, tag, o[3],
+                    o[4], end, o[1] == o[3]);
                 if (!independent) {
                     if (compute_dirty) {
                         [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
@@ -3072,14 +3109,14 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     [ce4 setComputePipelineState:dp];
                     M4_RESET_C();
                 }
-                [at_c setAddress:dsrc.gpuAddress + dat atIndex:0];
-                [at_c setAddress:dout.gpuAddress + o[4] atIndex:1];
-                [at_c setAddress:M4_TLAB(&da, sizeof(da)) atIndex:2];
+                if (!table) [at_c setAddress:dsrc.gpuAddress + dat atIndex:0];
+                [at_c setAddress:dout.gpuAddress + (table ? 0 : o[4]) atIndex:1];
+                [at_c setAddress:(table ? table : M4_TLAB(&da, sizeof(da))) atIndex:2];
 #ifdef HAYT_HAVE_RT_DIAG
                 [at_c setAddress:rdiag.gpuAddress atIndex:3];
 #endif
-                [ce4 dispatchThreadgroups:MTLSizeMake((NSUInteger)((dthreads + 63) / 64), 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [ce4 dispatchThreadgroups:MTLSizeMake((NSUInteger)groups, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake((NSUInteger)width, 1, 1)];
                 ce4_stages_dirty |= MTLStageDispatch;
                 compute_dirty = 1;
                 break;

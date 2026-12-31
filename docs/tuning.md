@@ -152,6 +152,8 @@ On native Metal, a pipeline the title made for one colour format that draws into
 
 Hardware rays use `HAYT_METAL_RT_OVERLAP=1` by default. Metal can run consecutive geometry preparation jobs together when they use the same pipeline and write disjoint ranges in the same private buffer. Set `HAYT_METAL_RT_OVERLAP=0` to restore a barrier between jobs when comparing performance or troubleshooting rendering issues.
 
+With overlap enabled, Metal 4 batches compatible packed format-53 (`<= 2,048` triangles) and plain 16/32-bit (`<= 1,024` triangles) index decodes by default (`HAYT_METAL_RT_INDEX_BATCH=1` when unset), including 64-bit source offsets inside canonical buffers. Set `HAYT_METAL_RT_INDEX_BATCH=0` to dispatch each decode separately. Single jobs, larger geometries and incompatible buffers always use the scalar decoder. Bridge CPU/GPU timing, RT splits, error encoders and capture also disable batching. Run `sh tools/tests/rt-index-batch.sh --metal` to verify all three index modes (add `--bench` for offscreen GPU timing).
+
 To profile the ray passes, set `HAYT_METAL_GPU_TIMES=2 HAYT_METAL_GPU_TIMES_ROWS=600 HAYT_PROGRAM_NAMES=1` for both logged launches. Use a warm cache and the same view. Pick a program that runs once per rendered frame from the output of `tools/macos/score-compute.py --details` and pass its exact name as the marker.
 
 ```bash
