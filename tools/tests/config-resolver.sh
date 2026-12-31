@@ -10,9 +10,9 @@ if [ ! -x "$CLI_BIN" ]; then
     CARGO_INCREMENTAL=0 cargo build -p hayt-cli
 fi
 
-# 1. List all 9 declarative profiles.
+# 1. List all 10 declarative profiles.
 profiles=$("$CLI_BIN" config profiles)
-for p in default 16gb-safe series-s-1080p-rt seriesx-1440p-rt seriesx-1440p-high-rt seriesx-1440p-pro-rt seriesx-4k-rt seriesx-4k-pro-rt bench-seriesx-1440p-nofg; do
+for p in default 16gb-safe air-thermal-steady series-s-1080p-rt seriesx-1440p-rt seriesx-1440p-high-rt seriesx-1440p-pro-rt seriesx-4k-rt seriesx-4k-pro-rt bench-seriesx-1440p-nofg; do
     printf '%s\n' "$profiles" | grep -qx "$p" || { echo "missing profile: $p" >&2; exit 1; }
 done
 
@@ -200,4 +200,4 @@ test ! -d "$DIAG_TMP/cache/shaders"
 test ! -d "$DIAG_TMP/cache/pipelines"
 test -f "$DIAG_TMP/cache/saves/slot0.sav"
 
-echo "config-resolver: PASS (9 profiles, Apple 7/9 clamps, Pro RT auto-follow, JSON/TOML/env, --strict, --allow-var, doctor --json, safe mode, diagnose, workarounds, confirmed cache reset)"
+echo "config-resolver: PASS (10 profiles, Apple 7/9 clamps, Pro RT auto-follow, JSON/TOML/env, --strict, --allow-var, doctor --json, safe mode, diagnose, workarounds, confirmed cache reset)"

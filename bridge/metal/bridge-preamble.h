@@ -169,6 +169,7 @@ static _Atomic u64 bar_auto;
 // Indirect compute dispatches run from the title's own arguments (HAYT_METAL_DIRECT_INDIRECT_COMPUTE), those run from
 // clamped copies, the clamp dispatches made for them, and the encoders ended for a direct one (`=2`).
 static _Atomic u64 ind_direct, ind_clamped, ind_clamp_batches, ind_direct_splits, ind_switch_splits;
+static _Atomic u64 ind_zero_seen, ind_nonzero_seen, ind_zero_skipped;
 // Render passes that follow one another with nothing between: all / same targets / same targets and no clear (one pass would do).
 static _Atomic u64 bp_pairs, bp_same, bp_merge, bp_bar, bp_passes;
 // Of the pairs with only barriers between: same targets / same targets and no clear.

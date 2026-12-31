@@ -346,6 +346,35 @@ static int mtl4_shadow_encode(
     return 1;
 }
 
+static inline void mtl4_flush_ind_audit(
+    NSMutableArray<id<MTLBuffer>> * __strong *bufs_p,
+    NSMutableData * __strong *offs_p,
+    NSMutableArray<void (^)(int)> * __strong *post_p)
+{
+    NSMutableArray<id<MTLBuffer>> *bufs = *bufs_p;
+    NSMutableData *offs = *offs_p;
+    if (!bufs || !offs || bufs.count == 0) return;
+    *bufs_p = nil;
+    *offs_p = nil;
+    if (!*post_p) *post_p = [NSMutableArray new];
+    [*post_p addObject:[^(int ok_done) {
+        if (!ok_done) return;
+        NSUInteger count = bufs.count;
+        const uint64_t *off_p = (const uint64_t *)offs.bytes;
+        u64 zeros = 0, nonzeros = 0;
+        for (NSUInteger i = 0; i < count; i++) {
+            id<MTLBuffer> b = bufs[i];
+            uint64_t off = off_p[i];
+            if (!b.contents || off + 12 > b.length) continue;
+            const uint32_t *g = (const uint32_t *)((const uint8_t *)b.contents + off);
+            if (g[0] == 0 || g[1] == 0 || g[2] == 0) zeros++;
+            else nonzeros++;
+        }
+        if (zeros) atomic_fetch_add(&ind_zero_seen, zeros);
+        if (nonzeros) atomic_fetch_add(&ind_nonzero_seen, nonzeros);
+    } copy]];
+}
+
 static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0))
 {
     @autoreleasepool {
@@ -401,6 +430,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         if (direct_ind_c < 0) {
             const char *v = getenv("HAYT_METAL_DIRECT_INDIRECT_COMPUTE");
             direct_ind_c = (v && v[0]) ? atoi(v) : 0;
+        }
+        static int ind_compact = -1;
+        if (ind_compact < 0) {
+            const char *v = getenv("HAYT_MTL4_INDIRECT_COMPACT");
+            ind_compact = (v && strcmp(v, "1") == 0) ? 1 : 0;
         }
         static id<MTLDepthStencilState> default_depth = nil;
         if (!default_depth) {
@@ -526,6 +560,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         NSMutableArray *cb_retain = nil;
         NSMutableArray *unres_list = nil;
         NSMutableArray<void (^)(int)> *cb_post_done = nil;
+        NSMutableArray<id<MTLBuffer>> *ind_audit_bufs = nil;
+        NSMutableData *ind_audit_offs = nil;
         int cb_wrote_fg_snap = 0;
         if (scratch && scratch_used_slot < 0) {
             if (!cb_retain) cb_retain = [NSMutableArray new];
@@ -821,6 +857,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     residency_commit_dirty(NULL); \
     [cb4 endCommandBuffer]; \
     cb_open = 0; \
+    mtl4_flush_ind_audit(&ind_audit_bufs, &ind_audit_offs, &cb_post_done); \
     int _mid_slot = slot; \
     dispatch_semaphore_t _mid_sem = mtl4_sem[_mid_slot]; \
     NSMutableArray *_mid_ret = cb_retain; cb_retain = nil; \
@@ -1374,6 +1411,28 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     if (direct) {
                         __unsafe_unretained id<MTLBuffer> ind_buf = OBJ(o[1]);
                         ind_addr = ind_buf ? (ind_buf.gpuAddress + o[2]) : o[1];
+                        // Safe zero-size skip: only before any GPU write in this CB can alter shared args.
+                        if (ind_compact && ind_buf && ind_buf.contents && o[2] + 12 <= ind_buf.length
+                            && !compute_wrote_since_enc && !render_dirty
+                            && !(ce4_stages_dirty & (MTLStageDispatch | MTLStageBlit))) {
+                            const uint32_t *g = (const uint32_t *)((const uint8_t *)ind_buf.contents + o[2]);
+                            if (g[0] == 0 || g[1] == 0 || g[2] == 0) {
+                                atomic_fetch_add(&ind_zero_skipped, 1);
+                                if (profile_cpu) atomic_fetch_add(&ind_zero_seen, 1);
+                                break;
+                            }
+                        }
+                        if (profile_cpu && ind_buf && ind_buf.contents && o[2] + 12 <= ind_buf.length) {
+                            if (!ind_audit_bufs) {
+                                ind_audit_bufs = [NSMutableArray new];
+                                ind_audit_offs = [NSMutableData new];
+                            }
+                            if (ind_audit_bufs.count < 2048) {
+                                uint64_t off_val = o[2];
+                                [ind_audit_bufs addObject:ind_buf];
+                                [ind_audit_offs appendBytes:&off_val length:sizeof(off_val)];
+                            }
+                        }
                         enum indirect_fence reason = indirect_fence_for(direct_ind_c, ind_c_saw_barrier,
                             cur_cpipe && cur_cpipe != o[8], previous_indirect_buffer, ind_addr);
                         if (ce4 && compute_wrote_since_enc && reason != IND_NONE) {
@@ -1551,8 +1610,23 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         uint64_t iaddr = ((id<MTLBuffer>)OBJ(o[1])).gpuAddress + o[2];
                         [ce4 dispatchThreadgroupsWithIndirectBuffer:iaddr threadsPerThreadgroup:tg];
                     } else {
+                        u64 emit_records = records;
+                        // For counted multi-record dispatches before any GPU write in this CB, trim
+                        // the CPU dispatch loop to the shared count buffer value.
+                        if (ind_compact && o[5] && !compute_wrote_since_enc && !render_dirty
+                            && !(ce4_stages_dirty & (MTLStageDispatch | MTLStageBlit))) {
+                            __unsafe_unretained id<MTLBuffer> cntb = OBJ(o[5]);
+                            if (cntb && cntb.contents && o[6] + 4 <= cntb.length) {
+                                uint32_t cnt = *(const uint32_t *)((const uint8_t *)cntb.contents + o[6]);
+                                if (cnt < emit_records) {
+                                    atomic_fetch_add(&ind_zero_skipped, emit_records - cnt);
+                                    emit_records = cnt;
+                                }
+                            }
+                        }
+                        if (emit_records == 0) break;
                         uint64_t sgpu = scratch.gpuAddress;
-                        for (u64 r = 0; r < records; r++) {
+                        for (u64 r = 0; r < emit_records; r++) {
                             [ce4 dispatchThreadgroupsWithIndirectBuffer:(sgpu + off + 20 * r)
                                                   threadsPerThreadgroup:tg];
                         }
@@ -4225,6 +4299,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             if (done_gtr) memcpy(done_gtr, gt_rec, (size_t)done_gtn * sizeof(struct gt_rec));
         }
 
+        mtl4_flush_ind_audit(&ind_audit_bufs, &ind_audit_offs, &cb_post_done);
         NSMutableArray<id<MTLAllocation>> *sub4_defer_unres = defer_unresident_take();
         uint32_t cb_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
         MTL4CommitOptions *opts = [MTL4CommitOptions new];

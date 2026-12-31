@@ -782,6 +782,10 @@ pub struct UserIntentProfile {
     pub retina: Option<bool>,
     pub pro_look: Option<bool>,
     pub full_reflections: Option<bool>,
+    pub frame_budget: Option<String>,
+    pub frame_budget_target_fps: Option<u32>,
+    pub frame_budget_min_pct: Option<u32>,
+    pub frame_budget_max_pct: Option<u32>,
 }
 
 /// Metadata entry for every managed configuration variable.
@@ -1255,6 +1259,15 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_DISCORD_CLIENT_ID", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DISCORD_RPC", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_FRAME_BUDGET", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FRAME_BUDGET_TARGET_FPS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FRAME_BUDGET_MIN_PCT", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FRAME_BUDGET_MAX_PCT", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_RENDER_SCALE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_RENDER_SIZE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_VIEWED_SCAN", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WATCH_TAKE_MANY", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WATCH_BATCHES", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_MTL4_INDIRECT_COMPACT", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_FRAME_DIR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_LIGHTING_3WAY_SYNC", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_LIGHTING_BOOST", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -1527,7 +1540,7 @@ impl ResolvedConfig {
         if up_mode == "quality" || pct_val.is_some_and(|p| p >= 65) {
             rt_low += 250;
             rt_high += 350;
-        } else if pct_val.is_some_and(|p| p <= 54) {
+        } else if up_mode == "performance" || pct_val.is_some_and(|p| p <= 54) {
             rt_low -= 180;
             rt_high -= 100;
         }
@@ -2610,6 +2623,18 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         if let Some(v) = i.full_reflections {
             set(&mut entries, "HAYT_FULL_REFLECTIONS", if v { "1" } else { "0" }, src.clone());
         }
+        if let Some(v) = &i.frame_budget {
+            set(&mut entries, "HAYT_FRAME_BUDGET", v, src.clone());
+        }
+        if let Some(v) = i.frame_budget_target_fps {
+            set(&mut entries, "HAYT_FRAME_BUDGET_TARGET_FPS", &v.to_string(), src.clone());
+        }
+        if let Some(v) = i.frame_budget_min_pct {
+            set(&mut entries, "HAYT_FRAME_BUDGET_MIN_PCT", &v.to_string(), src.clone());
+        }
+        if let Some(v) = i.frame_budget_max_pct {
+            set(&mut entries, "HAYT_FRAME_BUDGET_MAX_PCT", &v.to_string(), src.clone());
+        }
         if !pf.title_set.is_empty() {
             let joined = pf
                 .title_set
@@ -3186,23 +3211,28 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         || entries
             .get("HAYT_FSR4")
             .is_some_and(|e| !e.value.trim().is_empty() && e.value.trim() != "0");
-    if fsr4_requested && !h.fsr4_installed {
+    if fsr4_requested && (!h.fsr4_installed || (entries.get("HAYT_UPSCALER").is_some_and(|e| matches!(e.source, ValueSource::Profile(_))) && h.gpu_family <= 8)) {
+        let (reason, msg) = if !h.fsr4_installed {
+            ("fsr4-not-installed", "FSR 4 is not installed on this Mac; fell back to MetalFX temporal")
+        } else {
+            ("fsr4-apple7-8-fallback", "FSR 4 is slower than MetalFX temporal on Apple 7-8; fell back to MetalFX temporal")
+        };
         set(
             &mut entries,
             "HAYT_UPSCALER",
             "metalfx",
-            ValueSource::Fallback("fsr4-not-installed"),
+            ValueSource::Fallback(reason),
         );
         set(
             &mut entries,
             "HAYT_FSR4",
             "0",
-            ValueSource::Fallback("fsr4-not-installed"),
+            ValueSource::Fallback(reason),
         );
         diagnostics.push(Diagnostic {
             severity: DiagnosticSeverity::Warning,
             key: "HAYT_UPSCALER".to_owned(),
-            message: "FSR 4 is not installed on this Mac; fell back to MetalFX temporal".to_owned(),
+            message: msg.to_owned(),
         });
     }
 
@@ -5288,5 +5318,56 @@ mod tests {
             assert_eq!(r.get("HAYT_REDSTONE_NEURAL"), "0");
             assert!(!r.has_conflicts(), "unexpected diagnostics: {:?}", r.diagnostics);
         }
+    }
+
+    #[test]
+    fn air_thermal_steady_profile_resolves_for_m5_air_and_falls_back_on_apple7() {
+        let pf: ProfileFile = toml::from_str(include_str!("../../../profiles/air-thermal-steady.toml"))
+            .expect("profiles/air-thermal-steady.toml must parse cleanly");
+        assert_eq!(pf.name, "air-thermal-steady");
+
+        let m5_air = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 10,
+                ram_gb: 16,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                fsr4_installed: true,
+                redstone_installed: true,
+                fanless: true,
+                chip_tier: ChipTier::Base,
+                ..HostCaps::default()
+            },
+            profile_file: Some(pf.clone()),
+            ..Default::default()
+        });
+        assert_eq!(m5_air.get("HAYT_CONSOLE"), "series-s");
+        assert_eq!(m5_air.get("HAYT_OUTPUT"), "1280x720");
+        assert_eq!(m5_air.get("HAYT_UPSCALER"), "fsr4");
+        assert_eq!(m5_air.get("HAYT_UPSCALER_MODE"), "balanced");
+        assert_eq!(m5_air.get("HAYT_FRAME_RATE"), "20");
+        assert_eq!(m5_air.get("HAYT_REDSTONE_NEURAL"), "3");
+        assert_eq!(m5_air.get("HAYT_METALFX_FG"), "redstone");
+        assert!(m5_air.diagnostics.is_empty(), "unexpected diagnostics: {:?}", m5_air.diagnostics);
+
+        // Apple 7 Air without FSR 4 / Redstone falls back cleanly to MetalFX temporal + ANE off.
+        let m1_air = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 7,
+                ram_gb: 16,
+                macos_major: 26,
+                runtime: WineRuntime::Arm64CrossArch,
+                fsr4_installed: false,
+                redstone_installed: false,
+                fanless: true,
+                chip_tier: ChipTier::Base,
+                ..HostCaps::default()
+            },
+            profile_file: Some(pf),
+            ..Default::default()
+        });
+        assert_eq!(m1_air.get("HAYT_UPSCALER"), "metalfx");
+        assert_eq!(m1_air.get("HAYT_FSR4"), "0");
+        assert_eq!(m1_air.get("HAYT_REDSTONE_NEURAL"), "0");
     }
 }

@@ -411,9 +411,10 @@ static void ct_note(int i, u64 ns)
     n += snprintf(line + n, sizeof line - n, " | dispatches %llu barriers sent %llu skipped %llu at a pipeline change %llu | direct-air binds skipped %llu",
                   atomic_exchange(&disp_n, 0), atomic_exchange(&bar_sent, 0), atomic_exchange(&bar_skipped, 0), atomic_exchange(&bar_auto, 0),
                   atomic_exchange(&direct_air_binds_skipped, 0));
-    n += snprintf(line + n, sizeof line - n, " | indirect dispatches: direct %llu clamped %llu in %llu clamp batches, %llu encoders ended for a direct one (%llu switch only)",
+    n += snprintf(line + n, sizeof line - n, " | indirect dispatches: direct %llu clamped %llu in %llu clamp batches, %llu encoders ended for a direct one (%llu switch only), zero %llu/%llu skipped %llu",
                   atomic_exchange(&ind_direct, 0), atomic_exchange(&ind_clamped, 0), atomic_exchange(&ind_clamp_batches, 0), atomic_exchange(&ind_direct_splits, 0),
-                  atomic_exchange(&ind_switch_splits, 0));
+                  atomic_exchange(&ind_switch_splits, 0),
+                  atomic_exchange(&ind_zero_seen, 0), atomic_exchange(&ind_nonzero_seen, 0), atomic_exchange(&ind_zero_skipped, 0));
     n += snprintf(line + n, sizeof line - n, " | encoders: compute %llu blit %llu (copy %llu fill %llu upload %llu copytex %llu download %llu clearuav %llu)",
                   atomic_exchange(&enc_compute, 0), atomic_exchange(&enc_blit, 0), atomic_exchange(&cmd_copy, 0), atomic_exchange(&cmd_fill, 0),
                   atomic_exchange(&cmd_upload, 0), atomic_exchange(&cmd_copytex, 0), atomic_exchange(&cmd_download, 0), atomic_exchange(&cmd_clearuav, 0));
@@ -424,8 +425,11 @@ static void ct_note(int i, u64 ns)
                   atomic_exchange(&tbdr_dc_color, 0), atomic_exchange(&tbdr_dc_depth, 0),
                   atomic_exchange(&tbdr_pass_merged, 0), atomic_exchange(&tbdr_clamp_merged, 0),
                   atomic_exchange(&tbdr_preclamp_skipped, 0));
-    n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (gaps>1ms %llu ms/%llu) in %llu CBs",
-                  atomic_exchange(&gap_busy_ns, 0) / 1000000, atomic_exchange(&gap_idle_ns, 0) / 1000000,
+    u64 _gbusy = atomic_exchange(&gap_busy_ns, 0) / 1000000;
+    u64 _gidle = atomic_exchange(&gap_idle_ns, 0) / 1000000;
+    double _gpct = (_gbusy + _gidle) ? (100.0 * (double)_gidle / (double)(_gbusy + _gidle)) : 0.0;
+    n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (%.1f%%, gaps>1ms %llu ms/%llu) in %llu CBs",
+                  _gbusy, _gidle, _gpct,
                   atomic_exchange(&gap_big_ns, 0) / 1000000, atomic_exchange(&gap_big_n, 0), atomic_exchange(&gap_cbs, 0));
     snprintf(line + n, sizeof line - n, " (before commit %llu ms) | indirect scratch skipped %llu submits, %llu KiB avoided",
              atomic_exchange(&gap_late_ns, 0) / 1000000, atomic_exchange(&scratch_skips, 0), atomic_exchange(&scratch_saved, 0) / 1024);
