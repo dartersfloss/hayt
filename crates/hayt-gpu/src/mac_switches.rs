@@ -388,6 +388,77 @@ pub(crate) fn air_direct() -> bool {
     true
 }
 
+/// The 32 volumetric-light gather compute shaders selected by `HAYT_NOFENCE=1`
+/// (one 16-hex BLAKE3 prefix per line; adapted from earlier GPL-3.0-or-later
+/// compatibility-layer projects, see NOTICE).
+const LIGHT_VOLUME: &str = include_str!("metal/light_volume.txt");
+
+/// Parses `HAYT_NOFENCE`:
+/// - Unset, `""`, or `"0"` -> `None` (off).
+/// - `"1"` -> built-in 32 volumetric-light compute shaders (`LIGHT_VOLUME`).
+/// - `"all"` (case-insensitive) -> all compute shaders.
+/// - Comma-separated 16-hex shader container prefixes -> those shaders only.
+fn parse_nofence(raw: Option<&str>) -> Option<(bool, Vec<String>)> {
+    match raw.map(str::trim) {
+        None | Some("" | "0") => None,
+        Some("1") => Some((
+            false,
+            LIGHT_VOLUME
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        )),
+        Some(all) if all.eq_ignore_ascii_case("all") => Some((true, Vec::new())),
+        Some(list) => {
+            let hashes: Vec<String> = list
+                .split(',')
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect();
+            if hashes.is_empty()
+                || !hashes
+                    .iter()
+                    .all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                tracing::warn!(
+                    list,
+                    "HAYT_NOFENCE is neither 0, 1, all nor a comma-separated list of 16-hex hashes: off"
+                );
+                return None;
+            }
+            Some((false, hashes))
+        }
+    }
+}
+
+fn nofence_programs() -> Option<&'static (bool, Vec<String>)> {
+    static ASKED: OnceLock<Option<(bool, Vec<String>)>> = OnceLock::new();
+    ASKED
+        .get_or_init(|| {
+            let raw = std::env::var("HAYT_NOFENCE").ok();
+            let programs = parse_nofence(raw.as_deref())?;
+            tracing::info!(
+                all = programs.0,
+                programs = programs.1.len(),
+                "HAYT_NOFENCE: compute pre-write heap UAV texture loads use read-only views (access::read)"
+            );
+            Some(programs)
+        })
+        .as_ref()
+}
+
+/// Whether `HAYT_NOFENCE` is active for any program (`hayt_shader::emit::Options::own_reads`).
+pub(crate) fn nofence() -> bool {
+    nofence_programs().is_some()
+}
+
+/// Whether `HAYT_NOFENCE` selects the shader with 16-hex BLAKE3 prefix `hash16`.
+pub(crate) fn nofence_for_hash(hash16: &str) -> bool {
+    nofence_programs().is_some_and(|(all, list)| *all || list.iter().any(|h| h.eq_ignore_ascii_case(hash16)))
+}
+
 /// Parses `HAYT_METAL_BOUNDS` for full-stage (`"1"`) Direct-AIR bounds checks.
 fn parse_air_bounds_all(raw: Option<&str>) -> bool {
     matches!(raw.map(str::trim), Some("1"))
@@ -3254,5 +3325,30 @@ mod metal_rt_tests {
                 "graphics_only for {raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn nofence_parses_off_default_list_all_and_custom_hashes() {
+        assert!(super::parse_nofence(None).is_none());
+        assert!(super::parse_nofence(Some("")).is_none());
+        assert!(super::parse_nofence(Some("0")).is_none());
+
+        let (all, list) = super::parse_nofence(Some("1")).expect("1 enables built-in list");
+        assert!(!all);
+        assert_eq!(list.len(), 32);
+        assert!(list.iter().all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())));
+        assert!(list.contains(&"8bbcbda6008eaa37".to_owned()));
+
+        let (all, list) = super::parse_nofence(Some(" ALL ")).expect("all enables every compute shader");
+        assert!(all);
+        assert!(list.is_empty());
+
+        let (all, list) = super::parse_nofence(Some("8BBCBDA6008EAA37, 0184869d6e47e5fa"))
+            .expect("custom hash list");
+        assert!(!all);
+        assert_eq!(list, vec!["8bbcbda6008eaa37", "0184869d6e47e5fa"]);
+
+        assert!(super::parse_nofence(Some("not-a-hash")).is_none());
+        assert!(super::parse_nofence(Some("1234")).is_none());
     }
 }

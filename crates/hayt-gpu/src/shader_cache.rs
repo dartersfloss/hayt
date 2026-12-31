@@ -834,6 +834,14 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     } else {
         key
     };
+    let key = if options.own_reads {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"own reads 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.agx_fast_valu {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -997,6 +1005,7 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         typed_fuse: crate::mac_switches::typed_fuse(),
         // Only for a vertex shader's second translation (`Shader::translate_rectangles`).
         rect_vertices: false,
+        own_reads: crate::mac_switches::nofence(),
         descriptor_as_data: descriptor_as_data(),
         halves_whole_wave: crate::mac_switches::whole_wave(),
         // Per program (`host_shader_with`, `HAYT_HALVES_WHOLE_WAVE_LDS`).
@@ -1188,6 +1197,12 @@ pub(crate) fn host_shader_with_path(
     {
         options.air_bounds_check = true;
         tracing::info!(hash = %hash16, "selective Direct-AIR buffer bounds check enabled");
+    }
+    if options.own_reads {
+        options.own_reads = crate::mac_switches::nofence_for_hash(&hash16);
+        if options.own_reads {
+            tracing::info!(hash = %hash16, "HAYT_NOFENCE: own_reads pass enabled for compute shader");
+        }
     }
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
@@ -2332,6 +2347,17 @@ mod tests {
         assert_eq!(
             translation_build(off),
             translation_build(hayt_shader::emit::Options { air_bounds_graphics_only: false, ..off })
+        );
+    }
+
+    #[test]
+    fn the_cache_keys_on_own_reads() {
+        let off = hayt_shader::emit::Options::default();
+        let on = hayt_shader::emit::Options { own_reads: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(hayt_shader::emit::Options { own_reads: false, ..off })
         );
     }
 }

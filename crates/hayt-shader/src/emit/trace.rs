@@ -164,6 +164,7 @@ options! {
     first_lane,
     typed_fuse,
     rect_vertices,
+    own_reads,
     thread_counts,
     halves_whole_wave,
     halves_whole_wave_no_lds,

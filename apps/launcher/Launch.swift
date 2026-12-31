@@ -41,7 +41,7 @@ struct Option: Identifiable {
         case "HAYT_PROFILE": "Default (Auto for this Mac)"
         case "HAYT_FPS_CAP": "Uncapped (default)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
-        case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES": "Off (default)"
+        case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES", "HAYT_NOFENCE": "Off (default)"
         case "HAYT_METAL_RECT_VERTEX": "Off (default)"
         case "HAYT_DIRECT_TEXTURES", "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS", "HAYT_METAL_BOUNDS": "Automatic (default)"
         default: "Default"
@@ -404,6 +404,10 @@ let advancedExperimental = [
     Option("METAL_BOUNDS", "Compute buffer bounds checks (M1/M2 test)", "nobounds_compute:Graphics only (M1/M2 test)|1:All stages|0:Off",
            "Automatic by default: All stages on M1/M2 (Apple 7–8), Off on M3/M4/M5 (Apple 9–10). Graphics only keeps bounds checks on graphics stages and selective shaders while omitting them on regular compute shaders with the null-buffer guard.",
            detail: "Designed for M1/M2 Macs to test lowering compute GPU cost while keeping graphics bounds checks and the 1 MiB null-buffer guard active. Changing this triggers a one-time shader pre-warm.",
+           badges: [.experimental, .retranslatesShaders]),
+    Option("NOFENCE", "Volumetric-light read-only UAV loads (experimental)", "1:On|0:Off",
+           "Off by default (experimental). Re-annotates pre-write heap UAV texture loads in volumetric-light compute passes as read-only views to avoid AGX texture fences and register spilling.",
+           detail: "Targets 32 volumetric-light gather compute shaders. Turning it On triggers a one-time shader pre-warm.",
            badges: [.experimental, .retranslatesShaders])
 ]
 let compute = [Option("COMPUTE_PACK", "Compute helpers of your shader folder"), Option("BVH_BRANCH", "Traversal mode", "2:Previous|3:Standard|4:Experimental")]
@@ -901,6 +905,17 @@ struct Settings: Codable {
         }
     }
 
+    var isNoFenceEnabled: Bool {
+        let raw = (values["HAYT_NOFENCE"] ?? extra["HAYT_NOFENCE"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return !raw.isEmpty && raw != "0"
+    }
+
+    mutating func setNoFenceTestEnabled(_ enabled: Bool) {
+        values["HAYT_NOFENCE"] = enabled ? "1" : nil
+        extra.removeValue(forKey: "HAYT_NOFENCE")
+    }
+
     /// The Upscaler choices listed: omit whichever option is already shown as the default entry.
     var upscalerChoices: [(String, String)] {
         Self.fsrDefaultOnChip
@@ -1104,6 +1119,9 @@ struct Settings: Codable {
         }
         if isNoBoundsComputeEnabled && result["HAYT_METAL_NULL_GUARD"] == nil {
             result["HAYT_METAL_NULL_GUARD"] = "1"
+        }
+        if !isNoFenceEnabled {
+            result.removeValue(forKey: "HAYT_NOFENCE")
         }
         return result
     }

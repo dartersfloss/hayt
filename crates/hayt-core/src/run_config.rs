@@ -1101,6 +1101,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_CONSERVATIVE_GRID", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_CONSERVATIVE_GRID_LAYERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "8", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_NULL_GUARD", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_NOFENCE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: true },
     SettingSpec { key: "HAYT_HAIR_BLUR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_LOOKUP_ARCHIVES", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_STATS", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -5941,5 +5942,34 @@ mod tests {
             ..Default::default()
         });
         assert!(off_m1.warning_count() > 0);
+    }
+
+    #[test]
+    fn nofence_defaults_unset_and_keys_shader_cache() {
+        let base = resolve(&ResolveInput::default());
+        assert_eq!(base.get("HAYT_NOFENCE"), "");
+        assert!(!base.env_map().contains_key("HAYT_NOFENCE"));
+
+        let mut env1 = BTreeMap::new();
+        env1.insert("HAYT_NOFENCE".to_owned(), "1".to_owned());
+        let r1 = resolve(&ResolveInput {
+            explicit_env: env1,
+            ..Default::default()
+        });
+        assert_eq!(r1.get("HAYT_NOFENCE"), "1");
+        assert_eq!(r1.warning_count(), 0);
+        assert!(!r1.has_conflicts());
+        assert_ne!(r1.shader_option_bitmask(), base.shader_option_bitmask());
+
+        let mut env_all = BTreeMap::new();
+        env_all.insert("HAYT_NOFENCE".to_owned(), "all".to_owned());
+        let r_all = resolve(&ResolveInput {
+            explicit_env: env_all,
+            ..Default::default()
+        });
+        assert_eq!(r_all.get("HAYT_NOFENCE"), "all");
+        assert_eq!(r_all.warning_count(), 0);
+        assert!(!r_all.has_conflicts());
+        assert_ne!(r_all.shader_option_bitmask(), r1.shader_option_bitmask());
     }
 }

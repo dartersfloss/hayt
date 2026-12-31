@@ -301,6 +301,10 @@ struct CommunityTests {
                 && nbParsed.skipped.isEmpty
         )
 
+        // HAYT_NOFENCE is accepted cleanly by SwitchLine.parseDetailed.
+        let nfParsed = SwitchLine.parseDetailed("HAYT_NOFENCE='1'")
+        precondition(nfParsed.switches == ["HAYT_NOFENCE": "1"] && nfParsed.skipped.isEmpty)
+
         print("Community tests passed")
     }
 }

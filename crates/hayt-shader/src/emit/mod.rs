@@ -1144,6 +1144,10 @@ pub struct Options {
     /// on floating-point DXIL binary ops (`HAYT_DXIL_FAST_MATH=1`). Off by default;
     /// the shader cache keys on it. Mac.
     pub dxil_fast_math: bool,
+    /// `HAYT_NOFENCE`: in compute shaders, re-annotate pre-write heap UAV
+    /// texture loads as read-only SRV views so Direct-AIR emits `access::read`
+    /// without texture fences. Off by default; the shader cache keys on it.
+    pub own_reads: bool,
     /// Opt-in bit-exact Apple GPU (family 7–10) DAZ/FTZ float lowering,
     /// exponent-interval tracking, and `f32` guarded writes
     /// (`HAYT_AGX_FAST_VALU=1`). Off by default; the shader cache keys on it.
@@ -1719,6 +1723,7 @@ fn emit_pruned(
     let _first_lane = shader::FirstLaneScope::new(options.first_lane);
     let _typed_fuse = shader::TypedFuseScope::new(options.typed_fuse);
     let _rect_vertices = shader::RectVerticesScope::new(options.rect_vertices);
+    let _own_reads = shader::OwnReadsScope::new(options.own_reads);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     // Mac (`Options::ray_queries`): the program with its walks of a

@@ -401,7 +401,7 @@ struct LauncherTests {
         for opt in proGraphics {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
-        precondition(advancedExperimental.count == 8, "expected 8 curated advanced switches, got \(advancedExperimental.count)")
+        precondition(advancedExperimental.count == 9, "expected 9 curated advanced switches, got \(advancedExperimental.count)")
         for opt in advancedExperimental {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
@@ -881,6 +881,17 @@ struct LauncherTests {
         precondition(nbSet.environment["HAYT_METAL_BOUNDS"] == "0")
         precondition(nbSet.environment["HAYT_METAL_NULL_GUARD"] == nil)
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute)")
+        // 25. HAYT_NOFENCE toggle isolation (zero baseline env leak)
+        var nfSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(!nfSet.isNoFenceEnabled)
+        precondition(nfSet.environment["HAYT_NOFENCE"] == nil, "unset nofence must not leak into env")
+        nfSet.setNoFenceTestEnabled(true)
+        precondition(nfSet.isNoFenceEnabled)
+        precondition(nfSet.environment["HAYT_NOFENCE"] == "1")
+        nfSet.setNoFenceTestEnabled(false)
+        precondition(!nfSet.isNoFenceEnabled)
+        precondition(nfSet.environment["HAYT_NOFENCE"] == nil, "disabled nofence must be omitted from env")
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence)")
     }
 }

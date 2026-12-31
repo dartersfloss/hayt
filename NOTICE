@@ -86,6 +86,12 @@ Adapted code
   (`HAYT_METAL_NULL_GUARD`), adapted from earlier GPL-3.0-or-later
   compatibility-layer projects (including ZverDVD and MarvinCdr/WinMac_M1_M2)
   for Hayt's Direct-AIR 2.7 backend and split descriptor heap.
+- crates/hayt-shader/src/emit/bitcode/own_reads.rs and
+  crates/hayt-gpu/src/metal/light_volume.txt: `Options::own_reads`
+  (`HAYT_NOFENCE`) pre-write heap UAV texture load re-annotation pass and the
+  32-shader volumetric-light compute list, adapted from earlier
+  GPL-3.0-or-later compatibility-layer projects (including ZverDVD and
+  MarvinCdr/WinMac_M1_M2) for Hayt's Direct-AIR 2.7 backend.
 
 Included third-party material
 -----------------------------
