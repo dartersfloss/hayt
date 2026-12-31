@@ -410,7 +410,7 @@ struct LauncherTests {
         for opt in proGraphics {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
-        precondition(advancedExperimental.count == 10, "expected 10 curated advanced switches, got \(advancedExperimental.count)")
+        precondition(advancedExperimental.count == 11, "expected 11 curated advanced switches, got \(advancedExperimental.count)")
         for opt in advancedExperimental {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
@@ -1089,6 +1089,47 @@ struct LauncherTests {
         precondition(pfSet.values["HAYT_METAL_BOUNDS"] == nil)
         precondition(pfSet.preflightFixPlan(for: conflictedCfg).isEmpty)
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull + PreflightFix)")
+        // 28. Unified hardware-gated Experiment Card catalog & zero-leak incremental toggles
+        let m1_16 = ExperimentCatalog.eligible(gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false)
+        precondition(m1_16 == [.meshPull, .rectVertex, .noBoundsCompute, .noFence, .firstLevel], "unexpected M1 16 GB experiments: \(m1_16)")
+        let m2_36 = ExperimentCatalog.eligible(gpuFamily: 8, fallbackApple7Or8: false, ramGB: 36, macosMajor: 27, raysEnabled: false)
+        precondition(m2_36 == [.meshPull, .rectVertex, .noBoundsCompute, .noFence], "36 GB M2 must omit firstLevel: \(m2_36)")
+        let m4_64_rt = ExperimentCatalog.eligible(gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 27, raysEnabled: true)
+        precondition(m4_64_rt == [.noFence, .rtLane], "M4 64 GB RT must never show Apple 7-8 or <=24GB experiments: \(m4_64_rt)")
+        let m4_16_nort = ExperimentCatalog.eligible(gpuFamily: 9, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false)
+        precondition(m4_16_nort == [.noFence, .firstLevel], "M4 16 GB No-RT must omit rtLane: \(m4_16_nort)")
+        let m5_24_rt = ExperimentCatalog.eligible(gpuFamily: 10, fallbackApple7Or8: false, ramGB: 24, macosMajor: 27, raysEnabled: true)
+        precondition(m5_24_rt == [.noFence, .rtLane, .firstLevel], "M5 24 GB RT mismatch: \(m5_24_rt)")
+        let m4_old_os = ExperimentCatalog.eligible(gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 15, raysEnabled: true)
+        precondition(m4_old_os == [.noFence], "macOS <26 must omit Metal 4 rtLane: \(m4_old_os)")
+
+        precondition(ExperimentCatalog.shouldShowCard(eligible: m1_16, needsSetup: false, running: false, settingUp: false, hasExe: true, anyActive: false, dismissed: false))
+        precondition(!ExperimentCatalog.shouldShowCard(eligible: m1_16, needsSetup: false, running: false, settingUp: false, hasExe: true, anyActive: false, dismissed: true))
+        precondition(ExperimentCatalog.shouldShowCard(eligible: m1_16, needsSetup: false, running: false, settingUp: false, hasExe: true, anyActive: true, dismissed: true), "active experiments must stay visible even if invite was dismissed")
+        precondition(!ExperimentCatalog.shouldShowCard(eligible: m1_16, needsSetup: true, running: false, settingUp: false, hasExe: true, anyActive: true, dismissed: false))
+        precondition(!ExperimentCatalog.shouldShowCard(eligible: [], needsSetup: false, running: false, settingUp: false, hasExe: true, anyActive: false, dismissed: false))
+
+        var expSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(!expSet.anyExperimentActive && expSet.activeExperimentTags.isEmpty)
+        for exp in ExperimentID.allCases {
+            expSet.setExperiment(exp, enabled: true)
+            precondition(expSet.isExperimentActive(exp), "expected \(exp) active")
+        }
+        precondition(expSet.anyExperimentActive)
+        precondition(expSet.environment["HAYT_MTL4_RT_LANE"] == "1")
+        precondition(expSet.environment["HAYT_FIRST_LEVEL"] == "1")
+        precondition(expSet.environment["HAYT_METAL_RECT_VERTEX"] == "1")
+        precondition(expSet.environment["HAYT_METAL_BOUNDS"] == "nobounds_compute")
+        precondition(expSet.environment["HAYT_METAL_NULL_GUARD"] == "1")
+        precondition(expSet.environment["HAYT_NOFENCE"] == "1")
+        precondition(expSet.environment["HAYT_METAL_MESH_PULL"] == "all")
+        expSet.disableAllExperiments()
+        precondition(!expSet.anyExperimentActive && expSet.activeExperimentTags.isEmpty)
+        let expOffEnv = expSet.environment
+        for k in ["HAYT_MTL4_RT_LANE", "HAYT_FIRST_LEVEL", "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_BOUNDS", "HAYT_METAL_NULL_GUARD", "HAYT_NOFENCE", "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_MB"] {
+            precondition(expOffEnv[k] == nil, "experiment key \(k) leaked after disableAllExperiments()")
+        }
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull + PreflightFix + ExperimentCard)")
     }
 }

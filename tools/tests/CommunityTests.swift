@@ -345,6 +345,10 @@ struct CommunityTests {
         precondition(mpRemapped.switches["HAYT_METAL_MESH_PULL"] == "all")
         precondition(mpRemapped.remapped["OTHER_METAL_MESH_PULL"] == "HAYT_METAL_MESH_PULL")
 
+        // HAYT_MTL4_RT_LANE is accepted cleanly by SwitchLine.parseDetailed.
+        let rtLaneParsed = SwitchLine.parseDetailed("HAYT_MTL4_RT_LANE='1'")
+        precondition(rtLaneParsed.switches == ["HAYT_MTL4_RT_LANE": "1"] && rtLaneParsed.skipped.isEmpty)
+
         print("Community tests passed")
     }
 }

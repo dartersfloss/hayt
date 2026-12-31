@@ -1217,6 +1217,127 @@ struct Launcher: View {
                     .animation(.easeInOut(duration: 0.18), value: confirmPlayRedstone)
                 }
 
+                if s.showsExperimentCard {
+                    let eligible = s.eligibleExperiments
+                    let activeList = s.settings.activeExperiments(from: eligible)
+                    Panel {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 8) {
+                                Label(
+                                    s.isApple7Or8 ? "M1 / M2 Performance Experiments" : "M3 / M4 / M5 Performance Experiments",
+                                    systemImage: "flask"
+                                )
+                                .font(.headline)
+                                .foregroundStyle(activeList.isEmpty ? spiceGlow : ibad)
+                                if !activeList.isEmpty {
+                                    TelemetryChip(
+                                        text: "\(activeList.count) active",
+                                        tint: ibad
+                                    )
+                                }
+                                Spacer()
+                                if s.settings.anyExperimentActive {
+                                    Button("Turn All Off") {
+                                        s.disableAllExperiments()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                } else {
+                                    Button("Not now") {
+                                        s.dismissExperimentCard()
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .foregroundStyle(.secondary)
+                                    .font(.caption)
+                                }
+                            }
+                            Text("Opt-in optimizations tailored for this Mac. Toggle individually to test incrementally—turning any off leaves defaults completely untouched.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            VStack(alignment: .leading, spacing: 10) {
+                                ForEach(eligible) { exp in
+                                    if exp == .meshPull {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            HStack(spacing: 6) {
+                                                Text(exp.title)
+                                                    .font(.subheadline.weight(.semibold))
+                                                TelemetryChip(text: exp.badge, tint: s.settings.isMeshPullEnabled ? ibad : spiceGlow)
+                                                Spacer()
+                                            }
+                                            Text(exp.summary)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                            Picker("Compute Mesh-Pull", selection: Binding<String>(
+                                                get: { s.settings.meshPullStep?.rawValue ?? "off" },
+                                                set: { raw in
+                                                    s.selectMeshPullStepOrOff(raw == "off" ? nil : Settings.MeshPullStep(rawValue: raw))
+                                                }
+                                            )) {
+                                                Text("Off").tag("off")
+                                                ForEach(Settings.MeshPullStep.allCases) { step in
+                                                    Text(step.shortLabel).tag(step.rawValue)
+                                                }
+                                            }
+                                            .pickerStyle(.segmented)
+                                            .labelsHidden()
+                                        }
+                                    } else {
+                                        HStack(alignment: .center, spacing: 10) {
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                HStack(spacing: 6) {
+                                                    Text(exp.title)
+                                                        .font(.subheadline.weight(.semibold))
+                                                    TelemetryChip(
+                                                        text: exp.badge,
+                                                        tint: s.settings.isExperimentActive(exp) ? ibad : spiceGlow
+                                                    )
+                                                }
+                                                Text(exp.summary)
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                            }
+                                            Spacer(minLength: 8)
+                                            Toggle("", isOn: Binding<Bool>(
+                                                get: { s.settings.isExperimentActive(exp) },
+                                                set: { s.setExperiment(exp, enabled: $0) }
+                                            ))
+                                            .toggleStyle(.switch)
+                                            .labelsHidden()
+                                        }
+                                    }
+                                    if exp != eligible.last {
+                                        Divider().opacity(0.25)
+                                    }
+                                }
+                            }
+
+                            if s.settings.anyExperimentActive {
+                                HStack(spacing: 10) {
+                                    Button {
+                                        if let issue = s.settings.problem(root: root) { s.error = issue }
+                                        else {
+                                            s.startBenchmark()
+                                            if s.running { navigate(to: .session) }
+                                        }
+                                    } label: {
+                                        Label("Benchmark (FG Off)", systemImage: "stopwatch")
+                                    }
+                                    .buttonStyle(SecondaryCapsule())
+                                    .disabled(memBlocked || gated)
+                                    Text("Play normally or benchmark — your session report adds a 1-click GitHub issue button.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if s.showsMetalWatchPostSessionBanner, let report = s.readyBenchmarkReport {
                     Panel {
                         VStack(alignment: .leading, spacing: 10) {
@@ -1261,6 +1382,25 @@ struct Launcher: View {
                                     tint: report.gpuErrorsMax == 0 ? ibad : .red
                                 )
                             }
+                            if report.hasActiveExperiments {
+                                HStack(spacing: 8) {
+                                    if let mp = report.meshPull {
+                                        TelemetryChip(text: mp.compactBadge, icon: "cpu", tint: ibad)
+                                    }
+                                    if let rv = report.rectVertex {
+                                        TelemetryChip(text: rv.compactBadge, tint: ibad)
+                                    }
+                                    if report.noBoundsComputeActive {
+                                        TelemetryChip(text: "Bounds: Gfx only", tint: ibad)
+                                    }
+                                    if let nf = report.noFenceShaders {
+                                        TelemetryChip(text: nf > 0 ? "NoFence (\(nf))" : "NoFence", tint: ibad)
+                                    }
+                                    if let rt = report.rtLaneMode {
+                                        TelemetryChip(text: rt == "2" ? "RT Lane (wide)" : "RT Lane", tint: ibad)
+                                    }
+                                }
+                            }
                             Text(
                                 report.frameGenMode.isEnabled
                                     ? "Frame Generation was on — your rendered-only native FPS is pre-filled under MetalWatch’s FG-ON option (text only, zero game files). Want a pure FG-Off score? Use Benchmark (FG Off) above."
@@ -1270,7 +1410,23 @@ struct Launcher: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                             HStack(spacing: 10) {
-                                if let url = report.submitURL() {
+                                if report.hasActiveExperiments, let expURL = report.experimentIssueURL() {
+                                    Button {
+                                        NSWorkspace.shared.open(expURL)
+                                    } label: {
+                                        Label("Report Experiment Results ↗", systemImage: "ladybug")
+                                    }
+                                    .buttonStyle(Primary())
+                                    if let url = report.submitURL() {
+                                        Button {
+                                            s.markMetalWatchSubmitted(for: report)
+                                            NSWorkspace.shared.open(url)
+                                        } label: {
+                                            Label("Submit to MetalWatch ↗", systemImage: "arrow.up.right.square")
+                                        }
+                                        .buttonStyle(SecondaryCapsule())
+                                    }
+                                } else if let url = report.submitURL() {
                                     Button {
                                         s.markMetalWatchSubmitted(for: report)
                                         NSWorkspace.shared.open(url)

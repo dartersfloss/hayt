@@ -502,6 +502,48 @@ struct BenchmarkReportTests {
         precondition(iq("body")?.contains("Compute Mesh-Pull:") == true, "missing Compute Mesh-Pull line in issue body")
         precondition(iq("body")?.contains("/Users/") == false, "user path leaked in issue body")
 
+        // 14. Combined multi-experiment scraping & sanitized experimentIssueURL
+        let multiExpLog = [
+            "hayt-run: profile=default intent=11111111 effective=22222222 | console=series-x out=2560x1440 up=fsr4/58% rays=1 fg=0 hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=3 fallbacks=0 warnings=0",
+            "INFO hayt_gpu::mac_switches: HAYT_METAL_BOUNDS: Direct-AIR bounds checks kept on graphics stages and selective shaders, disabled on regular compute shaders",
+            "INFO hayt_gpu::mac_switches: HAYT_NOFENCE: compute pre-write heap UAV texture loads use read-only views (access::read)",
+            "INFO hayt_gpu::shader_cache: HAYT_NOFENCE: own_reads pass enabled for compute shader hash=8bbcbda6008eaa37",
+            "INFO hayt_gpu::shader_cache: HAYT_NOFENCE: own_reads pass enabled for compute shader hash=0184869d6e47e5fa",
+            "hayt_metal: ray tracing structures build beside drawing (HAYT_MTL4_RT_LANE=1)",
+            "hayt_metal: shader cache /Users/tester/cache (compiler=metal4, 40 shards read)",
+            summaryLine(sec: 10, fps: 38.0, frameMs: 26.3, gpuMs: 25.9),
+            summaryLine(sec: 15, fps: 38.8, frameMs: 25.8, gpuMs: 25.4),
+            summaryLine(sec: 20, fps: 38.6, frameMs: 25.9, gpuMs: 25.5),
+            summaryLine(sec: 25, fps: 38.9, frameMs: 25.7, gpuMs: 25.3),
+        ].joined(separator: "\n")
+        let multiParsed = BenchmarkReport.parse(
+            logText: multiExpLog,
+            telemetry: sampleTelemetry(),
+            hardware: m1Hardware,
+            build: sampleBuild(),
+            benchmarkModeLaunch: true,
+            launchedExperiments: ["first-level"]
+        )
+        guard case .ready(let multiReport) = multiParsed else {
+            fatalError("expected .ready multi-experiment report, got \(multiParsed)")
+        }
+        precondition(multiReport.noBoundsComputeActive)
+        precondition(multiReport.noFenceShaders == 2, "expected 2 nofence shaders, got \(String(describing: multiReport.noFenceShaders))")
+        precondition(multiReport.rtLaneMode == "1")
+        precondition(multiReport.hasActiveExperiments)
+        precondition(multiReport.activeExperimentTags == ["bounds-gfx", "nofence", "rt-lane", "first-level"], "unexpected tags: \(multiReport.activeExperimentTags)")
+        precondition(multiReport.markdown.contains("- **Active Experiments:** bounds-gfx, nofence (2 shaders), rt-lane, first-level"))
+        guard let expURL = multiReport.experimentIssueURL() else {
+            fatalError("expected valid experimentIssueURL")
+        }
+        let expItems = URLComponents(url: expURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func eq(_ name: String) -> String? { expItems.first(where: { $0.name == name })?.value }
+        precondition(eq("title")?.contains("[Experiment Test]") == true)
+        precondition(eq("title")?.contains("nofence") == true)
+        precondition(eq("labels") == "experiment,benchmark")
+        precondition(eq("body")?.contains("Active Experiments:") == true)
+        precondition(eq("body")?.contains("/Users/") == false, "user path leaked in experiment issue body")
+
         print("BenchmarkReport tests passed")
     }
 }

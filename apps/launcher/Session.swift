@@ -339,6 +339,7 @@ final class Session: ObservableObject {
     @Published var metalWatchSubmittedKey = ""
     @Published var metalWatchDismissedKey = ""
     @Published var acknowledgedShaderHashes: [String] = []
+    @Published var experimentCardDismissed = false
     @Published var prewarmState: PrewarmGateState = .idle
     @Published var prewarmMode = "auto"
     @Published var prewarmHasEarlyPipelines = false
@@ -375,6 +376,63 @@ final class Session: ObservableObject {
 
     private var acknowledgedShaderHashesDefaultsKey: String {
         profile.isolated ? "\(profile.key).acknowledgedShaderHashes" : "hayt.acknowledgedShaderHashes"
+    }
+
+    private var experimentCardDismissedDefaultsKey: String {
+        profile.isolated ? "\(profile.key).experimentCardDismissed" : "hayt.experimentCardDismissed"
+    }
+
+    var isApple7Or8: Bool {
+        if let fam = effectiveConfig?.host.gpu_family, fam > 0 {
+            return fam >= 7 && fam <= 8
+        }
+        return Settings.isApple7Or8
+    }
+
+    var eligibleExperiments: [ExperimentID] {
+        let host = effectiveConfig?.host
+        let ramGB = host?.ram_gb ?? Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024))
+        let macosMajor = host?.macos_major ?? ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        return ExperimentCatalog.eligible(
+            gpuFamily: host?.gpu_family,
+            fallbackApple7Or8: Settings.isApple7Or8,
+            ramGB: ramGB,
+            macosMajor: macosMajor,
+            raysEnabled: settings.effectiveRaysEnabled(effective: effectiveConfig)
+        )
+    }
+
+    var showsExperimentCard: Bool {
+        ExperimentCatalog.shouldShowCard(
+            eligible: eligibleExperiments,
+            needsSetup: needsSetup,
+            running: running,
+            settingUp: settingUp,
+            hasExe: !settings.exe.isEmpty,
+            anyActive: settings.anyExperimentActive,
+            dismissed: experimentCardDismissed
+        )
+    }
+
+    func selectMeshPullStepOrOff(_ step: Settings.MeshPullStep?) {
+        if let step {
+            settings.selectMeshPullStep(step)
+        } else {
+            settings.setMeshPullTestEnabled(false)
+        }
+    }
+
+    func setExperiment(_ id: ExperimentID, enabled: Bool) {
+        settings.setExperiment(id, enabled: enabled)
+    }
+
+    func disableAllExperiments() {
+        settings.disableAllExperiments()
+    }
+
+    func dismissExperimentCard() {
+        experimentCardDismissed = true
+        defaults.set(true, forKey: experimentCardDismissedDefaultsKey)
     }
 
     var activeShaderCacheKey: String {
@@ -551,6 +609,7 @@ final class Session: ObservableObject {
         metalWatchSubmittedKey = defaults.string(forKey: profile.isolated ? "\(profile.key).metalWatchSubmittedKey" : "metalWatchSubmittedKey") ?? ""
         metalWatchDismissedKey = defaults.string(forKey: profile.isolated ? "\(profile.key).metalWatchDismissedKey" : "metalWatchDismissedKey") ?? ""
         acknowledgedShaderHashes = defaults.stringArray(forKey: profile.isolated ? "\(profile.key).acknowledgedShaderHashes" : "hayt.acknowledgedShaderHashes") ?? []
+        experimentCardDismissed = defaults.bool(forKey: experimentCardDismissedDefaultsKey)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let detected = BuildMeta.detect(root: root)
             DispatchQueue.main.async {
@@ -1242,7 +1301,8 @@ final class Session: ObservableObject {
                             telemetry: finalSnapshot,
                             hardware: BenchmarkHardware.current(),
                             build: detectedBuild,
-                            benchmarkModeLaunch: self.benchmarkModeActive
+                            benchmarkModeLaunch: self.benchmarkModeActive,
+                            launchedExperiments: self.settings.activeExperimentTags
                         )
                         self.benchmarkReportDismissed = false
                         let diagProfile = self.settings.selectedProfile

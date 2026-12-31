@@ -41,7 +41,7 @@ struct Option: Identifiable {
         case "HAYT_PROFILE": "Default (Auto for this Mac)"
         case "HAYT_FPS_CAP": "Uncapped (default)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
-        case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES", "HAYT_NOFENCE": "Off (default)"
+        case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES", "HAYT_NOFENCE", "HAYT_MTL4_RT_LANE": "Off (default)"
         case "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_MESH_PULL": "Off (default)"
         case "HAYT_DIRECT_TEXTURES", "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS", "HAYT_METAL_BOUNDS": "Automatic (default)"
         default: "Default"
@@ -432,7 +432,11 @@ let advancedExperimental = [
            "all:Full — All passes + clip/linked (recommended test)|all-256:Full — 256 MiB ring (16 GB low-RAM)|all-safe:Safe full — Plain mesh only (no clip/linked)|depth:Depth & shadows only (safest)",
            "Off by default (experimental, M1/M2 Apple 7–8). Replaces emulated mesh shaders with compute + vertex-pull.",
            detail: "Designed for M1/M2 Macs without dedicated mesh shader hardware. Turning it On automatically applies the tested companion flags and triggers a one-time shader pre-warm. Start on Full; step down to 256 MiB, Safe full, or Depth only if needed. Leave Off on M3/M4/M5 (which have hardware mesh shaders).",
-           badges: [.experimental, .retranslatesShaders])
+           badges: [.experimental, .retranslatesShaders]),
+    Option("MTL4_RT_LANE", "Async Metal 4 RT lane (M3–M5 test)", "1:On|0:Off",
+           "Off by default (experimental, M3/M4/M5 with ray tracing). Runs Metal 4 RT structure builds on an async compute lane beside drawing.",
+           detail: "Designed for Apple 9+ (M3/M4/M5) Macs on macOS 26+ with Hardware Rays enabled. Leave Off if you see ray-tracing flicker or stalls.",
+           badges: [.experimental])
 ]
 let compute = [Option("COMPUTE_PACK", "Compute helpers of your shader folder"), Option("BVH_BRANCH", "Traversal mode", "2:Previous|3:Standard|4:Experimental")]
 let hybrid = [Option("RAYS_PLUS", "Load all replacements")]
@@ -696,6 +700,107 @@ struct TroubleshootLaunchOptions: Equatable {
     var profileOverride: String? = nil    // optional temporary --profile override
     var runtimeOverride: String? = nil    // optional temporary --runtime override
     var extraOverrides: [String: String] = [:] // temporary --set KEY=VAL overrides
+}
+
+/// Hardware-targeted opt-in experiments surfaced in the unified Play-screen Experiment Card.
+enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
+    case meshPull = "mesh-pull"
+    case rectVertex = "rect-vertex"
+    case noBoundsCompute = "bounds-gfx"
+    case noFence = "nofence"
+    case rtLane = "rt-lane"
+    case firstLevel = "first-level"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .meshPull: "Compute Mesh-Pull"
+        case .rectVertex: "Rectangle Vertex Path"
+        case .noBoundsCompute: "Graphics-Only Buffer Bounds"
+        case .noFence: "Volumetric-Light NoFence"
+        case .rtLane: "Async Metal 4 RT Lane"
+        case .firstLevel: "First-Mip Memory Relief"
+        }
+    }
+
+    var badge: String {
+        switch self {
+        case .meshPull: "M1/M2 · 4 steps"
+        case .rectVertex: "M1/M2"
+        case .noBoundsCompute: "Studio +34.6% vs full"
+        case .noFence: "Studio +3.0% FPS"
+        case .rtLane: "M3–M5 · RT offload"
+        case .firstLevel: "≤24 GB · RAM relief"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .meshPull:
+            "Replaces software-emulated mesh shaders with compute + vertex pull. Start on Full; step down to 256M, Safe, or Depth if needed."
+        case .rectVertex:
+            "Completes rectangle lists in a plain vertex shader instead of mesh/geometry emulation."
+        case .noBoundsCompute:
+            "Keeps bounds checks on graphics stages + selective shaders while removing them on regular compute shaders (with 1 MiB null-buffer guard)."
+        case .noFence:
+            "Re-annotates pre-write heap UAV texture loads in 32 volumetric-light compute shaders as read-only views to avoid AGX texture fences."
+        case .rtLane:
+            "Offloads Metal 4 ray-tracing structure builds onto an async compute lane beside drawing."
+        case .firstLevel:
+            "Defers finer texture mip levels until directly viewed to trim peak RAM spikes during fast travel (may cause brief pop-in)."
+        }
+    }
+}
+
+/// Pure hardware gating policy for the unified Play-screen Experiment Card.
+/// Keeps Apple 7–8 experiments strictly off Apple 9+ Macs and vice versa.
+enum ExperimentCatalog {
+    static func eligible(
+        gpuFamily: Int?,
+        fallbackApple7Or8: Bool,
+        ramGB: Int,
+        macosMajor: Int,
+        raysEnabled: Bool
+    ) -> [ExperimentID] {
+        let isApple7Or8: Bool
+        let isApple9Plus: Bool
+        if let fam = gpuFamily, fam > 0 {
+            isApple7Or8 = fam >= 7 && fam <= 8
+            isApple9Plus = fam >= 9
+        } else {
+            isApple7Or8 = fallbackApple7Or8
+            isApple9Plus = !fallbackApple7Or8
+        }
+
+        var list: [ExperimentID] = []
+        if isApple7Or8 {
+            list.append(.meshPull)
+            list.append(.rectVertex)
+            list.append(.noBoundsCompute)
+        }
+        list.append(.noFence)
+        if isApple9Plus && macosMajor >= 26 && raysEnabled {
+            list.append(.rtLane)
+        }
+        if ramGB > 0 && ramGB <= 24 {
+            list.append(.firstLevel)
+        }
+        return list
+    }
+
+    static func shouldShowCard(
+        eligible: [ExperimentID],
+        needsSetup: Bool,
+        running: Bool,
+        settingUp: Bool,
+        hasExe: Bool,
+        anyActive: Bool,
+        dismissed: Bool
+    ) -> Bool {
+        guard !eligible.isEmpty, !needsSetup, !running, !settingUp, hasExe else { return false }
+        return anyActive || !dismissed
+    }
 }
 
 struct Settings: Codable {
@@ -1099,6 +1204,95 @@ struct Settings: Codable {
         return cleared
     }
 
+    var isRtLaneEnabled: Bool {
+        let raw = (values["HAYT_MTL4_RT_LANE"] ?? extra["HAYT_MTL4_RT_LANE"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return !raw.isEmpty && raw != "0"
+    }
+
+    mutating func setRtLaneTestEnabled(_ enabled: Bool) {
+        values["HAYT_MTL4_RT_LANE"] = enabled ? "1" : nil
+        extra.removeValue(forKey: "HAYT_MTL4_RT_LANE")
+    }
+
+    var isFirstLevelEnabled: Bool {
+        let raw = (values["HAYT_FIRST_LEVEL"] ?? extra["HAYT_FIRST_LEVEL"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw == "1"
+    }
+
+    mutating func setFirstLevelTestEnabled(_ enabled: Bool) {
+        values["HAYT_FIRST_LEVEL"] = enabled ? "1" : nil
+        extra.removeValue(forKey: "HAYT_FIRST_LEVEL")
+    }
+
+    func effectiveRaysEnabled(effective: EffectiveConfig?) -> Bool {
+        let raw = (values["RAYS"] ?? effective?.env["HAYT_RAYS"] ?? "0")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return ["1", "hw", "hybrid", "compute"].contains(raw)
+    }
+
+    func isExperimentActive(_ id: ExperimentID) -> Bool {
+        switch id {
+        case .meshPull: isMeshPullEnabled
+        case .rectVertex: isRectVertexEnabled
+        case .noBoundsCompute: isNoBoundsComputeEnabled
+        case .noFence: isNoFenceEnabled
+        case .rtLane: isRtLaneEnabled
+        case .firstLevel: isFirstLevelEnabled
+        }
+    }
+
+    func activeExperiments(from list: [ExperimentID] = ExperimentID.allCases) -> [ExperimentID] {
+        list.filter { isExperimentActive($0) }
+    }
+
+    var anyExperimentActive: Bool {
+        ExperimentID.allCases.contains { isExperimentActive($0) }
+    }
+
+    var activeExperimentTags: [String] {
+        var tags: [String] = []
+        if isMeshPullEnabled {
+            let stepTag: String = switch meshPullStep {
+            case .full: "mesh-pull full"
+            case .lowRAM: "mesh-pull full-256m"
+            case .safeFull: "mesh-pull safe-full"
+            case .depthOnly: "mesh-pull depth"
+            case nil: "mesh-pull \(meshPullMode ?? "on")"
+            }
+            tags.append(stepTag)
+        }
+        if isRectVertexEnabled { tags.append("rect-vertex") }
+        if isNoBoundsComputeEnabled { tags.append("bounds-gfx") }
+        if isNoFenceEnabled { tags.append("nofence") }
+        if isRtLaneEnabled { tags.append("rt-lane") }
+        if isFirstLevelEnabled { tags.append("first-level") }
+        return tags
+    }
+
+    mutating func setExperiment(_ id: ExperimentID, enabled: Bool) {
+        switch id {
+        case .meshPull: setMeshPullTestEnabled(enabled)
+        case .rectVertex: setRectVertexTestEnabled(enabled)
+        case .noBoundsCompute: setNoBoundsComputeTestEnabled(enabled)
+        case .noFence: setNoFenceTestEnabled(enabled)
+        case .rtLane: setRtLaneTestEnabled(enabled)
+        case .firstLevel: setFirstLevelTestEnabled(enabled)
+        }
+    }
+
+    mutating func disableAllExperiments() {
+        for exp in ExperimentID.allCases {
+            setExperiment(exp, enabled: false)
+        }
+        for key in ["HAYT_METAL_NULL_GUARD", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_MB"] {
+            values.removeValue(forKey: key)
+            extra.removeValue(forKey: key)
+        }
+    }
+
     /// The Upscaler choices listed: omit whichever option is already shown as the default entry.
     var upscalerChoices: [(String, String)] {
         Self.fsrDefaultOnChip
@@ -1323,6 +1517,12 @@ struct Settings: Codable {
             }
         } else {
             result.removeValue(forKey: "HAYT_METAL_MESH_PULL")
+        }
+        if !isRtLaneEnabled {
+            result.removeValue(forKey: "HAYT_MTL4_RT_LANE")
+        }
+        if !isFirstLevelEnabled {
+            result.removeValue(forKey: "HAYT_FIRST_LEVEL")
         }
         return result
     }
