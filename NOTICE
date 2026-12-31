@@ -124,6 +124,13 @@ Adapted code
   tools/tests/dualsense-sticks.sh: a stick that macOS makes the D-pad stays a
   stick (commits 4386e16, 72c9555).
 
+HybridMac credit, changes of 30 December 2026 (GPL-3.0-or-later, version 3, section 7 b)
+----------------------------------------------------------------------------------------
+Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
+Changed for Hayt on 30 December 2026:
+- crates/hayt-hle/src/modules/dstorage.rs: a read of the title's files that
+  fails is tried again (commit c3e6b94).
+
 Included third-party material
 -----------------------------
 - crates/hayt-shader/src/gfx10/opcodes.rs: opcode table derived from Mesa
