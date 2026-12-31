@@ -1,5 +1,5 @@
 #!/bin/sh
-# Verifies display-bars.h policy, Call::Nop ABI 42 query (entry 1), and
+# Verifies display-bars.h policy, Call::Nop ABI 43 query (entry 1), and
 # Call::WindowDisplay pre-init display enumeration/epoch (entry 32, ops 1 & 2)
 # against the compiled ARM64 Metal bridge.
 set -eu
