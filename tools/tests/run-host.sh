@@ -126,6 +126,7 @@ for test_script in \
     tools/tests/indirect-scratch.sh \
     tools/tests/rt-overlap.sh \
     tools/tests/rt-index-batch.sh \
+    tools/tests/rt-lane.sh \
     tools/tests/fg-drawable.sh \
     tools/tests/fg-ui-bindings.sh \
     tools/tests/fg-guard-ui-split.sh \

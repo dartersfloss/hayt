@@ -811,6 +811,7 @@ static NTSTATUS present(void *p)
         // be committed in the order its fence waits were encoded, or one
         // waits for an update committed after it and the queue stalls.
         pthread_mutex_lock(&submit_lock);
+        atomic_store_explicit(&rl_due, 1, memory_order_relaxed);
         if (use_mtl4) {
             BOOL handled = present_mtl4_body(a, drawable, drawable_interp, target, fit, viewport,
                                              pipeline, start, before_fg, before_real, real_ns, job, want_fg);

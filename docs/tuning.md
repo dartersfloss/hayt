@@ -154,6 +154,16 @@ Hardware rays use `HAYT_METAL_RT_OVERLAP=1` by default. Metal can run consecutiv
 
 With overlap enabled, Metal 4 batches compatible packed format-53 (`<= 2,048` triangles) and plain 16/32-bit (`<= 1,024` triangles) index decodes by default (`HAYT_METAL_RT_INDEX_BATCH=1` when unset), including 64-bit source offsets inside canonical buffers. Set `HAYT_METAL_RT_INDEX_BATCH=0` to dispatch each decode separately. Single jobs, larger geometries and incompatible buffers always use the scalar decoder. Bridge CPU/GPU timing, RT splits, error encoders and capture also disable batching. Run `sh tools/tests/rt-index-batch.sh --metal` to verify all three index modes (add `--bench` for offscreen GPU timing).
 
+### Async Metal 4 RT lane
+
+On the Metal 4 command path, `HAYT_MTL4_RT_LANE` lets acceleration-structure builds run beside subsequent non-tracing work instead of stalling every encoder behind them (off by default):
+
+- `0` or unset: disabled; structures build in stream order.
+- `1`: narrow lane; builds, updates, and layer-only copies marked with `K_RT_LANE` run beside subsequent encoders, joining before any shader that reads a structure (`ResourceDescriptorHeap` or table-bound ray queries), `K_RT_VIEW`, `K_DRAIN`, `K_RT_JOIN`, or unmarked structure work.
+- `2`: wide lane; also moves decode/position passes and companion dispatches into the lane, tracks 64 KiB read pages per frame so overlapping title writes join first, rotates main-order fences across `rl_ring` (`256` fences per ring), and inserts empty compute spacers past occupied queue slots.
+
+Run `sh tools/tests/rt-lane.sh` to verify mode parsing, opcode parity, and fence rotation on Metal.
+
 To profile the ray passes, set `HAYT_METAL_GPU_TIMES=2 HAYT_METAL_GPU_TIMES_ROWS=600 HAYT_PROGRAM_NAMES=1` for both logged launches. Use a warm cache and the same view. Pick a program that runs once per rendered frame from the output of `tools/macos/score-compute.py --details` and pass its exact name as the marker.
 
 ```bash

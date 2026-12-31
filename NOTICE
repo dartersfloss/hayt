@@ -65,6 +65,13 @@ Adapted code
   source offsets) on Metal 4, adapted from Silica PR #3
   (https://github.com/Silica01/Silica/pull/3, GPL-3.0-or-later), changed for
   Hayt.
+- bridge/metal/rt-lane.h, bridge/metal/mtl4-cmd-submit.h,
+  crates/hayt-gpu/src/metal/stream.rs, crates/hayt-gpu/src/metal/rt.rs and
+  crates/hayt-gpu/src/list/metal.rs: async Metal 4 ray-tracing structure lane
+  (`HAYT_MTL4_RT_LANE`), adapted from Silica commit `f2c12ec8`
+  (https://github.com/Silica01/Silica, GPL-3.0-or-later), changed for Hayt
+  (including `K_RT_LANE=52`/`K_RT_JOIN=53` and `ResourceDescriptorHeap` ray-query
+  join marking).
 
 Included third-party material
 -----------------------------

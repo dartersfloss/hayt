@@ -15,6 +15,26 @@
 
 #include "fg-on-step-show.h"
 
+static void mtl4_sync_before_fx(id<MTL4CommandBuffer> cb) API_AVAILABLE(macos(26.0))
+{
+    if (!cb || !mtl4_fence) return;
+    if (!mtl4_rfence_armed && !mtl4_need_queue_bar && !atomic_load(&mtl4_post_fault_bar)) return;
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    if (!ce) return;
+    const MTLStages ce_all = MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure;
+    [ce waitForFence:mtl4_fence beforeEncoderStages:ce_all];
+    if (mtl4_rfence_armed && mtl4_rfence) [ce waitForFence:mtl4_rfence beforeEncoderStages:ce_all];
+    if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
+        [ce barrierAfterQueueStages:MTLStageAll beforeStages:ce_all
+                  visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+        mtl4_need_queue_bar = 0;
+    }
+    [ce updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:ce_all];
+    [ce endEncoding];
+    mtl4_rfence_armed = 0;
+    rl_adjacent = 0;
+}
+
 #ifndef GT_MFX_TEMPORAL
 #define GT_MFX_TEMPORAL 0x4F7000ull
 #define GT_MFX_SPATIAL  0x4F7100ull
@@ -781,11 +801,12 @@ static int fg_pass_capture_mtl4(
             fg_motion_result(YES);
         }
     }
-    [ce updateFence:mtl4_fence afterEncoderStages:MTLStageDispatch];
+    [ce updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:MTLStageDispatch];
     [ce endEncoding];
     [cb_cap4 endCommandBuffer];
     mtl4_rfence_armed = 0;
     mtl4_last_was_render = 0;
+    rl_adjacent = 0;
 
     [cap_retain addObject:t->depth];
     [cap_retain addObject:t->motion];
@@ -982,7 +1003,8 @@ static BOOL fg_project_encode_mtl4(
         fg_prev_ui_valid = YES;
     }
     if (!fg_async) {
-        [ce updateFence:mtl4_fence afterEncoderStages:(MTLStageBlit | MTLStageDispatch)];
+        [ce updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:(MTLStageBlit | MTLStageDispatch)];
+        rl_adjacent = 0;
     }
     [ce endEncoding];
 
@@ -1773,10 +1795,11 @@ static BOOL present_mtl4_body_impl(
                                             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(out_w, out_h, 1)
                                                toTexture:cur_c destinationSlice:0 destinationLevel:0
                                        destinationOrigin:MTLOriginMake(0, 0, 0)];
-                                    [bce updateFence:mtl4_fence afterEncoderStages:MTLStageBlit];
+                                    [bce updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:MTLStageBlit];
                                     [bce endEncoding];
                                     mtl4_rfence_armed = 0;
                                     mtl4_last_was_render = 0;
+                                    rl_adjacent = 0;
                                     [cb_sn4 endCommandBuffer];
                                     NSMutableArray *sn_retain = [NSMutableArray new];
                                     if (src) [sn_retain addObject:src];
@@ -1841,9 +1864,10 @@ static BOOL present_mtl4_body_impl(
                                         sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(out_w, out_h, 1)
                                            toTexture:cur_c destinationSlice:0 destinationLevel:0
                                    destinationOrigin:MTLOriginMake(0, 0, 0)];
-                                [bce updateFence:mtl4_fence afterEncoderStages:MTLStageBlit];
+                                [bce updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:MTLStageBlit];
                                 [bce endEncoding];
                                 mtl4_rfence_armed = 0;
+                                rl_adjacent = 0;
                             }
 
                             BOOL reset_fg = fg_need_reset || fg_snap_reset;
@@ -1893,9 +1917,10 @@ static BOOL present_mtl4_body_impl(
                                 }
                                 [again copyFromTexture:src toTexture:out_c];
                                 if (!fg_async) {
-                                    [again updateFence:mtl4_fence afterEncoderStages:MTLStageBlit];
+                                    [again updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:MTLStageBlit];
                                     mtl4_rfence_armed = 0;
                                     mtl4_last_was_render = 0;
+                                    rl_adjacent = 0;
                                 }
                                 [again endEncoding];
                             } else if (!projected) {
@@ -1932,6 +1957,7 @@ static BOOL present_mtl4_body_impl(
                                     mtl4_need_queue_bar = 1;
                                     mtl4_rfence_armed = 0;
                                     mtl4_last_was_render = 0;
+                                    rl_adjacent = 0;
                                 }
                             } else if (settle) {
                                 if (unsplit || layered) fg_ui_note_play();
@@ -2113,10 +2139,11 @@ static BOOL present_mtl4_body_impl(
                     sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(present_src.width, present_src.height, 1)
                        toTexture:fg_seed_dst destinationSlice:0 destinationLevel:0
                destinationOrigin:MTLOriginMake(0, 0, 0)];
-            [sce updateFence:mtl4_fence afterEncoderStages:MTLStageBlit];
+            [sce updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:MTLStageBlit];
             [sce endEncoding];
             mtl4_rfence_armed = 0;
             mtl4_last_was_render = 0;
+            rl_adjacent = 0;
 
             [cb_seed4 endCommandBuffer];
             NSMutableArray *seed_retain = [NSMutableArray new];

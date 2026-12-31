@@ -1460,7 +1460,13 @@ impl Recording {
         if let Some(m) = crate::metal::metal() {
             self.end_pass();
             self.current.stream.barrier();
+            self.current.stream.lanes = crate::metal::rt::lanes();
+            if crate::metal::rt::wide() {
+                self.current.stream.wide_open();
+                self.current.stream.barrier();
+            }
             let (kept, written) = crate::metal::rt::flush_batch(m, &mut self.current.stream, batch);
+            self.current.stream.lane_close();
             self.current.stream.barrier();
             self.current.structures.extend(kept);
             for at in written {
@@ -1579,6 +1585,10 @@ impl Recording {
     fn refresh_heap_structures(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
         if !p.heap_ray_queries {
             return;
+        }
+        // Any heap-indexed ray-query shader may read structures rebuilt beside the stream.
+        if crate::mac_switches::metal_rt_lane() {
+            self.current.stream.next_traces();
         }
         if p.heap_only_rtas && crate::mac_switches::ray_queries() {
             if let Some((shader, _)) = p.stages.first() {
@@ -1855,14 +1865,31 @@ impl Recording {
                     };
                     let empty = !array && crate::metal::rt::empty_program(&shader.hash);
                     let Some((header, instances, kept)) = crate::metal::rt::traced(title, k, empty) else { return false };
+                    if kept.is_some() && crate::mac_switches::metal_rt_lane() {
+                        if compute {
+                            self.current.stream.next_traces();
+                        } else {
+                            crate::metal::rt::draw_traces(&shader.hash);
+                        }
+                    }
                     if !array && crate::mac_switches::ray_queries() {
                         crate::metal::rt::query_bound(&shader.hash, slot, dword, title.is_some());
                     }
                     self.current.structures.extend(kept);
                     if array { instances } else { header }
                 }
-                Address::Pool => crate::metal::rt::positions_views().map_or(0, |v| v.0),
-                Address::Counts => crate::metal::rt::positions_views().map_or(0, |v| v.1),
+                Address::Pool => {
+                    if compute && crate::metal::rt::wide() {
+                        self.current.stream.next_traces();
+                    }
+                    crate::metal::rt::positions_views().map_or(0, |v| v.0)
+                }
+                Address::Counts => {
+                    if compute && crate::metal::rt::wide() {
+                        self.current.stream.next_traces();
+                    }
+                    crate::metal::rt::positions_views().map_or(0, |v| v.1)
+                }
                 Address::PageTable => vh.page_table,
                 Address::Bitmap => crate::metal::pages::bitmap().unwrap_or(0),
                 Address::ViewAddresses => vh.view_addresses,
@@ -3643,7 +3670,13 @@ pub(crate) fn structures(list: This, f: impl FnOnce(&mut Stream) -> Vec<crate::m
     with(list, |r| {
         r.end_pass();
         r.current.stream.barrier();
+        r.current.stream.lanes = crate::metal::rt::lanes();
+        if crate::metal::rt::wide() {
+            r.current.stream.wide_open();
+            r.current.stream.barrier();
+        }
         let kept = f(&mut r.current.stream);
+        r.current.stream.lane_close();
         r.current.stream.barrier();
         r.current.structures.extend(kept);
     });
@@ -3881,8 +3914,21 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         let reach = barrier_reach();
         let known = reach && r.dispatch_reach(p);
         let held = if reach && r.current.stream.holds_barrier() { r.barrier_before_dispatch(known) } else { None };
+        let beside = if crate::metal::rt::wide() {
+            p.stages.first().and_then(|s| crate::metal::rt::beside_program(&s.0.hash))
+        } else {
+            None
+        };
+        match beside {
+            Some(crate::metal::rt::Beside::With) => r.current.stream.wide_open(),
+            Some(crate::metal::rt::Beside::Ahead) => r.current.stream.next_ahead(),
+            None => {}
+        }
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
+        if beside == Some(crate::metal::rt::Beside::With) {
+            r.current.stream.lane_close();
+        }
         if reach {
             if known {
                 r.current.stream.run_touch(&r.reach_reads, &r.reach_writes);
@@ -5183,9 +5229,20 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         // Metal blit encoders execute copies strictly in order and automatically
         // synchronize via the bridge fence when switching to/from compute or render
         // encoders, so consecutive buffer copies coalesce into one blit encoder.
+        let (beside, waits) = crate::metal::rt::title_copy(dst, src, bytes);
+        if beside {
+            r.current.stream.lanes = true;
+            r.current.stream.lane_open();
+            r.current.stream.barrier();
+        } else if waits {
+            r.current.stream.rt_join();
+        }
         r.current.stream.copy((from.handle, from.offset), (to.handle, to.offset), bytes);
         r.current.stream.fix_place(0, 1, src, bytes);
         r.current.stream.fix_place(2, 3, dst, bytes);
+        if beside {
+            r.current.stream.lane_close();
+        }
         r.current.gpu_writes.push((dst as usize, bytes as usize));
     });
 }
@@ -6116,6 +6173,9 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
                 return;
             }
             r.end_pass();
+            if crate::metal::rt::beside_in(va, avail) || crate::metal::rt::read_beside_in(va, avail) {
+                r.current.stream.rt_join();
+            }
             let channels: u32 = desc.as_ref().map_or(1, |d| {
                 if d[1] != 1 || d[8] & 1 != 0 || d[5] != 0 || d[0] == 0 {
                     1

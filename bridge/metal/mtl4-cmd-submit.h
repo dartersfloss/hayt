@@ -322,7 +322,7 @@ static int mtl4_shadow_encode(
     [ce4 dispatchThreadgroups:MTLSizeMake(vertical ? 32 : 16, vertical ? 16 : 32, 1)
         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     // End and reopen compute encoder so the indirect command processor sees route[0].
-    [ce4 updateFence:mtl4_fence afterEncoderStages:ce_all];
+    [ce4 updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:ce_all];
     [ce4 endEncoding];
     ce4 = [cb4 computeCommandEncoder];
     *ce4_io = ce4;
@@ -419,6 +419,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const int clamp_barrier = mtl4_clamp_barrier_on();
         const int gt_level = gt_env_level();
         const int gt_split = (gt_level >= 2);
+        const int lane_use = rl_mode();
+        rl_reset_for_gen(atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed));
+        u64 lane_q[RL_PARTS][2], lane_back = 0;
+        int lane_n = 0, lane_i = 0, lane_on = 0;
+        int ce4_lane = 0;
+        int lane_join = 0;
 #ifdef HAYT_HAVE_RT_DIAG
         unsigned index_blocked = 0;
         const int batch_indices = rt_index_enabled() && rt_overlap && !rt_split && !gt_level &&
@@ -716,14 +722,14 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 #define M4_END_R4() do { \
     if (r4) { \
         if (tbdr_pipe) { \
-            [r4 updateFence:mtl4_rfence afterEncoderStages:M4_ALL_RENDER]; \
+            [r4 updateFence:rl_next(&mtl4_rfence, 1) afterEncoderStages:M4_ALL_RENDER]; \
             mtl4_rfence_armed = 1; \
         } else { \
-            [r4 updateFence:mtl4_fence afterEncoderStages:M4_ALL_RENDER]; \
+            [r4 updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:M4_ALL_RENDER]; \
             mtl4_rfence_armed = 0; \
         } \
         [r4 endEncoding]; \
-        r4 = nil; \
+        r4 = nil; rl_adjacent = 0; \
         if (fg_pass_desc) { \
             fg_pass_note_m4_pass(fg_pass_desc, fg_pass_w, fg_pass_h, fg_pass_arr, fg_draw_writes, fg_draw_rev_z); \
             fg_pass_desc = nil; fg_pass_w = 0; fg_pass_h = 0; fg_pass_arr = 1; \
@@ -742,10 +748,17 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 #define M4_END_CE4() do { \
     if (ce4) { \
         if ((ce4_bar_disp | ce4_bar_blit | ce4_bar_accel) && profile_cpu) atomic_fetch_add(&bar_skipped, 1); \
-        [ce4 updateFence:mtl4_fence afterEncoderStages:M4_CE_ALL3]; \
+        if (ce4_lane) { \
+            [ce4 updateFence:rl_fence afterEncoderStages:M4_CE_ALL3]; \
+            rl_armed = 1; rl_places = 0; \
+        } else { \
+            [ce4 updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:M4_CE_ALL3]; \
+        } \
+        rl_adjacent = !ce4_lane; \
         [ce4 endEncoding]; \
         ce4 = nil; \
-        mtl4_rfence_armed = 0; \
+        if (!ce4_lane) mtl4_rfence_armed = 0; \
+        ce4_lane = 0; \
         mtl4_last_was_render = 0; \
         mtl4_render_bar_pending = 0; \
         if (gt4_heap && gt_cur) { \
@@ -762,6 +775,14 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 #define M4_OPEN_CE4() do { \
     if (!ce4) { \
         M4_END_R4(); \
+        if (lane_use == 2 && rl_armed && !lane_on && !lane_join && !rl_adjacent) { \
+            if (rl_places++ % 3 == 2) { \
+                rl_places++; RL_N(3); \
+                id<MTL4ComputeCommandEncoder> _none = [cb4 computeCommandEncoder]; \
+                [_none updateFence:rl_empty afterEncoderStages:M4_CE_ALL3]; \
+                [_none endEncoding]; \
+            } \
+        } \
         if (profile_cpu) atomic_fetch_add(&enc_compute, 1); \
         if (gt4_heap && gt_n < GT_MAX) { \
             [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)]; \
@@ -774,13 +795,29 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         [ce4 setArgumentTable:at_c]; \
         [ce4 waitForFence:mtl4_fence beforeEncoderStages:M4_CE_ALL3]; \
         if (mtl4_rfence_armed) [ce4 waitForFence:mtl4_rfence beforeEncoderStages:M4_CE_ALL3]; \
+        if (rl_armed && (lane_on || lane_join)) { \
+            [ce4 waitForFence:rl_fence beforeEncoderStages:M4_CE_ALL3]; \
+            rl_armed = 0; \
+            if (lane_join) { \
+                lane_join = 0; \
+                if (mtl4_last_was_render) mtl4_render_bar_pending = 1; \
+            } \
+        } \
+        ce4_lane = lane_on; \
         if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) { \
             [ce4 barrierAfterQueueStages:MTLStageAll beforeStages:M4_CE_ALL3 \
                        visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias]; \
-            mtl4_need_queue_bar = 0; \
+            mtl4_need_queue_bar = lane_on; \
         } \
         ce4_stages_dirty = 0; ce4_bar_disp = 0; ce4_bar_blit = 0; ce4_bar_accel = 0; \
         ce4_vis_disp = 0; ce4_vis_blit = 0; ce4_vis_accel = 0; mtl4_render_bar_pending = 0; M4_BLIT_RESET(); \
+    } \
+} while (0)
+#define M4_LANE_JOIN() do { \
+    if (rl_armed && !lane_on) { \
+        M4_END_CE4(); \
+        lane_join = 1; RL_N(2); \
+        M4_OPEN_CE4(); \
     } \
 } while (0)
 #define M4_PREP_DISPATCH() do { \
@@ -817,6 +854,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     } \
 } while (0)
 #define M4_PREP_ACCEL() do { \
+    if (!lane_on) M4_LANE_JOIN(); \
+    if (!ok) break; \
     M4_OPEN_CE4(); \
     if (!ok) break; \
     MTLStages _x = ce4_stages_dirty & (MTLStageDispatch | MTLStageBlit); \
@@ -948,11 +987,30 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     blas_cb_count = 0; \
 } while (0)
 
+        if (atomic_exchange_explicit(&rl_due, 0, memory_order_relaxed) && lane_use == 2) M4_LANE_JOIN();
         // Main stream decode loop.
-        while (at < a->words) {
+        while (at < a->words || lane_n) {
+            if (lane_on && at >= lane_q[lane_i][1]) {
+                if (++lane_i < lane_n) { at = lane_q[lane_i][0]; continue; }
+                M4_END_CE4();
+                lane_on = lane_n = 0; at = lane_back;
+                continue;
+            }
+            if (lane_n && !lane_on) {
+                u64 next = at < a->words ? (w[at] & 0xffff) : 0;
+                if (lane_n == RL_PARTS || (next != K_BARRIER && next != K_END_PASS && next != K_RT_DECODE
+                    && next != K_RT_POSITIONS && next != K_RT_LANE
+                    && !(lane_use == 2 && next == K_DISPATCH && ((w[at] >> 34) & 1)))) {
+                    M4_END_CE4();
+                    M4_END_R4();
+                    lane_on = 1; lane_i = 0; lane_back = at; at = lane_q[0][0]; RL_N(0);
+                    continue;
+                }
+            }
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
-            if (!len || len > a->words - at) { ok = 0; break; }
+            u64 stream_end = lane_on ? lane_q[lane_i][1] : a->words;
+            if (!len || len > stream_end - at) { ok = 0; break; }
             const u64 *o = w + at + 1;
             if (kind != K_RT_DECODE && kind != K_RT_POSITIONS) rt_run.buffer = 0;
             if (kind != K_PASS && kind != K_END_PASS) {
@@ -971,6 +1029,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             switch (kind) {
             case K_DISPATCH: {
                 if (len != 12) { ok = 0; break; }
+                if ((header >> 32) & 1) { M4_LANE_JOIN(); if (!ok) break; }
                 if (cur_trail) { cur_trail->dispatches++; mtl4_trail_add_pipe(cur_trail, o[0]); }
                 if (profile_cpu) atomic_fetch_add(&disp_n, 1);
                 FP_COUNT(o[0]);
@@ -1163,9 +1222,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 [r4 setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
                                 occ_record_end(&occ, 1);
                             }
-                            [r4 updateFence:mtl4_fence afterEncoderStages:M4_ALL_RENDER];
+                            [r4 updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:M4_ALL_RENDER];
                             [r4 endEncoding];
-                            r4 = nil;
+                            r4 = nil; rl_adjacent = 0;
                             mtl4_rfence_armed = 0;
                             if (gt4_heap && gt_cur) {
                                 [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)];
@@ -1416,6 +1475,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (!records) break;
                 u64 off = ~0ull;
                 if (o[0] == 2) {
+                    if ((header >> 32) & 1) { M4_LANE_JOIN(); if (!ok) break; }
                     M4_GT_OWN(o[8]);
                     int direct = direct_dispatch(o, direct_ind_c);
                     u64 ind_addr = 0;
@@ -1924,7 +1984,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     || kk == K_TEMPORAL_UPSCALE || kk == K_SPATIAL_UPSCALE
                                     || kk == K_EXPAND_RECTS_INDIRECT || kk == K_DRAIN || kk == K_RESOLVE
                                     || kk == K_CLEAR_RECT || kk == K_WIRE_RESOLVE
-                                    || kk == K_CHARACTER_GRAPH) {
+                                    || kk == K_CHARACTER_GRAPH || kk == K_RT_LANE || kk == K_RT_JOIN) {
                                     break;
                                 }
                                 if (kk == K_BARRIER) {
@@ -2592,11 +2652,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
                     mtl4_need_queue_bar = 0;
                 }
-                [renc updateFence:mtl4_fence afterEncoderStages:M4_ALL_RENDER];
+                [renc updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:M4_ALL_RENDER];
                 [renc endEncoding];
                 mtl4_rfence_armed = 0;
                 mtl4_last_was_render = 0;
                 mtl4_render_bar_pending = 0;
+                rl_adjacent = 0;
                 break;
             }
             case K_CLEAR_RECT: {
@@ -2637,11 +2698,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     [at_clear setAddress:cv_gpu atIndex:0];
                     [renc setArgumentTable:at_clear atStages:MTLRenderStageFragment];
                     [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                    [renc updateFence:mtl4_fence afterEncoderStages:M4_ALL_RENDER];
+                    [renc updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:M4_ALL_RENDER];
                     [renc endEncoding];
                     mtl4_rfence_armed = 0;
                     mtl4_last_was_render = 0;
                     mtl4_render_bar_pending = 0;
+                    rl_adjacent = 0;
                 }
                 break;
             }
@@ -3039,7 +3101,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 u64 avail = (MTL4_RT_SIZE_BUF_BYTES - mtl4_rt_size_off) / 8ull;
                 if (avail > 256ull) avail = 256ull;
                 u64 batch_n = 1;
-                while (batch_n < avail && at + batch_n * 4ull < a->words) {
+                u64 stop = (lane_on && lane_q[lane_i][1] < a->words) ? lane_q[lane_i][1] : a->words;
+                while (batch_n < avail && at + batch_n * 4ull < stop) {
                     u64 nh = w[at + batch_n * 4ull];
                     if ((nh & 0xffff) != K_RT_SIZE || ((nh >> 16) & 0xffff) != 4) break;
                     const u64 *no = w + at + batch_n * 4ull + 1;
@@ -3092,6 +3155,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     as_float(o[4]), as_float(o[4] >> 32), as_float(o[5]), as_float(o[5] >> 32),
                     as_float(o[6]), as_float(o[6] >> 32), vw, vh
                 };
+                M4_LANE_JOIN();
+                if (!ok) break;
                 M4_GT_OWN(GT_VIEW);
                 M4_PREP_DISPATCH();
                 if (!ok) break;
@@ -3150,8 +3215,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     o[5] <= (o[0] == 0 ? RT_INDEX_PACKED_TRIANGLES : RT_INDEX_TRIANGLES) &&
                     !(index_blocked & (1u << o[0])) &&
                     header == (K_RT_DECODE | (10ull << 16)) && tlab_cap >= want_tlab) {
-                    if (a->words - at >= 20 && w[at + 10] == header && w[at + 11] == o[0] && w[at + 14] == o[3]) {
-                        RTIndexPlan plan = rt_index_batch(w + at, a->words - at, tlab_ptr, tlab_gpu,
+                    u64 stop = (lane_on && lane_q[lane_i][1] < a->words) ? lane_q[lane_i][1] : a->words;
+                    if (stop - at >= 20 && w[at + 10] == header && w[at + 11] == o[0] && w[at + 14] == o[3]) {
+                        RTIndexPlan plan = rt_index_batch(w + at, stop - at, tlab_ptr, tlab_gpu,
                                                           tlab_cap, &tlab_used, &table, &dp, &index_blocked);
                         if (table) {
                             tag += 8;
@@ -3708,6 +3774,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     gt_cur->pipe = GT_MFX_TEMPORAL; gt_cur->pipes = 1; gt_cur->last_pipe = GT_MFX_TEMPORAL;
                                 }
                                 [ts4 encodeToCommandBuffer:cb4];
+                                rl_adjacent = 0;
                                 ts4.colorTexture = nil; ts4.depthTexture = nil;
                                 ts4.motionTexture = nil; ts4.outputTexture = nil;
                                 ts4.exposureTexture = nil; ts4.reactiveMaskTexture = nil;
@@ -4129,6 +4196,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     gt_cur->pipe = GT_MFX_SPATIAL; gt_cur->pipes = 1; gt_cur->last_pipe = GT_MFX_SPATIAL;
                                 }
                                 [ss4 encodeToCommandBuffer:cb4];
+                                rl_adjacent = 0;
                                 ss4.colorTexture = nil; ss4.outputTexture = nil;
                                 if (gt4_heap && gt_cur) {
                                     [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)];
@@ -4263,8 +4331,28 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
                 break;
             }
+            case K_RT_LANE: {
+                const u64 part = o[0] & 0xffffffffull;
+                if (len != 2 || part > a->words - at - len) { ok = 0; break; }
+                if (!part || lane_on) break;
+                if (!lane_use) { M4_LANE_JOIN(); break; }
+                if ((o[0] >> 32) && lane_use != 2) break;
+                lane_q[lane_n][0] = at + len;
+                lane_q[lane_n][1] = at + len + part;
+                lane_n++;
+                RL_N(1);
+                at += part;
+                break;
+            }
+            case K_RT_JOIN: {
+                if (len != 1) { ok = 0; break; }
+                M4_LANE_JOIN();
+                break;
+            }
             case K_DRAIN: {
                 if (len != 2) { ok = 0; break; }
+                M4_LANE_JOIN();
+                if (!ok) break;
                 M4_FLUSH_MID_CB(o[0] != 0);
                 if (!ok) break;
                 if (!o[0] && drain_gpu_shared_enabled() && drain_shared_ev) {
@@ -4402,6 +4490,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 #undef M4_END_R4
 #undef M4_END_CE4
 #undef M4_OPEN_CE4
+#undef M4_LANE_JOIN
 #undef M4_PREP_DISPATCH
 #undef M4_PREP_BLIT
 #undef M4_PREP_ACCEL

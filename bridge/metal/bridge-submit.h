@@ -20,6 +20,9 @@ static inline id<MTLBuffer> hayt_rog_anchor_get(void)
     return hayt_rog_anchor_buf;
 }
 #include "mtl4-cmd-state.h"
+#if HAYT_HAVE_MTL4
+#include "rt-lane.h"
+#endif
 #include "mtl4-fx.h"
 #include "mtl4-cmd-submit.h"
 #include "arm64-wine.h"
@@ -768,6 +771,12 @@ static NTSTATUS submit(void *p)
             }
             case K_DISCARD:
                 if (len != 4) { ok = 0; break; }
+                break;
+            case K_RT_LANE:
+                if (len != 2 || (o[0] & 0xffffffffull) > a->words - at - len) { ok = 0; break; }
+                break;
+            case K_RT_JOIN:
+                if (len != 1) { ok = 0; break; }
                 break;
             case K_SPATIAL_UPSCALE: {
                 if (len != 11) { ok = 0; break; }

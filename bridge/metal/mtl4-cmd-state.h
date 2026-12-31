@@ -348,25 +348,6 @@ static void mtl4_bootstrap_fence(id<MTL4CommandQueue> q, id<MTLFence> f) API_AVA
     hg_hand(q, cb, opts);
 }
 
-static void mtl4_sync_before_fx(id<MTL4CommandBuffer> cb) API_AVAILABLE(macos(26.0))
-{
-    if (!cb || !mtl4_fence) return;
-    if (!mtl4_rfence_armed && !mtl4_need_queue_bar && !atomic_load(&mtl4_post_fault_bar)) return;
-    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
-    if (!ce) return;
-    const MTLStages ce_all = MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure;
-    [ce waitForFence:mtl4_fence beforeEncoderStages:ce_all];
-    if (mtl4_rfence_armed && mtl4_rfence) [ce waitForFence:mtl4_rfence beforeEncoderStages:ce_all];
-    if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
-        [ce barrierAfterQueueStages:MTLStageAll beforeStages:ce_all
-                  visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
-        mtl4_need_queue_bar = 0;
-    }
-    [ce updateFence:mtl4_fence afterEncoderStages:ce_all];
-    [ce endEncoding];
-    mtl4_rfence_armed = 0;
-}
-
 static __strong id<MTLCaptureScope> mtl4_capture_scope;
 static int mtl4_capture_scope_active = 0;
 

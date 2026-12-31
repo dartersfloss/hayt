@@ -259,6 +259,8 @@ static _Atomic long long direct_tex_heaps, direct_tex_heap_bytes;
 static id<MTLBuffer> rt_diag_buf;
 static _Atomic u64 rt_index_batches_n, rt_index_jobs_batched;
 static _Atomic u64 rt_index_packed_batches_n, rt_index_packed_jobs_batched, rt_index_pass0_scalar_n;
+static _Atomic int rl_due;
+static _Atomic u64 rl_n[4]; // encoders beside, marked parts, waits, empty spacers
 static void say_memory(const char *when)
 {
     int nt = 0, nr = 0, nb = 0;
@@ -307,6 +309,16 @@ static void say_memory(const char *when)
                 (unsigned long long)(rij - rib),
                 (unsigned long long)ripb, (unsigned long long)ripj,
                 (unsigned long long)rip_scalar);
+    }
+    u64 rl_enc = atomic_load(&rl_n[0]);
+    u64 rl_parts = atomic_load(&rl_n[1]);
+    u64 rl_waits = atomic_load(&rl_n[2]);
+    u64 rl_empty_n = atomic_load(&rl_n[3]);
+    if (rl_enc || rl_parts || rl_waits || rl_empty_n) {
+        fprintf(stderr,
+                "hayt_metal: rt lane (total): encoders=%llu parts=%llu waits=%llu empty=%llu\n",
+                (unsigned long long)rl_enc, (unsigned long long)rl_parts,
+                (unsigned long long)rl_waits, (unsigned long long)rl_empty_n);
     }
 }
 

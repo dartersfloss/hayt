@@ -1374,6 +1374,31 @@ fn metal_rt_decode_setting(asked: Option<&str>) -> bool {
     asked.is_none_or(|v| v.trim() != "0")
 }
 
+/// mac, `HAYT_MTL4_RT_LANE` (`0` or unset: off; `1`: builds beside the list; `2`: wide mode with
+/// decode/position passes and companion dispatches beside the list): Metal 4 command path async RT
+/// structure lane.
+pub(crate) fn metal_rt_lane() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = metal_rt()
+            && std::env::var("HAYT_MTL4_RT_LANE")
+                .is_ok_and(|v| !matches!(v.trim(), "" | "0"));
+        if on {
+            tracing::info!("HAYT_MTL4_RT_LANE: ray tracing structures are marked to build beside the drawing");
+        }
+        on
+    })
+}
+
+/// Whether `HAYT_MTL4_RT_LANE` is in wide mode (`2`).
+pub(crate) fn metal_rt_lane_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        metal_rt_lane()
+            && std::env::var("HAYT_MTL4_RT_LANE").is_ok_and(|v| v.trim() == "2")
+    })
+}
+
 /// Whether a vector buffer load through a descriptor a program builds
 /// around its own constant table reads the table
 /// (`hayt_shader::emit::Options::code_table_loads`):
