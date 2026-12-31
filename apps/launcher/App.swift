@@ -609,7 +609,7 @@ struct Launcher: View {
     }
 
     var header: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 10) {
@@ -652,6 +652,9 @@ struct Launcher: View {
                 }
             }
             if let cfg = s.effectiveConfig {
+                Rectangle()
+                    .fill(Color.white.opacity(0.07))
+                    .frame(height: 0.5)
                 HeaderMemoryBar(
                     config: cfg,
                     lastPeakRAMGB: s.lastSessionPeakRAMGB,
