@@ -800,15 +800,6 @@ struct PresetStrip: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                if unifiedCard, let onMoreGraphics {
-                    Text("·")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button("More in Graphics →") { onMoreGraphics() }
-                        .buttonStyle(.link)
-                        .font(.caption)
-                        .fixedSize()
-                }
             }
 
             HStack(spacing: 8) {
@@ -1098,6 +1089,87 @@ struct QuickPerformanceBar: View {
     var embedded: Bool = false
     var onMoreGraphics: () -> Void
 
+    @ViewBuilder
+    private func controls(
+        showFG: Bool,
+        fgPaused: Bool,
+        fgChoices: [DropdownChoice],
+        capChoices: [DropdownChoice],
+        skipChoices: [DropdownChoice]
+    ) -> some View {
+        if showFG {
+            HStack(spacing: 6) {
+                Text("Frame gen")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                if fgPaused {
+                    FixedWidthPopUpButton(
+                        items: [DropdownChoice(nil, "Paused (< 60 FPS)")],
+                        selection: nil,
+                        width: 138,
+                        separatorAfterFirst: false,
+                        accessibilityLabel: "Frame generation"
+                    ) { _ in }
+                    .frame(width: 138)
+                    .disabled(true)
+                    .help("Frame generation pauses automatically below 60 FPS.")
+                } else {
+                    FixedWidthPopUpButton(
+                        items: fgChoices,
+                        selection: s.settings.values["HAYT_METALFX_FG"],
+                        width: 138,
+                        separatorAfterFirst: true,
+                        accessibilityLabel: "Frame generation"
+                    ) { selection in
+                        s.settings.values["HAYT_METALFX_FG"] = selection
+                    }
+                    .frame(width: 138)
+                    .disabled(s.running)
+                    .help("Choose AMD Redstone, MetalFX, or Off. Pauses automatically when FPS cap is below 60.")
+                }
+            }
+        }
+
+        HStack(spacing: 6) {
+            Text("FPS cap")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .fixedSize()
+            FixedWidthPopUpButton(
+                items: capChoices,
+                selection: s.settings.values["HAYT_FPS_CAP"],
+                width: 98,
+                separatorAfterFirst: true,
+                accessibilityLabel: "Frame-rate limit"
+            ) { selection in
+                s.settings.values["HAYT_FPS_CAP"] = selection
+            }
+            .frame(width: 98)
+            .disabled(s.running)
+            .help("Caps your frame rate for steadier pacing. Hayt coordinates frame generation automatically.")
+        }
+
+        HStack(spacing: 6) {
+            Text("Skip movies")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .fixedSize()
+            FixedWidthPopUpButton(
+                items: skipChoices,
+                selection: s.settings.values["HAYT_SKIP_MOVIES"],
+                width: 108,
+                separatorAfterFirst: true,
+                accessibilityLabel: "Skip movies"
+            ) { selection in
+                s.settings.values["HAYT_SKIP_MOVIES"] = selection
+            }
+            .frame(width: 108)
+            .disabled(s.running)
+            .help("Skips startup intro videos (or all Bink2 movies) to reach the menu faster.")
+        }
+    }
+
     var body: some View {
         let showFG = Settings.frameGeneration && s.settings.active.contains(where: { $0.id == "HAYT_METALFX_FG" })
         let fgPaused = s.settings.fgPausedByFpsCap
@@ -1114,87 +1186,38 @@ struct QuickPerformanceBar: View {
             DropdownChoice("intro", "Intro movies"),
             DropdownChoice("all", "All movies"),
         ]
+        let moreLink = Button("More in Graphics →") { onMoreGraphics() }
+            .buttonStyle(.link)
+            .font(.caption)
+            .fixedSize()
 
-        let row = HStack(spacing: 12) {
-            if showFG {
-                HStack(spacing: 7) {
-                    Text("Frame gen")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
-                    if fgPaused {
-                        FixedWidthPopUpButton(
-                            items: [DropdownChoice(nil, "Paused (< 60 FPS)")],
-                            selection: nil,
-                            width: 150,
-                            separatorAfterFirst: false,
-                            accessibilityLabel: "Frame generation"
-                        ) { _ in }
-                        .frame(width: 150)
-                        .disabled(true)
-                        .help("Frame generation pauses automatically below 60 FPS.")
-                    } else {
-                        FixedWidthPopUpButton(
-                            items: fgChoices,
-                            selection: s.settings.values["HAYT_METALFX_FG"],
-                            width: 150,
-                            separatorAfterFirst: true,
-                            accessibilityLabel: "Frame generation"
-                        ) { selection in
-                            s.settings.values["HAYT_METALFX_FG"] = selection
-                        }
-                        .frame(width: 150)
-                        .disabled(s.running)
-                        .help("Choose AMD Redstone, MetalFX, or Off. Pauses automatically when FPS cap is below 60.")
-                    }
-                }
+        let row = ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                controls(
+                    showFG: showFG,
+                    fgPaused: fgPaused,
+                    fgChoices: fgChoices,
+                    capChoices: capChoices,
+                    skipChoices: skipChoices
+                )
+                Spacer(minLength: 6)
+                moreLink
             }
-
-            HStack(spacing: 7) {
-                Text("FPS cap")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .fixedSize()
-                FixedWidthPopUpButton(
-                    items: capChoices,
-                    selection: s.settings.values["HAYT_FPS_CAP"],
-                    width: 118,
-                    separatorAfterFirst: true,
-                    accessibilityLabel: "Frame-rate limit"
-                ) { selection in
-                    s.settings.values["HAYT_FPS_CAP"] = selection
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    controls(
+                        showFG: showFG,
+                        fgPaused: fgPaused,
+                        fgChoices: fgChoices,
+                        capChoices: capChoices,
+                        skipChoices: skipChoices
+                    )
+                    Spacer(minLength: 0)
                 }
-                .frame(width: 118)
-                .disabled(s.running)
-                .help("Caps your frame rate for steadier pacing. Hayt coordinates frame generation automatically.")
-            }
-
-            HStack(spacing: 7) {
-                Text("Skip movies")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .fixedSize()
-                FixedWidthPopUpButton(
-                    items: skipChoices,
-                    selection: s.settings.values["HAYT_SKIP_MOVIES"],
-                    width: 120,
-                    separatorAfterFirst: true,
-                    accessibilityLabel: "Skip movies"
-                ) { selection in
-                    s.settings.values["HAYT_SKIP_MOVIES"] = selection
+                HStack {
+                    Spacer()
+                    moreLink
                 }
-                .frame(width: 120)
-                .disabled(s.running)
-                .help("Skips startup intro videos (or all Bink2 movies) to reach the menu faster.")
-            }
-
-            Spacer(minLength: 0)
-
-            if !embedded {
-                Button("More in Graphics →") { onMoreGraphics() }
-                    .buttonStyle(.link)
-                    .font(.caption)
-                    .fixedSize()
             }
         }
 
