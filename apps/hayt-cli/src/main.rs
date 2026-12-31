@@ -69,6 +69,9 @@ enum TopCommand {
         /// Redstone Apple Neural Engine offload mode: off, on, force, or worker.
         #[arg(long)]
         fg_ane: Option<String>,
+        /// Target displayed frame-rate cap (10-240, or off). Hayt coordinates frame generation automatically.
+        #[arg(long, alias = "fps-cap")]
+        fps: Option<String>,
         /// HDR10 toggle: on or off.
         #[arg(long)]
         hdr: Option<String>,
@@ -456,6 +459,18 @@ fn parse_fg_ane_flag(raw: &str) -> Result<&'static str> {
         "2" | "force" => Ok("2"),
         "3" | "worker" => Ok("3"),
         other => bail!("invalid --fg-ane '{other}' (expected off, on, force, or worker)"),
+    }
+}
+
+fn parse_fps_cap_flag(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "0" | "off" | "uncapped" | "none" | "false") {
+        return Ok("0".to_owned());
+    }
+    match trimmed.parse::<u32>() {
+        Ok(v) if (10..=240).contains(&v) => Ok(v.to_string()),
+        _ => bail!("invalid --fps '{trimmed}' (expected 10..=240 or off)"),
     }
 }
 
@@ -3413,6 +3428,7 @@ fn main() -> Result<ExitCode> {
             fg,
             fg_multiplier,
             fg_ane,
+            fps,
             hdr,
             runtime,
             app,
@@ -3479,6 +3495,9 @@ fn main() -> Result<ExitCode> {
                 if fg.is_none() && !kv.contains_key("HAYT_METALFX_FG") {
                     kv.insert("HAYT_METALFX_FG".to_owned(), "0".to_owned());
                 }
+                if fps.is_none() && !kv.contains_key("HAYT_FPS_CAP") {
+                    kv.insert("HAYT_FPS_CAP".to_owned(), "0".to_owned());
+                }
                 kv.entry("HAYT_METAL_STATS".to_owned())
                     .or_insert_with(|| "1".to_owned());
                 kv.entry("HAYT_METAL_HITCH_MS".to_owned())
@@ -3511,6 +3530,10 @@ fn main() -> Result<ExitCode> {
             if let Some(v) = fg_ane {
                 let ane = parse_fg_ane_flag(&v)?;
                 kv.insert("HAYT_REDSTONE_NEURAL".to_owned(), ane.to_owned());
+            }
+            if let Some(v) = fps {
+                let cap = parse_fps_cap_flag(&v)?;
+                kv.insert("HAYT_FPS_CAP".to_owned(), cap);
             }
             if let Some(v) = hdr {
                 kv.insert("HAYT_HDR".to_owned(), parse_on_off("hdr", &v)?.to_owned());
@@ -4162,6 +4185,9 @@ mod tests {
         for expected in [
             "default",
             "16gb-safe",
+            "max-fps-720p",
+            "max-fps-1080p",
+            "performance-1080p-rt",
             "series-s-1080p-rt",
             "seriesx-1440p-rt",
             "seriesx-1440p-high-rt",
@@ -4227,6 +4253,24 @@ mod tests {
             assert_eq!(parse_fg_multiplier_flag(raw).unwrap(), want, "raw={raw:?}");
         }
         assert!(parse_fg_multiplier_flag("5x").is_err());
+
+        for (raw, want) in [("40", "40"), ("60", "60"), ("off", "0"), ("uncapped", "0"), ("0", "0")] {
+            assert_eq!(parse_fps_cap_flag(raw).unwrap(), want, "raw={raw:?}");
+        }
+        assert!(parse_fps_cap_flag("5").is_err());
+        assert!(parse_fps_cap_flag("241").is_err());
+        let parsed_fps = Cli::try_parse_from(["hayt", "run", "--fps", "40", "/tmp/game.exe"])
+            .expect("parse run --fps 40");
+        assert!(matches!(
+            parsed_fps.command,
+            TopCommand::Run { fps: Some(ref f), .. } if f == "40"
+        ));
+        let parsed_fps_alias = Cli::try_parse_from(["hayt", "run", "--fps-cap", "60", "/tmp/game.exe"])
+            .expect("parse run --fps-cap 60");
+        assert!(matches!(
+            parsed_fps_alias.command,
+            TopCommand::Run { fps: Some(ref f), .. } if f == "60"
+        ));
 
         let parsed_ane = Cli::try_parse_from([
             "hayt",
