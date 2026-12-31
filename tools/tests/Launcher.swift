@@ -1089,6 +1089,40 @@ struct LauncherTests {
         precondition(pfSet.values["HAYT_METAL_BOUNDS"] == nil)
         precondition(pfSet.preflightFixPlan(for: conflictedCfg).isEmpty)
 
+        // Rule-level deduplication & plain-language PreflightNote rendering
+        let linkedFsrCfg = makePreflightConfig(
+            fallbacks: [
+                EffectiveConfig.Fallback(key: "HAYT_FSR4", value: "0", rule: "fallback:fsr4-apple7-8-fallback"),
+                EffectiveConfig.Fallback(key: "HAYT_UPSCALER", value: "metalfx", rule: "fallback:fsr4-apple7-8-fallback"),
+            ],
+            diagnostics: [
+                EffectiveConfig.Diagnostic(severity: "warning", key: "HAYT_UPSCALER", message: "FSR 4 is slower than MetalFX temporal on Apple 7-8; fell back to MetalFX temporal"),
+            ]
+        )
+        precondition(linkedFsrCfg.deduplicatedFallbacks.isEmpty, "linked fallbacks sharing a rule with a diagnostic must deduplicate: \(linkedFsrCfg.deduplicatedFallbacks)")
+        precondition(linkedFsrCfg.preflightNotes.count == 1, "expected 1 plain-language note, got \(linkedFsrCfg.preflightNotes)")
+        precondition(linkedFsrCfg.preflightNotes[0].text.contains("MetalFX Temporal"))
+        precondition(!linkedFsrCfg.preflightNotes[0].text.contains("HAYT_FSR4"))
+        precondition(!linkedFsrCfg.preflightNotes[0].text.contains("Fallback:"))
+        precondition(linkedFsrCfg.technicalPreflightLines.count == 1 && linkedFsrCfg.technicalPreflightLines[0].contains("HAYT_UPSCALER"))
+
+        let pre26AndConflictCfg = makePreflightConfig(
+            fallbacks: [
+                EffectiveConfig.Fallback(key: "HAYT_METALFX_FG", value: "0", rule: "fallback:macos-pre26-no-mtl4"),
+                EffectiveConfig.Fallback(key: "HAYT_METAL4_CMD", value: "0", rule: "fallback:macos-pre26-no-mtl4"),
+            ],
+            diagnostics: [
+                EffectiveConfig.Diagnostic(severity: "warning", key: "HAYT_METALFX_FG", message: "disabled on macOS 15 (requires macOS 26+)"),
+                EffectiveConfig.Diagnostic(severity: "warning", key: "HAYT_METAL4_CMD", message: "disabled on macOS 15 (requires macOS 26+)"),
+                EffectiveConfig.Diagnostic(severity: "conflict", key: "HAYT_TYPO_KEY", message: "unknown variable 'HAYT_TYPO_KEY' (pass --allow-var HAYT_TYPO_KEY or HAYT_ALLOW_UNKNOWN=HAYT_TYPO_KEY for opt-in experiments)"),
+            ]
+        )
+        precondition(pre26AndConflictCfg.hasPreflightConflict)
+        precondition(pre26AndConflictCfg.preflightNotes.count == 2, "multi-key macos-pre26-no-mtl4 must collapse to 1 note + 1 conflict note: \(pre26AndConflictCfg.preflightNotes)")
+        let conflictNote = pre26AndConflictCfg.preflightNotes.first { $0.isConflict }
+        precondition(conflictNote != nil && conflictNote!.text.contains("HAYT_TYPO_KEY") && !conflictNote!.text.contains("--allow-var"))
+        precondition(pre26AndConflictCfg.technicalPreflightLines.count == 3)
+
         // 28. Unified hardware-gated Experiment Card catalog & zero-leak incremental toggles
         let m1_16 = ExperimentCatalog.eligible(gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false)
         precondition(m1_16 == [.meshPull, .rectVertex, .noBoundsCompute, .noFence, .firstLevel], "unexpected M1 16 GB experiments: \(m1_16)")
