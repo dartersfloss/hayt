@@ -1216,86 +1216,6 @@ struct Launcher: View {
                     .animation(.easeInOut(duration: 0.18), value: confirmPlayRedstone)
                 }
 
-                if s.showsMeshPullInviteBanner {
-                    Panel {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 8) {
-                                Label("Help test Compute Mesh-Pull on M1 / M2", systemImage: "cpu")
-                                    .font(.headline)
-                                    .foregroundStyle(spiceGlow)
-                                Spacer()
-                                Button("Not now") { s.dismissMeshPullInvite() }
-                                    .buttonStyle(.borderless)
-                                    .foregroundStyle(.secondary)
-                                    .font(.caption)
-                            }
-                            Text("M1 and M2 GPUs emulate mesh shaders in software. Hayt now includes an opt-in compute mesh-pull mode that may boost FPS, kept off by default until community results confirm it. Enabling it applies the tested flags, pre-warms shaders once, and adds a 1-click button on your session report to post results as a GitHub issue.")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            HStack(spacing: 10) {
-                                Button("Enable & Pre-warm") {
-                                    s.enableMeshPullTest()
-                                }
-                                .buttonStyle(.borderedProminent)
-                                Button("Not now") {
-                                    s.dismissMeshPullInvite()
-                                }
-                                .buttonStyle(.bordered)
-                            }
-                        }
-                    }
-                } else if s.showsMeshPullActiveBanner {
-                    Panel {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 8) {
-                                Label("Compute Mesh-Pull test active", systemImage: "cpu")
-                                    .font(.headline)
-                                    .foregroundStyle(ibad)
-                                TelemetryChip(text: (s.settings.meshPullStep?.shortLabel ?? (s.settings.meshPullMode ?? "all").uppercased()), tint: ibad)
-                                Spacer()
-                                Button("Turn Off") {
-                                    s.disableMeshPullTest()
-                                }
-                                .buttonStyle(.bordered)
-                            }
-                            Text("Start on Full; if 16 GB swaps try 256 MiB, or step down to Safe full / Depth only if you see any visual glitch.")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            HStack(spacing: 8) {
-                                ForEach(Settings.MeshPullStep.allCases) { step in
-                                    let isActive = s.settings.meshPullStep == step
-                                    if isActive {
-                                        Button(step.shortLabel) {
-                                            s.selectMeshPullStep(step)
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                    } else {
-                                        Button(step.shortLabel) {
-                                            s.selectMeshPullStep(step)
-                                        }
-                                        .buttonStyle(.bordered)
-                                    }
-                                }
-                            }
-                            HStack(spacing: 10) {
-                                Button {
-                                    if let issue = s.settings.problem(root: root) { s.error = issue }
-                                    else {
-                                        s.startBenchmark()
-                                        if s.running { navigate(to: .session) }
-                                    }
-                                } label: {
-                                    Label("Benchmark (FG Off)", systemImage: "stopwatch")
-                                }
-                                .buttonStyle(SecondaryCapsule())
-                                .disabled(memBlocked || gated)
-                            }
-                        }
-                    }
-                }
-
                 if s.showsMetalWatchPostSessionBanner, let report = s.readyBenchmarkReport {
                     Panel {
                         VStack(alignment: .leading, spacing: 10) {
@@ -1339,13 +1259,6 @@ struct Launcher: View {
                                     text: "GPU errors: \(report.gpuErrorsMax)",
                                     tint: report.gpuErrorsMax == 0 ? ibad : .red
                                 )
-                                if let mp = report.meshPull {
-                                    TelemetryChip(
-                                        text: mp.compactBadge,
-                                        icon: "cpu",
-                                        tint: mp.totalDropped == 0 ? ibad : .red
-                                    )
-                                }
                             }
                             Text(
                                 report.frameGenMode.isEnabled
@@ -1356,23 +1269,7 @@ struct Launcher: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                             HStack(spacing: 10) {
-                                if report.meshPull != nil, let issueURL = report.meshPullIssueURL() {
-                                    Button {
-                                        NSWorkspace.shared.open(issueURL)
-                                    } label: {
-                                        Label("Post Mesh-Pull Result on GitHub ↗", systemImage: "arrow.up.right.square")
-                                    }
-                                    .buttonStyle(Primary())
-                                    if let url = report.submitURL() {
-                                        Button {
-                                            s.markMetalWatchSubmitted(for: report)
-                                            NSWorkspace.shared.open(url)
-                                        } label: {
-                                            Label("Submit to MetalWatch ↗", systemImage: "arrow.up.right.square")
-                                        }
-                                        .buttonStyle(SecondaryCapsule())
-                                    }
-                                } else if let url = report.submitURL() {
+                                if let url = report.submitURL() {
                                     Button {
                                         s.markMetalWatchSubmitted(for: report)
                                         NSWorkspace.shared.open(url)
@@ -1679,30 +1576,13 @@ struct Launcher: View {
                             }
                             TelemetryChip(text: "Thermal \(report.telemetry.peakThermalLevel) (\(TelemetrySnapshot.thermalLabel(report.telemetry.peakThermalLevel)))", icon: "thermometer.medium")
                             TelemetryChip(text: "GPU errors: \(report.gpuErrorsMax)", tint: report.gpuErrorsMax == 0 ? ibad : .red)
-                            if let mp = report.meshPull {
-                                TelemetryChip(text: mp.compactBadge, icon: "cpu", tint: mp.totalDropped == 0 ? ibad : .red)
-                            }
                         }
                         Text(report.hardware.oneLine)
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                         HStack(spacing: 10) {
-                            if report.meshPull != nil, let issueURL = report.meshPullIssueURL() {
-                                Button {
-                                    NSWorkspace.shared.open(issueURL)
-                                } label: {
-                                    Label("Post Mesh-Pull Result on GitHub ↗", systemImage: "arrow.up.right.square")
-                                }.buttonStyle(.borderedProminent)
-                                if let url = report.submitURL() {
-                                    Button {
-                                        s.markMetalWatchSubmitted(for: report)
-                                        NSWorkspace.shared.open(url)
-                                    } label: {
-                                        Label("Submit to MetalWatch ↗", systemImage: "arrow.up.right.square")
-                                    }.buttonStyle(.bordered)
-                                }
-                            } else if let url = report.submitURL() {
+                            if let url = report.submitURL() {
                                 Button {
                                     s.markMetalWatchSubmitted(for: report)
                                     NSWorkspace.shared.open(url)
