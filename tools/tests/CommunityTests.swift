@@ -305,6 +305,15 @@ struct CommunityTests {
         let nfParsed = SwitchLine.parseDetailed("HAYT_NOFENCE='1'")
         precondition(nfParsed.switches == ["HAYT_NOFENCE": "1"] && nfParsed.skipped.isEmpty)
 
+        // Mesh-pull switches are recognized directly and remapped from foreign prefixes.
+        let mpParsed = SwitchLine.parseDetailed("HAYT_METAL_MESH_PULL=all HAYT_METAL_PULL_LEAN=reads")
+        precondition(mpParsed.switches["HAYT_METAL_MESH_PULL"] == "all")
+        precondition(mpParsed.switches["HAYT_METAL_PULL_LEAN"] == "reads")
+        precondition(mpParsed.skipped.isEmpty, "unexpected skipped keys: \(mpParsed.skipped)")
+        let mpRemapped = SwitchLine.parseDetailed("OTHER_METAL_MESH_PULL=all")
+        precondition(mpRemapped.switches["HAYT_METAL_MESH_PULL"] == "all")
+        precondition(mpRemapped.remapped["OTHER_METAL_MESH_PULL"] == "HAYT_METAL_MESH_PULL")
+
         print("Community tests passed")
     }
 }

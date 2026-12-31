@@ -401,7 +401,7 @@ struct LauncherTests {
         for opt in proGraphics {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
-        precondition(advancedExperimental.count == 9, "expected 9 curated advanced switches, got \(advancedExperimental.count)")
+        precondition(advancedExperimental.count == 10, "expected 10 curated advanced switches, got \(advancedExperimental.count)")
         for opt in advancedExperimental {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
@@ -892,6 +892,50 @@ struct LauncherTests {
         precondition(!nfSet.isNoFenceEnabled)
         precondition(nfSet.environment["HAYT_NOFENCE"] == nil, "disabled nofence must be omitted from env")
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence)")
+        // 26. Compute mesh-pull opt-in detection, companion flags, and zero-leak off state
+        let savedApple7Or8 = Settings.isApple7Or8
+        Settings.isApple7Or8 = true
+        precondition(Settings.isApple7Or8)
+        Settings.isApple7Or8 = false
+        precondition(!Settings.isApple7Or8)
+        Settings.isApple7Or8 = savedApple7Or8
+
+        var mpSet = Settings(exe: exe.path, folder: temp.path)
+        let mpKeys = [
+            "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN",
+            "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_AB",
+            "HAYT_METAL_MESH_PULL_MB",
+        ]
+        let baseEnv = mpSet.environment
+        for k in mpKeys {
+            precondition(baseEnv[k] == nil, "mesh-pull key \(k) leaked into default environment")
+        }
+        precondition(!mpSet.isMeshPullEnabled && mpSet.meshPullMode == nil)
+
+        mpSet.setMeshPullTestEnabled(true)
+        precondition(mpSet.isMeshPullEnabled && mpSet.meshPullMode == "all")
+        let mpOnEnv = mpSet.environment
+        precondition(mpOnEnv["HAYT_METAL_MESH_PULL"] == "all")
+        precondition(mpOnEnv["HAYT_METAL_MESH_PULL_MORE"] == "clip,linked")
+        precondition(mpOnEnv["HAYT_METAL_PULL_LEAN"] == "reads")
+        precondition(mpOnEnv["HAYT_METAL_PULL_ONE_ENC"] == "1")
+
+        // Explicit extra overrides take precedence over companion defaults.
+        mpSet.extra["HAYT_METAL_PULL_ONE_ENC"] = "0"
+        mpSet.extra["HAYT_METAL_MESH_PULL_MB"] = "256"
+        let mpOverrideEnv = mpSet.environment
+        precondition(mpOverrideEnv["HAYT_METAL_PULL_ONE_ENC"] == "0")
+        precondition(mpOverrideEnv["HAYT_METAL_MESH_PULL_MB"] == "256")
+
+        mpSet.extra.removeValue(forKey: "HAYT_METAL_PULL_ONE_ENC")
+        mpSet.extra.removeValue(forKey: "HAYT_METAL_MESH_PULL_MB")
+        mpSet.setMeshPullTestEnabled(false)
+        precondition(!mpSet.isMeshPullEnabled && mpSet.meshPullMode == nil)
+        let mpOffEnv = mpSet.environment
+        for k in mpKeys {
+            precondition(mpOffEnv[k] == nil, "mesh-pull key \(k) remained after turning off")
+        }
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull)")
     }
 }

@@ -42,7 +42,7 @@ struct Option: Identifiable {
         case "HAYT_FPS_CAP": "Uncapped (default)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
         case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES", "HAYT_NOFENCE": "Off (default)"
-        case "HAYT_METAL_RECT_VERTEX": "Off (default)"
+        case "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_MESH_PULL": "Off (default)"
         case "HAYT_DIRECT_TEXTURES", "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS", "HAYT_METAL_BOUNDS": "Automatic (default)"
         default: "Default"
         }
@@ -408,6 +408,11 @@ let advancedExperimental = [
     Option("NOFENCE", "Volumetric-light read-only UAV loads (experimental)", "1:On|0:Off",
            "Off by default (experimental). Re-annotates pre-write heap UAV texture loads in volumetric-light compute passes as read-only views to avoid AGX texture fences and register spilling.",
            detail: "Targets 32 volumetric-light gather compute shaders. Turning it On triggers a one-time shader pre-warm.",
+           badges: [.experimental, .retranslatesShaders]),
+    Option("METAL_MESH_PULL", "Compute mesh-pull (M1/M2 test)",
+           "all:On — All mesh passes (M1/M2 test)|depth:On — Depth & shadow passes only",
+           "Off by default (experimental, M1/M2 Apple 7–8). Replaces emulated mesh shaders with compute + vertex-pull.",
+           detail: "Designed for M1/M2 Macs without dedicated mesh shader hardware. Turning it On automatically applies the tested companion flags (clip+linked, lean vertex reads, single compute encoder) and triggers a one-time shader pre-warm. Leave Off on M3/M4/M5 (which have hardware mesh shaders).",
            badges: [.experimental, .retranslatesShaders])
 ]
 let compute = [Option("COMPUTE_PACK", "Compute helpers of your shader folder"), Option("BVH_BRANCH", "Traversal mode", "2:Previous|3:Standard|4:Experimental")]
@@ -916,6 +921,28 @@ struct Settings: Codable {
         extra.removeValue(forKey: "HAYT_NOFENCE")
     }
 
+    /// Whether this Mac uses Apple GPU family 7 or 8 (M1/M2), which emulate mesh shaders
+    /// and are the target hardware for opt-in compute mesh-pull testing.
+    /// Mutable so launcher unit tests can exercise both Apple 7/8 and Apple 9+ paths.
+    static var isApple7Or8 = MTLCreateSystemDefaultDevice().map { device in
+        let hasApple7 = MTLGPUFamily(rawValue: 1007).map(device.supportsFamily) ?? false
+        let hasApple9 = MTLGPUFamily(rawValue: 1009).map(device.supportsFamily) ?? false
+        return hasApple7 && !hasApple9
+    } ?? false
+
+    var meshPullMode: String? {
+        let raw = (values["HAYT_METAL_MESH_PULL"] ?? extra["HAYT_METAL_MESH_PULL"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return ["all", "depth", "1"].contains(raw) ? raw : nil
+    }
+
+    var isMeshPullEnabled: Bool { meshPullMode != nil }
+
+    mutating func setMeshPullTestEnabled(_ enabled: Bool, mode: String = "all") {
+        values["HAYT_METAL_MESH_PULL"] = enabled ? mode : nil
+        extra.removeValue(forKey: "HAYT_METAL_MESH_PULL")
+    }
+
     /// The Upscaler choices listed: omit whichever option is already shown as the default entry.
     var upscalerChoices: [(String, String)] {
         Self.fsrDefaultOnChip
@@ -1122,6 +1149,18 @@ struct Settings: Codable {
         }
         if !isNoFenceEnabled {
             result.removeValue(forKey: "HAYT_NOFENCE")
+        }
+        if let mode = meshPullMode {
+            result["HAYT_METAL_MESH_PULL"] = mode
+            for (k, v) in [
+                ("HAYT_METAL_MESH_PULL_MORE", "clip,linked"),
+                ("HAYT_METAL_PULL_LEAN", "reads"),
+                ("HAYT_METAL_PULL_ONE_ENC", "1"),
+            ] where (result[k] ?? "").isEmpty {
+                result[k] = v
+            }
+        } else {
+            result.removeValue(forKey: "HAYT_METAL_MESH_PULL")
         }
         return result
     }

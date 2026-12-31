@@ -582,6 +582,21 @@ fn warm_stamp(dir: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
             key.update(t.as_bytes());
         }
     }
+    if std::env::var("HAYT_METAL_MESH_PULL")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "all" | "depth"))
+    {
+        key.update(b"\0mesh-pull");
+        for name in [
+            "HAYT_METAL_MESH_PULL",
+            "HAYT_METAL_MESH_PULL_MORE",
+            "HAYT_METAL_PULL_LEAN",
+        ] {
+            key.update(&[0]);
+            if let Some(value) = std::env::var_os(name) {
+                key.update(value.as_encoded_bytes());
+            }
+        }
+    }
     key.update(b"air-direct");
     Some(dir.join(format!("warm-v3-{}.done", key.finalize().to_hex())))
 }

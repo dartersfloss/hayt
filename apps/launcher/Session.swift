@@ -339,6 +339,7 @@ final class Session: ObservableObject {
     @Published var metalWatchSubmittedKey = ""
     @Published var metalWatchDismissedKey = ""
     @Published var acknowledgedShaderHashes: [String] = []
+    @Published var meshPullInviteDismissed = false
     @Published var prewarmState: PrewarmGateState = .idle
     @Published var prewarmMode = "auto"
     @Published var prewarmHasEarlyPipelines = false
@@ -395,6 +396,40 @@ final class Session: ObservableObject {
             acknowledgedShaderHashes.removeFirst(acknowledgedShaderHashes.count - 32)
         }
         defaults.set(acknowledgedShaderHashes, forKey: acknowledgedShaderHashesDefaultsKey)
+    }
+
+    private var meshPullInviteDismissedDefaultsKey: String {
+        profile.isolated ? "\(profile.key).meshPullInviteDismissed" : "meshPullInviteDismissed"
+    }
+
+    /// True on Apple GPU family 7 or 8 (M1/M2) Macs targeted for opt-in compute mesh-pull testing.
+    var isApple7Or8: Bool {
+        if let fam = effectiveConfig?.host.gpu_family, fam > 0 {
+            return fam >= 7 && fam <= 8
+        }
+        return Settings.isApple7Or8
+    }
+
+    var showsMeshPullInviteBanner: Bool {
+        isApple7Or8 && !needsSetup && !running && !settingUp && !settings.exe.isEmpty
+            && !settings.isMeshPullEnabled && !meshPullInviteDismissed
+    }
+
+    var showsMeshPullActiveBanner: Bool {
+        !needsSetup && !running && !settingUp && !settings.exe.isEmpty && settings.isMeshPullEnabled
+    }
+
+    func enableMeshPullTest(mode: String = "all") {
+        settings.setMeshPullTestEnabled(true, mode: mode)
+    }
+
+    func disableMeshPullTest() {
+        settings.setMeshPullTestEnabled(false)
+    }
+
+    func dismissMeshPullInvite() {
+        meshPullInviteDismissed = true
+        defaults.set(true, forKey: meshPullInviteDismissedDefaultsKey)
     }
 
     var currentMetalWatchKey: String {
@@ -539,6 +574,7 @@ final class Session: ObservableObject {
         metalWatchSubmittedKey = defaults.string(forKey: profile.isolated ? "\(profile.key).metalWatchSubmittedKey" : "metalWatchSubmittedKey") ?? ""
         metalWatchDismissedKey = defaults.string(forKey: profile.isolated ? "\(profile.key).metalWatchDismissedKey" : "metalWatchDismissedKey") ?? ""
         acknowledgedShaderHashes = defaults.stringArray(forKey: profile.isolated ? "\(profile.key).acknowledgedShaderHashes" : "hayt.acknowledgedShaderHashes") ?? []
+        meshPullInviteDismissed = defaults.bool(forKey: meshPullInviteDismissedDefaultsKey)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let detected = BuildMeta.detect(root: root)
             DispatchQueue.main.async {

@@ -413,6 +413,64 @@ struct BenchmarkReportTests {
         precondition(rvReport.rectVertex?.compactBadge == "Rect-Vertex: made=2 · skipped=1 · err=1")
         precondition(rvReport.markdown.contains("- **Rectangle Vertex Path:** active (made=2, skipped=1, errors=1)"))
 
+        // 13. Compute mesh-pull telemetry parsing & pre-filled GitHub issue URL
+        precondition(m3Warm.meshPull == nil, "non-mesh-pull report must leave meshPull nil")
+        let m1Hardware = BenchmarkHardware(
+            model: "MacBookPro17,1",
+            chip: "Apple M1",
+            gpuCores: 8,
+            ramGB: 16,
+            macOSVersion: "27.3.1",
+            macOSBuild: "26C91",
+            powerSource: "AC power"
+        )
+        let mpLog = """
+        hayt-run: profile=16gb-safe intent=11112222 effective=33334444 | console=series-s out=1280x720 up=metalfx/44% rays=0 fg=0 hdr=0 | host=apple7/16g/macos27/arm64-mast | overrides=4 fallbacks=0 warnings=0
+        2026-12-31T10:00:00.000Z INFO hayt_gpu::pipeline: HAYT_METAL_MESH_PULL enabled (adapted from earlier GPL-3.0-or-later projects; see NOTICE) mode="all" lean_reads=true clip=true linked=true
+        hayt_metal: shader cache /Users/tester/Library/Caches/hayt/metal-cache (compiler=metal4, 90 shards read, req_tpg=1)
+        hayt_metal: HAYT_METAL_MESH_PULL ring=384 MiB ahead=0 one_enc=1
+        2026-12-31T10:00:02.000Z INFO shaders from the cache and translated so far hits=3100 misses=1
+        \(summaryLine(sec: 10, fps: 22.0, frameMs: 45.4, gpuMs: 42.0))
+        hayt_metal: mesh-pull (5 s): draws=4100 groups=82000 peak=84.5/384 MiB dropped=0
+        \(summaryLine(sec: 15, fps: 24.0, frameMs: 41.7, gpuMs: 38.5))
+        hayt_metal: mesh-pull (5 s): draws=4900 groups=98000 peak=112.2/384 MiB dropped=2
+        """
+        let mpParsed = BenchmarkReport.parse(
+            logText: mpLog,
+            telemetry: sampleTelemetry(),
+            hardware: m1Hardware,
+            build: sampleBuild(),
+            benchmarkModeLaunch: true
+        )
+        guard case .ready(let mpReport) = mpParsed else {
+            fatalError("expected .ready mesh-pull report, got \(mpParsed)")
+        }
+        guard let mp = mpReport.meshPull else {
+            fatalError("expected non-nil meshPull summary")
+        }
+        precondition(mp.mode == "all", "expected mode=all, got \(String(describing: mp.mode))")
+        precondition(mp.ringCapacityMiB == 384, "expected ringCapacityMiB=384, got \(String(describing: mp.ringCapacityMiB))")
+        precondition(approx(mp.peakRingMiB ?? 0, 112.2), "expected peakRingMiB=112.2, got \(String(describing: mp.peakRingMiB))")
+        precondition(mp.totalDraws == 9000, "expected totalDraws=9000, got \(mp.totalDraws)")
+        precondition(mp.totalGroups == 180_000, "expected totalGroups=180000, got \(mp.totalGroups)")
+        precondition(mp.totalDropped == 2, "expected totalDropped=2, got \(mp.totalDropped)")
+        precondition(mp.windows == 2, "expected windows=2, got \(mp.windows)")
+        precondition(mpReport.markdown.contains("- **Compute Mesh-Pull:** active (mode=all, peak 112.2 / 384 MiB, draws=9000, dropped=2)"),
+                     "unexpected mesh-pull markdown: \(mpReport.markdown)")
+        precondition(!mpReport.markdown.contains("/Users/"), "user path leaked in mesh-pull markdown")
+
+        guard let issueURL = mpReport.meshPullIssueURL() else {
+            fatalError("expected valid meshPullIssueURL")
+        }
+        precondition(issueURL.absoluteString.hasPrefix("https://github.com/dartersfloss/hayt/issues/new?"))
+        precondition(issueURL.query?.contains("%2B") == true, "literal '+' must be percent-encoded as %2B in GitHub issue URL")
+        let issueItems = URLComponents(url: issueURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func iq(_ name: String) -> String? { issueItems.first(where: { $0.name == name })?.value }
+        precondition(iq("title")?.contains("[M1/M2 Mesh-Pull Test]") == true, "unexpected title: \(String(describing: iq("title")))")
+        precondition(iq("labels") == "mesh-pull,benchmark", "unexpected labels: \(String(describing: iq("labels")))")
+        precondition(iq("body")?.contains("Compute Mesh-Pull:") == true, "missing Compute Mesh-Pull line in issue body")
+        precondition(iq("body")?.contains("/Users/") == false, "user path leaked in issue body")
+
         print("BenchmarkReport tests passed")
     }
 }
