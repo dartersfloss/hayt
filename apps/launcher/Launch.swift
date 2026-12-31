@@ -1529,14 +1529,26 @@ struct Settings: Codable {
             && fm.fileExists(atPath: dir.appendingPathComponent("build/fsr412_native_1080").path)
     }
 
-    /// Whether the optional ARM64 FSR 4 v5.3 upscaler is ready: its Wine OR Mast bridge in the checkout and a v5.3 runtime folder.
+    /// Whether the optional ARM64 FSR 4 v5.3 upscaler is installed: its v5.3 runtime folder and a built Wine or Mast bridge.
+    /// Does not return false solely because `bridge/metal/*.h` was updated by a git pull — `hayt run` rebuilds stale bridges automatically.
     static func fsrInstalled(root: URL, runtime: URL? = nil) -> Bool {
         let fm = FileManager.default
         let runtime = runtime ?? fsrRuntime(root: root)
         let dir = "target/metal-arm64-fsr4"
-        // A bridge older than its sources is rebuilt by `hayt run`, so it does not count as installed.
-        func modified(_ url: URL) -> Date? { (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
         guard fsrIsV53(runtime) else { return false }
+        let hasWineBridge = fm.fileExists(atPath: root.appendingPathComponent("\(dir)/aarch64-windows/hayt_metal.dll").path)
+            && fm.fileExists(atPath: root.appendingPathComponent("\(dir)/aarch64-unix/hayt_metal.so").path)
+        let hasMastBridge = fm.fileExists(atPath: root.appendingPathComponent("\(dir)/mast-bridges/hayt-metal/libhayt_metal_mast.dylib").path)
+            && fm.fileExists(atPath: root.appendingPathComponent("\(dir)/mast-bridges/hayt-metal/bridge.conf").path)
+        return hasWineBridge || hasMastBridge
+    }
+
+    /// True when the installed FSR 4 bridge binary is older than its local bridge sources and will rebuild automatically on next launch.
+    static func fsrBridgeNeedsRebuild(root: URL, runtime: URL? = nil) -> Bool {
+        guard fsrInstalled(root: root, runtime: runtime) else { return false }
+        let fm = FileManager.default
+        let dir = "target/metal-arm64-fsr4"
+        func modified(_ url: URL) -> Date? { (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
         let built: Date
         if let dll = modified(root.appendingPathComponent("\(dir)/aarch64-windows/hayt_metal.dll")),
            let so = modified(root.appendingPathComponent("\(dir)/aarch64-unix/hayt_metal.so")) {
@@ -1550,24 +1562,25 @@ struct Settings: Codable {
         for source in ["tools/macos/build-metal-bridge.sh", "bridge/fsr4/build.sh",
                        "bridge/fsr4/simd_kernels.metal", "bridge/fsr4/simd_epilogue.h",
                        "bridge/fsr4/simd_kernels.py", "tools/metal/fg-projection/projected.h"] {
-            if let changed = modified(root.appendingPathComponent(source)), changed > built { return false }
+            if let changed = modified(root.appendingPathComponent(source)), changed > built { return true }
         }
-        for dir in [root.appendingPathComponent("bridge/metal"),
-                    root.appendingPathComponent("tools/metal/frame-replay")] {
-            let isBridge = dir.lastPathComponent == "metal"
-            for file in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
+        for sourceDir in [root.appendingPathComponent("bridge/metal"),
+                          root.appendingPathComponent("tools/metal/frame-replay")] {
+            let isBridge = sourceDir.lastPathComponent == "metal"
+            for file in (try? fm.contentsOfDirectory(atPath: sourceDir.path)) ?? [] {
                 let input = isBridge
                     ? file.hasSuffix(".h") || (file.hasPrefix("dualsense") && file.hasSuffix(".m"))
                     : file.hasSuffix("capture.h")
-                if input, let changed = modified(dir.appendingPathComponent(file)), changed > built { return false }
+                if input, let changed = modified(sourceDir.appendingPathComponent(file)), changed > built { return true }
             }
         }
-        return true
+        return false
     }
 
     /// True when v5.3 is not ready yet, but an older FSR 4 runtime (v4.7 or earlier) is present and must be updated.
     static func fsrNeedsUpdate(root: URL, runtime: URL? = nil, legacyDirs: [URL]? = nil) -> Bool {
-        guard !fsrInstalled(root: root, runtime: runtime) else { return false }
+        let resolvedRuntime = runtime ?? fsrRuntime(root: root)
+        guard !fsrIsV53(resolvedRuntime), !fsrInstalled(root: root, runtime: resolvedRuntime) else { return false }
         let fm = FileManager.default
         func hasLegacyRuntime(_ dir: URL) -> Bool {
             guard !fsrIsV53(dir) else { return false }

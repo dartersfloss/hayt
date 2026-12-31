@@ -1127,12 +1127,13 @@ struct Launcher: View {
                 let missingFSR = !s.fsrInstalled && !s.fsrNeedsUpdate
                 let missingRedstone = !s.redstoneInstalled
                 let installingOptional = s.settingUp && (s.setupKind == .fsr || s.setupKind == .redstone)
+                let fsrDefaultOnHost = (s.effectiveConfig?.host.gpu_family).map { $0 >= 9 } ?? Settings.fsrDefaultOnChip
                 if !s.fsrUpdateBlocksPlay && Settings.frameGeneration
                     && (installingOptional || (!s.running && !dismissedBaseUpgrades && (missingFSR || missingRedstone))) {
                     Panel {
                         VStack(alignment: .leading, spacing: 10) {
                             let bannerTitle: String = {
-                                if Settings.fsrDefaultOnChip {
+                                if fsrDefaultOnHost {
                                     if missingFSR && missingRedstone { return "Recommended upgrades: FSR 4 v5.3 & AMD Redstone" }
                                     return missingFSR ? "Recommended upgrade: FSR 4 v5.3" : "Recommended upgrade: AMD Redstone frame generation"
                                 }
@@ -1147,7 +1148,7 @@ struct Launcher: View {
                                     showSession: { navigate(to: .session) }
                                 )
                             } else {
-                                let bannerBody = Settings.fsrDefaultOnChip
+                                let bannerBody = fsrDefaultOnHost
                                     ? "Strongly recommended — now included and enabled by default on M3, M4, and M5 for sharper upscaling and smoother frame generation. Installs in seconds with no full Xcode needed, and MetalFX stays selectable in Graphics."
                                     : "Now included in Hayt’s base setup (takes seconds, no full Xcode needed). On M1/M2 MetalFX stays the default for best frame rate, and both become selectable in Graphics."
                                 Text(bannerBody)

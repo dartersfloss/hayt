@@ -223,6 +223,15 @@ struct LauncherTests {
         precondition(!Settings.fsrNeedsUpdate(root: repo, runtime: fakeFsrRuntime, legacyDirs: [fakeFsrV47]), "v5.3 install must clear fsrNeedsUpdate even if old v4.7 folder remains on disk")
         fsrGateSettings.values[upscaler.id] = nil
         precondition(!fsrGateSettings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrRuntime, legacyDirs: [fakeFsrV47]), "v5.3 install must unlock Play")
+        // Stale bridge headers after a git pull must NOT cause false FSR 4 missing/update prompts (hayt run rebuilds automatically).
+        let staleHeader = repo.appendingPathComponent("bridge/metal/bridge-pipelines.h")
+        try fm.createDirectory(at: staleHeader.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "// updated header\n".write(to: staleHeader, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: staleHeader.path)
+        precondition(Settings.fsrInstalled(root: repo, runtime: fakeFsrRuntime), "newer bridge/metal/*.h must not invalidate installed FSR 4 v5.3")
+        precondition(Settings.fsrBridgeNeedsRebuild(root: repo, runtime: fakeFsrRuntime), "stale bridge header must still be detectable via fsrBridgeNeedsRebuild")
+        precondition(!Settings.fsrNeedsUpdate(root: repo, runtime: fakeFsrRuntime, legacyDirs: [fakeFsrV47]), "stale bridge header + leftover v4.7 must not trigger fsrNeedsUpdate")
+        precondition(!fsrGateSettings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrRuntime, legacyDirs: [fakeFsrV47]), "stale bridge header + leftover v4.7 must not block Play")
         Settings.fsrDefaultOnChip = false
         var m1Settings = Settings(exe: exe.path, folder: temp.path)
         precondition(!m1Settings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "M1/M2 default MetalFX must not block Play on leftover legacy v4.7 folder")
