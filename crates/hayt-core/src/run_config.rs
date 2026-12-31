@@ -3222,7 +3222,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                 entries
                     .get("HAYT_FG_MULTIPLIER")
                     .and_then(|e| e.value.trim().parse::<u32>().ok())
-                    .filter(|m| matches!(m, 2 | 3 | 4))
+                    .filter(|m| matches!(m, 2..=4))
                     .unwrap_or(2)
             } else {
                 2

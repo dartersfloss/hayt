@@ -45,6 +45,7 @@ struct Cli {
     command: TopCommand,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum TopCommand {
     /// Launch a title under Native ARM64 Wine using a declarative profile & hardware policy.
