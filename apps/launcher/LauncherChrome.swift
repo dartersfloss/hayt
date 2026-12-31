@@ -536,9 +536,8 @@ struct HeaderMemoryBar: View {
     var body: some View {
         let est = config.memory_estimate
         let tint = est.map(memoryFitTint) ?? ibad
-        let hasAlert = memoryWarning != nil || (est?.overflowMB ?? 0) > 0 || memorySnapshot.pressure != .normal
 
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
                 Circle().fill(tint).frame(width: 8, height: 8)
                 Text(est?.fitHeadline(chipName: MacHardware.chipName, ramGB: config.host.ram_gb) ?? "Tuned for this Mac")
@@ -591,7 +590,7 @@ struct HeaderMemoryBar: View {
                     ? memorySnapshot.availableGB
                     : nil
                 MemoryRangeBar(estimate: est, tint: tint, availableGB: liveAvailGB)
-                    .frame(height: 9)
+                    .frame(height: 8)
 
                 HStack(spacing: 8) {
                     Text(String(format: "GPU limit: %.1f GB · Unified RAM: %d GB", est.effectiveBudgetGB, config.host.ram_gb))
@@ -629,23 +628,7 @@ struct HeaderMemoryBar: View {
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(basalt, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(
-                    LinearGradient(
-                        colors: hasAlert
-                            ? [tint.opacity(0.42), tint.opacity(0.22)]
-                            : [.white.opacity(0.10), .white.opacity(0.03)],
-                        startPoint: .top, endPoint: .bottom
-                    ),
-                    lineWidth: 1
-                )
-        )
-        .shadow(color: .black.opacity(0.20), radius: 8, x: 0, y: 3)
     }
 }
 
