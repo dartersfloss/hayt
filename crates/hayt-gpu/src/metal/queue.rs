@@ -717,10 +717,15 @@ fn note_present_on_submit(frame: u64) {
         return;
     }
     let last = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).last;
-    let t = stats_timing_on().then(std::time::Instant::now);
+    let timed = stats_timing_on();
+    let t = (timed || super::hitch_enabled()).then(std::time::Instant::now);
     super::memory::reap(frame, last);
     if let Some(t) = t {
-        REAP_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let ns = t.elapsed().as_nanos() as u64;
+        REAP_ALL_NS.fetch_add(ns, Ordering::Relaxed);
+        if timed {
+            REAP_NS.fetch_add(ns, Ordering::Relaxed);
+        }
     }
 }
 
@@ -764,12 +769,17 @@ pub(crate) fn present(
     {
         let depth = present_depth();
         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
-        let wait_start = (*pending >= depth && stats_timing_on()).then(std::time::Instant::now);
+        let timed = stats_timing_on();
+        let wait_start = (*pending >= depth && (timed || super::hitch_enabled())).then(std::time::Instant::now);
         while *pending >= depth {
             pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
         }
         if let Some(t) = wait_start {
-            PRESENT_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let ns = t.elapsed().as_nanos() as u64;
+            PRESENT_WAIT_ALL_NS.fetch_add(ns, Ordering::Relaxed);
+            if timed {
+                PRESENT_WAIT_NS.fetch_add(ns, Ordering::Relaxed);
+            }
         }
         *pending += 1;
     }
@@ -1252,6 +1262,7 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     workers();
     maybe_promote_execute_thread();
     let timed = stats_timing_on();
+    let sync_timed = hitch_or_stats_timing_on();
     if timed {
         EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
     }
@@ -1269,10 +1280,14 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     if let Some(t) = t_sub {
         SUB_DRAIN_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
-    let t_sync = timed.then(std::time::Instant::now);
+    let t_sync = sync_timed.then(std::time::Instant::now);
     crate::descriptor::sync_heaps();
     if let Some(t) = t_sync {
-        SYNC_HEAPS_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let ns = t.elapsed().as_nanos() as u64;
+        SYNC_ALL_NS.fetch_add(ns, Ordering::Relaxed);
+        if timed {
+            SYNC_HEAPS_NS.fetch_add(ns, Ordering::Relaxed);
+        }
     }
     let t_sub2 = timed.then(std::time::Instant::now);
     let need_resync = super::memory::drain_subsumed_wraps();
@@ -1280,10 +1295,14 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
         SUB_DRAIN_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     if need_resync {
-        let t_sync2 = timed.then(std::time::Instant::now);
+        let t_sync2 = sync_timed.then(std::time::Instant::now);
         crate::descriptor::sync_heaps();
         if let Some(t) = t_sync2 {
-            SYNC_HEAPS_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let ns = t.elapsed().as_nanos() as u64;
+            SYNC_ALL_NS.fetch_add(ns, Ordering::Relaxed);
+            if timed {
+                SYNC_HEAPS_NS.fetch_add(ns, Ordering::Relaxed);
+            }
         }
     }
     let t_shadow = timed.then(std::time::Instant::now);
@@ -1308,6 +1327,10 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
 pub(crate) fn stats_timing_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("HAYT_METAL_STATS").is_some_and(|v| v != "0"))
+}
+
+fn hitch_or_stats_timing_on() -> bool {
+    stats_timing_on() || super::hitch_enabled()
 }
 
 /// Per-phase CPU time and count accumulators gated behind [`stats_timing_on`].
@@ -1370,12 +1393,36 @@ pub(crate) fn take_phase_stats(frames: f64) -> PhaseStats {
 
 /// CPU time in [`upload_viewed`] (ns).
 static UPLOAD_NS: AtomicU64 = AtomicU64::new(0);
-/// The same, never reset: for a long frame's line (`HAYT_METAL_HITCH_MS`).
+/// Monotonic per-phase accumulators (ns), never reset: for a long frame's line (`HAYT_METAL_HITCH_MS`).
 static UPLOAD_ALL_NS: AtomicU64 = AtomicU64::new(0);
+static SYNC_ALL_NS: AtomicU64 = AtomicU64::new(0);
+static REAP_ALL_NS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_WAIT_ALL_NS: AtomicU64 = AtomicU64::new(0);
+static SUBMIT_WAIT_ALL_NS: AtomicU64 = AtomicU64::new(0);
 
 /// [`UPLOAD_ALL_NS`].
 pub(crate) fn upload_all_ns() -> u64 {
     UPLOAD_ALL_NS.load(Ordering::Relaxed)
+}
+
+/// [`SYNC_ALL_NS`].
+pub(crate) fn sync_all_ns() -> u64 {
+    SYNC_ALL_NS.load(Ordering::Relaxed)
+}
+
+/// [`REAP_ALL_NS`].
+pub(crate) fn reap_all_ns() -> u64 {
+    REAP_ALL_NS.load(Ordering::Relaxed)
+}
+
+/// [`PRESENT_WAIT_ALL_NS`].
+pub(crate) fn present_wait_all_ns() -> u64 {
+    PRESENT_WAIT_ALL_NS.load(Ordering::Relaxed)
+}
+
+/// [`SUBMIT_WAIT_ALL_NS`].
+pub(crate) fn submit_wait_all_ns() -> u64 {
+    SUBMIT_WAIT_ALL_NS.load(Ordering::Relaxed)
 }
 
 /// The CPU time spent bringing viewed textures up to date since the last call.
@@ -1554,12 +1601,17 @@ fn workers() {
             loop {
                 let job = {
                     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
-                    let wait_start = (q.is_empty() && stats_timing_on()).then(std::time::Instant::now);
+                    let timed = stats_timing_on();
+                    let wait_start = (q.is_empty() && (timed || super::hitch_enabled())).then(std::time::Instant::now);
                     while q.is_empty() {
                         q = SUBMIT_CV.wait(q).unwrap_or_else(|e| e.into_inner());
                     }
                     if let Some(t) = wait_start {
-                        SUBMIT_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        let ns = t.elapsed().as_nanos() as u64;
+                        SUBMIT_WAIT_ALL_NS.fetch_add(ns, Ordering::Relaxed);
+                        if timed {
+                            SUBMIT_WAIT_NS.fetch_add(ns, Ordering::Relaxed);
+                        }
                     }
                     let first = q.pop_front().unwrap();
                     // When uploads carry GPU-ordered patches (or `HAYT_METAL_LATE_ENTRIES`),
