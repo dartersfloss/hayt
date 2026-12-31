@@ -193,12 +193,28 @@ static int rt_index_enabled(void)
     return enabled;
 }
 
-static inline RTIndexBuffer rt_index_buffer(uint64_t handle)
+static inline RTIndexBuffer rt_index_dst_buffer(uint64_t handle)
 {
     __unsafe_unretained id<MTLBuffer> b = OBJ(handle);
     __unsafe_unretained id<MTLHeap> heap = b.heap;
     // The bridge's automatic heap may hold several independent live buffers.
     if (heap && (heap.type != MTLHeapTypeAutomatic || b.isAliasable)) return (RTIndexBuffer){0};
+    return (RTIndexBuffer){b.gpuAddress, b.length};
+}
+
+static inline RTIndexBuffer rt_index_src_buffer(uint64_t handle)
+{
+    __unsafe_unretained id<MTLBuffer> b = OBJ(handle);
+    __unsafe_unretained id<MTLHeap> heap = b.heap;
+    // Read-only source buffers may live on a HAYT_DIRECT_TEXTURES placement slab
+    // (one whole buffer per slab at offset 0; Metal reports isAliasable=YES on placement heaps).
+    if (heap) {
+        if (heap.type == MTLHeapTypePlacement && [heap.label isEqualToString:@"direct textures"]
+            && b.heapOffset == 0 && b.length == heap.size) {
+            return (RTIndexBuffer){b.gpuAddress, b.length};
+        }
+        if (heap.type != MTLHeapTypeAutomatic || b.isAliasable) return (RTIndexBuffer){0};
+    }
     return (RTIndexBuffer){b.gpuAddress, b.length};
 }
 
@@ -209,7 +225,7 @@ static __attribute__((noinline)) RTIndexPlan rt_index_batch(const uint64_t *w, u
     RTIndexTile tiles[RT_INDEX_JOBS];
     if (!ptr || !gpu || cap > UINT64_MAX - gpu || *used > cap || cap - *used < 48)
         return (RTIndexPlan){0};
-    RTIndexPlan p = rt_index_plan(w, words, rt_index_buffer(w[4]), tiles, rt_index_buffer);
+    RTIndexPlan p = rt_index_plan(w, words, rt_index_dst_buffer(w[4]), tiles, rt_index_src_buffer);
     if (!p.jobs) return p;
     size_t bytes = p.groups * sizeof(*tiles);
     // Stay in this submission's upload buffer; never allocate a spill for batching.

@@ -162,6 +162,15 @@ cat > "$tmp/check.m" <<'OBJC'
 #include <stdlib.h>
 #include <string.h>
 #include <mach/mach_time.h>
+#define HAYT_HAVE_RT_DIAG 1
+enum { K_RT_DECODE = 32 };
+static id<MTLDevice> device;
+#define OBJ(h) ((__bridge id)(void *)(uintptr_t)(h))
+static uint64_t mtl4_tlab_push(uint8_t *p, uint64_t g, size_t c, size_t *u, const void *s, size_t n, NSMutableArray *r, NSMutableArray **v)
+{
+    (void)p; (void)g; (void)c; (void)u; (void)s; (void)n; (void)r; (void)v;
+    return 0;
+}
 #include "rt-index-batch.h"
 
 static int cmp_double(const void *a, const void *b)
@@ -544,6 +553,33 @@ int main(int argc, const char **argv)
 
         check_packed_parity(gpu, queue, scalar_packed);
 
+        // Placement heap filter: "direct textures" slabs are allowed as read-only src only.
+        device = gpu;
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.type = MTLHeapTypePlacement;
+        hd.storageMode = MTLStorageModeShared;
+        hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+        hd.size = 65536;
+        id<MTLHeap> dt_heap = [gpu newHeapWithDescriptor:hd];
+        dt_heap.label = @"direct textures";
+        id<MTLBuffer> dt_buf = [dt_heap newBufferWithLength:65536
+            options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked offset:0];
+        assert(dt_buf != nil);
+        uint64_t dt_h = (uint64_t)(uintptr_t)(__bridge void *)dt_buf;
+        RTIndexBuffer src_ok = rt_index_src_buffer(dt_h);
+        RTIndexBuffer dst_no = rt_index_dst_buffer(dt_h);
+        assert(src_ok.base == dt_buf.gpuAddress && src_ok.bytes == dt_buf.length);
+        assert(dst_no.base == 0 && dst_no.bytes == 0);
+
+        id<MTLHeap> other_heap = [gpu newHeapWithDescriptor:hd];
+        other_heap.label = @"alias pool";
+        id<MTLBuffer> other_buf = [other_heap newBufferWithLength:65536
+            options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked offset:0];
+        assert(other_buf != nil);
+        uint64_t other_h = (uint64_t)(uintptr_t)(__bridge void *)other_buf;
+        assert(rt_index_src_buffer(other_h).base == 0);
+        assert(rt_index_dst_buffer(other_h).base == 0);
+
         if (argc == 2 && !strcmp(argv[1], "--bench")) {
             run_gpu_bench(gpu, queue, slib);
         }
@@ -551,7 +587,7 @@ int main(int argc, const char **argv)
 }
 OBJC
 
-clang -fobjc-arc -O2 -Wall -Wextra -Werror -I"$root/bridge/metal" "$tmp/check.m" \
+clang -fobjc-arc -O2 -Wall -Wextra -Werror -Wno-unused-function -I"$root/bridge/metal" "$tmp/check.m" \
     -framework Foundation -framework Metal -o "$tmp/check"
 if [ "$run_bench" -eq 1 ]; then
     "$tmp/check" --bench
