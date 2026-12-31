@@ -616,12 +616,19 @@ pub struct SessionLogSummary {
     pub guest_crash_exception: Option<String>,
     pub ir_misses_total: Option<u32>,
     pub gameplay_windows: u32,
+    pub active_gameplay_windows: u32,
     pub hitches_total: u32,
     pub worst_frame_ms: Option<u32>,
     pub worst_gameplay_frame_ms: Option<u32>,
     pub stutter_windows: u32,
     pub pipeline_skips_total: u32,
     pub pipeline_skip_windows: u32,
+    pub gameplay_fps_median: Option<f64>,
+    pub gameplay_gpu_ms_median: Option<f64>,
+    pub redstone_ane_active: bool,
+    pub redstone_ane_untested: bool,
+    pub redstone_ane_fallbacks: u32,
+    pub redstone_ane_busy_total: u32,
     pub snap_markers: Vec<SnapMarker>,
 }
 
@@ -664,6 +671,8 @@ pub fn parse_session_log(
         exit_code,
         ..Default::default()
     };
+    let mut fps_samples: Vec<f64> = Vec::new();
+    let mut gpu_ms_samples: Vec<f64> = Vec::new();
 
     for raw_line in clean_log.lines() {
         let line = raw_line.trim();
@@ -714,6 +723,17 @@ pub fn parse_session_log(
                 s.hitches_total = s.hitches_total.saturating_add(h);
             }
             let gpu_ms = extract_f64_kv(line, "gpu_ms=").or_else(|| extract_f64_kv(line, "gpu="));
+            if gpu_ms.is_some_and(|g| g >= 5.0) {
+                s.active_gameplay_windows = s.active_gameplay_windows.saturating_add(1);
+                if let Some(fps) = extract_f64_kv(line, "fps=")
+                    && fps > 0.0
+                {
+                    fps_samples.push(fps);
+                }
+                if let Some(gms) = gpu_ms {
+                    gpu_ms_samples.push(gms);
+                }
+            }
             if let Some(w) = extract_u32_kv(line, "worst_ms=") {
                 s.worst_frame_ms = Some(s.worst_frame_ms.map_or(w, |cur| cur.max(w)));
                 if gpu_ms.is_some_and(|g| g >= 5.0) {
@@ -771,7 +791,30 @@ pub fn parse_session_log(
         {
             s.shader_cache_error = true;
         }
+        if lower.contains("are on the neural engine") {
+            s.redstone_ane_active = true;
+        }
+        if lower.contains("stay on the graphics chip")
+            && (lower.contains("not tested")
+                || lower.contains("another chip")
+                || lower.contains("not there"))
+        {
+            s.redstone_ane_untested = true;
+        }
+        if lower.contains("computes on the graphics chip again") {
+            s.redstone_ane_fallbacks = s.redstone_ane_fallbacks.saturating_add(1);
+        }
+        if lower.contains("redstone paced fg")
+            && lower.contains("sk=[")
+            && let Some(busy) = extract_u32_kv(line, "busy=")
+        {
+            s.redstone_ane_busy_total = s.redstone_ane_busy_total.saturating_add(busy);
+        }
         if lower.contains("redstone")
+            && !lower.contains("falling back to gpu redstone")
+            && !lower.contains("stay on the graphics chip")
+            && !lower.contains("computes on the graphics chip again")
+            && !lower.contains("previously failed verification")
             && (lower.contains("failed")
                 || lower.contains("error")
                 || lower.contains("timeout")
@@ -821,7 +864,22 @@ pub fn parse_session_log(
         }
     }
 
+    s.gameplay_fps_median = median_f64(&mut fps_samples);
+    s.gameplay_gpu_ms_median = median_f64(&mut gpu_ms_samples);
     s
+}
+
+fn median_f64(vals: &mut [f64]) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let mid = vals.len() / 2;
+    if vals.len() % 2 == 1 {
+        Some(vals[mid])
+    } else {
+        Some((vals[mid - 1] + vals[mid]) * 0.5)
+    }
 }
 
 fn extract_u32_kv(line: &str, prefix: &str) -> Option<u32> {
@@ -1177,6 +1235,13 @@ pub fn analyze_session(
     }
 
     // Rule 3: AMD Redstone FG init/runtime failure
+    let mut tip_candidates: Vec<TroubleshootCandidate> = Vec::new();
+    let fg_is_redstone = resolved
+        .get("HAYT_METALFX_FG")
+        .trim()
+        .eq_ignore_ascii_case("redstone");
+    let ane_enabled = !matches!(resolved.get("HAYT_REDSTONE_NEURAL").trim(), "" | "0" | "off");
+
     if log_summary.redstone_error {
         findings.push(DiagnosisFinding {
             id: "redstone-error".to_owned(),
@@ -1201,6 +1266,105 @@ pub fn analyze_session(
             confirmation_prompt: None,
             changed_since_last_good: false,
             pinpointed: true,
+        });
+    }
+
+    // Rule 3a: ANE models missing / untested for active resolution or macOS build
+    if ane_enabled && log_summary.redstone_ane_untested && !log_summary.redstone_ane_active {
+        findings.push(DiagnosisFinding {
+            id: "redstone-ane-untested".to_owned(),
+            severity: FindingSeverity::Tip,
+            title: "AMD Redstone Neural Engine models were not verified for this resolution/macOS build".to_owned(),
+            detail: "Redstone stayed on GPU because neural/<WxH>/redstone.json lacked a passing test for this chip and macOS build. Launch via `hayt run` (which auto-prepares models) or run `sh bridge/redstone/neural.sh <redstone-dir> --size <WxH> --seconds 3 --fps 30 --record`.".to_owned(),
+            rule: "log:redstone-ane-untested".to_owned(),
+        });
+    }
+
+    // Rule 3b: ANE repeated late fallbacks or busy cascades -> surgical rollback to GPU Redstone
+    if log_summary.redstone_ane_fallbacks >= 2
+        || (ane_enabled && log_summary.redstone_ane_busy_total >= 10)
+    {
+        findings.push(DiagnosisFinding {
+            id: "redstone-ane-fallback".to_owned(),
+            severity: FindingSeverity::Warning,
+            title: format!(
+                "AMD Redstone Neural Engine fell back to GPU ({} fallback(s), busy={})",
+                log_summary.redstone_ane_fallbacks, log_summary.redstone_ane_busy_total
+            ),
+            detail: "Disable ANE offload (HAYT_REDSTONE_NEURAL=0 / --fg-ane off) to run Redstone optical flow directly on the GPU while keeping AMD Redstone FG active.".to_owned(),
+            rule: "log:redstone-ane-fallback".to_owned(),
+        });
+        let mut ov = BTreeMap::new();
+        ov.insert("HAYT_REDSTONE_NEURAL".to_owned(), "0".to_owned());
+        push_pinpointed(TroubleshootCandidate {
+            id: "redstone-ane-to-gpu".to_owned(),
+            title: "Keep AMD Redstone on GPU (--fg-ane off / HAYT_REDSTONE_NEURAL=0)".to_owned(),
+            reason: "Avoids repeated ANE late/busy fallbacks without disabling AMD Redstone FG."
+                .to_owned(),
+            env_overrides: ov,
+            cli_flags: Vec::new(),
+            safe_mode: SafeMode::Off,
+            cache_bypass: false,
+            rebuilds_shaders: false,
+            requires_confirmation: false,
+            confirmation_prompt: None,
+            changed_since_last_good: false,
+            pinpointed: true,
+        });
+    }
+
+    // Rule 3c: GPU-bound Apple 9+ Redstone session -> recommend ANE worker offload (non-pinpointed tip)
+    // Only consider active gameplay windows (gpu_ms >= 5.0, matching #147's loading-screen filter).
+    if fg_is_redstone
+        && !ane_enabled
+        && resolved.host.gpu_family >= 9
+        && log_summary.active_gameplay_windows >= 3
+        && let Some(fps) = log_summary.gameplay_fps_median
+        && let Some(gpu_ms) = log_summary.gameplay_gpu_ms_median
+        && gpu_ms >= 25.0
+        && fps <= 38.0
+    {
+        findings.push(DiagnosisFinding {
+            id: "suggest-redstone-ane".to_owned(),
+            severity: FindingSeverity::Tip,
+            title: format!(
+                "GPU-bound with AMD Redstone (~{fps:.1} fps, {gpu_ms:.1} ms GPU): try Neural Engine offload"
+            ),
+            detail: "Pass `--fg-ane worker` (or select ANE Worker in the Launcher) to offload Redstone optical-flow and blend networks to the Apple Neural Engine (~23 MB isolated worker, lower host GPU memory on Apple 9/10 Macs, automatic GPU fallback in high-FPS scenes).".to_owned(),
+            rule: "perf:suggest-redstone-ane".to_owned(),
+        });
+        let mut ov = BTreeMap::new();
+        ov.insert("HAYT_REDSTONE_NEURAL".to_owned(), "worker".to_owned());
+        tip_candidates.push(TroubleshootCandidate {
+            id: "enable-redstone-ane-worker".to_owned(),
+            title: "Enable AMD Redstone Neural Engine worker (--fg-ane worker)".to_owned(),
+            reason: "Frees GPU time and host GPU fallback memory on GPU-bound Apple 9/10 sessions without rebuilding shaders.".to_owned(),
+            env_overrides: ov,
+            cli_flags: Vec::new(),
+            safe_mode: SafeMode::Off,
+            cache_bypass: false,
+            rebuilds_shaders: false,
+            requires_confirmation: false,
+            confirmation_prompt: None,
+            changed_since_last_good: false,
+            pinpointed: false,
+        });
+    }
+
+    // Rule 3d: High-FPS session with ANE fallbacks -> note GPU Redstone is faster
+    if ane_enabled
+        && log_summary.redstone_ane_fallbacks > 0
+        && let Some(fps) = log_summary.gameplay_fps_median
+        && fps >= 52.0
+    {
+        findings.push(DiagnosisFinding {
+            id: "redstone-ane-high-fps".to_owned(),
+            severity: FindingSeverity::Tip,
+            title: format!(
+                "High native frame rate (~{fps:.1} fps): GPU Redstone finishes faster than ANE"
+            ),
+            detail: "At 52+ native fps, GPU Redstone has lower latency than Core ML/ANE; consider `--fg-ane off` to avoid worker startup overhead.".to_owned(),
+            rule: "config:redstone-ane-high-fps".to_owned(),
         });
     }
 
@@ -1623,6 +1787,38 @@ pub fn analyze_session(
     let has_pinpointed = !candidates.is_empty();
 
     let mut soak_candidates: Vec<TroubleshootCandidate> = Vec::new();
+    if ane_enabled
+        && resolved.host.gpu_family >= 9
+        && symptom.is_none_or(|s| {
+            matches!(
+                s,
+                SymptomCategory::FrameGenOrHud
+                    | SymptomCategory::StutterOrPacing
+                    | SymptomCategory::MemoryOrOom
+            )
+        })
+        && !candidates
+            .iter()
+            .any(|c| c.env_overrides.get("HAYT_REDSTONE_NEURAL").map(String::as_str) == Some("0"))
+        && seen_candidate_ids.insert("redstone-ane".to_owned())
+    {
+        let mut ov = BTreeMap::new();
+        ov.insert("HAYT_REDSTONE_NEURAL".to_owned(), "0".to_owned());
+        soak_candidates.push(TroubleshootCandidate {
+            id: "redstone-ane".to_owned(),
+            title: "AMD Redstone Neural Engine offload (HAYT_REDSTONE_NEURAL=0)".to_owned(),
+            reason: "Disable ANE offload to run Redstone optical flow on the GPU if you see FG pacing hiccups or repeated ANE fallbacks.".to_owned(),
+            env_overrides: ov,
+            cli_flags: Vec::new(),
+            safe_mode: SafeMode::Off,
+            cache_bypass: false,
+            rebuilds_shaders: false,
+            requires_confirmation: false,
+            confirmation_prompt: None,
+            changed_since_last_good: false,
+            pinpointed: false,
+        });
+    }
     for soak in SOAKING_DEFAULTS {
         if !soak.applies_to(&resolved.host, resolved) {
             continue;
@@ -1706,8 +1902,15 @@ pub fn analyze_session(
     if unclear_failure {
         candidates.push(fast_safe);
         candidates.extend(soak_candidates);
+        candidates.extend(tip_candidates);
+        candidates.push(full_safe);
+    } else if auto_stutter || auto_pipeline_stalls || has_pinpointed {
+        candidates.extend(soak_candidates);
+        candidates.extend(tip_candidates);
+        candidates.push(fast_safe);
         candidates.push(full_safe);
     } else {
+        candidates.extend(tip_candidates);
         candidates.extend(soak_candidates);
         candidates.push(fast_safe);
         candidates.push(full_safe);
@@ -1856,6 +2059,18 @@ impl DiagnosisReport {
             }
             if self.log_summary.pipeline_skips_total > 0 {
                 out.push_str(&format!(" skipped={}", self.log_summary.pipeline_skips_total));
+            }
+            if let Some(fps) = self.log_summary.gameplay_fps_median {
+                out.push_str(&format!(" fps={fps:.1}"));
+            }
+            if let Some(gms) = self.log_summary.gameplay_gpu_ms_median {
+                out.push_str(&format!(" gpu={gms:.1}ms"));
+            }
+            if self.log_summary.redstone_ane_active {
+                out.push_str(" ane=active");
+            }
+            if self.log_summary.redstone_ane_fallbacks > 0 {
+                out.push_str(&format!(" ane_fb={}", self.log_summary.redstone_ane_fallbacks));
             }
             if !self.log_summary.snap_markers.is_empty() {
                 out.push_str(&format!(" snaps={}", self.log_summary.snap_markers.len()));
@@ -2048,6 +2263,34 @@ impl DiagnosisReport {
         out.push_str(&format!(
             "    \"pipeline_skip_windows\": {},\n",
             self.log_summary.pipeline_skip_windows
+        ));
+        out.push_str(&format!(
+            "    \"gameplay_fps_median\": {},\n",
+            self.log_summary
+                .gameplay_fps_median
+                .map_or_else(|| "null".to_owned(), |v| format!("{v:.2}"))
+        ));
+        out.push_str(&format!(
+            "    \"gameplay_gpu_ms_median\": {},\n",
+            self.log_summary
+                .gameplay_gpu_ms_median
+                .map_or_else(|| "null".to_owned(), |v| format!("{v:.2}"))
+        ));
+        out.push_str(&format!(
+            "    \"redstone_ane_active\": {},\n",
+            self.log_summary.redstone_ane_active
+        ));
+        out.push_str(&format!(
+            "    \"redstone_ane_untested\": {},\n",
+            self.log_summary.redstone_ane_untested
+        ));
+        out.push_str(&format!(
+            "    \"redstone_ane_fallbacks\": {},\n",
+            self.log_summary.redstone_ane_fallbacks
+        ));
+        out.push_str(&format!(
+            "    \"redstone_ane_busy_total\": {},\n",
+            self.log_summary.redstone_ane_busy_total
         ));
         out.push_str(&format!(
             "    \"snap_markers_count\": {}\n",
@@ -3178,5 +3421,131 @@ mod tests {
         );
         assert_eq!(m4_64_report.confidence, TriageConfidence::Clean);
         assert!(!m4_64_report.findings.iter().any(|f| f.id.starts_with("hardware-")));
+    }
+
+    #[test]
+    fn diagnose_suggests_redstone_ane_on_gpu_bound_apple9_and_pinpoints_fallbacks() {
+        let gpu_bound_log = "\
+            hayt_gpu::metal: metal frame summary frame=300 fps=30.00 frame_ms=33.3 gpu_ms=28.2 gpu_errors=0\n\
+            hayt_gpu::metal: metal frame summary frame=450 fps=30.00 frame_ms=33.3 gpu_ms=29.1 gpu_errors=0\n\
+            hayt_gpu::metal: metal frame summary frame=600 fps=29.90 frame_ms=33.4 gpu_ms=28.6 gpu_errors=0\n";
+        let mut rs_env = BTreeMap::new();
+        rs_env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        let mut host9 = sample_host(9, 64, WineRuntime::Arm64Mast);
+        host9.redstone_installed = true;
+        let resolved_gpu = resolve(&ResolveInput {
+            host: host9.clone(),
+            explicit_env: rs_env.clone(),
+            ..Default::default()
+        });
+        let rep = analyze_session(
+            gpu_bound_log,
+            None,
+            Some(0),
+            &resolved_gpu,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(rep.confidence, TriageConfidence::Clean);
+        assert!(rep.format_exit_banner().is_none());
+        assert!(rep.findings.iter().any(|f| f.rule == "perf:suggest-redstone-ane"));
+        assert_eq!(rep.candidates[0].id, "enable-redstone-ane-worker");
+        assert_eq!(
+            rep.candidates[0].env_overrides.get("HAYT_REDSTONE_NEURAL").map(String::as_str),
+            Some("worker")
+        );
+        assert!((rep.log_summary.gameplay_fps_median.unwrap() - 30.0).abs() < 0.05);
+        assert!((rep.log_summary.gameplay_gpu_ms_median.unwrap() - 28.6).abs() < 0.05);
+
+        // Must NOT suggest ANE on Apple 8 or high-FPS (60 fps / 12 ms GPU) or when ANE is already on.
+        let mut host8 = sample_host(8, 16, WineRuntime::Arm64Mast);
+        host8.redstone_installed = true;
+        let resolved_a8 = resolve(&ResolveInput {
+            host: host8,
+            explicit_env: rs_env.clone(),
+            ..Default::default()
+        });
+        let rep_a8 = analyze_session(
+            gpu_bound_log,
+            None,
+            Some(0),
+            &resolved_a8,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(!rep_a8.findings.iter().any(|f| f.rule == "perf:suggest-redstone-ane"));
+
+        let fast_log = "\
+            hayt_gpu::metal: metal frame summary frame=300 fps=60.00 frame_ms=16.7 gpu_ms=11.5 gpu_errors=0\n\
+            hayt_gpu::metal: metal frame summary frame=600 fps=60.00 frame_ms=16.7 gpu_ms=12.0 gpu_errors=0\n\
+            hayt_gpu::metal: metal frame summary frame=900 fps=59.90 frame_ms=16.7 gpu_ms=11.8 gpu_errors=0\n";
+        let rep_fast = analyze_session(
+            fast_log,
+            None,
+            Some(0),
+            &resolved_gpu,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(!rep_fast.findings.iter().any(|f| f.rule == "perf:suggest-redstone-ane"));
+
+        // Repeated ANE fallbacks pinpoint surgical rollback to GPU Redstone (not MetalFX).
+        let mut ane_env = rs_env.clone();
+        ane_env.insert("HAYT_REDSTONE_NEURAL".to_owned(), "worker".to_owned());
+        let resolved_ane = resolve(&ResolveInput {
+            host: host9.clone(),
+            explicit_env: ane_env,
+            ..Default::default()
+        });
+        let fb_log = "\
+            hayt_metal: AMD Redstone's networks for 1280x720 are on the Neural Engine, opened in 240 ms\n\
+            hayt_metal: AMD Redstone computes on the graphics chip again, for 5 s: late\n\
+            hayt_metal: AMD Redstone computes on the graphics chip again, for 10 s: late\n\
+            hayt_metal: Redstone paced FG (5 s): mult=2x avg_made=1.00 dropped_late=0 reals=80 sk=[drop=0 snap=0 prev=0 hitch=0 hud=0 busy=2 rst=0 fb=40]\n";
+        let rep_fb = analyze_session(
+            fb_log,
+            None,
+            Some(0),
+            &resolved_ane,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(rep_fb.confidence, TriageConfidence::Pinpointed);
+        assert!(rep_fb.log_summary.redstone_ane_active);
+        assert_eq!(rep_fb.log_summary.redstone_ane_fallbacks, 2);
+        assert_eq!(rep_fb.log_summary.redstone_ane_busy_total, 2);
+        assert!(!rep_fb.log_summary.redstone_error);
+        assert!(rep_fb.findings.iter().any(|f| f.rule == "log:redstone-ane-fallback"));
+        assert_eq!(rep_fb.candidates[0].id, "redstone-ane-to-gpu");
+        assert_eq!(
+            rep_fb.candidates[0].env_overrides.get("HAYT_REDSTONE_NEURAL").map(String::as_str),
+            Some("0")
+        );
+
+        // Untested ANE models emit log:redstone-ane-untested without false redstone-error.
+        let untested_log = "hayt_metal: AMD Redstone's networks for 1280x720 stay on the graphics chip: Setup has not tested the models yet\n";
+        let rep_untested = analyze_session(
+            untested_log,
+            None,
+            Some(0),
+            &resolved_ane,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            Some(SymptomCategory::FrameGenOrHud),
+            None,
+        );
+        assert!(rep_untested.log_summary.redstone_ane_untested);
+        assert!(!rep_untested.log_summary.redstone_error);
+        assert!(rep_untested.findings.iter().any(|f| f.rule == "log:redstone-ane-untested"));
+        assert!(rep_untested.candidates.iter().any(|c| c.id == "redstone-ane"));
+        assert!(rep_untested.format_json().contains("\"redstone_ane_untested\": true"));
     }
 }
