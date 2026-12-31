@@ -2983,10 +2983,10 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             for (key, val) in [
                 ("HAYT_METAL_RT", "0"),
                 ("HAYT_AMBIENT", "estimate"),
-                ("HAYT_AMBIENT_FLOOR", "0.22"),
+                ("HAYT_AMBIENT_FLOOR", "0.3"),
                 ("HAYT_AMBIENT_SETTLE", "800,12"),
                 ("HAYT_AMBIENT_REFLECT_FLOOR", "0.15"),
-                ("HAYT_AMBIENT_SKY", "0.36,0.01,0.4"),
+                ("HAYT_AMBIENT_SKY", "0.36,0.05,0.4"),
                 ("HAYT_ALPHA_LIGHT", "0"),
                 ("HAYT_RAY_SKIP", "activate,shadow"),
                 ("HAYT_METAL_AMBIENT_RECIP", "1"),
@@ -4583,6 +4583,33 @@ mod tests {
             assert_eq!(resolved.shader_option_bitmask(), base.shader_option_bitmask());
             assert_eq!(resolved.shader_hash(), base.shader_hash());
         }
+    }
+
+    #[test]
+    fn rays_off_ambient_defaults_match_gpu_standin() {
+        let base = resolve(&ResolveInput::default());
+        for gpu_family in [7u32, 8, 9, 10] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_RAYS".to_owned(), "0".to_owned());
+            let resolved = resolve(&ResolveInput {
+                host: HostCaps { gpu_family, ..HostCaps::default() },
+                explicit_env: env,
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_AMBIENT_FLOOR"), "0.3", "apple{gpu_family}");
+            assert_eq!(resolved.get("HAYT_AMBIENT_SKY"), "0.36,0.05,0.4", "apple{gpu_family}");
+            assert!(!resolved.has_conflicts(), "unexpected diagnostics: {:?}", resolved.diagnostics);
+        }
+        let mut custom = BTreeMap::new();
+        custom.insert("HAYT_RAYS".to_owned(), "0".to_owned());
+        custom.insert("HAYT_AMBIENT_FLOOR".to_owned(), "0.22".to_owned());
+        let overridden = resolve(&ResolveInput {
+            explicit_env: custom,
+            ..Default::default()
+        });
+        assert_eq!(overridden.get("HAYT_AMBIENT_FLOOR"), "0.22");
+        assert_eq!(overridden.get("HAYT_AMBIENT_SKY"), "0.36,0.05,0.4");
+        assert_eq!(overridden.shader_option_bitmask(), base.shader_option_bitmask());
     }
 
     #[test]
