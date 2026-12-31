@@ -164,6 +164,10 @@ struct EffectiveConfig: Decodable, Equatable {
     /// Plain-language descriptions of automatic Mac adjustments and setting conflicts
     /// suitable for display on the Play tab without raw `HAYT_*` switch jargon.
     var preflightNotes: [PreflightNote] {
+        preflightNotes(fixableKeys: [])
+    }
+
+    func preflightNotes(fixableKeys: Set<String> = []) -> [PreflightNote] {
         var notes: [PreflightNote] = []
         var seenGroups = Set<String>()
         var ruleByKey: [String: String] = [:]
@@ -192,10 +196,16 @@ struct EffectiveConfig: Decodable, Equatable {
                         text: "Ignored unrecognized custom switch “\(key)” (did you mean “\(suggestion)”?).",
                         isConflict: true
                     )
+                } else if fixableKeys.contains(key) {
+                    appendNote(
+                        id: "conflict:\(key)",
+                        text: "Ignored unrecognized custom switch “\(key)” — click Fix settings to remove it.",
+                        isConflict: true
+                    )
                 } else {
                     appendNote(
                         id: "conflict:\(key)",
-                        text: "Ignored unrecognized custom switch “\(key)” — remove it with Fix settings or in Advanced → Raw overrides.",
+                        text: "Ignored unrecognized environment variable “\(key)” from your shell — unset it before opening Hayt.",
                         isConflict: true
                     )
                 }
@@ -465,6 +475,7 @@ enum RunConfigBridge {
         }
         p.arguments = args
         var env = ProcessInfo.processInfo.environment
+        env.removeValue(forKey: "HAYT_LAUNCHER_PRESET")
         env["HAYT_REPO_ROOT"] = root.path
         p.environment = env
         let pipe = Pipe()
@@ -508,6 +519,7 @@ enum RunConfigBridge {
         args.append(exe)
         p.arguments = args
         var env = ProcessInfo.processInfo.environment
+        env.removeValue(forKey: "HAYT_LAUNCHER_PRESET")
         env["HAYT_REPO_ROOT"] = root.path
         p.environment = env
         let pipe = Pipe()

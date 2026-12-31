@@ -1923,7 +1923,7 @@ struct StickyLaunchBar: View {
             if s.settings.exe.isEmpty { return "Choose your game" }
             if memBlocked { return "Exceeds memory limit" }
             switch s.prewarmState {
-            case .coldPending(let secs): return "Shader prep starts in \(secs)s"
+            case .coldPending(let secs): return "Starter shaders prepare in \(secs)s"
             case .warming(let p):
                 let stepInfo = p?.stepInfo(mode: s.prewarmMode, hasEarlyPipelines: s.prewarmHasEarlyPipelines)
                     ?? ((s.prewarmMode == "pipelines" || (s.prewarmMode == "auto" && s.prewarmHasEarlyPipelines)) ? (1, 2) : nil)
@@ -1938,7 +1938,13 @@ struct StickyLaunchBar: View {
                     ? "Launching after prep · \(stepTag)\(stageText)"
                     : "\(stepTag)\(stageText)"
             case .failed: return "Shader prep failed"
-            case .checking, .warm, .idle: return "Ready to play"
+            case .checking, .warm, .idle:
+                if let cfg = s.effectiveConfig, !cfg.preflightNotes.isEmpty {
+                    return cfg.hasPreflightConflict
+                        ? "Ready to play · settings issue"
+                        : "Ready to play · settings adjusted"
+                }
+                return "Ready to play"
             }
         }()
         let subtitleLabel: String = {
@@ -1950,6 +1956,19 @@ struct StickyLaunchBar: View {
             }
             if s.needsSetup {
                 return "Complete one-time setup to configure and launch"
+            }
+            if !s.running && !s.settings.exe.isEmpty {
+                switch s.prewarmState {
+                case .coldPending:
+                    return "Starting soon so launch is smooth — new areas or effects may still stutter once on first visit."
+                case .warming(let prog):
+                    let detail = prog?.detailLine ?? "Scanning shader pack…"
+                    return "\(detail) · new areas may stutter once, then stay smooth"
+                case .failed(let msg):
+                    return msg
+                case .checking, .warm, .idle:
+                    break
+                }
             }
             return s.settings.recipeSummary(effective: s.effectiveConfig, fsrInstalled: s.fsrInstalled, redstoneInstalled: s.redstoneInstalled)
         }()
@@ -2032,6 +2051,32 @@ struct StickyLaunchBar: View {
                 }
             }
             Spacer()
+            if !s.running && !s.settingUp && !s.needsSetup && !s.settings.exe.isEmpty && !updateBlocked && !memBlocked {
+                switch s.prewarmState {
+                case .coldPending:
+                    Button("Prepare now") {
+                        s.startBackgroundPrewarm(fullSpeed: true)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                case .warming:
+                    if !s.launchAfterPrewarm {
+                        Button("Cancel") {
+                            s.cancelBackgroundPrewarm(resetToIdle: true)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                case .failed:
+                    Button("Retry") {
+                        s.startBackgroundPrewarm(fullSpeed: true)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                case .checking, .warm, .idle:
+                    EmptyView()
+                }
+            }
             HStack(spacing: 0) {
                 Button(action: onPrimaryAction) {
                     HStack(spacing: 7) {

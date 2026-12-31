@@ -1119,8 +1119,10 @@ struct LauncherTests {
         )
         precondition(pre26AndConflictCfg.hasPreflightConflict)
         precondition(pre26AndConflictCfg.preflightNotes.count == 2, "multi-key macos-pre26-no-mtl4 must collapse to 1 note + 1 conflict note: \(pre26AndConflictCfg.preflightNotes)")
-        let conflictNote = pre26AndConflictCfg.preflightNotes.first { $0.isConflict }
-        precondition(conflictNote != nil && conflictNote!.text.contains("HAYT_TYPO_KEY") && !conflictNote!.text.contains("--allow-var"))
+        let conflictNoteShell = pre26AndConflictCfg.preflightNotes(fixableKeys: []).first { $0.isConflict }
+        precondition(conflictNoteShell != nil && conflictNoteShell!.text.contains("HAYT_TYPO_KEY") && conflictNoteShell!.text.contains("shell") && !conflictNoteShell!.text.contains("Fix settings") && !conflictNoteShell!.text.contains("--allow-var"))
+        let conflictNoteFixable = pre26AndConflictCfg.preflightNotes(fixableKeys: ["HAYT_TYPO_KEY"]).first { $0.isConflict }
+        precondition(conflictNoteFixable != nil && conflictNoteFixable!.text.contains("Fix settings") && !conflictNoteFixable!.text.contains("--allow-var"))
         precondition(pre26AndConflictCfg.technicalPreflightLines.count == 3)
 
         // 28. Unified hardware-gated Experiment Card catalog & zero-leak incremental toggles
