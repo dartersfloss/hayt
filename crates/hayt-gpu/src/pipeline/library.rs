@@ -631,6 +631,9 @@ const METAL_PREBUILT_TAG_VARS: &[&str] = &[
     "HAYT_METAL_CONTENTION_RELIEF",
     "HAYT_METAL_ARCHIVE_WRITE",
     "HAYT_AIR_DIRECT",
+    "HAYT_METAL_MESH_PULL",
+    "HAYT_METAL_MESH_PULL_MORE",
+    "HAYT_METAL_PULL_LEAN",
 ];
 
 fn metal_prebuilt_tag_for(

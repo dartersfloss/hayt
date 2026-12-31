@@ -2091,6 +2091,9 @@ impl Prebuild {
         if crate::metal::on() {
             let mut state = metal::MetalPipeline::new_for_prebuild(&self.shaders, self.graphics.as_deref())
                 .ok_or_else(|| "Metal pipeline creation failed".to_owned())?;
+            if mesh_pull() && state.mesh {
+                drop(metal::PullPipeline::new(&self.shaders, self.graphics.as_deref(), &state));
+            }
             if let Some(device) = crate::metal::metal() {
                 for handle in [&mut state.handle, &mut state.depth] {
                     if *handle != 0 {

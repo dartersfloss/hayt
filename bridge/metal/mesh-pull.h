@@ -27,8 +27,8 @@ static u64 pull_ring_bytes(void)
     static u64 bytes = 0;
     if (!bytes) {
         const char *e = getenv("HAYT_METAL_MESH_PULL_MB");
-        if (e && e[0]) {
-            long mb = strtol(e, NULL, 10);
+        long mb = (e && e[0]) ? strtol(e, NULL, 10) : 0;
+        if (mb > 0) {
             if (mb < 16) mb = 16;
             if (mb > 2048) mb = 2048;
             bytes = (u64)mb << 20;
