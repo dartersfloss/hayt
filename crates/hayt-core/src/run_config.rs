@@ -1115,6 +1115,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_BENCH_DIR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_BENCHMARK_SUBMIT_URL", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PYTHON", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_MODS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_MODS_DIR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SHADERS_DIR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DATA_DIR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -4546,6 +4547,24 @@ mod tests {
             assert_eq!(resolved.warning_count(), 0);
             assert!(!resolved.has_conflicts());
             assert_eq!(resolved.shader_option_bitmask(), base.shader_option_bitmask());
+        }
+    }
+
+    #[test]
+    fn hayt_mods_is_registered_and_does_not_affect_shader_cache() {
+        let base = resolve(&ResolveInput::default());
+        for value in ["1", "on", "true", "0"] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_MODS".to_owned(), value.to_owned());
+            let resolved = resolve(&ResolveInput {
+                explicit_env: env,
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_MODS"), value);
+            assert_eq!(resolved.warning_count(), 0);
+            assert!(!resolved.has_conflicts());
+            assert_eq!(resolved.shader_option_bitmask(), base.shader_option_bitmask());
+            assert_eq!(resolved.shader_hash(), base.shader_hash());
         }
     }
 

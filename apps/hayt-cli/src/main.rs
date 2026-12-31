@@ -3702,6 +3702,7 @@ fn main() -> Result<ExitCode> {
                 let mut guest_env = mast_guest_env(&resolved, std::env::vars());
                 for key in [
                     "HAYT_TITLE_PROFILE",
+                    "HAYT_MODS_DIR",
                     "HAYT_SHADERS_DIR",
                     "HAYT_SHADER_REPLACE_DIR",
                 ] {
@@ -5085,6 +5086,37 @@ exit 1\n";
         assert_eq!(
             rewrite_mast_posix_path(outside.to_str().unwrap(), &game),
             None
+        );
+    }
+
+    #[test]
+    fn mast_guest_env_preserves_hayt_mods_and_maps_game_mods_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = workspace_root();
+        let game = tmp.path().join("game");
+        let mods = game.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("HAYT_MODS".to_owned(), "1".to_owned());
+        overrides.insert("HAYT_MODS_DIR".to_owned(), mods.to_str().unwrap().to_owned());
+        let resolved = resolve_cli_config(
+            &root,
+            "default",
+            Some("gpu=apple9,ram=64,macos=27,runtime=mast"),
+            None,
+            overrides,
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolved.warning_count(), 0);
+        assert!(!resolved.has_conflicts());
+        let guest_env = mast_guest_env(&resolved, []);
+        assert_eq!(guest_env.get("HAYT_MODS").map(String::as_str), Some("1"));
+        assert_eq!(
+            rewrite_mast_posix_path(guest_env.get("HAYT_MODS_DIR").unwrap(), &game).as_deref(),
+            Some(r"E:\mods")
         );
     }
 
