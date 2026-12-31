@@ -1629,10 +1629,18 @@ struct StickyLaunchBar: View {
             switch s.prewarmState {
             case .coldPending(let secs): return "Shader prep starts in \(secs)s"
             case .warming(let p):
-                let pct = p?.pct ?? 0
+                let stepInfo = p?.stepInfo(mode: s.prewarmMode, hasEarlyPipelines: s.prewarmHasEarlyPipelines)
+                    ?? ((s.prewarmMode == "pipelines" || (s.prewarmMode == "auto" && s.prewarmHasEarlyPipelines)) ? (1, 2) : nil)
+                let stepTag = stepInfo.map { "Step \($0.step)/\($0.total) · " } ?? ""
+                let stageText: String
+                if p?.stage == "pipelines" {
+                    stageText = (p?.total ?? 0) > 0 ? "Building pipelines (\(p?.pct ?? 0)%)" : "Indexing pipelines…"
+                } else {
+                    stageText = (p?.total ?? 0) > 0 ? "Preparing shaders (\(p?.pct ?? 0)%)" : "Preparing shaders…"
+                }
                 return s.launchAfterPrewarm
-                    ? "Launching after shader prep (\(pct)%)"
-                    : "Preparing shaders (\(pct)%)"
+                    ? "Launching after prep · \(stepTag)\(stageText)"
+                    : "\(stepTag)\(stageText)"
             case .failed: return "Shader prep failed"
             case .checking, .warm, .idle: return "Ready to play"
             }

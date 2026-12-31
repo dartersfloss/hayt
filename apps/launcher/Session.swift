@@ -338,6 +338,8 @@ final class Session: ObservableObject {
     @Published var metalWatchSubmittedKey = ""
     @Published var metalWatchDismissedKey = ""
     @Published var prewarmState: PrewarmGateState = .idle
+    @Published var prewarmMode = "auto"
+    @Published var prewarmHasEarlyPipelines = false
     @Published var prewarmModeLabel = "Shaders & Metal IR"
     @Published var launchAfterPrewarm = false
     @Published var dmg: URL?
@@ -784,6 +786,7 @@ final class Session: ObservableObject {
             )
             DispatchQueue.main.async {
                 guard let self, self.prewarmGeneration == gen, !self.running else { return }
+                self.prewarmHasEarlyPipelines = result?.has_early_pipelines ?? false
                 if result?.warm == true {
                     self.prewarmState = .warm
                 } else {
@@ -837,6 +840,7 @@ final class Session: ObservableObject {
         let startedFP = currentPrewarmFingerprint()
         prewarmLogTail = ""
         prewarmLineBuffer = ""
+        prewarmMode = mode
         switch mode {
         case "pipelines": prewarmModeLabel = "All pipelines"
         case "recent": prewarmModeLabel = "Recent pipelines"

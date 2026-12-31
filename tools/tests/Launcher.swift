@@ -829,6 +829,21 @@ struct LauncherTests {
         precondition(customSet.values["HAYT_FPS_CAP"] == "40", "restoreCustomSnapshot must preserve non-preset choices")
         precondition(customSet.values["HAYT_KEYMAP"] == "xbox")
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore)")
+        // 22. Multi-step prewarm progress labeling
+        let shProg = PrewarmProgress(stage: "shaders", done: 1200, total: 25000, pct: 5, elapsedSeconds: 9)
+        let shScan = PrewarmProgress(stage: "shaders", done: 0, total: 0, pct: 0, elapsedSeconds: 2)
+        let plIndex = PrewarmProgress(stage: "pipelines", done: 0, total: 0, pct: 0, elapsedSeconds: 4)
+        let plBuild = PrewarmProgress(stage: "pipelines", done: 50, total: 100, pct: 50, elapsedSeconds: 12)
+        precondition(shProg.stepInfo(mode: "auto", hasEarlyPipelines: false) == nil)
+        precondition(shProg.stepInfo(mode: "auto", hasEarlyPipelines: true).map { $0 == (1, 2) } == true)
+        precondition(plIndex.stepInfo(mode: "auto", hasEarlyPipelines: true).map { $0 == (2, 2) } == true)
+        precondition(plBuild.stepInfo(mode: "auto", hasEarlyPipelines: false).map { $0 == (2, 2) } == true)
+        precondition(shProg.stepInfo(mode: "pipelines", hasEarlyPipelines: false).map { $0 == (1, 2) } == true)
+        precondition(plBuild.stepInfo(mode: "pipelines", hasEarlyPipelines: false).map { $0 == (2, 2) } == true)
+        precondition(plBuild.stepInfo(mode: "recent", hasEarlyPipelines: true) == nil)
+        precondition(plIndex.detailLine == "Indexing pipelines… · 4s")
+        precondition(shScan.detailLine == "Scanning shaders… · 2s")
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps)")
     }
 }

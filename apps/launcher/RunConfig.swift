@@ -305,10 +305,27 @@ struct PrewarmProgress: Equatable {
         }
     }
 
+    func stepInfo(mode: String, hasEarlyPipelines: Bool) -> (step: Int, total: Int)? {
+        if mode == "recent" { return nil }
+        if mode == "pipelines" {
+            return (stage == "shaders" ? 1 : 2, 2)
+        }
+        if stage == "pipelines" || hasEarlyPipelines {
+            return (stage == "shaders" ? 1 : 2, 2)
+        }
+        return nil
+    }
+
     var detailLine: String {
         if stage == "done" { return "Cache ready." }
         if total <= 0 {
-            return elapsedSeconds > 0 ? "Indexing… · \(elapsedSeconds)s" : "Indexing…"
+            let label: String
+            switch stage {
+            case "pipelines": label = "Indexing pipelines…"
+            case "shaders": label = "Scanning shaders…"
+            default: label = "Indexing…"
+            }
+            return elapsedSeconds > 0 ? "\(label) · \(elapsedSeconds)s" : label
         }
         let fmt = NumberFormatter()
         fmt.numberStyle = .decimal

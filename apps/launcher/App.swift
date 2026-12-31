@@ -1811,12 +1811,22 @@ private struct PrewarmStatusCard: View {
                         .buttonStyle(SecondaryCapsule())
                     }
                 case .warming(let prog):
+                    let stepInfo = prog?.stepInfo(mode: s.prewarmMode, hasEarlyPipelines: s.prewarmHasEarlyPipelines)
+                        ?? ((s.prewarmMode == "pipelines" || (s.prewarmMode == "auto" && s.prewarmHasEarlyPipelines)) ? (1, 2) : nil)
                     HStack(spacing: 10) {
                         Image(systemName: "cpu")
                             .foregroundStyle(spiceGlow)
                         Text(prog?.stageTitle ?? "Preparing \(s.prewarmModeLabel)")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
+                        if let info = stepInfo {
+                            Text("Step \(info.step) of \(info.total)")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(spiceGlow)
+                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .background(spice.opacity(0.14), in: Capsule())
+                                .overlay(Capsule().stroke(spice.opacity(0.32), lineWidth: 0.75))
+                        }
                         Spacer()
                         if let p = prog, p.total > 0 {
                             Text("\(p.pct)%")
