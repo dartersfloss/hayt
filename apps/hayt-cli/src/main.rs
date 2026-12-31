@@ -267,6 +267,9 @@ enum TopCommand {
         /// Ignore saved workarounds from workarounds.toml during diagnosis.
         #[arg(long)]
         no_workarounds: bool,
+        /// Optional exit code from the session process (used by Launcher post-exit triage).
+        #[arg(long)]
+        exit_code: Option<i32>,
     },
 
     /// Trigger a local visual burst capture in a running `hayt run --snap` session.
@@ -2950,6 +2953,14 @@ fn post_run_diagnose_and_record(
         && !no_workarounds
         && summary.gpu_errors_max == 0
         && !summary.mtl4_halted
+        && !summary.mtl4_silent_stall
+        && summary.mtl4_queue_replaces == 0
+        && summary.handoff_gate_timeouts == 0
+        && !summary.fg_presenter_timed_out
+        && !summary.late_cb_max_ms.is_some_and(|ms| ms >= 2000)
+        && summary.guest_crash_exception.is_none()
+        && !summary.jetsam_sigkill
+        && !summary.headless_window_error
         && !summary.oom_detected
         && summary.hitches_total < 3
         && summary.stutter_windows < 3
@@ -2965,6 +2976,12 @@ fn post_run_diagnose_and_record(
     let failed = !status.success()
         || summary.gpu_errors_max > 0
         || summary.mtl4_halted
+        || summary.mtl4_silent_stall
+        || summary.handoff_gate_timeouts > 0
+        || summary.fg_presenter_timed_out
+        || summary.guest_crash_exception.is_some()
+        || summary.jetsam_sigkill
+        || summary.headless_window_error
         || summary.oom_detected
         || summary.access_revoked;
     if failed {
@@ -3056,6 +3073,7 @@ fn run_diagnose(
     confirmed_workaround: Option<&str>,
     snaps: bool,
     no_workarounds: bool,
+    exit_code: Option<i32>,
 ) -> Result<ExitCode> {
     let symptom = symptom_raw.map(SymptomCategory::parse).transpose()?;
     let kv = parse_kv_overrides(overrides)?;
@@ -3090,7 +3108,7 @@ fn run_diagnose(
     let report = analyze_session(
         &log_text,
         None,
-        None,
+        exit_code,
         &resolved,
         &health,
         &wf,
@@ -4132,6 +4150,7 @@ fn main() -> Result<ExitCode> {
             confirmed_workaround,
             snaps,
             no_workarounds,
+            exit_code,
         } => run_diagnose(
             &repo_root,
             log,
@@ -4145,6 +4164,7 @@ fn main() -> Result<ExitCode> {
             confirmed_workaround.as_deref(),
             snaps,
             no_workarounds,
+            exit_code,
         ),
         TopCommand::Snap {
             frames,
@@ -4185,6 +4205,7 @@ mod tests {
         for expected in [
             "default",
             "16gb-safe",
+            "air-thermal-steady",
             "max-fps-720p",
             "max-fps-1080p",
             "performance-1080p-rt",
@@ -5358,6 +5379,8 @@ TeamIdentifier=ABCDE12345
             "water",
             "--json",
             "--snaps",
+            "--exit-code",
+            "137",
         ])
         .unwrap();
         assert!(matches!(
@@ -5365,6 +5388,7 @@ TeamIdentifier=ABCDE12345
             TopCommand::Diagnose {
                 json: true,
                 snaps: true,
+                exit_code: Some(137),
                 ..
             }
         ));

@@ -240,6 +240,23 @@ static void mtl4_comp_mark(u64 serial)
     }
 }
 
+static void mtl4_comp_advance_to(u64 serial)
+{
+    os_unfair_lock_lock(&mtl4_comp_lock);
+    u64 head = atomic_load_explicit(&mtl4_comp_head, memory_order_relaxed);
+    if (serial > head) {
+        memset(mtl4_comp_done, 0, sizeof(mtl4_comp_done));
+        head = serial;
+        atomic_store_explicit(&mtl4_comp_head, head, memory_order_release);
+    }
+    os_unfair_lock_unlock(&mtl4_comp_lock);
+
+    if (completion_word && head > 0) {
+        u64 seen = atomic_load_explicit(completion_word, memory_order_relaxed);
+        while (seen < head && !atomic_compare_exchange_weak(completion_word, &seen, head)) {}
+    }
+}
+
 static u64 mtl4_safe_done_serial(void)
 {
     u64 ev_val = event ? event.signaledValue : 0ull;
@@ -277,6 +294,7 @@ static long mtl4_iogpu_err_code(NSError *err, int depth)
 }
 
 static void (*mtl4_detach_disp_residency_fn)(void) = NULL;
+static void (*mtl4_refresh_pres_ring_fn)(void) = NULL;
 static _Atomic int mtl4_residency_released = 0;
 
 static void mtl4_release_residency_on_halt(void)
@@ -590,7 +608,26 @@ static NTSTATUS wait_mtl4(struct wait_args *a)
             return 0;
         }
         u64 t0 = now_ns();
-        [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
+        u64 deadline_ns = t0 + a->timeout_ms * 1000000ull;
+        for (;;) {
+            if (atomic_load(&mtl4_gpu_halted)) {
+                a->done = last_serial;
+                return 0;
+            }
+            u64 cur_ev = event ? event.signaledValue : a->serial;
+            if (cur_ev >= a->serial) break;
+            u64 now = now_ns();
+            if (now >= deadline_ns && a->timeout_ms > 0) break;
+            u64 rem_ms = (now < deadline_ns) ? ((deadline_ns - now + 999999ull) / 1000000ull) : 0;
+            u64 slice_ms = rem_ms > 2000ull ? 2000ull : rem_ms;
+            [event waitUntilSignaledValue:a->serial timeoutMS:slice_ms];
+            if (event && event.signaledValue < a->serial) {
+                if (@available(macOS 26.0, *)) {
+                    mtl4_check_silent_stall(a->serial);
+                }
+            }
+            if (a->timeout_ms == 0 || (event && event.signaledValue >= a->serial)) break;
+        }
         static int early = -1;
         if (early < 0) {
             const char *e = getenv("HAYT_METAL_COMPLETION_EARLY");
@@ -603,7 +640,7 @@ static NTSTATUS wait_mtl4(struct wait_args *a)
             u64 limit = t0 + a->timeout_ms * 1000000ull;
             while (atomic_load(completion_word) < a->serial && now_ns() < limit) usleep(30);
         }
-        a->done = event.signaledValue;
+        a->done = event ? event.signaledValue : 0ull;
     }
     return 0;
 }

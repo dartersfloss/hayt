@@ -496,6 +496,68 @@ private func testRedstoneANEDiagnosisDecodingAndSuggestion() {
     expect(fbCand.primaryWorkaroundPair?.key == "HAYT_REDSTONE_NEURAL" && fbCand.primaryWorkaroundPair?.value == "0", "fallback candidate must expose HAYT_REDSTONE_NEURAL=0")
 }
 
+private func testMtl4QueueStallAndGuestCrashFieldsDecoding() {
+    let json = """
+    {
+      "confidence": "pinpointed",
+      "headline": "Pinpointed likely fix: Switch FG to Apple MetalFX (HAYT_METALFX_FG=1)",
+      "hayt_version": "0.3.0",
+      "git_short_sha": "27cc2f68",
+      "host_summary": "apple9/96g/macos27/arm64-mast",
+      "profile": "seriesx-1440p-pro-rt",
+      "manifest_line": "hayt-run: profile=seriesx-1440p-pro-rt",
+      "symptom": null,
+      "log_summary": {
+        "has_log": true,
+        "exit_code": 0,
+        "gpu_errors_max": 0,
+        "mtl4_halted": false,
+        "handoff_gate_timeouts": 5,
+        "fg_presenter_timed_out": true,
+        "late_cb_count": 3,
+        "late_cb_max_ms": 5520,
+        "mtl4_silent_stall": true,
+        "mtl4_queue_replaces": 2,
+        "access_revoked": false,
+        "oom_detected": false,
+        "jetsam_sigkill": true,
+        "thermal_pressure_max": 2,
+        "headless_window_error": true,
+        "shader_cache_error": false,
+        "redstone_error": false,
+        "mast_sigbus": false,
+        "guest_crash_exception": "0xc0000005",
+        "guest_crash_site": "title.dll+0x112233",
+        "guest_crash_null_write": true,
+        "ir_misses_total": 0,
+        "gameplay_windows": 100,
+        "snap_markers_count": 0
+      },
+      "findings": [],
+      "non_default_overrides": [],
+      "changed_since_last_good": [],
+      "candidates": [],
+      "snap_summary": null
+    }
+    """
+    let dto = try! TroubleshootBridge.decodeDiagnosis(Data(json.utf8))
+    expect(dto.shouldAutoSurface, "queue stall and guest crash must auto-surface")
+    expect(dto.log_summary.handoff_gate_timeouts == 5, "handoff_gate_timeouts mismatch")
+    expect(dto.log_summary.fg_presenter_timed_out == true, "fg_presenter_timed_out mismatch")
+    expect(dto.log_summary.late_cb_count == 3 && dto.log_summary.late_cb_max_ms == 5520, "late_cb fields mismatch")
+    expect(dto.log_summary.mtl4_silent_stall == true, "mtl4_silent_stall mismatch")
+    expect(dto.log_summary.mtl4_queue_replaces == 2, "mtl4_queue_replaces mismatch")
+    expect(dto.log_summary.jetsam_sigkill == true, "jetsam_sigkill mismatch")
+    expect(dto.log_summary.thermal_pressure_max == 2, "thermal_pressure_max mismatch")
+    expect(dto.log_summary.headless_window_error == true, "headless_window_error mismatch")
+    expect(dto.log_summary.guest_crash_site == "title.dll+0x112233", "guest_crash_site mismatch")
+    expect(dto.log_summary.guest_crash_null_write == true, "guest_crash_null_write mismatch")
+
+    let cleanExitCrashJSON = json.replacingOccurrences(of: "\"confidence\": \"pinpointed\"", with: "\"confidence\": \"clean\"")
+    let cleanExitCrash = try! TroubleshootBridge.decodeDiagnosis(Data(cleanExitCrashJSON.utf8))
+    expect(cleanExitCrash.shouldAutoSurface, "guest_crash_exception / handoff_gate_timeouts must auto-surface even with exit_code=0")
+}
+
 @main
 enum TroubleshootTestMain {
     static func main() {
@@ -506,6 +568,7 @@ enum TroubleshootTestMain {
         testStutterAndPipelineAutoSurface()
         testHardwareFitAdvisory()
         testRedstoneANEDiagnosisDecodingAndSuggestion()
+        testMtl4QueueStallAndGuestCrashFieldsDecoding()
         print("TroubleshootTests: PASS")
     }
 }

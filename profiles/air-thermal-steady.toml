@@ -1,0 +1,19 @@
+name = "air-thermal-steady"
+description = "Fanless MacBook Air thermal-steady Series S profile (720p FSR 4 Lite with MetalFX fallback, 20 FPS native cap, Redstone ANE worker on Apple 9+)"
+
+[intent]
+console = "series-s"
+output = "1280x720"
+upscaler = "fsr4"
+upscaler_mode = "balanced"
+frame_generation = true
+lighting = "0"
+crowd_density = "0.3"
+traffic_density = "0.3"
+draw_scale = "0.5"
+frame_rate = 20
+fg_ane = "worker"
+frame_budget = "adaptive"
+frame_budget_target_fps = 20
+frame_budget_min_pct = 50
+frame_budget_max_pct = 58

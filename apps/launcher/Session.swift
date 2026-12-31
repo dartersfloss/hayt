@@ -324,6 +324,7 @@ final class Session: ObservableObject {
     @Published var benchmarkReport: BenchmarkReportParseResult?
     @Published var benchmarkReportDismissed = false
     @Published var lastDiagnosis: DiagnosisReportDTO?
+    @Published var lastSessionExitCode: Int? = nil
     @Published var diagnosisDismissed = false
     @Published var workaroundsState: WorkaroundsStateDTO?
     @Published var snapArmed = false
@@ -1165,6 +1166,7 @@ final class Session: ObservableObject {
                 benchmarkReport = nil
                 benchmarkReportDismissed = false
                 lastDiagnosis = nil
+                lastSessionExitCode = nil
                 diagnosisDismissed = false
                 lastSnapStatus = nil
             } else {
@@ -1206,13 +1208,16 @@ final class Session: ObservableObject {
                         self.benchmarkReportDismissed = false
                         let diagProfile = self.settings.selectedProfile
                         let diagOverrides = self.settings.launchEnvironment(fsrInstalled: self.fsrInstalled)
+                        let exitCode = Int(proc.terminationStatus)
+                        self.lastSessionExitCode = exitCode
                         DispatchQueue.global(qos: .utility).async { [weak self] in
                             let diag = TroubleshootBridge.diagnose(
                                 root: root,
                                 logPath: logURL,
                                 profile: diagProfile,
                                 overrides: diagOverrides,
-                                includeSnaps: wasSnapArmed
+                                includeSnaps: wasSnapArmed,
+                                exitCode: exitCode
                             )
                             DispatchQueue.main.async {
                                 guard let self else { return }

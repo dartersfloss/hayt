@@ -40,12 +40,23 @@ struct DiagnosisLogSummaryDTO: Decodable, Equatable {
     let exit_code: Int?
     let gpu_errors_max: Int
     let mtl4_halted: Bool
+    let handoff_gate_timeouts: Int?
+    let fg_presenter_timed_out: Bool?
+    let late_cb_count: Int?
+    let late_cb_max_ms: Int?
+    let mtl4_silent_stall: Bool?
+    let mtl4_queue_replaces: Int?
     let access_revoked: Bool
     let oom_detected: Bool
+    let jetsam_sigkill: Bool?
+    let thermal_pressure_max: Int?
+    let headless_window_error: Bool?
     let shader_cache_error: Bool
     let redstone_error: Bool
     let mast_sigbus: Bool
     let guest_crash_exception: String?
+    let guest_crash_site: String?
+    let guest_crash_null_write: Bool?
     let ir_misses_total: Int?
     let gameplay_windows: Int
     let hitches_total: Int?
@@ -191,6 +202,13 @@ struct DiagnosisReportDTO: Decodable, Equatable {
             || confidence == "unclear"
             || log_summary.gpu_errors_max > 0
             || (log_summary.exit_code ?? 0) != 0
+            || (log_summary.handoff_gate_timeouts ?? 0) > 0
+            || (log_summary.fg_presenter_timed_out ?? false)
+            || (log_summary.mtl4_silent_stall ?? false)
+            || (log_summary.jetsam_sigkill ?? false)
+            || (log_summary.headless_window_error ?? false)
+            || (log_summary.thermal_pressure_max ?? 0) >= 2
+            || log_summary.guest_crash_exception != nil
             || (log_summary.hitches_total ?? 0) >= 3
             || (log_summary.stutter_windows ?? 0) >= 3
             || (log_summary.pipeline_skips_total ?? 0) >= 200
@@ -328,7 +346,8 @@ enum TroubleshootBridge {
         overrides: [String: String] = [:],
         symptom: TroubleshootSymptom? = nil,
         includeSnaps: Bool = false,
-        noWorkarounds: Bool = false
+        noWorkarounds: Bool = false,
+        exitCode: Int? = nil
     ) -> DiagnosisReportDTO? {
         var args = ["diagnose"]
         if let logPath {
@@ -347,6 +366,9 @@ enum TroubleshootBridge {
         if noWorkarounds {
             args.append("--no-workarounds")
         }
+        if let exitCode {
+            args += ["--exit-code", String(exitCode)]
+        }
         args.append("--json")
         guard let res = runCLI(root: root, args: args), res.status == 0, !res.stdout.isEmpty else {
             return nil
@@ -360,7 +382,8 @@ enum TroubleshootBridge {
         profile: String = "default",
         symptom: TroubleshootSymptom? = nil,
         confirmedWorkaround: String? = nil,
-        includeSnaps: Bool = false
+        includeSnaps: Bool = false,
+        exitCode: Int? = nil
     ) -> CleanRoomIssueDraft? {
         var args = ["diagnose"]
         if let logPath {
@@ -375,6 +398,9 @@ enum TroubleshootBridge {
         }
         if includeSnaps {
             args.append("--snaps")
+        }
+        if let exitCode {
+            args += ["--exit-code", String(exitCode)]
         }
         args.append("--issue")
         guard let res = runCLI(root: root, args: args), res.status == 0, !res.stdout.isEmpty else {

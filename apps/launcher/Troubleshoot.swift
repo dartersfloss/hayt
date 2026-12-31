@@ -113,8 +113,32 @@ struct PostExitTriageCard: View {
                 }
 
                 HStack(spacing: 10) {
-                    if report.findings.contains(where: { $0.id == "pipeline-compile-skips" }),
-                       !s.running, !s.settings.exe.isEmpty {
+                    let hasPipelineSkips = report.findings.contains(where: { $0.id == "pipeline-compile-skips" })
+                    let hasPinpointedPrimary = report.confidence == "pinpointed" && top != nil
+                    if hasPinpointedPrimary, let top, !s.running, !s.settings.exe.isEmpty {
+                        if top.isMastUpgradeAction {
+                            Button(top.title) { s.upgradeMast() }
+                                .buttonStyle(.borderedProminent)
+                        } else {
+                            Button("Retry: \(top.title)") {
+                                if top.requires_confirmation {
+                                    pendingConfirmCandidate = top
+                                } else {
+                                    s.startTroubleshoot(
+                                        options: top.toLaunchOptions(armSnap: false),
+                                        candidate: top
+                                    )
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        if hasPipelineSkips {
+                            Button("Prepare all pipelines") {
+                                s.startBackgroundPrewarm(fullSpeed: true, mode: "pipelines")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    } else if hasPipelineSkips, !s.running, !s.settings.exe.isEmpty {
                         Button("Prepare all pipelines") {
                             s.startBackgroundPrewarm(fullSpeed: true, mode: "pipelines")
                         }
@@ -710,6 +734,7 @@ struct TroubleshootPage: View {
         let overrides = s.settings.launchEnvironment(fsrInstalled: s.fsrInstalled)
         let symptom = selectedSymptom
         let root = rootURL
+        let exitCode = s.lastSessionExitCode
         DispatchQueue.global(qos: .userInitiated).async {
             let fresh = TroubleshootBridge.diagnose(
                 root: root,
@@ -717,7 +742,8 @@ struct TroubleshootPage: View {
                 profile: profile,
                 overrides: overrides,
                 symptom: symptom,
-                includeSnaps: true
+                includeSnaps: true,
+                exitCode: exitCode
             )
             DispatchQueue.main.async {
                 self.report = fresh
@@ -732,6 +758,7 @@ struct TroubleshootPage: View {
         let profile = s.settings.selectedProfile
         let symptom = selectedSymptom
         let root = rootURL
+        let exitCode = s.lastSessionExitCode
         DispatchQueue.global(qos: .userInitiated).async {
             let draft = TroubleshootBridge.issueDraft(
                 root: root,
@@ -739,7 +766,8 @@ struct TroubleshootPage: View {
                 profile: profile,
                 symptom: symptom,
                 confirmedWorkaround: confirmedWorkaround,
-                includeSnaps: true
+                includeSnaps: true,
+                exitCode: exitCode
             )
             DispatchQueue.main.async {
                 if let url = draft?.url {
@@ -754,6 +782,7 @@ struct TroubleshootPage: View {
         let profile = s.settings.selectedProfile
         let symptom = selectedSymptom
         let root = rootURL
+        let exitCode = s.lastSessionExitCode
         DispatchQueue.global(qos: .userInitiated).async {
             let draft = TroubleshootBridge.issueDraft(
                 root: root,
@@ -761,7 +790,8 @@ struct TroubleshootPage: View {
                 profile: profile,
                 symptom: symptom,
                 confirmedWorkaround: confirmedWorkaround,
-                includeSnaps: true
+                includeSnaps: true,
+                exitCode: exitCode
             )
             DispatchQueue.main.async {
                 if let draft {

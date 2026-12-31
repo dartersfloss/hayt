@@ -984,6 +984,20 @@ fn release_typed_ptr(
     }
 }
 
+/// Opt-in `HAYT_PIN_TABLES=1`: `mlock` hot non-sampler descriptor metadata slices.
+fn pin_tables_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("HAYT_PIN_TABLES")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "true" | "yes" | "on")
+        )
+    })
+}
+
 /// A title heap's Metal twin.
 pub(crate) struct MetalHeap {
     sampler: bool,
@@ -1060,6 +1074,8 @@ pub(crate) struct MetalHeap {
     /// Serializes cache-miss refreshes across recording threads.
     /// Never acquired while holding `slot_locks`, `structure_slots`, or `BUILDING`.
     structure_refresh: Mutex<()>,
+    /// Page-aligned metadata slices pinned via `HAYT_PIN_TABLES` and unlocked on drop.
+    pinned_ranges: Vec<(usize, usize)>,
     /// Leaf-locked snapshot of the latest refreshed `(top_gen, structure_epoch)` and `Kept` guards.
     structure_cache: RwLock<StructureRefreshCache>,
     /// Fast flag indicating whether `structure_cache.kept` is non-empty.
@@ -1289,7 +1305,11 @@ impl MetalHeap {
             } else {
                 Box::default()
             },
+            pinned_ranges: Vec::new(),
         };
+        if !sampler && pin_tables_enabled() {
+            heap.pin_hot_tables();
+        }
         if !sampler {
             // The null views shaders read where a slot holds no buffer view:
             // null raw views with a stand-in for typed accesses (a texture
@@ -1331,6 +1351,88 @@ impl MetalHeap {
             .get_or_insert_with(HashMap::new)
             .insert(Arc::as_ptr(&heap) as usize, Arc::downgrade(&heap));
         heap
+    }
+
+    /// Unlocks any hot metadata ranges pinned by `HAYT_PIN_TABLES`.
+    fn unpin_hot_tables(&mut self) {
+        for (addr, len) in self.pinned_ranges.drain(..) {
+            let (ok, status, err) = crate::metal::bridge::pin_memory_range(addr, len, true);
+            if !ok {
+                tracing::warn!(addr, len, status, err, "metal: munlock failed for descriptor metadata");
+            }
+        }
+    }
+
+    /// Pins hot non-sampler descriptor metadata slices via `mlock` (coalesced by 16 KiB page).
+    fn pin_hot_tables(&mut self) {
+        fn slice_span<T>(s: &[T]) -> Option<(usize, usize)> {
+            let len = std::mem::size_of_val(s);
+            if len == 0 {
+                None
+            } else {
+                Some((s.as_ptr() as usize, len))
+            }
+        }
+        const PAGE: usize = 16384;
+        let raw = [
+            slice_span(&self.keys),
+            slice_span(&self.slot_wrap_nulls),
+            slice_span(&self.slot_levels),
+            slice_span(&self.chunk_seen),
+            slice_span(&self.tex_bits),
+            slice_span(&self.special_bits),
+            slice_span(&self.deferred_forget_bits),
+            slice_span(&self.depth_bits),
+            slice_span(&self.texback_bits),
+            slice_span(&self.attached_bits),
+            slice_span(&self.typed_bits),
+            slice_span(&self.structure_bits),
+        ];
+        let mut ranges: Vec<(usize, usize)> = raw
+            .into_iter()
+            .flatten()
+            .map(|(addr, len)| {
+                let start = addr & !(PAGE - 1);
+                let end = (addr + len + PAGE - 1) & !(PAGE - 1);
+                (start, end)
+            })
+            .collect();
+        ranges.sort_unstable();
+        let mut coalesced: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            if let Some(last) = coalesced.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                coalesced.push((start, end));
+            }
+        }
+        let mut pinned_bytes = 0usize;
+        let mut failures = 0usize;
+        let mut first_err = 0u64;
+        for (start, end) in coalesced {
+            let len = end - start;
+            let (ok, _status, err) = crate::metal::bridge::pin_memory_range(start, len, false);
+            if ok {
+                self.pinned_ranges.push((start, len));
+                pinned_bytes += len;
+            } else {
+                if failures == 0 {
+                    first_err = err;
+                }
+                failures += 1;
+            }
+        }
+        let pinned_mib = pinned_bytes as f64 / (1024.0 * 1024.0);
+        tracing::info!(
+            count = self.count,
+            ranges = self.pinned_ranges.len(),
+            failures,
+            first_err,
+            pinned_mib = format_args!("{pinned_mib:.2}"),
+            "HAYT_PIN_TABLES: mlocked descriptor metadata tables"
+        );
     }
 
     /// A view heap's page table and view addresses (GPU addresses, the
@@ -4541,6 +4643,9 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> Option<crate::meta
 
 impl Drop for MetalHeap {
     fn drop(&mut self) {
+        if !self.pinned_ranges.is_empty() {
+            self.unpin_hot_tables();
+        }
         let self_addr = self as *const MetalHeap as usize;
         forget_missed_heap(self_addr);
         forget_late(self_addr);
