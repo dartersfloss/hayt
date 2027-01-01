@@ -1059,6 +1059,16 @@ static BOOL present_mtl4_body_impl(
     id<MTL4ArgumentTable> at_v = (id<MTL4ArgumentTable>)mtl4_at_pres_v;
     id<MTL4ArgumentTable> at_f = (id<MTL4ArgumentTable>)mtl4_at_pres_f;
     u64 frame_id = a->frame;
+#ifdef HAYT_PGO_GEN
+    if (frame_id >= 1200 && ((frame_id - 1200) % 1000) == 0) {
+        extern void __llvm_profile_set_filename(const char *name);
+        extern int __llvm_profile_write_file(void);
+        __llvm_profile_set_filename("/tmp/hayt-pgo/bridge/bridge.profraw");
+        int prc = __llvm_profile_write_file();
+        fprintf(stderr, "hayt_metal: flushed PGO bridge profile frame=%llu rc=%d\n",
+                (unsigned long long)frame_id, prc);
+    }
+#endif
 
     id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
     int filter = pipeline ? present_filter() : 0;
