@@ -357,7 +357,7 @@ When `HAYT_UPSCALER` or a custom render scale is applied without `HAYT_OUTPUT`, 
 | `HAYT_PROMPTS_ON_CONNECT` | on | With `auto` prompts, a pad that connects takes the prompts at once and keys take them back once every pad has gone for 30 polls; `0` waits for a button, stick or key |
 | `HAYT_PAD_ICONS` | | `playstation` draws PlayStation icons for a pad on Wine's XInput (a DualShock 4 there reads as an Xbox pad) |
 | `HAYT_NATIVE_PAD_ICONS` | | `xbox` keeps Xbox icons for a pad on the native route that is not a DualSense (an Xbox-layout pad that reports itself as a DualShock 4) |
-| `HAYT_DUALSENSE` | `0` | `1` reads one DualSense via Apple GameController while present (native Metal only) |
+| `HAYT_DUALSENSE` | `1` | `1` reads one DualSense via Apple GameController while present on Metal (default); set `0` to route all controllers through Wine |
 | `HAYT_DUALSENSE_FEEDBACK` | `1` | With native DualSense, `0` disables grip vibration and all trigger effects |
 | `HAYT_DUALSENSE_SPLIT` | `0` | Send low-frequency rumble to the left grip and high-frequency rumble to the right when both are available |
 | `HAYT_DUALSENSE_PULSES` | `0` | Preserve short grip vibrations between polls and during player startup. See [DualSense diagnostics](macos.md#dualsense-diagnostics) |

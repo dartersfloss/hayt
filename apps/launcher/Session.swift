@@ -325,7 +325,10 @@ final class Session: ObservableObject {
     @Published var benchmarkModeActive = false
     @Published var liveBenchmark: LiveBenchmarkStatus?
     @Published var benchmarkReport: BenchmarkReportParseResult?
+    @Published var matchedBaseline: BaselineSnapshot?
     @Published var benchmarkReportDismissed = false
+    private var baselineComparisonActive = false
+    private var pendingExperimentReport: BenchmarkReport?
     @Published var lastDiagnosis: DiagnosisReportDTO?
     @Published var lastSessionExitCode: Int? = nil
     @Published var diagnosisDismissed = false
@@ -1191,6 +1194,30 @@ final class Session: ObservableObject {
         start(benchmarkMode: true)
     }
 
+    func startBaselineComparison() {
+        guard !running else { return }
+        if let issue = settings.problem(root: root) { error = issue; return }
+        if needsSetup { error = "Missing components. See System for setup instructions."; return }
+        if mastUpgradeBlocksPlay {
+            error = "Mast \(Settings.recommendedMastVersion) or newer is required. Upgrade Mast before playing."
+            return
+        }
+        if fsrUpdateBlocksPlay {
+            error = "FSR 4 v5.3 update required. Reinstall FSR 4 in System, or switch Graphics → Upscaler to MetalFX temporal."
+            return
+        }
+        if isMemoryHardBlocked {
+            error = "This configuration exceeds your Mac’s GPU memory limit. Switch to a lower-memory profile, or enable Allow launches over memory limit in Advanced."
+            return
+        }
+        pendingExperimentReport = readyBenchmarkReport.flatMap { $0.hasActiveExperiments ? $0 : nil }
+        baselineComparisonActive = true
+        run(settings.process(root: root, bypassExperiments: true),
+            setup: false,
+            benchmarkMode: false,
+            isGameplaySession: true)
+    }
+
     func startTroubleshoot(options: TroubleshootLaunchOptions, candidate: TroubleshootCandidateDTO? = nil) {
         guard !running else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
@@ -1324,6 +1351,7 @@ final class Session: ObservableObject {
             }
             if isGameplaySession {
                 benchmarkReport = nil
+                matchedBaseline = nil
                 benchmarkReportDismissed = false
                 lastDiagnosis = nil
                 lastSessionExitCode = nil
@@ -1333,6 +1361,7 @@ final class Session: ObservableObject {
                 snapArmed = false
             }
             let wasSnapArmed = isGameplaySession && snapArmed
+            let wasBaselineComparison = isGameplaySession && baselineComparisonActive
             liveBenchmark = nil
             benchmarkModeActive = benchmarkMode
             telemetrySampler = nil
@@ -1348,6 +1377,7 @@ final class Session: ObservableObject {
                     self.refresh()
                     let wasCancelled = self.launchCancelledByUser
                     self.launchCancelledByUser = false
+                    self.baselineComparisonActive = false
                     if !wasCancelled, isGameplaySession, let sampler = self.telemetrySampler, let logURL = self.log {
                         self.acknowledgeFirstRunShaderNote()
                         let finalSnapshot = sampler.finish(rootPid: nil)
@@ -1359,14 +1389,37 @@ final class Session: ObservableObject {
                         let fullLog = (try? String(contentsOf: logURL, encoding: .utf8)) ?? self.output
                         let detectedBuild = BuildMeta.detect(root: root)
                         self.buildMeta = detectedBuild
-                        self.benchmarkReport = BenchmarkReport.parse(
+                        let parsed = BenchmarkReport.parse(
                             logText: fullLog,
                             telemetry: finalSnapshot,
                             hardware: BenchmarkHardware.current(),
                             build: detectedBuild,
                             benchmarkModeLaunch: self.benchmarkModeActive,
-                            launchedExperiments: self.settings.activeExperimentTags
+                            launchedExperiments: wasBaselineComparison ? [] : self.settings.activeExperimentTags
                         )
+                        if case .ready(let report) = parsed {
+                            if !report.hasActiveExperiments {
+                                let saved = BaselineStore.record(report)
+                                if let expReport = self.pendingExperimentReport,
+                                   let snap = saved ?? BaselineStore.matching(for: expReport),
+                                   snap.matchKey == expReport.baselineMatchKey {
+                                    self.benchmarkReport = .ready(expReport)
+                                    self.matchedBaseline = snap
+                                } else {
+                                    self.benchmarkReport = parsed
+                                    self.matchedBaseline = nil
+                                }
+                                self.pendingExperimentReport = nil
+                            } else {
+                                self.benchmarkReport = parsed
+                                self.matchedBaseline = BaselineStore.matching(for: report)
+                                self.pendingExperimentReport = nil
+                            }
+                        } else {
+                            self.benchmarkReport = parsed
+                            self.matchedBaseline = nil
+                            self.pendingExperimentReport = nil
+                        }
                         self.benchmarkReportDismissed = false
                         let diagProfile = self.settings.selectedProfile
                         let diagOverrides = self.settings.launchEnvironment(fsrInstalled: self.fsrInstalled)
