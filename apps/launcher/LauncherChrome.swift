@@ -478,6 +478,12 @@ struct MemoryFitCard: View {
                                         .foregroundStyle(spiceGlow)
                                 }
                             }
+                            Text("Estimate covers GPU/title memory against your Mac’s GPU limit. Activity Monitor’s total Memory Used also includes macOS, host/runtime overhead, and other open apps.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 2)
                         }
                     }
                     HStack(spacing: 10) {
@@ -738,7 +744,7 @@ struct MemoryRangeBar: View {
             tick.addLine(to: CGPoint(x: budgetX, y: h + 1))
             ctx.stroke(tick, with: .color(.white.opacity(0.9)), lineWidth: 1.8)
         }
-        .accessibilityLabel("Estimated memory \(estimate.rangeLabel)")
+        .accessibilityLabel("Estimated GPU memory \(estimate.rangeLabel)")
     }
 }
 

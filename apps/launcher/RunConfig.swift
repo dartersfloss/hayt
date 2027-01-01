@@ -91,7 +91,7 @@ struct EffectiveConfig: Decodable, Equatable {
         var isOverBudget: Bool { isExceeds || isRisky || overflowMB > 0 }
 
         var rangeLabel: String {
-            String(format: "~%.1f–%.1f of %.1f GB", lowGB, highGB, effectiveBudgetGB)
+            String(format: "~%.1f–%.1f of %.1f GB GPU", lowGB, highGB, effectiveBudgetGB)
         }
 
         func fitHeadline(chipName: String, ramGB: Int) -> String {
