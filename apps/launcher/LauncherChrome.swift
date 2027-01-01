@@ -1809,7 +1809,13 @@ struct StickyLaunchBar: View {
                 case .coldPending:
                     return "Starting soon so launch is smooth — new areas or effects may still stutter once on first visit."
                 case .warming(let prog):
-                    let detail = prog?.detailLine ?? "Scanning shader pack…"
+                    let detail = prog?.detailLine ?? (s.prewarmMode == "pipelines" ? "Scanning shaders & pipelines…" : "Scanning shader pack…")
+                    if s.prewarmMode == "pipelines" {
+                        return "\(detail) · building GPU pipelines upfront for smoother first launch"
+                    }
+                    if s.prepareAllPipelinesAfterPrewarm {
+                        return "\(detail) · preparing all pipelines next"
+                    }
                     return "\(detail) · new areas may stutter once, then stay smooth"
                 case .failed(let msg):
                     return msg
@@ -1917,7 +1923,7 @@ struct StickyLaunchBar: View {
                     }
                 case .failed:
                     Button("Retry") {
-                        s.startBackgroundPrewarm(fullSpeed: true)
+                        s.startBackgroundPrewarm(fullSpeed: true, mode: s.prewarmMode)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)

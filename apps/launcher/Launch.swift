@@ -868,6 +868,39 @@ enum ExperimentCatalog {
     }
 }
 
+/// Pure visibility and timing-estimate policy for the Play hero's opt-in
+/// "Prepare all pipelines" callout.
+enum PreparePipelinesPrompt {
+    static func shouldShow(
+        needsSetup: Bool,
+        settingUp: Bool,
+        running: Bool,
+        updateBlocked: Bool,
+        memBlocked: Bool,
+        hasExe: Bool,
+        prewarmDisabled: Bool,
+        prewarmState: PrewarmGateState,
+        prewarmMode: String,
+        alreadyPrepared: Bool,
+        dismissed: Bool
+    ) -> Bool {
+        guard !needsSetup, !settingUp, !running, !updateBlocked, !memBlocked, hasExe else { return false }
+        guard !prewarmDisabled, !alreadyPrepared, !dismissed else { return false }
+        if case .warming = prewarmState, prewarmMode == "pipelines" { return false }
+        return true
+    }
+
+    /// Calibrated from live measurements: Pro/Max/Ultra (~3-4 min on warm shaders, ~8-9 min cold)
+    /// and 16 GB fanless Air (~8-9 min on warm shaders, ~14 min cold).
+    static func timeEstimate(ramGB: Int, baseWarm: Bool) -> String {
+        let isSmallMac = ramGB > 0 && ramGB <= 18
+        if baseWarm {
+            return isSmallMac ? "~8–9 min once" : "~3–4 min once"
+        }
+        return isSmallMac ? "~14 min once" : "~8–9 min once"
+    }
+}
+
 struct Settings: Codable {
     var exe = ""
     var folder = ""

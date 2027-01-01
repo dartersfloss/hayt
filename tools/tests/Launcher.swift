@@ -1397,6 +1397,48 @@ struct LauncherTests {
         precondition(!dsInheritedOff.padActive("HAYT_DUALSENSE_NOTCH", parent: ["HAYT_DUALSENSE": "0"]))
         precondition(dsInheritedOff.padDefault(PadOptions.byKey["HAYT_DUALSENSE"]!, parent: ["HAYT_DUALSENSE": "0"]) == "Inherited · Off")
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull + PreflightFix + ExperimentCard + StorageCleanup + DualSenseDefaults)")
+        // 31. Play hero PreparePipelinesPrompt visibility & RAM/warmness timing estimates
+        for visibleState in [
+            PrewarmGateState.idle,
+            .warm,
+            .coldPending(secondsRemaining: 5),
+            .failed("boom"),
+        ] {
+            precondition(
+                PreparePipelinesPrompt.shouldShow(
+                    needsSetup: false,
+                    settingUp: false,
+                    running: false,
+                    updateBlocked: false,
+                    memBlocked: false,
+                    hasExe: true,
+                    prewarmDisabled: false,
+                    prewarmState: visibleState,
+                    prewarmMode: "auto",
+                    alreadyPrepared: false,
+                    dismissed: false
+                ),
+                "expected prompt visible for \(visibleState)"
+            )
+        }
+        precondition(PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: false, updateBlocked: false, memBlocked: false, hasExe: true, prewarmDisabled: false, prewarmState: .warming(nil), prewarmMode: "auto", alreadyPrepared: false, dismissed: false))
+        precondition(PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: false, updateBlocked: false, memBlocked: false, hasExe: true, prewarmDisabled: false, prewarmState: .warming(nil), prewarmMode: "recent", alreadyPrepared: false, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: true, settingUp: false, running: false, updateBlocked: false, memBlocked: false, hasExe: true, prewarmDisabled: false, prewarmState: .warm, prewarmMode: "auto", alreadyPrepared: false, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: true, running: false, updateBlocked: false, memBlocked: false, hasExe: true, prewarmDisabled: false, prewarmState: .warm, prewarmMode: "auto", alreadyPrepared: false, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: true, updateBlocked: false, memBlocked: false, hasExe: true, prewarmDisabled: false, prewarmState: .warm, prewarmMode: "auto", alreadyPrepared: false, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: false, updateBlocked: true, memBlocked: false, hasExe: true, prewarmDisabled: false, prewarmState: .warm, prewarmMode: "auto", alreadyPrepared: false, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: false, updateBlocked: false, memBlocked: true, hasExe: true, prewarmDisabled: false, prewarmState: .warm, prewarmMode: "auto", alreadyPrepared: false, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: false, updateBlocked: false, memBlocked: false, hasExe: false, prewarmDisabled: false, prewarmState: .warm, prewarmMode: "auto", alreadyPrepared: false, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: false, updateBlocked: false, memBlocked: false, hasExe: true, prewarmDisabled: true, prewarmState: .warm, prewarmMode: "auto", alreadyPrepared: false, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: false, updateBlocked: false, memBlocked: false, hasExe: true, prewarmDisabled: false, prewarmState: .warming(nil), prewarmMode: "pipelines", alreadyPrepared: false, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: false, updateBlocked: false, memBlocked: false, hasExe: true, prewarmDisabled: false, prewarmState: .warm, prewarmMode: "auto", alreadyPrepared: true, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: false, updateBlocked: false, memBlocked: false, hasExe: true, prewarmDisabled: false, prewarmState: .warm, prewarmMode: "auto", alreadyPrepared: false, dismissed: true))
+
+        precondition(PreparePipelinesPrompt.timeEstimate(ramGB: 16, baseWarm: true) == "~8–9 min once")
+        precondition(PreparePipelinesPrompt.timeEstimate(ramGB: 16, baseWarm: false) == "~14 min once")
+        precondition(PreparePipelinesPrompt.timeEstimate(ramGB: 64, baseWarm: true) == "~3–4 min once")
+        precondition(PreparePipelinesPrompt.timeEstimate(ramGB: 64, baseWarm: false) == "~8–9 min once")
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull + PreflightFix + ExperimentCard + StorageCleanup + DualSenseDefaults + PreparePipelinesPrompt)")
     }
 }

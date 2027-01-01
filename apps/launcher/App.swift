@@ -1010,6 +1010,67 @@ struct Launcher: View {
                             Button("Change game…") { s.choose("exe") }.buttonStyle(SecondaryCapsule())
                         }
                     }.padding(.top, 8)
+                    if s.showsPreparePipelinesPrompt {
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "cpu")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(spiceGlow)
+                                    Text("Prepare all pipelines")
+                                        .font(.callout.weight(.semibold))
+                                        .foregroundStyle(.white.opacity(0.95))
+                                    if s.prepareAllPipelinesAfterPrewarm {
+                                        TelemetryChip(
+                                            text: "Queued after shaders",
+                                            tint: ibad
+                                        )
+                                    } else {
+                                        TelemetryChip(
+                                            text: "Optional · \(s.preparePipelinesTimeEstimate)",
+                                            tint: spiceGlow
+                                        )
+                                    }
+                                }
+                                Text(
+                                    s.prepareAllPipelinesAfterPrewarm
+                                        ? "Will start automatically as soon as base shaders finish."
+                                        : "Builds GPU pipelines upfront to prevent missing water, surfaces, and first-launch pop-in."
+                                )
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.74))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            if s.prepareAllPipelinesAfterPrewarm {
+                                Button("Cancel queue") {
+                                    s.cancelQueuedPrepareAllPipelines()
+                                }
+                                .buttonStyle(CompactSecondary())
+                            } else {
+                                Button {
+                                    s.requestPrepareAllPipelines()
+                                } label: {
+                                    Label(
+                                        s.isWarmingBaseShaders ? "Queue after shaders" : "Prepare now",
+                                        systemImage: "cpu"
+                                    )
+                                }
+                                .buttonStyle(CompactSecondary())
+                                Button("Hide") {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        s.dismissPreparePipelinesHint()
+                                    }
+                                }
+                                .buttonStyle(LauncherLink(.subtle))
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(obsidian.opacity(0.54), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(spice.opacity(0.24), lineWidth: 1))
+                        .padding(.top, 4)
+                    }
                     if s.running && !s.settingUp && s.launchPhase.isPreparing {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 10) {
