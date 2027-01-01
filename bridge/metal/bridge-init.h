@@ -862,6 +862,7 @@ static void mfx_fg_init_once(void)
     if (want_redstone) {
         char rs_why[256] = "";
         if (redstone_there(device, rs_why, sizeof rs_why)) {
+            mfx_redstone_ok = 1;
             mfx_redstone_enabled = 1;
             mfx_fg_enabled = 1;
             mfx_fg_env = 2;
@@ -877,6 +878,7 @@ static void mfx_fg_init_once(void)
             return;
         }
         fprintf(stderr, "hayt_metal: AMD Redstone unavailable (%s); falling back to MetalFX\n", rs_why);
+        mfx_redstone_ok = 0;
         mfx_redstone_enabled = 0;
         fg_requested = 1;
     }

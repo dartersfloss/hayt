@@ -1145,7 +1145,7 @@ struct LauncherTests {
         )
         precondition(hostOnlyCfg.deduplicatedFallbacks.isEmpty, "fallback with matching diagnostic key must be deduplicated")
         var pfSet = Settings(exe: exe.path, folder: temp.path)
-        precondition(pfSet.preflightFixPlan(for: hostOnlyCfg).isEmpty, "purely host-forced fallback must not offer Fix settings")
+        precondition(pfSet.preflightFixPlan(for: hostOnlyCfg, processEnv: [:]).isEmpty, "purely host-forced fallback must not offer Fix settings")
 
         pfSet.extra["HAYT_STALE_FLAG"] = "1"
         pfSet.values["HAYT_FG_MULTIPLIER"] = "4"
@@ -1166,11 +1166,12 @@ struct LauncherTests {
                 EffectiveConfig.Diagnostic(severity: "warning", key: "HAYT_METAL_BOUNDS", message: "HAYT_METAL_BOUNDS=0 on Apple family 7/8 risks GPU hangs"),
             ]
         )
-        let fixPlan = pfSet.preflightFixPlan(for: conflictedCfg)
+        let fixPlan = pfSet.preflightFixPlan(for: conflictedCfg, processEnv: [:])
         precondition(
             fixPlan.keys == ["HAYT_FG_MULTIPLIER", "HAYT_FIDELITYFX_METALFX", "HAYT_FRAME_RATE", "HAYT_METAL_BOUNDS", "HAYT_STALE_FLAG"],
             "unexpected preflight fix keys: \(fixPlan.keys)"
         )
+        precondition(fixPlan.shellKeys.isEmpty)
         let clearedCount = pfSet.applyPreflightFix(for: conflictedCfg)
         precondition(clearedCount == 5, "expected 5 cleared keys, got \(clearedCount)")
         precondition(pfSet.extra["HAYT_STALE_FLAG"] == nil)
@@ -1179,7 +1180,7 @@ struct LauncherTests {
         precondition(pfSet.extra["HAYT_FRAME_RATE"] == nil)
         precondition(pfSet.values["HAYT_FPS_CAP"] == "60", "fixing HAYT_FRAME_RATE precedence must preserve user's HAYT_FPS_CAP")
         precondition(pfSet.values["HAYT_METAL_BOUNDS"] == nil)
-        precondition(pfSet.preflightFixPlan(for: conflictedCfg).isEmpty)
+        precondition(pfSet.preflightFixPlan(for: conflictedCfg, processEnv: [:]).isEmpty)
 
         // Rule-level deduplication & plain-language PreflightNote rendering
         let linkedFsrCfg = makePreflightConfig(
@@ -1211,13 +1212,60 @@ struct LauncherTests {
         )
         precondition(pre26AndConflictCfg.hasPreflightConflict)
         precondition(pre26AndConflictCfg.preflightNotes.count == 2, "multi-key macos-pre26-no-mtl4 must collapse to 1 note + 1 conflict note: \(pre26AndConflictCfg.preflightNotes)")
-        let conflictNoteShell = pre26AndConflictCfg.preflightNotes(fixableKeys: []).first { $0.isConflict }
-        precondition(conflictNoteShell != nil && conflictNoteShell!.text.contains("HAYT_TYPO_KEY") && conflictNoteShell!.text.contains("shell") && !conflictNoteShell!.text.contains("Fix settings") && !conflictNoteShell!.text.contains("--allow-var"))
-        let conflictNoteFixable = pre26AndConflictCfg.preflightNotes(fixableKeys: ["HAYT_TYPO_KEY"]).first { $0.isConflict }
-        precondition(conflictNoteFixable != nil && conflictNoteFixable!.text.contains("Fix settings") && !conflictNoteFixable!.text.contains("--allow-var"))
-        precondition(pre26AndConflictCfg.technicalPreflightLines.count == 3)
+        let shellPlan = pfSet.preflightFixPlan(for: pre26AndConflictCfg, processEnv: ["HAYT_TYPO_KEY": "1"])
+        precondition(shellPlan.keys.isEmpty && shellPlan.shellKeys == ["HAYT_TYPO_KEY"] && !shellPlan.isEmpty, "shell-inherited conflict must be fixable via shellKeys: \(shellPlan)")
+        let conflictNoteShell = pre26AndConflictCfg.preflightNotes(fixableKeys: [], shellKeys: ["HAYT_TYPO_KEY"]).first { $0.isConflict }
+        precondition(
+            conflictNoteShell != nil
+                && !conflictNoteShell!.text.contains("HAYT_TYPO_KEY")
+                && !conflictNoteShell!.text.lowercased().contains("shell")
+                && conflictNoteShell!.text.contains("Fix settings")
+                && !conflictNoteShell!.text.contains("--allow-var"),
+            "unexpected plain-language shell conflict note: \(String(describing: conflictNoteShell))"
+        )
+        let conflictNoteFixable = pre26AndConflictCfg.preflightNotes(fixableKeys: ["HAYT_TYPO_KEY"], shellKeys: []).first { $0.isConflict }
+        precondition(
+            conflictNoteFixable != nil
+                && !conflictNoteFixable!.text.contains("HAYT_TYPO_KEY")
+                && conflictNoteFixable!.text.contains("Fix settings")
+                && !conflictNoteFixable!.text.contains("--allow-var"),
+            "unexpected plain-language saved conflict note: \(String(describing: conflictNoteFixable))"
+        )
+        let conflictNoteExternal = pre26AndConflictCfg.preflightNotes(fixableKeys: [], shellKeys: []).first { $0.isConflict }
+        precondition(
+            conflictNoteExternal != nil
+                && !conflictNoteExternal!.text.contains("HAYT_TYPO_KEY")
+                && conflictNoteExternal!.text.contains("Reset to Auto")
+                && !conflictNoteExternal!.text.contains("--allow-var"),
+            "unexpected plain-language external conflict note: \(String(describing: conflictNoteExternal))"
+        )
+        let twoShellCfg = makePreflightConfig(
+            diagnostics: [
+                EffectiveConfig.Diagnostic(severity: "conflict", key: "HAYT_SHELL_ONE", message: "unknown variable 'HAYT_SHELL_ONE'"),
+                EffectiveConfig.Diagnostic(severity: "conflict", key: "HAYT_SHELL_TWO", message: "unknown variable 'HAYT_SHELL_TWO'"),
+            ]
+        )
+        precondition(
+            twoShellCfg.preflightNotes(fixableKeys: [], shellKeys: ["HAYT_SHELL_ONE", "HAYT_SHELL_TWO"]).count == 1,
+            "multiple unknown shell vars must collapse to 1 plain-language bullet"
+        )
+        precondition(
+            twoShellCfg.technicalPreflightLines.contains { $0.contains("HAYT_SHELL_ONE") }
+                && twoShellCfg.technicalPreflightLines.contains { $0.contains("HAYT_SHELL_TWO") },
+            "technical details must retain every ignored key"
+        )
+        pfSet.extra["HAYT_LOCAL_BAD"] = "1"
+        let mixedCfg = makePreflightConfig(
+            diagnostics: [
+                EffectiveConfig.Diagnostic(severity: "conflict", key: "HAYT_LOCAL_BAD", message: "unknown variable 'HAYT_LOCAL_BAD'"),
+                EffectiveConfig.Diagnostic(severity: "conflict", key: "HAYT_SHELL_BAD", message: "unknown variable 'HAYT_SHELL_BAD'"),
+            ]
+        )
+        let mixedPlan = pfSet.preflightFixPlan(for: mixedCfg, processEnv: ["HAYT_SHELL_BAD": "1"])
+        precondition(mixedPlan.keys == ["HAYT_LOCAL_BAD"] && mixedPlan.shellKeys == ["HAYT_SHELL_BAD"] && mixedPlan.allKeys == ["HAYT_LOCAL_BAD", "HAYT_SHELL_BAD"])
+        precondition(pre26AndConflictCfg.technicalPreflightLines.count == 3 && pre26AndConflictCfg.technicalPreflightLines.contains { $0.contains("HAYT_TYPO_KEY") })
 
-        // 28. Unified hardware-gated Speed Boost Tests catalog & zero-leak incremental toggles
+        // 28. Unified hardware-gated Help Improve Hayt catalog & zero-leak incremental toggles
         let m1_16 = ExperimentCatalog.eligible(gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false)
         precondition(
             m1_16 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .clampBarrier, .nativeLodBias, .noFence, .directTextures, .targetEvictAny, .firstLevel],

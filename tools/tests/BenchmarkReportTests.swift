@@ -560,7 +560,7 @@ struct BenchmarkReportTests {
         precondition(eq("title")?.contains("[Experiment Test]") == true)
         precondition(eq("title")?.contains("nofence") == true)
         precondition(eq("labels") == "experiment,benchmark")
-        precondition(eq("source_card")?.contains("Hayt.app Speed Boost Tests") == true)
+        precondition(eq("source_card")?.contains("Hayt.app Help Improve Hayt") == true)
         precondition(eq("report")?.contains("<!-- hayt-experiment-card: apple9 -->") == true)
         precondition(eq("report")?.contains("Active Experiments:") == true)
         precondition(eq("report")?.contains("/Users/") == false, "user path leaked in experiment issue body")
@@ -684,6 +684,231 @@ struct BenchmarkReportTests {
         precondition(fbq("notes")?.contains("/Users/") == false && fbq("notes")?.contains("title.exe") == false)
         precondition(fbq("report")?.contains("### Baseline vs Experiments (Matched Warm Cache)") == true)
         precondition(fbq("title")?.contains("→") == true)
+
+        // 7. Long-session WARM classification (5h 37m, 5242 hits / 66 misses -> WARM)
+        precondition(BenchmarkReport.isWarmIRCache(measuredWindows: 4017, irHits: 5242, irMisses: 66, irMissesDelta: 66))
+        precondition(!BenchmarkReport.isWarmIRCache(measuredWindows: 10, irHits: 500, irMisses: 66, irMissesDelta: 66), "short session with 66 misses must remain COLD")
+        precondition(!BenchmarkReport.isWarmIRCache(measuredWindows: 200, irHits: 400, irMisses: 200, irMissesDelta: 200), "high miss ratio long session must remain COLD")
+
+        // 8. Clean line-boundary truncation preserves fenced code blocks
+        let longBody = String(repeating: "line content here\n", count: 90) + "```text\nhayt-run: profile=default host=apple9\n```"
+        let truncated = BenchmarkReport.truncateCleanly(longBody, maxLength: 1650)
+        precondition(truncated.count <= 1654)
+        precondition((truncated.components(separatedBy: "```").count - 1) % 2 == 0, "code fence must be closed")
+        precondition(BenchmarkReport.truncateCleanly(longBody, maxLength: 2400) == longBody)
+
+        // 9. res_in->res_out extraction and reduced-RT dropdown detection
+        var fsrLogLines: [String] = [
+            "2026-12-28T06:00:00.000Z INFO hayt-run: profile=default intent=a1 effective=b2 | console=series-s out=1920x1080 up=fsr4/quality rays=1 fg=redstone/ane-worker hdr=0 | host=apple9/24g/macos27/arm64-mast | overrides=1 fallbacks=0 warnings=0",
+            "2026-12-28T06:00:01.000Z INFO hayt_metal: shader cache /tmp/c (compiler=metal4, 144 shards read)",
+            "2026-12-28T06:00:02.000Z INFO hayt_metal: first FSR 4 frame encoded 1280x720 -> 1920x1080",
+            "2026-12-28T06:00:03.000Z INFO hayt_gpu::alpha_light_set: HAYT_ALPHA_LIGHT: the ray-traced alpha light volume is cleared after each dispatch of CS_SpatialFilterAlpha",
+            "2026-12-28T06:00:04.000Z INFO hayt_gpu::shaders: shaders from the cache and translated so far hits=1000 misses=5",
+        ]
+        for i in 0..<10 {
+            fsrLogLines.append(summaryLine(sec: 10 + i * 5, fps: 24.0, frameMs: 41.6, gpuMs: 40.0))
+        }
+        let fsrParsed = BenchmarkReport.parse(
+            logText: fsrLogLines.joined(separator: "\n"),
+            telemetry: TelemetrySnapshot(
+                startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+                endedAt: Date(timeIntervalSince1970: 1_700_000_050),
+                peakProcessTreeBytes: 0,
+                initialSwapBytes: 0,
+                peakSwapBytes: 0,
+                peakThermalLevel: 0,
+                powerSource: "AC power",
+                sampleCount: 0
+            ),
+            hardware: sampleHardware(),
+            build: sampleBuild(),
+            benchmarkModeLaunch: false
+        )
+        guard case .ready(let fsrRep) = fsrParsed else { fatalError("expected ready fsr report") }
+        precondition(fsrRep.renderResolution == "1280x720")
+        precondition(fsrRep.visualsLine.contains("1280x720->1920x1080"))
+        precondition(fsrRep.reducedRTSwitches)
+        precondition(!fsrRep.stabilityLine.contains("swap delta"), "disk/un-sampled log must omit fabricated swap delta")
+        precondition(!fsrRep.stabilityLine.contains("thermal level"), "disk/un-sampled log must omit fabricated thermal level")
+        let fsrSubmit = fsrRep.submitURL()!
+        let fsrItems = URLComponents(url: fsrSubmit, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        precondition(fsrItems.first(where: { $0.name == "ray_tracing" })?.value == "Reduced switches (RT distance, cadence or alpha)")
+        let fsrNotes = fsrItems.first(where: { $0.name == "notes" })?.value ?? ""
+        precondition(fsrNotes.contains("host=apple9/24g/macos27/arm64-mast"), "full manifest line must not be truncated")
+
+        // 10. SessionHistoryStore & PastSessionDiscovery
+        let discDir = tmpDir.appendingPathComponent("discovery-\(UUID().uuidString)")
+        let benchLogsDir = discDir.appendingPathComponent("bench-logs")
+        let histFile = discDir.appendingPathComponent("session-history.json")
+        let cliLog = discDir.appendingPathComponent("last-session.log")
+        let runDir = discDir.appendingPathComponent("bench-run")
+        try! FileManager.default.createDirectory(at: benchLogsDir, withIntermediateDirectories: true)
+        try! FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
+
+        let savedRec = SessionHistoryStore.record(report: baseReport, source: .launcherHistory, at: histFile, now: Date(timeIntervalSince1970: 1_700_005_000))
+        precondition(SessionHistoryStore.load(from: histFile).count == 1)
+        SessionHistoryStore.markSubmitted(savedRec, at: histFile, now: Date(timeIntervalSince1970: 1_700_005_100))
+        precondition(SessionHistoryStore.load(from: histFile).first?.submittedToMetalWatch == true)
+
+        // Setup log (no metal frame summary) must be skipped.
+        let setupLog = benchLogsDir.appendingPathComponent("hayt-setup.log")
+        try! String(repeating: "installing things...\n", count: 60).write(to: setupLog, atomically: true, encoding: .utf8)
+
+        // Gameplay log in bench-logs (different FPS/window count so not deduped with baseReport).
+        let diskLog = benchLogsDir.appendingPathComponent("hayt-play.log")
+        try! fsrLogLines.joined(separator: "\n").write(to: diskLog, atomically: true, encoding: .utf8)
+
+        // Duplicate gameplay log in cliLastSessionLog must be deduped.
+        try! fsrLogLines.joined(separator: "\n").write(to: cliLog, atomically: true, encoding: .utf8)
+
+        // Run dir with hayt.log works via parseFromLogFile.
+        try! fsrLogLines.joined(separator: "\n").write(to: runDir.appendingPathComponent("hayt.log"), atomically: true, encoding: .utf8)
+        guard case .success(let fromDir) = PastSessionDiscovery.parseFromLogFile(url: runDir, hardware: sampleHardware(), build: sampleBuild()) else {
+            fatalError("expected parseFromLogFile to succeed on run directory")
+        }
+        precondition(fromDir.report.renderResolution == "1280x720")
+
+        let discovered = PastSessionDiscovery.discover(
+            historyURL: histFile,
+            benchLogsDir: benchLogsDir,
+            cliLastSessionLog: cliLog,
+            hardware: sampleHardware(),
+            build: sampleBuild()
+        )
+        precondition(discovered.count == 2, "expected 1 saved history + 1 deduped disk log, got \(discovered.count)")
+        precondition(discovered.contains(where: { $0.submittedToMetalWatch }))
+        precondition(discovered.contains(where: { $0.source == .benchLogs }))
+
+        let afterRemove = SessionHistoryStore.remove(id: savedRec.id, at: histFile)
+        precondition(afterRemove.isEmpty)
+
+        // 11. Net improvement thresholds & PostSessionCTAState transitions
+        var winBase = matched!
+        winBase.fpsMedian = 25.0
+        winBase.gpuMsMedian = 38.0
+        var winReport = baseReport
+        winReport.warmCache = true
+        winReport.gpuErrorsMax = 0
+        winReport.measuredWindows = 10
+        winReport.fpsMedian = 26.2
+        winReport.gpuMsMedian = 36.2
+        precondition(winReport.isNetImprovement(against: winBase), "clear FPS+GPU win must count as net improvement")
+        precondition(!winReport.isNetImprovement(against: nil), "nil baseline must not count as net improvement")
+
+        // Noise (tiny delta) rejected.
+        var noiseReport = winReport
+        noiseReport.fpsMedian = 25.2
+        noiseReport.gpuMsMedian = 37.8
+        precondition(!noiseReport.isNetImprovement(against: winBase), "small noise delta must not pulse")
+
+        // Regression rejected.
+        var regReport = winReport
+        regReport.fpsMedian = 23.0
+        regReport.gpuMsMedian = 41.0
+        precondition(!regReport.isNetImprovement(against: winBase), "regression must not pulse")
+
+        // GPU error rejected.
+        var errReport = winReport
+        errReport.gpuErrorsMax = 1
+        precondition(!errReport.isNetImprovement(against: winBase), "run with GPU errors must not pulse")
+
+        // Cold cache rejected.
+        var coldWin = winReport
+        coldWin.warmCache = false
+        precondition(!coldWin.isNetImprovement(against: winBase), "cold cache run must not pulse")
+
+        // 30-fps cap GPU ms win accepted.
+        precondition(capExp.isNetImprovement(against: capBase), "30-fps cap GPU ms drop must count as net improvement")
+
+        // Flat FPS within -0.3 with >= 1.0 ms lower GPU time accepted.
+        var flatGpuWin = winReport
+        flatGpuWin.fpsMedian = 24.8
+        flatGpuWin.gpuMsMedian = 36.8
+        precondition(flatGpuWin.isNetImprovement(against: winBase), "flat FPS with lower GPU ms must count as net improvement")
+
+        // Step 1 / Step 2 CTA state machine
+        let s1 = PostSessionCTAState(showExperimentStep: true, experimentReported: false, metalWatchSubmitted: false, isNetImprovement: true)
+        precondition(s1.pulseExperimentButton && !s1.pulseMetalWatchButton)
+        precondition(s1.experimentButtonTitle == "1. Report to Hayt ↗" && s1.metalWatchButtonTitle.hasPrefix("2."))
+
+        let s2 = PostSessionCTAState(showExperimentStep: true, experimentReported: true, metalWatchSubmitted: false, isNetImprovement: true)
+        precondition(!s2.pulseExperimentButton && s2.pulseMetalWatchButton)
+        precondition(s2.experimentButtonTitle == "1. Reported to Hayt")
+
+        let s2NoWin = PostSessionCTAState(showExperimentStep: true, experimentReported: true, metalWatchSubmitted: false, isNetImprovement: false)
+        precondition(!s2NoWin.pulseExperimentButton && !s2NoWin.pulseMetalWatchButton)
+
+        let sDone = PostSessionCTAState(showExperimentStep: true, experimentReported: true, metalWatchSubmitted: true, isNetImprovement: true)
+        precondition(!sDone.pulseExperimentButton && !sDone.pulseMetalWatchButton)
+        precondition(sDone.metalWatchButtonTitle == "2. Submitted to MetalWatch")
+
+        // Standalone normal run CTA
+        let soloWin = PostSessionCTAState(showExperimentStep: false, experimentReported: false, metalWatchSubmitted: false, isNetImprovement: true)
+        precondition(!soloWin.pulseExperimentButton && soloWin.pulseMetalWatchButton)
+        precondition(!soloWin.metalWatchButtonTitle.hasPrefix("2."))
+
+        let soloNoWin = PostSessionCTAState(showExperimentStep: false, experimentReported: false, metalWatchSubmitted: false, isNetImprovement: false)
+        precondition(!soloNoWin.pulseMetalWatchButton)
+
+        // Issue feedback suppresses Step 2 pulse even on net improvement.
+        let s2Issue = PostSessionCTAState(showExperimentStep: true, experimentReported: true, metalWatchSubmitted: false, isNetImprovement: true, hasIssueFeedback: true)
+        precondition(!s2Issue.pulseMetalWatchButton, "issue feedback must suppress Step 2 pulse")
+
+        // 12. ExperimentRecoveryAdvice evaluation & Mesh-Pull step-down chain
+        precondition(
+            ExperimentRecoveryAdvice.evaluate(
+                report: winReport,
+                comparison: winReport.compare(against: winBase),
+                exitCode: 0,
+                feedback: ExperimentFeedback(visuals: .clean, stability: .smooth, notes: ""),
+                currentMeshPull: nil
+            ) == nil,
+            "clean improvement must not show recovery advice"
+        )
+        let gpuErrAdv = ExperimentRecoveryAdvice.evaluate(
+            report: errReport,
+            comparison: nil,
+            exitCode: 0,
+            feedback: nil,
+            currentMeshPull: nil
+        )
+        precondition(gpuErrAdv != nil && gpuErrAdv?.primaryAction == .turnAllOff)
+
+        let mpFull = ExperimentRecoveryAdvice.evaluate(
+            report: errReport,
+            comparison: nil,
+            exitCode: 0,
+            feedback: nil,
+            currentMeshPull: .full
+        )
+        precondition(mpFull?.primaryAction == .stepDownMeshPull(.lowRAM))
+
+        let mp256 = ExperimentRecoveryAdvice.evaluate(
+            report: errReport,
+            comparison: nil,
+            exitCode: 0,
+            feedback: nil,
+            currentMeshPull: .lowRAM
+        )
+        precondition(mp256?.primaryAction == .stepDownMeshPull(.safeFull))
+
+        let mpSafe = ExperimentRecoveryAdvice.evaluate(
+            report: errReport,
+            comparison: nil,
+            exitCode: 0,
+            feedback: nil,
+            currentMeshPull: .safeFull
+        )
+        precondition(mpSafe?.primaryAction == .stepDownMeshPull(.depthOnly))
+
+        let badVisAdv = ExperimentRecoveryAdvice.evaluate(
+            report: multiReport,
+            comparison: nil,
+            exitCode: 0,
+            feedback: ExperimentFeedback(visuals: .minorGlitches, stability: .smooth, notes: ""),
+            currentMeshPull: nil
+        )
+        precondition(badVisAdv?.primaryAction == .turnAllOff && badVisAdv?.secondaryAction == .openTroubleshoot)
 
         print("BenchmarkReport tests passed")
     }

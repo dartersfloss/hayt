@@ -1,21 +1,6 @@
 import AppKit
 import SwiftUI
 
-let coralAlert = Color(red: 0.94, green: 0.36, blue: 0.30)
-
-struct DestructiveCapsule: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 16)
-            .frame(height: 36)
-            .background(coralAlert.opacity(configuration.isPressed ? 0.78 : 0.92), in: Capsule())
-            .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 1))
-            .scaleEffect(configuration.isPressed ? 0.985 : 1.0)
-    }
-}
-
 struct InlineBanner<Actions: View>: View {
     let title: String
     let message: String
@@ -44,151 +29,6 @@ struct InlineBanner<Actions: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(obsidian.opacity(0.82), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(tint.opacity(0.42), lineWidth: 1))
-    }
-}
-
-struct DropdownChoice: Equatable {
-    let value: String?
-    let label: String
-    let disabled: Bool
-
-    init(_ value: String?, _ label: String, disabled: Bool = false) {
-        self.value = value
-        self.label = label
-        self.disabled = disabled
-    }
-}
-
-private final class FixedPopUpButton: NSPopUpButton {
-    var fixedWidth: CGFloat = 215
-
-    override var intrinsicContentSize: NSSize {
-        let base = super.intrinsicContentSize
-        return NSSize(width: fixedWidth, height: max(base.height, 26))
-    }
-}
-
-struct FixedWidthPopUpButton: NSViewRepresentable {
-    let items: [DropdownChoice]
-    let selection: String?
-    var width: CGFloat = 215
-    var separatorAfterFirst: Bool = true
-    let accessibilityLabel: String
-    var disabledTooltip: String? = nil
-    let onSelect: (String?) -> Void
-
-    final class Coordinator: NSObject {
-        var hasInitialized = false
-        var lastItems: [DropdownChoice] = []
-        var lastSelection: String?
-        var lastEnabled = true
-        var lastWidth: CGFloat = 215
-        var lastA11y = ""
-        var onSelect: (String?) -> Void
-
-        init(onSelect: @escaping (String?) -> Void) {
-            self.onSelect = onSelect
-        }
-
-        @objc func changed(_ sender: NSPopUpButton) {
-            let obj = sender.selectedItem?.representedObject
-            let newValue: String? = (obj is NSNull) ? nil : (obj as? String)
-            if !hasInitialized || newValue != lastSelection {
-                lastSelection = newValue
-                onSelect(newValue)
-            }
-        }
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onSelect: onSelect)
-    }
-
-    func makeNSView(context: Context) -> NSPopUpButton {
-        let button = FixedPopUpButton(frame: NSRect(x: 0, y: 0, width: width, height: 26), pullsDown: false)
-        button.fixedWidth = width
-        button.autoenablesItems = false
-        button.lineBreakMode = .byTruncatingTail
-        if let cell = button.cell as? NSPopUpButtonCell {
-            cell.lineBreakMode = .byTruncatingTail
-            cell.truncatesLastVisibleLine = true
-        }
-        button.setContentHuggingPriority(.required, for: .horizontal)
-        button.setContentCompressionResistancePriority(.required, for: .horizontal)
-        button.target = context.coordinator
-        button.action = #selector(Coordinator.changed(_:))
-        return button
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSPopUpButton, context: Context) -> CGSize? {
-        CGSize(width: width, height: max(nsView.intrinsicContentSize.height, 26))
-    }
-
-    func updateNSView(_ nsView: NSPopUpButton, context: Context) {
-        let coord = context.coordinator
-        coord.onSelect = onSelect
-
-        if let fixed = nsView as? FixedPopUpButton, fixed.fixedWidth != width {
-            fixed.fixedWidth = width
-            fixed.invalidateIntrinsicContentSize()
-        }
-
-        let effectiveEnabled = context.environment.isEnabled
-        var effectiveItems = items
-        if let sel = selection, !effectiveItems.contains(where: { $0.value == sel }) {
-            effectiveItems.append(DropdownChoice(sel, sel))
-        }
-
-        if !coord.hasInitialized || effectiveItems != coord.lastItems {
-            nsView.removeAllItems()
-            if nsView.menu == nil {
-                nsView.menu = NSMenu()
-            }
-            nsView.menu?.autoenablesItems = false
-            for (idx, item) in effectiveItems.enumerated() {
-                if separatorAfterFirst && idx == 1 && effectiveItems.first?.value == nil {
-                    nsView.menu?.addItem(.separator())
-                }
-                let menuItem = NSMenuItem(title: item.label, action: nil, keyEquivalent: "")
-                menuItem.representedObject = item.value ?? NSNull()
-                menuItem.isEnabled = !item.disabled
-                nsView.menu?.addItem(menuItem)
-            }
-            coord.lastItems = effectiveItems
-        }
-
-        let match = nsView.itemArray.first { item in
-            guard !item.isSeparatorItem else { return false }
-            if let sel = selection {
-                return (item.representedObject as? String) == sel
-            }
-            return item.representedObject is NSNull
-        }
-        if let match {
-            nsView.select(match)
-        } else if let first = nsView.itemArray.first(where: { !$0.isSeparatorItem }) {
-            nsView.select(first)
-        }
-
-        if !coord.hasInitialized || coord.lastEnabled != effectiveEnabled {
-            nsView.isEnabled = effectiveEnabled
-            coord.lastEnabled = effectiveEnabled
-        }
-
-        let selectedLabel = nsView.selectedItem?.title ?? effectiveItems.first?.label
-        let tip = (!effectiveEnabled ? disabledTooltip : nil) ?? selectedLabel
-        if nsView.toolTip != tip {
-            nsView.toolTip = tip
-        }
-
-        if !coord.hasInitialized || coord.lastA11y != accessibilityLabel {
-            nsView.setAccessibilityLabel(accessibilityLabel)
-            coord.lastA11y = accessibilityLabel
-        }
-
-        coord.lastSelection = selection
-        coord.lastWidth = width
-        coord.hasInitialized = true
     }
 }
 
@@ -878,8 +718,7 @@ struct PresetStrip: View {
                         Spacer(minLength: 6)
                         if !unifiedCard, let onSelectCustom {
                             Button("Customize →") { onSelectCustom() }
-                                .buttonStyle(.link)
-                                .font(.caption)
+                                .buttonStyle(LauncherLink(.accent))
                                 .fixedSize()
                         }
                     } else if overrideCount > 0 {
@@ -894,13 +733,11 @@ struct PresetStrip: View {
                         Button("Clear") {
                             s.selectPreset(s.settings.selectedProfile, clearSavedCustom: true)
                         }
-                        .buttonStyle(.link)
-                        .font(.caption)
+                        .buttonStyle(LauncherLink(.accent))
                         .fixedSize()
                         if !unifiedCard, let onSelectCustom {
                             Button("Edit in Graphics →") { onSelectCustom() }
-                                .buttonStyle(.link)
-                                .font(.caption)
+                                .buttonStyle(LauncherLink(.accent))
                                 .fixedSize()
                         }
                     } else {
@@ -914,8 +751,7 @@ struct PresetStrip: View {
                         Spacer(minLength: 6)
                         if !unifiedCard, let onSelectCustom {
                             Button("Open Graphics →") { onSelectCustom() }
-                                .buttonStyle(.link)
-                                .font(.caption)
+                                .buttonStyle(LauncherLink(.accent))
                                 .fixedSize()
                         }
                     }
@@ -980,8 +816,7 @@ struct PresetStrip: View {
                         Button("Clear preset overrides") {
                             s.selectPreset(s.settings.selectedProfile, clearSavedCustom: true)
                         }
-                        .buttonStyle(.link)
-                        .font(.caption)
+                        .buttonStyle(LauncherLink(.accent))
                     } else if s.customPresetSelected {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Custom settings")
@@ -995,8 +830,7 @@ struct PresetStrip: View {
                         Button("Back to \(basePresetTitle)") {
                             s.customPresetSelected = false
                         }
-                        .buttonStyle(.link)
-                        .font(.caption)
+                        .buttonStyle(LauncherLink(.accent))
                     } else {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Custom settings")
@@ -1117,7 +951,7 @@ struct QuickPerformanceBar: View {
                     .foregroundStyle(.secondary)
                     .fixedSize()
                 if fgPaused {
-                    FixedWidthPopUpButton(
+                    HaytDropdown(
                         items: [DropdownChoice(nil, "Paused (< 60 FPS)")],
                         selection: nil,
                         width: 138,
@@ -1128,7 +962,7 @@ struct QuickPerformanceBar: View {
                     .disabled(true)
                     .help("Frame generation pauses automatically below 60 FPS.")
                 } else {
-                    FixedWidthPopUpButton(
+                    HaytDropdown(
                         items: fgChoices,
                         selection: s.settings.values["HAYT_METALFX_FG"],
                         width: 138,
@@ -1149,7 +983,7 @@ struct QuickPerformanceBar: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .fixedSize()
-            FixedWidthPopUpButton(
+            HaytDropdown(
                 items: capChoices,
                 selection: s.settings.values["HAYT_FPS_CAP"],
                 width: 108,
@@ -1171,7 +1005,7 @@ struct QuickPerformanceBar: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .fixedSize()
-            FixedWidthPopUpButton(
+            HaytDropdown(
                 items: skipChoices,
                 selection: s.settings.values["HAYT_SKIP_MOVIES"],
                 width: 108,
@@ -1231,8 +1065,7 @@ struct QuickPerformanceBar: View {
             DropdownChoice("all", "All movies"),
         ]
         let moreLink = Button("More in Graphics →") { onMoreGraphics() }
-            .buttonStyle(.link)
-            .font(.caption)
+            .buttonStyle(LauncherLink(.accent))
             .fixedSize()
 
         let row = ViewThatFits(in: .horizontal) {
@@ -1342,8 +1175,7 @@ struct OptionSection: View {
                                 s.settings.resetSection(list)
                                 s.refreshEffectiveConfig(immediate: true)
                             }
-                            .buttonStyle(.link)
-                            .font(.caption)
+                            .buttonStyle(LauncherLink(.accent))
                         }
                     }
                     .frame(minHeight: 20)
@@ -1556,9 +1388,9 @@ struct OptionRow: View {
                         onInstallFSR()
                     } label: {
                         Label(s.fsrNeedsUpdate ? "Update FSR 4 to v5.3…" : "Install FSR 4…", systemImage: "arrow.down.circle")
-                            .font(.caption.weight(.medium))
                     }
-                    .buttonStyle(.link)
+                    .buttonStyle(LauncherLink(.accent))
+                    .padding(.leading, -6)
                     .padding(.top, 1)
                 }
                 if opt.id == "HAYT_METALFX_FG" && Settings.frameGeneration && !s.redstoneInstalled, let onInstallRedstone {
@@ -1566,9 +1398,9 @@ struct OptionRow: View {
                         onInstallRedstone()
                     } label: {
                         Label("Install AMD Redstone…", systemImage: "arrow.down.circle")
-                            .font(.caption.weight(.medium))
                     }
-                    .buttonStyle(.link)
+                    .buttonStyle(LauncherLink(.accent))
+                    .padding(.leading, -6)
                     .padding(.top, 1)
                 }
             }
@@ -1832,7 +1664,7 @@ struct OptionRow: View {
             }
         }
 
-        return FixedWidthPopUpButton(
+        return HaytDropdown(
             items: dropdownItems,
             selection: currentSelection,
             width: 215,
@@ -1918,6 +1750,8 @@ struct StickyLaunchBar: View {
     @Binding var showActionsMenu: Bool
     var isOnPlayPage: Bool = false
     let onPrimaryAction: () -> Void
+    @ViewState private var hoveredPrimary = false
+    @ViewState private var hoveredMenu = false
 
     var body: some View {
         let mastBlocked = !s.running && !s.needsSetup && s.mastUpgradeBlocksPlay
@@ -2099,6 +1933,8 @@ struct StickyLaunchBar: View {
                     EmptyView()
                 }
             }
+            let primaryDisabled = memBlocked || setupBlocked
+            let anyHovered = (hoveredPrimary && !primaryDisabled) || hoveredMenu
             HStack(spacing: 0) {
                 Button(action: onPrimaryAction) {
                     HStack(spacing: 7) {
@@ -2109,9 +1945,17 @@ struct StickyLaunchBar: View {
                     .foregroundStyle(primaryFG)
                     .padding(.horizontal, 18)
                     .frame(height: 36)
+                    .background(
+                        hoveredPrimary && !primaryDisabled
+                            ? Color.white.opacity((muted || cancelQueued) ? 0.08 : 0.13)
+                            : .clear
+                    )
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(memBlocked || setupBlocked)
+                .disabled(primaryDisabled)
+                .onHover { hoveredPrimary = $0 }
+                .pointerStyle(.link)
                 .help(cancelQueued ? "Cancel automatic launch once shader prep finishes." : "")
 
                 if showSplitMenu {
@@ -2129,15 +1973,35 @@ struct StickyLaunchBar: View {
                             .foregroundStyle(primaryFG)
                             .rotationEffect(.degrees(showActionsMenu ? 180 : 0))
                             .frame(width: 32, height: 36)
+                            .background(
+                                hoveredMenu
+                                    ? Color.white.opacity((muted || cancelQueued) ? 0.10 : 0.14)
+                                    : .clear
+                            )
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .onHover { hoveredMenu = $0 }
+                    .pointerStyle(.link)
                     .accessibilityLabel("More launch actions")
                 }
             }
-            .background(primaryBG, in: Capsule())
-            .overlay(Capsule().stroke(borderColor, lineWidth: 1))
-            .shadow(color: (muted || cancelQueued) ? .clear : spice.opacity(0.18), radius: 10, x: 0, y: 3)
+            .background(primaryBG)
+            .clipShape(Capsule())
+            .overlay(
+                Capsule().stroke(
+                    anyHovered ? ((muted || cancelQueued) ? spice.opacity(0.45) : Color.white.opacity(0.46)) : borderColor,
+                    lineWidth: 1
+                )
+            )
+            .shadow(
+                color: (muted || cancelQueued) ? .clear : spice.opacity(anyHovered ? 0.36 : 0.18),
+                radius: anyHovered ? 13 : 10,
+                x: 0,
+                y: 3
+            )
+            .animation(.easeInOut(duration: 0.14), value: hoveredPrimary)
+            .animation(.easeInOut(duration: 0.14), value: hoveredMenu)
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 11)
@@ -2268,10 +2132,12 @@ private struct FlyoutActionRow: View {
             .padding(.vertical, 7)
             .background(hovered && !disabled ? spice.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 8))
             .contentShape(Rectangle())
+            .animation(.easeInOut(duration: 0.14), value: hovered)
         }
         .buttonStyle(.plain)
         .disabled(disabled)
         .onHover { hovered = $0 }
+        .pointerStyle(.link)
     }
 }
 
@@ -2299,7 +2165,7 @@ struct SearchResultsView: View {
                 Text("\(totalCount) result\(totalCount == 1 ? "" : "s") for “\(query)”")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
-                Button("Clear search", action: onClear).buttonStyle(.link)
+                Button("Clear search", action: onClear).buttonStyle(LauncherLink(.accent))
             }
             if totalCount == 0 {
                 Panel {

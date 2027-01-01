@@ -707,7 +707,7 @@ struct TroubleshootLaunchOptions: Equatable {
     var extraOverrides: [String: String] = [:] // temporary --set KEY=VAL overrides
 }
 
-/// Hardware-targeted opt-in tests surfaced in the unified Play-screen Speed Boost Tests card.
+/// Hardware-targeted opt-in tests surfaced in the unified Play-screen Help Improve Hayt card.
 enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
     case meshPull = "mesh-pull"
     case rectVertex = "rect-vertex"
@@ -805,7 +805,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
     }
 }
 
-/// Pure hardware gating policy for the unified Play-screen Speed Boost Tests card.
+/// Pure hardware gating policy for the unified Play-screen Help Improve Hayt card.
 /// Keeps Apple 7–8, Apple 9, and Apple 10 tests strictly scoped to chips where they are not yet defaults.
 enum ExperimentCatalog {
     static func eligible(
@@ -1330,17 +1330,31 @@ struct Settings: Codable {
     /// that can be cleared in one click to restore safe defaults.
     struct PreflightFixPlan: Equatable {
         let keys: [String]
-        var isEmpty: Bool { keys.isEmpty }
+        let shellKeys: [String]
+
+        init(keys: [String], shellKeys: [String] = []) {
+            self.keys = keys
+            self.shellKeys = shellKeys
+        }
+
+        var allKeys: [String] { Array(Set(keys).union(shellKeys)).sorted() }
+        var isEmpty: Bool { keys.isEmpty && shellKeys.isEmpty }
     }
 
-    /// Computes which saved user overrides (`values` / `extra`) triggered pre-flight
-    /// fallbacks or warnings/conflicts. Purely host-forced fallbacks with no user override
-    /// return an empty plan.
-    func preflightFixPlan(for config: EffectiveConfig) -> PreflightFixPlan {
+    /// Computes which saved user overrides (`values` / `extra`) or inherited shell env vars
+    /// triggered pre-flight fallbacks or warnings/conflicts. Purely host-forced fallbacks with
+    /// no user override or shell var return an empty plan.
+    func preflightFixPlan(
+        for config: EffectiveConfig,
+        processEnv: [String: String] = ProcessInfo.processInfo.environment
+    ) -> PreflightFixPlan {
         var found = Set<String>()
+        var foundShell = Set<String>()
         func addIfOverridden(_ key: String) {
             if values[key] != nil || extra[key] != nil {
                 found.insert(key)
+            } else if processEnv[key] != nil {
+                foundShell.insert(key)
             }
         }
         func inspectImplicatedKey(_ key: String) {
@@ -1364,7 +1378,7 @@ struct Settings: Codable {
             }
             inspectImplicatedKey(diag.key)
         }
-        return PreflightFixPlan(keys: found.sorted())
+        return PreflightFixPlan(keys: found.sorted(), shellKeys: foundShell.sorted())
     }
 
     /// Clears saved user overrides identified by `preflightFixPlan(for:)`, returning the number of keys removed.

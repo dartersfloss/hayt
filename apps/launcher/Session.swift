@@ -107,6 +107,7 @@ final class Session: ObservableObject {
         }
     }
 
+    @Published var dismissedPreflightSignature: String? = nil
     private var saveWorkItem: DispatchWorkItem?
     private var resolveWorkItem: DispatchWorkItem?
     private var resolveGeneration = 0
@@ -327,6 +328,9 @@ final class Session: ObservableObject {
     @Published var benchmarkReport: BenchmarkReportParseResult?
     @Published var matchedBaseline: BaselineSnapshot?
     @Published var benchmarkReportDismissed = false
+    @Published var currentSessionExperimentReported = false
+    @Published var currentSessionExperimentFeedback: ExperimentFeedback? = nil
+    @Published var currentSessionMetalWatchSubmitted = false
     private var baselineComparisonActive = false
     private var pendingExperimentReport: BenchmarkReport?
     @Published var lastDiagnosis: DiagnosisReportDTO?
@@ -348,6 +352,10 @@ final class Session: ObservableObject {
     @Published var buildMeta: BuildMeta
     @Published var metalWatchSubmittedKey = ""
     @Published var metalWatchDismissedKey = ""
+    @Published var pastSessions: [PastSessionRecord] = []
+    @Published var pastSessionsScanning = false
+    @Published var pastSessionNotice: String? = nil
+    private var dismissedPastLogPaths: [String] = []
     @Published var acknowledgedShaderHashes: [String] = []
     @Published var experimentCardDismissed = false
     @Published var prewarmState: PrewarmGateState = .idle
@@ -382,6 +390,14 @@ final class Session: ObservableObject {
 
     private var metalWatchDismissedDefaultsKey: String {
         profile.isolated ? "\(profile.key).metalWatchDismissedKey" : "metalWatchDismissedKey"
+    }
+
+    private var dismissedPastLogPathsDefaultsKey: String {
+        "hayt.dismissedPastLogPaths"
+    }
+
+    var unsubmittedPastSessionCount: Int {
+        pastSessions.filter { !$0.submittedToMetalWatch }.count
     }
 
     private var acknowledgedShaderHashesDefaultsKey: String {
@@ -485,9 +501,29 @@ final class Session: ObservableObject {
 
     func fixPreflightSettings() {
         guard let cfg = effectiveConfig else { return }
-        if settings.applyPreflightFix(for: cfg) > 0 {
+        let plan = settings.preflightFixPlan(for: cfg)
+        let clearedSaved = settings.applyPreflightFix(for: cfg)
+        var clearedShell = 0
+        for key in plan.shellKeys {
+            unsetenv(key)
+            clearedShell += 1
+        }
+        if clearedSaved > 0 || clearedShell > 0 {
+            dismissedPreflightSignature = nil
             refreshEffectiveConfig(immediate: true)
         }
+    }
+
+    func resetPreflightToAuto() {
+        selectPreset("default", clearSavedCustom: true)
+        settings.extra.removeAll()
+        settings.profile = ""
+        dismissedPreflightSignature = nil
+        refreshEffectiveConfig(immediate: true)
+    }
+
+    func dismissPreflightNotes(signature: String) {
+        dismissedPreflightSignature = signature
     }
 
     var currentMetalWatchKey: String {
@@ -497,6 +533,49 @@ final class Session: ObservableObject {
     var readyBenchmarkReport: BenchmarkReport? {
         if case .ready(let report) = benchmarkReport { return report }
         return nil
+    }
+
+    var postSessionCTAState: PostSessionCTAState? {
+        guard let report = readyBenchmarkReport else { return nil }
+        let hasIssue = currentSessionExperimentFeedback?.visuals == .minorGlitches
+            || currentSessionExperimentFeedback?.visuals == .broken
+            || currentSessionExperimentFeedback?.stability == .crashed
+        return PostSessionCTAState(
+            showExperimentStep: report.hasActiveExperiments,
+            experimentReported: currentSessionExperimentReported,
+            metalWatchSubmitted: currentSessionMetalWatchSubmitted,
+            isNetImprovement: report.isNetImprovement(against: matchedBaseline),
+            hasIssueFeedback: hasIssue
+        )
+    }
+
+    var showsHelpImproveResultsInCard: Bool {
+        showsMetalWatchPostSessionBanner && (readyBenchmarkReport?.hasActiveExperiments == true)
+    }
+
+    var showsStandaloneMetalWatchBanner: Bool {
+        showsMetalWatchPostSessionBanner && (readyBenchmarkReport?.hasActiveExperiments == false)
+    }
+
+    var currentExperimentRecoveryAdvice: ExperimentRecoveryAdvice? {
+        guard let report = readyBenchmarkReport, report.hasActiveExperiments else { return nil }
+        let comp = matchedBaseline.flatMap { report.compare(against: $0) }
+        return ExperimentRecoveryAdvice.evaluate(
+            report: report,
+            comparison: comp,
+            exitCode: lastSessionExitCode,
+            feedback: currentSessionExperimentFeedback,
+            currentMeshPull: settings.meshPullStep
+        )
+    }
+
+    var showsEarlyExperimentCrashRecovery: Bool {
+        !running && !settingUp && readyBenchmarkReport == nil && (lastSessionExitCode ?? 0) != 0 && settings.anyExperimentActive
+    }
+
+    func markCurrentExperimentReported(feedback: ExperimentFeedback? = nil) {
+        currentSessionExperimentFeedback = feedback
+        currentSessionExperimentReported = true
     }
 
     var showsMetalWatchPostSessionBanner: Bool {
@@ -649,6 +728,148 @@ final class Session: ObservableObject {
         let key = currentMetalWatchKey
         metalWatchSubmittedKey = key
         defaults.set(key, forKey: metalWatchSubmittedDefaultsKey)
+        let matchCandidate = PastSessionRecord(
+            id: UUID().uuidString,
+            recordedAt: Date(),
+            source: .launcherHistory,
+            sourcePath: nil,
+            submittedToMetalWatch: true,
+            submittedAt: Date(),
+            report: report
+        )
+        let target = pastSessions.first { $0.dedupFingerprint == matchCandidate.dedupFingerprint } ?? matchCandidate
+        SessionHistoryStore.markSubmitted(target)
+        if let cur = readyBenchmarkReport {
+            let curFP = PastSessionRecord(
+                id: "",
+                recordedAt: Date(),
+                source: .launcherHistory,
+                sourcePath: nil,
+                submittedToMetalWatch: false,
+                submittedAt: nil,
+                report: cur
+            ).dedupFingerprint
+            if curFP == matchCandidate.dedupFingerprint {
+                currentSessionMetalWatchSubmitted = true
+            }
+        }
+        refreshPastSessions()
+    }
+
+    func refreshPastSessions() {
+        guard !pastSessionsScanning else { return }
+        pastSessionsScanning = true
+        let dismissed = Set(dismissedPastLogPaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+        let currentBuild = buildMeta
+        let benchLogsDir = logs
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let hw = BenchmarkHardware.current()
+            let found = PastSessionDiscovery.discover(
+                benchLogsDir: benchLogsDir,
+                hardware: hw,
+                build: currentBuild,
+                dismissedPaths: dismissed
+            )
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.pastSessions = found
+                self.pastSessionsScanning = false
+            }
+        }
+    }
+
+    func importPastLog() {
+        pastSessionNotice = nil
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Import Log"
+        panel.message = "Choose a Hayt session .log file or a hayt bench run folder containing hayt.log."
+        var types: [UTType] = [.plainText, .folder]
+        if let logType = UTType(filenameExtension: "log") {
+            types.insert(logType, at: 0)
+        }
+        panel.allowedContentTypes = types
+        guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
+        let currentBuild = buildMeta
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let hw = BenchmarkHardware.current()
+            let result = PastSessionDiscovery.parseFromLogFile(
+                url: url,
+                hardware: hw,
+                build: currentBuild,
+                source: .imported
+            )
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .success(let rec):
+                    if let path = rec.sourcePath {
+                        let norm = URL(fileURLWithPath: path).standardizedFileURL.path
+                        if self.dismissedPastLogPaths.contains(norm) {
+                            self.dismissedPastLogPaths.removeAll { $0 == norm }
+                            self.defaults.set(self.dismissedPastLogPaths, forKey: self.dismissedPastLogPathsDefaultsKey)
+                        }
+                    }
+                    let saved = SessionHistoryStore.record(
+                        report: rec.report,
+                        source: .imported,
+                        sourcePath: rec.sourcePath,
+                        now: rec.recordedAt
+                    )
+                    let fps = String(format: "%.2f med FPS", saved.report.fpsMedian)
+                    self.pastSessionNotice = "Imported \(url.lastPathComponent) (\(fps))."
+                    self.refreshPastSessions()
+                case .failure(let err):
+                    self.error = "Could not import log.\n\n\(err.message)"
+                }
+            }
+        }
+    }
+
+    func markPastSessionSubmitted(_ record: PastSessionRecord) {
+        SessionHistoryStore.markSubmitted(record)
+        if let idx = pastSessions.firstIndex(where: { $0.id == record.id }) {
+            pastSessions[idx].submittedToMetalWatch = true
+            pastSessions[idx].submittedAt = Date()
+        }
+        let key = record.report.submissionKey
+        if key == currentMetalWatchKey {
+            metalWatchSubmittedKey = key
+            defaults.set(key, forKey: metalWatchSubmittedDefaultsKey)
+        }
+        if let cur = readyBenchmarkReport {
+            let curFP = PastSessionRecord(
+                id: "",
+                recordedAt: Date(),
+                source: .launcherHistory,
+                sourcePath: nil,
+                submittedToMetalWatch: false,
+                submittedAt: nil,
+                report: cur
+            ).dedupFingerprint
+            if curFP == record.dedupFingerprint {
+                currentSessionMetalWatchSubmitted = true
+            }
+        }
+        refreshPastSessions()
+    }
+
+    func removePastSession(_ record: PastSessionRecord) {
+        SessionHistoryStore.remove(id: record.id)
+        if let path = record.sourcePath,
+           record.source == .benchLogs || record.source == .cliLastSession {
+            let norm = URL(fileURLWithPath: path).standardizedFileURL.path
+            if !dismissedPastLogPaths.contains(norm) {
+                dismissedPastLogPaths.append(norm)
+                if dismissedPastLogPaths.count > 100 {
+                    dismissedPastLogPaths.removeFirst(dismissedPastLogPaths.count - 100)
+                }
+                defaults.set(dismissedPastLogPaths, forKey: dismissedPastLogPathsDefaultsKey)
+            }
+        }
+        pastSessions.removeAll { $0.id == record.id }
     }
 
     func dismissMetalWatchCallout() {
@@ -674,6 +895,7 @@ final class Session: ObservableObject {
         lastSessionPeakRAMGB = storedPeak > 0 ? storedPeak : nil
         metalWatchSubmittedKey = defaults.string(forKey: profile.isolated ? "\(profile.key).metalWatchSubmittedKey" : "metalWatchSubmittedKey") ?? ""
         metalWatchDismissedKey = defaults.string(forKey: profile.isolated ? "\(profile.key).metalWatchDismissedKey" : "metalWatchDismissedKey") ?? ""
+        dismissedPastLogPaths = defaults.stringArray(forKey: "hayt.dismissedPastLogPaths") ?? []
         acknowledgedShaderHashes = defaults.stringArray(forKey: profile.isolated ? "\(profile.key).acknowledgedShaderHashes" : "hayt.acknowledgedShaderHashes") ?? []
         experimentCardDismissed = defaults.bool(forKey: experimentCardDismissedDefaultsKey)
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -688,6 +910,7 @@ final class Session: ObservableObject {
         savesFolder = SavesFolder.current(environment: launchEnvironment)
         refreshEffectiveConfig(immediate: true)
         refreshWorkarounds()
+        refreshPastSessions()
     }
 
     struct PendingSaveImport: Identifiable {
@@ -1309,8 +1532,8 @@ final class Session: ObservableObject {
         }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
-        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { _, openError in
-            DispatchQueue.main.async { [weak self] in
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { [weak self] _, openError in
+            DispatchQueue.main.async {
                 if let openError {
                     self?.error = "Saved Hayt folder. Quit and reopen Hayt.app to finish (\(openError.localizedDescription))."
                 } else {
@@ -1361,6 +1584,9 @@ final class Session: ObservableObject {
                 benchmarkReport = nil
                 matchedBaseline = nil
                 benchmarkReportDismissed = false
+                currentSessionExperimentReported = false
+                currentSessionExperimentFeedback = nil
+                currentSessionMetalWatchSubmitted = false
                 lastDiagnosis = nil
                 lastSessionExitCode = nil
                 diagnosisDismissed = false
@@ -1406,7 +1632,14 @@ final class Session: ObservableObject {
                             launchedExperiments: wasBaselineComparison ? [] : self.settings.activeExperimentTags
                         )
                         if case .ready(let report) = parsed {
+                            SessionHistoryStore.record(
+                                report: report,
+                                source: .launcherHistory,
+                                sourcePath: self.temporary ? nil : logURL.path
+                            )
+                            self.refreshPastSessions()
                             if !report.hasActiveExperiments {
+                                let priorBaseline = BaselineStore.matching(for: report)
                                 let saved = BaselineStore.record(report)
                                 if let expReport = self.pendingExperimentReport,
                                    let snap = saved ?? BaselineStore.matching(for: expReport),
@@ -1415,7 +1648,7 @@ final class Session: ObservableObject {
                                     self.matchedBaseline = snap
                                 } else {
                                     self.benchmarkReport = parsed
-                                    self.matchedBaseline = nil
+                                    self.matchedBaseline = priorBaseline
                                 }
                                 self.pendingExperimentReport = nil
                             } else {

@@ -1398,6 +1398,160 @@ class BenchReportTests(unittest.TestCase):
             if old_console is not None:
                 os.environ["HAYT_CONSOLE"] = old_console
 
+    def test_report_long_session_warm_res_and_past_discovery(self) -> None:
+        self.assertTrue(report_bench.is_warm_ir_cache(4017, 5242, 66, 66))
+        self.assertFalse(report_bench.is_warm_ir_cache(10, 500, 66, 66))
+        self.assertFalse(report_bench.is_warm_ir_cache(200, 400, 200, 200))
+
+        # Clean line-boundary truncation keeps code fences balanced.
+        body = ("line item text here\n" * 90) + "```text\nhayt-run: profile=default host=apple9\n```"
+        trunc = report_bench.truncate_cleanly(body, 1650)
+        self.assertLessEqual(len(trunc), 1654)
+        self.assertEqual(trunc.count("```") % 2, 0)
+        self.assertEqual(report_bench.truncate_cleanly(body, 2400), body)
+
+        with tempfile.TemporaryDirectory(prefix="hayt-past-rep-") as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            bench_logs = repo / "bench-logs"
+            bench_logs.mkdir(parents=True)
+            setup_log = bench_logs / "hayt-setup.log"
+            setup_log.write_text("setting up environment\n" * 60, encoding="utf-8")
+
+            log_lines = [
+                "2027-01-01T10:00:00.000Z INFO hayt-run: profile=default intent=a1 effective=b2 | console=series-s out=1920x1080 up=fsr4/quality rays=1 fg=redstone/ane-worker hdr=0 | host=apple9/24g/macos27/arm64-mast | overrides=1 fallbacks=0 warnings=0",
+                "2027-01-01T10:00:01.000Z INFO hayt_metal: shader cache /tmp/c (compiler=metal4, 144 shards read)",
+                "2027-01-01T10:00:02.000Z INFO hayt_metal: first FSR 4 frame encoded 1280x720 -> 1920x1080",
+                "2027-01-01T10:00:03.000Z INFO hayt_gpu::alpha_light_set: HAYT_ALPHA_LIGHT: the ray-traced alpha light volume is cleared after each dispatch of CS_SpatialFilterAlpha",
+                "2027-01-01T10:00:04.000Z INFO hayt_gpu::shaders: shaders from the cache and translated so far hits=1000 misses=4",
+            ]
+            for i in range(10):
+                log_lines.append(_synthetic_summary(10 + i * 5, 24.0, 41.6, 40.0))
+            disk_log = bench_logs / "hayt-session.log"
+            disk_log.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+
+            # Duplicate in last-session.log should dedup.
+            last_log = tmp / "last-session.log"
+            last_log.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+
+            rep = report_bench.generate_report(disk_log, chip_override="Apple M4 Pro", ram_gb_override=24)
+            self.assertEqual(rep["render_resolution"], "1280x720")
+            self.assertIn("1280x720->1920x1080", rep["visuals_line"])
+            self.assertTrue(rep["reduced_rt_switches"])
+            self.assertEqual(rep["ray_tracing"], "Reduced switches (RT distance, cadence or alpha)")
+            import urllib.parse
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(rep["submit_url"]).query)
+            self.assertIn("host=apple9/24g/macos27/arm64-mast", qs["notes"][0])
+
+            # History JSON entry merges with disk log and preserves Peak RAM.
+            hist_file = tmp / "session-history.json"
+            hist_entry = [
+                {
+                    "id": "hist-1",
+                    "recordedAt": "2027-01-01T12:00:00Z",
+                    "source": "launcherHistory",
+                    "sourcePath": None,
+                    "submittedToMetalWatch": True,
+                    "submittedAt": "2027-01-01T12:05:00Z",
+                    "report": {
+                        "hardware": {
+                            "model": "Mac16,11",
+                            "chip": "Apple M4 Pro",
+                            "gpuCores": 16,
+                            "ramGB": 24,
+                            "macOSVersion": "27.3",
+                            "macOSBuild": "26C62",
+                            "powerSource": "AC power",
+                        },
+                        "build": {"appVersion": "0.4.1", "gitShortSHA": "a98e1502", "gitDirty": False},
+                        "telemetry": {
+                            "startedAt": "2027-01-01T11:00:00Z",
+                            "endedAt": "2027-01-01T12:00:00Z",
+                            "peakProcessTreeBytes": 20_991_652_659,
+                            "initialSwapBytes": 0,
+                            "peakSwapBytes": 104_857_600,
+                            "peakThermalLevel": 0,
+                            "powerSource": "AC power",
+                            "sampleCount": 120,
+                        },
+                        "manifest": {
+                            "rawLine": "hayt-run: profile=default intent=8f58 effective=e882 | console=series-s out=1920x1080 up=fsr4/quality rays=1 fg=redstone/ane-worker hdr=0 | host=apple9/24g/macos27/arm64-mast | overrides=1 fallbacks=0 warnings=0",
+                            "profile": "default",
+                            "console": "series-s",
+                            "output": "1920x1080",
+                            "upscaler": "fsr4/quality",
+                            "rays": "1",
+                            "fg": "redstone/ane-worker",
+                            "hdr": "0",
+                            "host": "apple9/24g/macos27/arm64-mast",
+                        },
+                        "benchmarkModeLaunch": False,
+                        "frameGenMode": "redstone",
+                        "totalGameplayWindows": 720,
+                        "trimmedWarmupWindows": 12,
+                        "measuredWindows": 708,
+                        "sessionDurationSeconds": 3600.0,
+                        "fpsMedian": 24.5,
+                        "fpsMean": 24.8,
+                        "fpsP10": 21.0,
+                        "fpsMin": 15.0,
+                        "frameMsMedian": 40.8,
+                        "gpuMsMedian": 39.5,
+                        "cpuGapMsMedian": 1.3,
+                        "worstMsMax": 120.0,
+                        "hitchesTotal": 0,
+                        "gpuErrorsMax": 0,
+                        "skippedTotal": 12,
+                        "metalCompiler": "metal4",
+                        "metalShardsRead": 144,
+                        "irHits": 5242,
+                        "irMisses": 66,
+                        "irMissesDelta": 66,
+                        "warmCache": True,
+                    },
+                }
+            ]
+            hist_file.write_text(json.dumps(hist_entry), encoding="utf-8")
+
+            list_buf = io.StringIO()
+            with redirect_stdout(list_buf):
+                rc = report_bench.main([
+                    "--list", "--json",
+                    "--repo", str(repo),
+                    "--history", str(hist_file),
+                    "--last-session", str(last_log),
+                ])
+            self.assertEqual(rc, 0)
+            listed = json.loads(list_buf.getvalue())
+            self.assertEqual(len(listed), 2)
+            self.assertEqual(listed[0]["source"], "launcherHistory")
+            self.assertTrue(listed[0]["submitted"])
+            self.assertEqual(listed[1]["source"], "benchLogs")
+
+            pick_buf = io.StringIO()
+            with redirect_stdout(pick_buf):
+                rc = report_bench.main([
+                    "--pick", "1", "--json",
+                    "--repo", str(repo),
+                    "--history", str(hist_file),
+                    "--last-session", str(last_log),
+                ])
+            self.assertEqual(rc, 0)
+            picked = json.loads(pick_buf.getvalue())
+            self.assertIn("19.55 GB peak RAM", picked["stability_line"])
+            self.assertIn("100 MiB swap delta", picked["stability_line"])
+            self.assertIn("thermal level 0 (Nominal)", picked["stability_line"])
+
+            pick_bad = io.StringIO()
+            with redirect_stdout(pick_bad):
+                rc = report_bench.main([
+                    "--pick", "9",
+                    "--repo", str(repo),
+                    "--history", str(hist_file),
+                    "--last-session", str(last_log),
+                ])
+            self.assertEqual(rc, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

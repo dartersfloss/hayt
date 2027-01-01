@@ -79,7 +79,7 @@ private struct DualSenseSettings: View {
                 Text("DualSense").font(.title2.bold())
                 Spacer()
                 Button("Reset DualSense") { reset = true }
-                    .buttonStyle(.link)
+                    .buttonStyle(LauncherLink(.accent))
                     .disabled(reset)
             }
             if reset {
@@ -219,7 +219,7 @@ struct PadPanel: View {
                         }
                         .help(reason ?? option.id)
                         Spacer()
-                        FixedWidthPopUpButton(
+                        HaytDropdown(
                             items: [DropdownChoice(nil, settings.padDefault(option))]
                                 + option.choices.map { DropdownChoice($0.0, $0.1) },
                             selection: settings.values[option.id],

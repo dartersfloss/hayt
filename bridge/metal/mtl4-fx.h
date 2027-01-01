@@ -1149,6 +1149,7 @@ static BOOL present_mtl4_body_impl(
                     snprintf(rs_why, sizeof rs_why, "HUD shader compilation failed");
                 fprintf(stderr, "hayt_metal: AMD Redstone unavailable for %lux%lu (%s); falling back to MetalFX\n",
                         (unsigned long)out_w, (unsigned long)out_h, rs_why);
+                mfx_redstone_ok = 0;
                 mfx_redstone_enabled = 0;
             } else if (rs_st == 0) {
                 rs_handled = YES;
@@ -1488,6 +1489,7 @@ static BOOL present_mtl4_body_impl(
                             }
                             if (made < 0) {
                                 fprintf(stderr, "hayt_metal: AMD Redstone failed (%s); falling back to MetalFX\n", make_why);
+                                mfx_redstone_ok = 0;
                                 mfx_redstone_enabled = 0;
                                 hud_note_rs_building(0);
                                 dispatch_semaphore_signal(mtl4_pres_sem[ip_slot]);
