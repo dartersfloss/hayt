@@ -387,13 +387,25 @@ extern "C" int redstone_asked(void)
     return (g_mode.load(std::memory_order_relaxed) & 0xffu) == 2u;
 }
 
+extern "C" int redstone_adaptive(void)
+{
+    const uint64_t mode = g_mode.load(std::memory_order_relaxed);
+    const unsigned packed = unsigned((mode >> 16) & 0xffu);
+    if (packed == 5u) return 1;
+    if (packed >= 2u && packed <= 4u) return 0;
+    const char *env = getenv("HAYT_FG_MULTIPLIER");
+    return env && strcasecmp(env, "auto") == 0;
+}
+
 extern "C" int redstone_multiplier(void)
 {
     const uint64_t mode = g_mode.load(std::memory_order_relaxed);
     const unsigned packed = unsigned((mode >> 16) & 0xffu);
+    if (packed == 5u) return 4;
     if (packed == 3u || packed == 4u) return int(packed);
     if (packed == 2u) return 2;
     const char *env = getenv("HAYT_FG_MULTIPLIER");
+    if (env && strcasecmp(env, "auto") == 0) return 4;
     if (env && (env[0] == '3' || env[0] == '4') && (env[1] == '\0' || env[1] == 'x' || env[1] == 'X'))
         return env[0] - '0';
     return 2;

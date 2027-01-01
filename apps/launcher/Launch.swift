@@ -273,8 +273,8 @@ let display = [
     upscaler,
     Option("METALFX_FG", "Frame generation", "1:MetalFX|redstone:AMD Redstone|0:Off",
            "Requires macOS 26 and temporal upscaling. On M3, M4, and M5 (Apple 9+), AMD Redstone is the default once installed (falling back to MetalFX if missing or on unsupported sizes); M1 and M2 default to MetalFX."),
-    Option("FG_MULTIPLIER", "Frame multiplier", "2:2× (Recommended)|3:3× (120 Hz)|4:4× (120 Hz)",
-           "Generates 1, 2, or 3 frames per real frame with AMD Redstone. 2× is recommended for most setups; 3× and 4× are built for 120 Hz displays."),
+    Option("FG_MULTIPLIER", "Frame multiplier", "2:2× (Recommended)|auto:Auto (Match display Hz)|3:3× (120 Hz)|4:4× (120 Hz)",
+           "Generates 1, 2, or 3 frames per real frame with AMD Redstone. 2× is recommended for most setups; Auto adapts 1–3× to match your display refresh rate; 3× and 4× are built for 120 Hz displays."),
     Option("REDSTONE_NEURAL", "Redstone Neural Engine", "0:Off (GPU)|worker:ANE Worker (recommended)|1:ANE In-process",
            "Offloads AMD Redstone optical-flow and blend networks to the Apple Neural Engine (Core ML), freeing GPU time on GPU-bound scenes. ANE Worker isolates Core ML in a helper process (~25 MB) so disabling FG reclaims 100% of its memory."),
     Option("FPS_CAP", "Frame-rate limit", "uncapped:Uncapped (up to 240 FPS)|30:30 FPS|40:40 FPS|45:45 FPS|60:60 FPS|72:72 FPS|80:80 FPS|90:90 FPS|120:120 FPS",
@@ -3348,9 +3348,13 @@ extension Settings {
         } else if rawFg == "redstone"
             || (values["HAYT_METALFX_FG"] == nil && !fgPausedByFpsCap && effective == nil && isRedstoneActive(redstoneInstalled: redstoneInstalled))
             || (rawFg == "1" && values["HAYT_METALFX_FG"] == nil && !fgPausedByFpsCap && redstoneInstalled && Self.redstoneDefaultOnChip && effective?.env["HAYT_METALFX_FG"] == "redstone") {
+            let rawMult = (values["HAYT_FG_MULTIPLIER"] ?? effective?.env["HAYT_FG_MULTIPLIER"] ?? "2")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
             let rawAne = (values["HAYT_REDSTONE_NEURAL"] ?? effective?.env["HAYT_REDSTONE_NEURAL"] ?? "0").lowercased()
             let aneOn = ["1", "2", "3", "on", "force", "worker"].contains(rawAne)
-            fgText = aneOn ? "Redstone FG · ANE" : "Redstone FG"
+            let base = rawMult == "auto" ? "Redstone FG · Auto" : "Redstone FG"
+            fgText = aneOn ? "\(base) · ANE" : base
         } else if rawFg == "1" {
             fgText = "FG On"
         } else {

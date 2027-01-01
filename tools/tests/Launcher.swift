@@ -861,8 +861,21 @@ struct LauncherTests {
         let fgMultOpt = allOptions.first { $0.id == "HAYT_FG_MULTIPLIER" }
         precondition(fgMultOpt != nil)
         precondition(fgMultOpt!.choices.contains { $0.0 == "2" && $0.1.contains("Recommended") })
+        precondition(fgMultOpt!.choices.contains { $0.0 == "auto" && $0.1.contains("Auto (Match display Hz)") })
         precondition(!fgMultOpt!.choices.contains { $0.1.localizedCaseInsensitiveContains("experimental") })
         precondition(!fgMultOpt!.hint.localizedCaseInsensitiveContains("experimental"))
+
+        var autoMultSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(autoMultSet.values["HAYT_FG_MULTIPLIER"] == nil && autoMultSet.environment["HAYT_FG_MULTIPLIER"] == nil, "Auto multiplier must remain opt-in")
+        autoMultSet.values["HAYT_METALFX_FG"] = "redstone"
+        autoMultSet.values["HAYT_FG_MULTIPLIER"] = "auto"
+        precondition(autoMultSet.environment["HAYT_FG_MULTIPLIER"] == "auto")
+        precondition(autoMultSet.recipeSummary(effective: nil, fsrInstalled: false, redstoneInstalled: true).contains("Redstone FG · Auto"))
+        autoMultSet.values["HAYT_METALFX_FG"] = "1"
+        precondition(autoMultSet.environment["HAYT_FG_MULTIPLIER"] == nil, "MetalFX FG must omit HAYT_FG_MULTIPLIER=auto")
+        autoMultSet.values["HAYT_METALFX_FG"] = "redstone"
+        autoMultSet.values["HAYT_FPS_CAP"] = "40"
+        precondition(!autoMultSet.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_MULTIPLIER" })
 
         var capSet = Settings(exe: exe.path, folder: temp.path)
         capSet.values["HAYT_METALFX_FG"] = "redstone"

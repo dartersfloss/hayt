@@ -1312,6 +1312,7 @@ static BOOL present_mtl4_body_impl(
                             }
                             rs_fg_plan.own = 1;
                             rs_fg_plan.any = (bt_st == 1) ? 1 : 0;
+                            rs_fg_plan.adaptive = (bt_st == 1 && redstone_adaptive()) ? 1 : 0;
                             rs_fg_plan.most = (rs_mult_eff >= 3) ? (rs_mult_eff - 1) : 1;
                             unsigned lim_fps = hayt_cfg_frame_rate();
                             unsigned cap_fps = hayt_cfg_fps_cap();

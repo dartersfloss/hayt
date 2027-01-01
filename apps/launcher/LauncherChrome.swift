@@ -863,7 +863,10 @@ struct PresetStrip: View {
             let aneOn = ["1", "2", "3", "on", "force", "worker"].contains(rawAne)
             let fg: String
             if rawFg == "redstone" {
-                let base = (rawMult == "3" || rawMult == "4") ? "Redstone \(rawMult)×" : "Redstone"
+                let multLower = rawMult.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let base = multLower == "auto"
+                    ? "Redstone Auto"
+                    : ((multLower == "3" || multLower == "4") ? "Redstone \(multLower)×" : "Redstone")
                 fg = aneOn ? "\(base) · ANE" : base
             } else {
                 fg = rawFg == "1" ? "On" : "Off"
@@ -1042,6 +1045,10 @@ struct QuickPerformanceBar: View {
                 if native >= 240 { return "Auto (Uncapped)" }
                 let rawFg = (env["HAYT_METALFX_FG"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let fgOn = !rawFg.isEmpty && rawFg != "0" && rawFg != "off" && rawFg != "false"
+                if fgOn && rawFg == "redstone"
+                    && (env["HAYT_FG_MULTIPLIER"] ?? "2").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto" {
+                    return "Auto (Match Hz)"
+                }
                 let mult = fgOn ? (rawFg == "redstone" ? (Int(env["HAYT_FG_MULTIPLIER"] ?? "2") ?? 2) : 2) : 1
                 return "Auto (\(native * mult) FPS)"
             }
@@ -1289,7 +1296,10 @@ struct OptionRow: View {
                 return "Locked at \(cap) FPS natively."
             }
             if opt.id == "HAYT_FG_MULTIPLIER" {
-                let sel = s.settings.values["HAYT_FG_MULTIPLIER"] ?? "2"
+                let sel = (s.settings.values["HAYT_FG_MULTIPLIER"] ?? "2").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if sel == "auto" {
+                    return "Adapts between 1×, 2×, and 3× generated frames dynamically to fill your \(s.maxDisplayHz) Hz display without stalling when native frame rate shifts."
+                }
                 if sel == "3" || sel == "4" {
                     if s.maxDisplayHz < 100 {
                         return "Your display is \(s.maxDisplayHz) Hz — 3× and 4× are designed for 120 Hz displays and automatically stay at 2× above 30 base FPS."
@@ -1712,6 +1722,10 @@ struct OptionRow: View {
                 let rawFg = (cfg.env["HAYT_METALFX_FG"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let fgOn = !rawFg.isEmpty && rawFg != "0" && rawFg != "off" && rawFg != "false"
                 if fgOn {
+                    if rawFg == "redstone"
+                        && (cfg.env["HAYT_FG_MULTIPLIER"] ?? "2").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto" {
+                        return "Auto (Match Hz · Auto FG)"
+                    }
                     let mult = rawFg == "redstone" ? (Int(cfg.env["HAYT_FG_MULTIPLIER"] ?? "2") ?? 2) : 2
                     return "Auto (\(native * mult) FPS · \(mult)× FG)"
                 }
