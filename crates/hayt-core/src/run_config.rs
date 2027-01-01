@@ -869,6 +869,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METALFX_FG", category: SettingCategory::UserIntent, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_FG_MULTIPLIER", category: SettingCategory::UserIntent, default_value: "2", affects_shader_cache: false },
     SettingSpec { key: "HAYT_REDSTONE_NEURAL", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FG_EXTRAPOLATE", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HDR", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_RAYS", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_CROWD_DENSITY", category: SettingCategory::UserIntent, default_value: "0.5", affects_shader_cache: false },
@@ -2063,16 +2064,20 @@ impl ResolvedConfig {
                 .trim()
                 .eq_ignore_ascii_case("redstone")
             {
-                let base = match self.get("HAYT_FG_MULTIPLIER").trim() {
-                    "3" => "redstone/3x",
-                    "4" => "redstone/4x",
-                    _ => "redstone",
-                };
-                match self.get("HAYT_REDSTONE_NEURAL").trim() {
-                    "1" => format!("{base}/ane"),
-                    "2" => format!("{base}/ane-force"),
-                    "3" => format!("{base}/ane-worker"),
-                    _ => base.to_owned(),
+                if self.get_bool("HAYT_FG_EXTRAPOLATE") {
+                    "redstone/extrap".to_owned()
+                } else {
+                    let base = match self.get("HAYT_FG_MULTIPLIER").trim() {
+                        "3" => "redstone/3x",
+                        "4" => "redstone/4x",
+                        _ => "redstone",
+                    };
+                    match self.get("HAYT_REDSTONE_NEURAL").trim() {
+                        "1" => format!("{base}/ane"),
+                        "2" => format!("{base}/ane-force"),
+                        "3" => format!("{base}/ane-worker"),
+                        _ => base.to_owned(),
+                    }
                 }
             } else if self.get_bool("HAYT_METALFX_FG") {
                 "1".to_owned()
@@ -3449,6 +3454,17 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                         ValueSource::HardwarePolicy("fps-cap-native-below-60"),
                     );
                 }
+                if entries
+                    .get("HAYT_FG_EXTRAPOLATE")
+                    .is_some_and(|e| !e.value.trim().is_empty() && e.value.trim() != "0")
+                {
+                    set(
+                        &mut entries,
+                        "HAYT_FG_EXTRAPOLATE",
+                        "0",
+                        ValueSource::HardwarePolicy("fps-cap-native-below-60"),
+                    );
+                }
                 set(
                     &mut entries,
                     "HAYT_FRAME_RATE",
@@ -3552,6 +3568,60 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             key: "HAYT_REDSTONE_NEURAL".to_owned(),
             message: format!(
                 "HAYT_REDSTONE_NEURAL={prev} requires AMD Redstone FG; clamped to 0"
+            ),
+        });
+    }
+
+    // Normalize HAYT_FG_EXTRAPOLATE (0=off, 1=on) and clamp to 0 when Redstone is not active.
+    if let Some(raw_extrap) = entries.get("HAYT_FG_EXTRAPOLATE").map(|e| e.value.clone()) {
+        let trimmed = raw_extrap.trim();
+        let src = entries["HAYT_FG_EXTRAPOLATE"].source.clone();
+        let norm = match trimmed.to_ascii_lowercase().as_str() {
+            "" | "0" | "off" | "false" | "no" => "0",
+            "1" | "on" | "true" | "yes" => "1",
+            _ => {
+                set(
+                    &mut entries,
+                    "HAYT_FG_EXTRAPOLATE",
+                    "0",
+                    ValueSource::Fallback("invalid-fg-extrapolate"),
+                );
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    key: "HAYT_FG_EXTRAPOLATE".to_owned(),
+                    message: format!(
+                        "invalid HAYT_FG_EXTRAPOLATE '{trimmed}' (expected on or off); fell back to 0"
+                    ),
+                });
+                "0"
+            }
+        };
+        if norm != raw_extrap
+            && !matches!(
+                entries["HAYT_FG_EXTRAPOLATE"].source,
+                ValueSource::Fallback(_)
+            )
+        {
+            set(&mut entries, "HAYT_FG_EXTRAPOLATE", norm, src);
+        }
+    }
+    if !fg_is_redstone
+        && entries
+            .get("HAYT_FG_EXTRAPOLATE")
+            .is_some_and(|e| e.value.trim() != "0")
+    {
+        let prev = entries["HAYT_FG_EXTRAPOLATE"].value.clone();
+        set(
+            &mut entries,
+            "HAYT_FG_EXTRAPOLATE",
+            "0",
+            ValueSource::Fallback("fg-extrapolate-requires-redstone"),
+        );
+        diagnostics.push(Diagnostic {
+            severity: DiagnosticSeverity::Warning,
+            key: "HAYT_FG_EXTRAPOLATE".to_owned(),
+            message: format!(
+                "HAYT_FG_EXTRAPOLATE={prev} requires AMD Redstone FG; clamped to 0"
             ),
         });
     }
@@ -5710,6 +5780,51 @@ mod tests {
             let p = resolve(&ResolveInput { host: host.clone(), explicit_env: p_env, ..Default::default() });
             assert_eq!(p.get("HAYT_FG_PACING"), want, "raw={raw:?}");
         }
+    }
+
+    #[test]
+    fn fg_extrapolate_normalizes_and_clamps_without_redstone() {
+        let host = HostCaps {
+            gpu_family: 9,
+            ram_gb: 64,
+            macos_major: 27,
+            redstone_installed: true,
+            ..HostCaps::default()
+        };
+
+        let def = resolve(&ResolveInput { host: host.clone(), ..Default::default() });
+        assert_eq!(def.get("HAYT_FG_EXTRAPOLATE"), "0");
+
+        for raw in ["1", "on", "true", "yes"] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+            env.insert("HAYT_FG_EXTRAPOLATE".to_owned(), raw.to_owned());
+            let r = resolve(&ResolveInput { host: host.clone(), explicit_env: env, ..Default::default() });
+            assert_eq!(r.get("HAYT_FG_EXTRAPOLATE"), "1", "raw={raw:?}");
+            assert!(r.manifest_line().contains(" fg=redstone/extrap "), "{}", r.manifest_line());
+        }
+
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        bad_env.insert("HAYT_FG_EXTRAPOLATE".to_owned(), "maybe".to_owned());
+        let bad = resolve(&ResolveInput { host: host.clone(), explicit_env: bad_env, ..Default::default() });
+        assert_eq!(bad.get("HAYT_FG_EXTRAPOLATE"), "0");
+        assert!(matches!(bad.entries["HAYT_FG_EXTRAPOLATE"].source, ValueSource::Fallback("invalid-fg-extrapolate")));
+
+        let mut mfx_env = BTreeMap::new();
+        mfx_env.insert("HAYT_METALFX_FG".to_owned(), "1".to_owned());
+        mfx_env.insert("HAYT_FG_EXTRAPOLATE".to_owned(), "1".to_owned());
+        let mfx = resolve(&ResolveInput { host: host.clone(), explicit_env: mfx_env, ..Default::default() });
+        assert_eq!(mfx.get("HAYT_FG_EXTRAPOLATE"), "0");
+        assert!(matches!(mfx.entries["HAYT_FG_EXTRAPOLATE"].source, ValueSource::Fallback("fg-extrapolate-requires-redstone")));
+
+        let mut cap_env = BTreeMap::new();
+        cap_env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        cap_env.insert("HAYT_FG_EXTRAPOLATE".to_owned(), "1".to_owned());
+        cap_env.insert("HAYT_FPS_CAP".to_owned(), "40".to_owned());
+        let cap = resolve(&ResolveInput { host, explicit_env: cap_env, ..Default::default() });
+        assert_eq!(cap.get("HAYT_METALFX_FG"), "0");
+        assert_eq!(cap.get("HAYT_FG_EXTRAPOLATE"), "0");
     }
 
     #[test]

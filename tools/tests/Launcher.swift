@@ -864,6 +864,23 @@ struct LauncherTests {
         precondition(!fgMultOpt!.choices.contains { $0.1.localizedCaseInsensitiveContains("experimental") })
         precondition(!fgMultOpt!.hint.localizedCaseInsensitiveContains("experimental"))
 
+        let fgExtrapOpt = allOptions.first { $0.id == "HAYT_FG_EXTRAPOLATE" }
+        precondition(fgExtrapOpt != nil)
+        precondition(fgExtrapOpt!.badges.contains(.experimental))
+        var extrapSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(extrapSet.values["HAYT_FG_EXTRAPOLATE"] == nil && extrapSet.environment["HAYT_FG_EXTRAPOLATE"] == nil, "Extrapolation must remain off by default")
+        extrapSet.values["HAYT_METALFX_FG"] = "redstone"
+        precondition(extrapSet.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_EXTRAPOLATE" })
+        extrapSet.values["HAYT_FG_EXTRAPOLATE"] = "1"
+        precondition(extrapSet.environment["HAYT_FG_EXTRAPOLATE"] == "1")
+        precondition(extrapSet.recipeSummary(effective: nil, fsrInstalled: false, redstoneInstalled: true).contains("Redstone FG · Extrap"))
+        extrapSet.values["HAYT_METALFX_FG"] = "1"
+        precondition(!extrapSet.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_EXTRAPOLATE" })
+        precondition(extrapSet.environment["HAYT_FG_EXTRAPOLATE"] == nil, "MetalFX FG must omit HAYT_FG_EXTRAPOLATE")
+        extrapSet.values["HAYT_METALFX_FG"] = "redstone"
+        extrapSet.values["HAYT_FPS_CAP"] = "40"
+        precondition(!extrapSet.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_EXTRAPOLATE" })
+
         var capSet = Settings(exe: exe.path, folder: temp.path)
         capSet.values["HAYT_METALFX_FG"] = "redstone"
         capSet.values["HAYT_FG_MULTIPLIER"] = "3"

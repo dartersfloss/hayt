@@ -71,6 +71,9 @@ enum TopCommand {
         /// Redstone Apple Neural Engine offload mode: off, on, force, or worker.
         #[arg(long)]
         fg_ane: Option<String>,
+        /// Low-latency 6-DOF Redstone frame extrapolation (0-frame holdback, experimental): on or off.
+        #[arg(long)]
+        fg_extrapolate: Option<String>,
         /// Target displayed frame-rate cap (10-240, uncapped, or off). Hayt coordinates frame generation automatically.
         #[arg(long, alias = "fps-cap")]
         fps: Option<String>,
@@ -3573,6 +3576,7 @@ fn main() -> Result<ExitCode> {
             fg,
             fg_multiplier,
             fg_ane,
+            fg_extrapolate,
             fps,
             hdr,
             runtime,
@@ -3675,6 +3679,12 @@ fn main() -> Result<ExitCode> {
             if let Some(v) = fg_ane {
                 let ane = parse_fg_ane_flag(&v)?;
                 kv.insert("HAYT_REDSTONE_NEURAL".to_owned(), ane.to_owned());
+            }
+            if let Some(v) = fg_extrapolate {
+                kv.insert(
+                    "HAYT_FG_EXTRAPOLATE".to_owned(),
+                    parse_on_off("fg-extrapolate", &v)?.to_owned(),
+                );
             }
             if let Some(v) = fps {
                 let cap = parse_fps_cap_flag(&v)?;
@@ -4496,6 +4506,45 @@ mod tests {
             assert_eq!(parse_fg_ane_flag(raw).unwrap(), want, "raw={raw:?}");
         }
         assert!(parse_fg_ane_flag("invalid").is_err());
+
+        let parsed_extrap_on = Cli::try_parse_from([
+            "hayt",
+            "run",
+            "--fg",
+            "redstone",
+            "--fg-extrapolate",
+            "on",
+            "/tmp/game.exe",
+        ])
+        .expect("parse run --fg redstone --fg-extrapolate on");
+        assert!(matches!(
+            parsed_extrap_on.command,
+            TopCommand::Run {
+                fg: Some(ref mode),
+                fg_extrapolate: Some(ref extrap),
+                ..
+            } if mode == "redstone" && extrap == "on"
+        ));
+        let parsed_extrap_off = Cli::try_parse_from([
+            "hayt",
+            "run",
+            "--fg",
+            "redstone",
+            "--fg-extrapolate",
+            "off",
+            "/tmp/game.exe",
+        ])
+        .expect("parse run --fg redstone --fg-extrapolate off");
+        assert!(matches!(
+            parsed_extrap_off.command,
+            TopCommand::Run {
+                fg: Some(ref mode),
+                fg_extrapolate: Some(ref extrap),
+                ..
+            } if mode == "redstone" && extrap == "off"
+        ));
+        assert_eq!(parse_on_off("fg-extrapolate", "on").unwrap(), "1");
+        assert_eq!(parse_on_off("fg-extrapolate", "off").unwrap(), "0");
     }
 
     #[test]
