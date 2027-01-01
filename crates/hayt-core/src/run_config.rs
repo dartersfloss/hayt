@@ -2589,6 +2589,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             set(&mut entries, "HAYT_CROWD_DENSITY", "0.3", ValueSource::HardwarePolicy(rule));
             set(&mut entries, "HAYT_TRAFFIC_DENSITY", "0.3", ValueSource::HardwarePolicy(rule));
             set(&mut entries, "HAYT_DRAW_SCALE", "0.5", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_SHADER_CLEAN_PASSES", "991", ValueSource::HardwarePolicy(rule));
             if h.fanless {
                 set(&mut entries, "HAYT_UPSCALER_MODE", "performance", ValueSource::HardwarePolicy(rule));
                 set(&mut entries, "HAYT_FRAME_RATE", "20", ValueSource::HardwarePolicy(rule));
@@ -3589,16 +3590,26 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
     }
 
     // Apple 7/8 safety: warn if user explicitly disabled converter bounds checks
+    // without pairing HAYT_METAL_NULL_GUARD=1 and the built-in selective keep-list.
     if h.gpu_family <= 8
         && entries
             .get("HAYT_METAL_BOUNDS")
             .is_some_and(|e| e.value == "0")
     {
-        diagnostics.push(Diagnostic {
-            severity: DiagnosticSeverity::Warning,
-            key: "HAYT_METAL_BOUNDS".to_owned(),
-            message: "HAYT_METAL_BOUNDS=0 on Apple family 7/8 (M1/M2) risks GPU hangs; recommended 1".to_owned(),
+        let null_guard_on = entries
+            .get("HAYT_METAL_NULL_GUARD")
+            .is_some_and(|e| e.value.trim() == "1");
+        let air_bounds_disabled = entries.get("HAYT_AIR_BOUNDS_FOR").is_some_and(|e| {
+            let v = e.value.trim();
+            v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
         });
+        if !null_guard_on || air_bounds_disabled {
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                key: "HAYT_METAL_BOUNDS".to_owned(),
+                message: "HAYT_METAL_BOUNDS=0 on Apple family 7/8 (M1/M2) risks GPU hangs; recommended 1".to_owned(),
+            });
+        }
     }
 
     // Compute deterministic 8-char blake3 intent & effective fingerprints
@@ -5238,6 +5249,7 @@ mod tests {
         assert_eq!(m1_air.get("HAYT_UPSCALER_MODE"), "performance");
         assert_eq!(m1_air.get("HAYT_FRAME_RATE"), "20");
         assert_eq!(m1_air.get("HAYT_REDSTONE_NEURAL"), "0");
+        assert_eq!(m1_air.get("HAYT_SHADER_CLEAN_PASSES"), "991");
         assert!(m1_air.diagnostics.is_empty(), "{:?}", m1_air.diagnostics);
 
         let m2_max = run_for(8, 32, ChipTier::Max, false);
@@ -5249,6 +5261,7 @@ mod tests {
         assert_eq!(m2_max.get("HAYT_DRAW_SCALE"), "0.5");
         assert_eq!(m2_max.get("HAYT_UPSCALER_MODE"), "balanced");
         assert_eq!(m2_max.get("HAYT_FRAME_RATE"), "0");
+        assert_eq!(m2_max.get("HAYT_SHADER_CLEAN_PASSES"), "991");
 
         // <= 18 GB Apple 9-10: Series S, stand-in lighting, 720p fanless / 1080p active.
         let m5_air_16 = run_for(10, 16, ChipTier::Base, true);
@@ -5261,6 +5274,7 @@ mod tests {
         assert_eq!(m5_air_16.get("HAYT_UPSCALER_MODE"), "performance");
         assert_eq!(m5_air_16.get("HAYT_FRAME_RATE"), "20");
         assert_eq!(m5_air_16.get("HAYT_REDSTONE_NEURAL"), "0");
+        assert_eq!(m5_air_16.get("HAYT_SHADER_CLEAN_PASSES"), "31");
         assert!(m5_air_16.diagnostics.is_empty(), "{:?}", m5_air_16.diagnostics);
 
         let m4_mini_16 = run_for(9, 16, ChipTier::Base, false);
@@ -6326,15 +6340,39 @@ Load command 10
         assert_eq!(with_ng.warning_count(), 0);
         assert_eq!(with_ng.shader_option_bitmask(), base.shader_option_bitmask());
 
-        // Explicitly disabling all bounds checks on Apple 7/8 still warns.
+        // Explicitly disabling all bounds checks on Apple 7/8 without guard still warns.
         let mut off_env = BTreeMap::new();
         off_env.insert("HAYT_METAL_BOUNDS".to_owned(), "0".to_owned());
         let off_m1 = resolve(&ResolveInput {
-            host: m1_host,
+            host: m1_host.clone(),
             explicit_env: off_env,
             ..Default::default()
         });
         assert!(off_m1.warning_count() > 0);
+
+        // Pairing HAYT_METAL_BOUNDS=0 with HAYT_METAL_NULL_GUARD=1 and built-in selective
+        // keep-list resolves cleanly; explicitly disabling HAYT_AIR_BOUNDS_FOR restores warning.
+        let mut guarded_env = BTreeMap::new();
+        guarded_env.insert("HAYT_METAL_BOUNDS".to_owned(), "0".to_owned());
+        guarded_env.insert("HAYT_METAL_NULL_GUARD".to_owned(), "1".to_owned());
+        let guarded_m1 = resolve(&ResolveInput {
+            host: m1_host.clone(),
+            explicit_env: guarded_env,
+            ..Default::default()
+        });
+        assert_eq!(guarded_m1.warning_count(), 0, "unexpected warning: {:?}", guarded_m1.diagnostics);
+        assert_ne!(guarded_m1.shader_option_bitmask(), base_m1.shader_option_bitmask());
+
+        let mut unkept_env = BTreeMap::new();
+        unkept_env.insert("HAYT_METAL_BOUNDS".to_owned(), "0".to_owned());
+        unkept_env.insert("HAYT_METAL_NULL_GUARD".to_owned(), "1".to_owned());
+        unkept_env.insert("HAYT_AIR_BOUNDS_FOR".to_owned(), "0".to_owned());
+        let unkept_m1 = resolve(&ResolveInput {
+            host: m1_host,
+            explicit_env: unkept_env,
+            ..Default::default()
+        });
+        assert!(unkept_m1.warning_count() > 0);
     }
 
     #[test]

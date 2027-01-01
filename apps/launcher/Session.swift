@@ -432,6 +432,14 @@ final class Session: ObservableObject {
         }
     }
 
+    func selectBoundsTestStepOrOff(_ step: Settings.BoundsTestStep?) {
+        settings.selectBoundsTestStep(step)
+    }
+
+    func selectNoFenceStepOrOff(_ step: Settings.NoFenceStep?) {
+        settings.selectNoFenceStep(step)
+    }
+
     func setExperiment(_ id: ExperimentID, enabled: Bool) {
         settings.setExperiment(id, enabled: enabled)
     }

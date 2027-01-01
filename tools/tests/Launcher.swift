@@ -949,16 +949,35 @@ struct LauncherTests {
         precondition(!nbSet.isNoBoundsComputeEnabled)
         precondition(nbSet.environment["HAYT_METAL_BOUNDS"] == "0")
         precondition(nbSet.environment["HAYT_METAL_NULL_GUARD"] == nil)
+        // Stepped "All stages" mode emits HAYT_METAL_BOUNDS=0 + HAYT_METAL_NULL_GUARD=1 cleanly.
+        nbSet.selectBoundsTestStep(.all)
+        precondition(nbSet.boundsTestStep == .all && nbSet.isNoBoundsComputeEnabled)
+        precondition(nbSet.environment["HAYT_METAL_BOUNDS"] == "0")
+        precondition(nbSet.environment["HAYT_METAL_NULL_GUARD"] == "1")
+        precondition(nbSet.activeExperimentTags.contains("bounds-all"))
+        nbSet.selectBoundsTestStep(nil)
+        precondition(!nbSet.isNoBoundsComputeEnabled && nbSet.boundsTestStep == nil)
+        precondition(nbSet.environment["HAYT_METAL_BOUNDS"] == nil)
+        precondition(nbSet.environment["HAYT_METAL_NULL_GUARD"] == nil)
+        // Turning off stepped bounds preserves unrelated manual HAYT_METAL_BOUNDS=0.
+        nbSet.extra["HAYT_METAL_BOUNDS"] = "0"
+        nbSet.selectBoundsTestStep(nil)
+        precondition(nbSet.environment["HAYT_METAL_BOUNDS"] == "0")
 
         // 25. HAYT_NOFENCE toggle isolation (zero baseline env leak)
         var nfSet = Settings(exe: exe.path, folder: temp.path)
         precondition(!nfSet.isNoFenceEnabled)
         precondition(nfSet.environment["HAYT_NOFENCE"] == nil, "unset nofence must not leak into env")
         nfSet.setNoFenceTestEnabled(true)
-        precondition(nfSet.isNoFenceEnabled)
+        precondition(nfSet.isNoFenceEnabled && nfSet.noFenceStep == .fog)
         precondition(nfSet.environment["HAYT_NOFENCE"] == "1")
+        precondition(nfSet.activeExperimentTags.contains("nofence"))
+        nfSet.selectNoFenceStep(.all)
+        precondition(nfSet.isNoFenceEnabled && nfSet.noFenceStep == .all)
+        precondition(nfSet.environment["HAYT_NOFENCE"] == "all")
+        precondition(nfSet.activeExperimentTags.contains("nofence-all"))
         nfSet.setNoFenceTestEnabled(false)
-        precondition(!nfSet.isNoFenceEnabled)
+        precondition(!nfSet.isNoFenceEnabled && nfSet.noFenceStep == nil)
         precondition(nfSet.environment["HAYT_NOFENCE"] == nil, "disabled nofence must be omitted from env")
 
         // 26. Compute mesh-pull opt-in detection, companion flags, and zero-leak off state
@@ -988,6 +1007,7 @@ struct LauncherTests {
         precondition(mpOnEnv["HAYT_METAL_MESH_PULL_MORE"] == "clip,linked")
         precondition(mpOnEnv["HAYT_METAL_PULL_LEAN"] == "reads")
         precondition(mpOnEnv["HAYT_METAL_PULL_ONE_ENC"] == "1")
+        precondition(mpOnEnv["HAYT_METAL_MESH_PULL_AHEAD"] == "1")
 
         // All 4 incremental step presets emit valid runtime flags (never synthetic UI tokens).
         mpSet.selectMeshPullStep(.lowRAM)
@@ -996,6 +1016,7 @@ struct LauncherTests {
         precondition(mp256Env["HAYT_METAL_MESH_PULL_MORE"] == "clip,linked")
         precondition(mp256Env["HAYT_METAL_PULL_LEAN"] == "reads")
         precondition(mp256Env["HAYT_METAL_PULL_ONE_ENC"] == "1")
+        precondition(mp256Env["HAYT_METAL_MESH_PULL_AHEAD"] == nil)
         precondition(mp256Env["HAYT_METAL_MESH_PULL_MB"] == "256")
 
         mpSet.selectMeshPullStep(.safeFull)
@@ -1004,6 +1025,7 @@ struct LauncherTests {
         precondition(mpSafeEnv["HAYT_METAL_MESH_PULL_MORE"] == nil)
         precondition(mpSafeEnv["HAYT_METAL_PULL_LEAN"] == "reads")
         precondition(mpSafeEnv["HAYT_METAL_PULL_ONE_ENC"] == "1")
+        precondition(mpSafeEnv["HAYT_METAL_MESH_PULL_AHEAD"] == nil)
         precondition(mpSafeEnv["HAYT_METAL_MESH_PULL_MB"] == nil)
 
         mpSet.selectMeshPullStep(.depthOnly)
@@ -1012,6 +1034,7 @@ struct LauncherTests {
         precondition(mpDepthEnv["HAYT_METAL_MESH_PULL_MORE"] == nil)
         precondition(mpDepthEnv["HAYT_METAL_PULL_LEAN"] == "reads")
         precondition(mpDepthEnv["HAYT_METAL_PULL_ONE_ENC"] == "1")
+        precondition(mpDepthEnv["HAYT_METAL_MESH_PULL_AHEAD"] == nil)
         precondition(mpDepthEnv["HAYT_METAL_MESH_PULL_MB"] == nil)
 
         mpSet.selectMeshPullStep(.full)
@@ -1019,12 +1042,15 @@ struct LauncherTests {
 
         // Explicit extra overrides take precedence over companion defaults.
         mpSet.extra["HAYT_METAL_PULL_ONE_ENC"] = "0"
+        mpSet.extra["HAYT_METAL_MESH_PULL_AHEAD"] = "0"
         mpSet.extra["HAYT_METAL_MESH_PULL_MB"] = "256"
         let mpOverrideEnv = mpSet.environment
         precondition(mpOverrideEnv["HAYT_METAL_PULL_ONE_ENC"] == "0")
+        precondition(mpOverrideEnv["HAYT_METAL_MESH_PULL_AHEAD"] == "0")
         precondition(mpOverrideEnv["HAYT_METAL_MESH_PULL_MB"] == "256")
 
         mpSet.extra.removeValue(forKey: "HAYT_METAL_PULL_ONE_ENC")
+        mpSet.extra.removeValue(forKey: "HAYT_METAL_MESH_PULL_AHEAD")
         mpSet.extra.removeValue(forKey: "HAYT_METAL_MESH_PULL_MB")
         mpSet.setMeshPullTestEnabled(false)
         precondition(!mpSet.isMeshPullEnabled && mpSet.meshPullMode == nil)
@@ -1233,7 +1259,7 @@ struct LauncherTests {
         expSet.disableAllExperiments()
         precondition(!expSet.anyExperimentActive && expSet.activeExperimentTags.isEmpty)
         let expOffEnv = expSet.environment
-        for k in ["HAYT_MTL4_RT_LANE", "HAYT_FIRST_LEVEL", "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_BOUNDS", "HAYT_METAL_NULL_GUARD", "HAYT_NATIVE_F16", "HAYT_AGX_FAST_VALU", "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "HAYT_MTL4_CLAMP_BARRIER", "HAYT_METAL_NATIVE_LOD_BIAS", "HAYT_DIRECT_TEXTURES", "HAYT_METAL_TARGET_EVICT_ANY", "HAYT_NOFENCE", "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_MB"] {
+        for k in ["HAYT_MTL4_RT_LANE", "HAYT_FIRST_LEVEL", "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_BOUNDS", "HAYT_METAL_NULL_GUARD", "HAYT_NATIVE_F16", "HAYT_AGX_FAST_VALU", "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "HAYT_MTL4_CLAMP_BARRIER", "HAYT_METAL_NATIVE_LOD_BIAS", "HAYT_DIRECT_TEXTURES", "HAYT_METAL_TARGET_EVICT_ANY", "HAYT_NOFENCE", "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
             precondition(expOffEnv[k] == nil, "experiment key \(k) leaked after disableAllExperiments()")
         }
 
@@ -1243,6 +1269,7 @@ struct LauncherTests {
         var recM1 = Settings(exe: exe.path, folder: temp.path)
         recM1.enableRecommendedExperiments(from: m1_16, ramGB: 16)
         precondition(recM1.meshPullStep == .lowRAM, "16 GB M1 recommended must pick 256M ring")
+        precondition(recM1.boundsTestStep == .compute && recM1.noFenceStep == .fog, "recommended batch must stay conservative on compute-only bounds and fog nofence")
         precondition(recM1.isRectVertexEnabled && recM1.isNoBoundsComputeEnabled && recM1.isNativeF16ValuEnabled && recM1.isDirectIndirectComputeEnabled && recM1.isClampBarrierEnabled && recM1.isNativeLodBiasEnabled && recM1.isNoFenceEnabled && recM1.isDirectTexturesEnabled && recM1.isTargetEvictAnyEnabled)
         precondition(!recM1.isFirstLevelEnabled, "recommended batch must leave optional pop-in firstLevel off")
         var recM2 = Settings(exe: exe.path, folder: temp.path)

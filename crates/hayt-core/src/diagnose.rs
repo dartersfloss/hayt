@@ -1555,9 +1555,13 @@ pub fn analyze_session(
                 .is_some_and(|e| matches!(e.source, ValueSource::ExplicitEnv | ValueSource::Workaround(_)))
         };
         let mp = resolved.get("HAYT_METAL_MESH_PULL").trim().to_ascii_lowercase();
+        let pull_ahead_active = resolved.get("HAYT_METAL_MESH_PULL_AHEAD").trim() == "1";
         if matches!(mp.as_str(), "1" | "all" | "depth") {
             names.push("Faster 3D geometry (Mesh-Pull)");
             rollbacks.insert("HAYT_METAL_MESH_PULL".to_owned(), "0".to_owned());
+            if pull_ahead_active {
+                rollbacks.insert("HAYT_METAL_MESH_PULL_AHEAD".to_owned(), "0".to_owned());
+            }
             rebuilds = true;
         }
         if resolved.get("HAYT_METAL_RECT_VERTEX").trim() == "1" {
@@ -1566,7 +1570,13 @@ pub fn analyze_session(
             rebuilds = true;
         }
         let bounds = resolved.get("HAYT_METAL_BOUNDS").trim().to_ascii_lowercase();
-        if matches!(bounds.as_str(), "nobounds_compute" | "graphics") {
+        let null_guard_on = resolved.get("HAYT_METAL_NULL_GUARD").trim() == "1";
+        if matches!(bounds.as_str(), "nobounds_compute" | "graphics")
+            || (resolved.host.gpu_family <= 8
+                && bounds == "0"
+                && null_guard_on
+                && is_opt_in("HAYT_METAL_BOUNDS"))
+        {
             names.push("Faster background GPU work");
             rollbacks.insert(
                 "HAYT_METAL_BOUNDS".to_owned(),
@@ -1638,6 +1648,9 @@ pub fn analyze_session(
         });
         let mut ov = BTreeMap::new();
         ov.insert("HAYT_METAL_MESH_PULL".to_owned(), "0".to_owned());
+        if resolved.get("HAYT_METAL_MESH_PULL_AHEAD").trim() == "1" {
+            ov.insert("HAYT_METAL_MESH_PULL_AHEAD".to_owned(), "0".to_owned());
+        }
         push_pinpointed(TroubleshootCandidate {
             id: "disable-mesh-pull".to_owned(),
             title: "Turn off Faster 3D geometry (Mesh-Pull)".to_owned(),
@@ -4913,6 +4926,43 @@ mod tests {
         );
         assert!(!clean_report.findings.iter().any(|f| f.id == "active-experiments-fault"));
         assert!(!clean_report.candidates.iter().any(|c| c.id == "disable-active-experiments"));
+    }
+
+    #[test]
+    fn apple7_full_bounds_nofence_all_and_pull_ahead_roll_back_on_fault() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_METAL_BOUNDS".to_owned(), "0".to_owned());
+        env.insert("HAYT_METAL_NULL_GUARD".to_owned(), "1".to_owned());
+        env.insert("HAYT_NOFENCE".to_owned(), "all".to_owned());
+        env.insert("HAYT_METAL_MESH_PULL".to_owned(), "all".to_owned());
+        env.insert("HAYT_METAL_MESH_PULL_AHEAD".to_owned(), "1".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(7, 32, WineRuntime::Arm64Mast),
+            explicit_env: env,
+            ..Default::default()
+        });
+        let fault_log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple7/32g/macos27/arm64-mast\n\
+            metal frame summary frame=100 fps=28.0 gpu_ms=34.0 gpu_errors=1 worst_ms=80 hitches=0 skipped=0\n";
+        let report = analyze_session(
+            fault_log,
+            None,
+            Some(1),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(report.confidence, TriageConfidence::Pinpointed);
+        assert!(report.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        let top = &report.candidates[0];
+        assert_eq!(top.id, "disable-active-experiments");
+        assert!(top.rebuilds_shaders);
+        assert_eq!(top.env_overrides.get("HAYT_METAL_BOUNDS").map(String::as_str), Some("1"));
+        assert_eq!(top.env_overrides.get("HAYT_NOFENCE").map(String::as_str), Some("0"));
+        assert_eq!(top.env_overrides.get("HAYT_METAL_MESH_PULL").map(String::as_str), Some("0"));
+        assert_eq!(top.env_overrides.get("HAYT_METAL_MESH_PULL_AHEAD").map(String::as_str), Some("0"));
     }
 
     #[test]

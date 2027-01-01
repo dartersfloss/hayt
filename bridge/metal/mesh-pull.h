@@ -33,7 +33,10 @@ static u64 pull_ring_bytes(void)
             if (mb > 2048) mb = 2048;
             bytes = (u64)mb << 20;
         } else if (pull_ahead()) {
-            bytes = 1024ull << 20;
+            unsigned long long ram = [NSProcessInfo processInfo].physicalMemory;
+            bytes = (ram < (20ull << 30)) ? (512ull << 20)
+                  : (ram < (30ull << 30)) ? (768ull << 20)
+                  : (1024ull << 20);
         } else {
             unsigned long long ram = [NSProcessInfo processInfo].physicalMemory;
             bytes = (ram < (20ull << 30)) ? (384ull << 20) : (512ull << 20);

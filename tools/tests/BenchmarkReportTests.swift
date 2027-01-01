@@ -547,6 +547,41 @@ struct BenchmarkReportTests {
         precondition(eq("report")?.contains("Active Experiments:") == true)
         precondition(eq("report")?.contains("/Users/") == false, "user path leaked in experiment issue body")
 
+        // 14b. Mesh-pull ahead=1, HAYT_NOFENCE=all, and bounds-all scraping
+        let track3Log = [
+            "hayt-run: profile=default intent=11111111 effective=22222222 | console=series-s out=1920x1080 up=metalfx/50% rays=0 fg=0 hdr=0 | host=apple7/64g/macos27/arm64-mast | overrides=5 fallbacks=0 warnings=0",
+            "2026-12-31T10:00:00.000Z INFO hayt_gpu::pipeline: HAYT_METAL_MESH_PULL enabled (adapted from earlier GPL-3.0-or-later projects; see NOTICE) mode=\"all\" lean_reads=true clip=true linked=true",
+            "hayt_metal: HAYT_METAL_MESH_PULL ring=1024 MiB ahead=1 one_enc=1",
+            "INFO hayt_gpu::mac_switches: HAYT_NOFENCE: compute pre-write heap UAV texture loads use read-only views (access::read) all=true programs=0",
+            "INFO hayt_gpu::shader_cache: HAYT_NOFENCE: own_reads pass enabled for compute shader hash=8bbcbda6008eaa37",
+            "INFO hayt_gpu::shader_cache: HAYT_NOFENCE: own_reads pass enabled for compute shader hash=0184869d6e47e5fa",
+            "INFO hayt_gpu::shader_cache: HAYT_NOFENCE: own_reads pass enabled for compute shader hash=1111111122222222",
+            "hayt_metal: shader cache /Users/tester/cache (compiler=metal4, 40 shards read)",
+            summaryLine(sec: 10, fps: 40.0, frameMs: 25.0, gpuMs: 24.0),
+            "hayt_metal: mesh-pull (5 s): draws=4100 groups=82000 peak=84.5/512 MiB dropped=0",
+            summaryLine(sec: 15, fps: 41.0, frameMs: 24.4, gpuMs: 23.4),
+            summaryLine(sec: 20, fps: 41.5, frameMs: 24.1, gpuMs: 23.1),
+            summaryLine(sec: 25, fps: 42.0, frameMs: 23.8, gpuMs: 22.8),
+        ].joined(separator: "\n")
+        let track3Parsed = BenchmarkReport.parse(
+            logText: track3Log,
+            telemetry: sampleTelemetry(),
+            hardware: m1Hardware,
+            build: sampleBuild(),
+            benchmarkModeLaunch: true,
+            launchedExperiments: ["bounds-all", "nofence-all"]
+        )
+        guard case .ready(let track3Report) = track3Parsed else {
+            fatalError("expected .ready track3 report, got \(track3Parsed)")
+        }
+        precondition(track3Report.meshPull?.ahead == true, "expected ahead=true")
+        precondition(track3Report.meshPull?.oneEnc == true, "expected oneEnc=true")
+        precondition(track3Report.noFenceAll, "expected noFenceAll=true")
+        precondition(track3Report.noFenceShaders == 3, "expected 3 nofence shaders")
+        precondition(track3Report.activeExperimentTags == ["mesh-pull full", "nofence-all", "bounds-all"], "unexpected track3 tags: \(track3Report.activeExperimentTags)")
+        precondition(track3Report.markdown.contains("one_enc=1, ahead=1"), "expected ahead=1 in markdown: \(track3Report.markdown)")
+        precondition(track3Report.markdown.contains("nofence-all (3 shaders)"), "expected nofence-all shader count in markdown: \(track3Report.markdown)")
+
         // 15. Matching baseline store, deltas, 30-cap detection, mismatch rejection, and feedback prefill
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("hayt-baseline-test-\(UUID().uuidString)")
         let storeURL = tmpDir.appendingPathComponent("baselines.json")
