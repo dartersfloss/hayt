@@ -5,9 +5,9 @@ let root = Settings.resolveRoot()
 let fm = FileManager.default
 let logs = root.appendingPathComponent("bench-logs")
 let shaderAdvice = """
-Hayt translates shaders from the game’s shader pack before play, pre-warming Metal IR and standalone compute pipelines. The first scan can take a few minutes; later starts skip it when the pack and settings match.
+Before launch: Hayt prepares the game's base shaders and Metal IR offline. The first scan takes a few minutes, and later starts skip it when your graphics settings stay the same.
 
-To avoid in-game pipeline stutters altogether, use Graphics → Prepare all pipelines (or select All pipelines before launch) to prebuild the full Metal pipeline archive outside the game.
+In game: The first time you visit a new area or see a new visual effect, Metal finishes caching its scene-specific pipeline once (brief hitches that disappear on future visits). You can optionally run Graphics -> Prepare all pipelines beforehand to prebuild more upfront, though some first-sight effects still cache in game.
 """
 
 struct InstallState: Equatable, Sendable {
@@ -20,6 +20,7 @@ struct InstallState: Equatable, Sendable {
     let mastNeedsUpgrade: Bool
     let arm64Installed: Bool
     let arm64CrossArch: Bool
+    let arm64LegacyLoader: Bool
     let hasArm64MetalSo: Bool
     let fsrInstalled: Bool
     let fsrNeedsUpdate: Bool
@@ -43,6 +44,7 @@ struct InstallState: Equatable, Sendable {
         let mastNeedsUpgrade = mastInstalled && Settings.mastNeedsUpgrade(root: root)
         let arm64Installed = Settings.arm64Installed(root: root)
         let arm64CrossArch = Settings.arm64CrossArchInstalled(root: root)
+        let arm64LegacyLoader = Settings.arm64CrossArchBlockedByLegacyLoader(root: root)
         let hasArm64MetalSo = fm.fileExists(atPath: root.appendingPathComponent("target/metal-arm64/aarch64-unix/hayt_metal.so").path)
         let fsrInstalled = Settings.fsrInstalled(root: root)
         let fsrNeedsUpdate = fsrInstalled ? false : Settings.fsrNeedsUpdate(root: root)
@@ -51,7 +53,7 @@ struct InstallState: Equatable, Sendable {
         let inApplications = Settings.isLinkedInApplications(root: root)
         let preferredTranslator: String = {
             if mastExternalBridgesOK { return "mast" }
-            if arm64Installed { return arm64CrossArch ? "crossarch" : "fex" }
+            if arm64Installed { return (arm64CrossArch && !arm64LegacyLoader) ? "crossarch" : "fex" }
             return "mast"
         }()
         return InstallState(
@@ -64,6 +66,7 @@ struct InstallState: Equatable, Sendable {
             mastNeedsUpgrade: mastNeedsUpgrade,
             arm64Installed: arm64Installed,
             arm64CrossArch: arm64CrossArch,
+            arm64LegacyLoader: arm64LegacyLoader,
             hasArm64MetalSo: hasArm64MetalSo,
             fsrInstalled: fsrInstalled,
             fsrNeedsUpdate: fsrNeedsUpdate,
@@ -83,10 +86,12 @@ final class Session: ObservableObject {
     @Published var effectiveConfig: EffectiveConfig?
     @Published var baselineConfig: EffectiveConfig?
     @Published var hasHDRDisplay: Bool = Displays.hasHDRDisplay
+    @Published var maxDisplayHz: Int = Displays.maxDisplayHz
     @Published var connectedDisplays: [ConnectedDisplay] = Displays.connected()
     @Published var installState: InstallState
     @Published var setupPrerequisitesReady = false
     @Published var customPresetSelected = false
+    @Published var savedCustomSnapshot: CustomPresetSnapshot? = nil
     @Published var lastSessionPeakRAMGB: Double?
     @Published var memorySnapshot: HostMemorySnapshot = .current()
     var memoryPressure: HostMemoryPressure { memorySnapshot.pressure }
@@ -190,6 +195,8 @@ final class Session: ObservableObject {
     func refreshDisplays() {
         let hdr = Displays.hasHDRDisplay
         if hasHDRDisplay != hdr { hasHDRDisplay = hdr }
+        let hz = Displays.maxDisplayHz
+        if maxDisplayHz != hz { maxDisplayHz = hz }
         let displays = Displays.connected()
         if connectedDisplays != displays { connectedDisplays = displays }
     }
@@ -226,10 +233,24 @@ final class Session: ObservableObject {
         )
     }
 
-    func selectPreset(_ profileID: String) {
+    func selectPreset(_ profileID: String, clearSavedCustom: Bool = false) {
+        if clearSavedCustom {
+            savedCustomSnapshot = nil
+        } else if let snap = settings.captureCustomSnapshot() {
+            savedCustomSnapshot = snap
+        }
         customPresetSelected = false
         settings.selectPreset(profileID)
         refreshEffectiveConfig(immediate: true)
+    }
+
+    @discardableResult
+    func restoreCustomPreset() -> Bool {
+        guard settings.activePresetID != "custom", let snap = savedCustomSnapshot else { return false }
+        customPresetSelected = false
+        settings.restoreCustomSnapshot(snap)
+        refreshEffectiveConfig(immediate: true)
+        return true
     }
 
     func refreshEffectiveConfig(immediate: Bool = false) {
@@ -305,10 +326,30 @@ final class Session: ObservableObject {
     @Published var liveBenchmark: LiveBenchmarkStatus?
     @Published var benchmarkReport: BenchmarkReportParseResult?
     @Published var benchmarkReportDismissed = false
+    @Published var lastDiagnosis: DiagnosisReportDTO?
+    @Published var lastSessionExitCode: Int? = nil
+    @Published var diagnosisDismissed = false
+    @Published var workaroundsState: WorkaroundsStateDTO?
+    @Published var snapArmed = false
+    @Published var lastTroubleshootCandidate: TroubleshootCandidateDTO?
+    @Published var lastSnapStatus: String?
+    @Published var cacheResetNotice: String?
+    @Published var storageCleanup: StorageCleanupReport?
+    @Published var scanningStorage = false
+    @Published var cleaningStorage = false
+    @Published var storageNotice: String?
+    @Published var launchPhase: LaunchPhase = .starting
+    @Published var launchElapsedText = ""
+    private var launchStartedAt: Date?
+    private var launchCancelledByUser = false
     @Published var buildMeta: BuildMeta
     @Published var metalWatchSubmittedKey = ""
     @Published var metalWatchDismissedKey = ""
+    @Published var acknowledgedShaderHashes: [String] = []
+    @Published var experimentCardDismissed = false
     @Published var prewarmState: PrewarmGateState = .idle
+    @Published var prewarmMode = "auto"
+    @Published var prewarmHasEarlyPipelines = false
     @Published var prewarmModeLabel = "Shaders & Metal IR"
     @Published var launchAfterPrewarm = false
     @Published var dmg: URL?
@@ -325,8 +366,10 @@ final class Session: ObservableObject {
     private var telemetrySampler: LiveTelemetrySampler?
     private var prewarmTask: Process?
     private var prewarmTimer: Timer?
+    private var prewarmCancelTimer: Timer?
     private var prewarmGeneration = 0
     private var lastPrewarmFingerprint: String?
+    private var activePrewarmFingerprint: String?
     private var prewarmLogTail = ""
     private var prewarmLineBuffer = ""
 
@@ -336,6 +379,104 @@ final class Session: ObservableObject {
 
     private var metalWatchDismissedDefaultsKey: String {
         profile.isolated ? "\(profile.key).metalWatchDismissedKey" : "metalWatchDismissedKey"
+    }
+
+    private var acknowledgedShaderHashesDefaultsKey: String {
+        profile.isolated ? "\(profile.key).acknowledgedShaderHashes" : "hayt.acknowledgedShaderHashes"
+    }
+
+    private var experimentCardDismissedDefaultsKey: String {
+        profile.isolated ? "\(profile.key).experimentCardDismissed" : "hayt.experimentCardDismissed"
+    }
+
+    var isApple7Or8: Bool {
+        if let fam = effectiveConfig?.host.gpu_family, fam > 0 {
+            return fam >= 7 && fam <= 8
+        }
+        return Settings.isApple7Or8
+    }
+
+    var eligibleExperiments: [ExperimentID] {
+        let host = effectiveConfig?.host
+        let ramGB = host?.ram_gb ?? Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024))
+        let macosMajor = host?.macos_major ?? ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        return ExperimentCatalog.eligible(
+            gpuFamily: host?.gpu_family,
+            fallbackApple7Or8: Settings.isApple7Or8,
+            ramGB: ramGB,
+            macosMajor: macosMajor,
+            raysEnabled: settings.effectiveRaysEnabled(effective: effectiveConfig)
+        )
+    }
+
+    var showsExperimentCard: Bool {
+        ExperimentCatalog.shouldShowCard(
+            eligible: eligibleExperiments,
+            needsSetup: needsSetup,
+            running: running,
+            settingUp: settingUp,
+            hasExe: !settings.exe.isEmpty,
+            anyActive: settings.anyExperimentActive,
+            dismissed: experimentCardDismissed
+        )
+    }
+
+    func selectMeshPullStepOrOff(_ step: Settings.MeshPullStep?) {
+        if let step {
+            settings.selectMeshPullStep(step)
+        } else {
+            settings.setMeshPullTestEnabled(false)
+        }
+    }
+
+    func setExperiment(_ id: ExperimentID, enabled: Bool) {
+        settings.setExperiment(id, enabled: enabled)
+    }
+
+    func enableRecommendedExperiments() {
+        let ramGB = effectiveConfig?.host.ram_gb ?? Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024))
+        settings.enableRecommendedExperiments(from: eligibleExperiments, ramGB: ramGB)
+    }
+
+    func disableAllExperiments() {
+        settings.disableAllExperiments()
+    }
+
+    func dismissExperimentCard() {
+        experimentCardDismissed = true
+        defaults.set(true, forKey: experimentCardDismissedDefaultsKey)
+    }
+
+    var activeShaderCacheKey: String {
+        (effectiveConfig?.shader_hash).flatMap { $0.isEmpty ? nil : $0 } ?? settings.selectedProfile
+    }
+
+    var showsFirstRunShaderNote: Bool {
+        !running && !settingUp && !needsSetup && !settings.exe.isEmpty
+            && prewarmState == .warm
+            && !acknowledgedShaderHashes.contains(activeShaderCacheKey)
+    }
+
+    func acknowledgeFirstRunShaderNote() {
+        let key = activeShaderCacheKey
+        guard !key.isEmpty, !acknowledgedShaderHashes.contains(key) else { return }
+        acknowledgedShaderHashes.append(key)
+        if acknowledgedShaderHashes.count > 32 {
+            acknowledgedShaderHashes.removeFirst(acknowledgedShaderHashes.count - 32)
+        }
+        defaults.set(acknowledgedShaderHashes, forKey: acknowledgedShaderHashesDefaultsKey)
+    }
+
+    var preflightFixPlan: Settings.PreflightFixPlan {
+        guard let cfg = effectiveConfig else { return Settings.PreflightFixPlan(keys: []) }
+        return settings.preflightFixPlan(for: cfg)
+    }
+
+    func fixPreflightSettings() {
+        guard let cfg = effectiveConfig else { return }
+        if settings.applyPreflightFix(for: cfg) > 0 {
+            refreshEffectiveConfig(immediate: true)
+        }
     }
 
     var currentMetalWatchKey: String {
@@ -349,6 +490,137 @@ final class Session: ObservableObject {
 
     var showsMetalWatchPostSessionBanner: Bool {
         !running && !settingUp && !benchmarkReportDismissed && readyBenchmarkReport != nil
+    }
+
+    var showsPostExitTriageCard: Bool {
+        !running && !settingUp && !diagnosisDismissed && (lastDiagnosis?.shouldAutoSurface == true)
+    }
+
+    var showsPostExitSnapCard: Bool {
+        !running && !settingUp && !diagnosisDismissed && !showsPostExitTriageCard && (lastDiagnosis?.hasCapturedSnaps == true)
+    }
+
+    func dismissDiagnosis() {
+        diagnosisDismissed = true
+    }
+
+    func refreshWorkarounds() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let state = TroubleshootBridge.listWorkarounds(root: root)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.workaroundsState != state {
+                    self.workaroundsState = state
+                }
+            }
+        }
+    }
+
+    func saveWorkaround(key: String, value: String, reason: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let ok = TroubleshootBridge.addWorkaround(root: root, key: key, value: value, reason: reason)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if ok {
+                    self.refreshWorkarounds()
+                    self.refreshEffectiveConfig(immediate: true)
+                } else {
+                    self.error = "Could not save workaround \(key)=\(value)."
+                }
+            }
+        }
+    }
+
+    func removeWorkaround(key: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let ok = TroubleshootBridge.removeWorkaround(root: root, key: key)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if ok {
+                    self.refreshWorkarounds()
+                    self.refreshEffectiveConfig(immediate: true)
+                } else {
+                    self.error = "Could not remove workaround \(key)."
+                }
+            }
+        }
+    }
+
+    func triggerSnapNow() {
+        guard running, !settingUp, snapArmed else { return }
+        lastSnapStatus = "Capturing 6-frame burst…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let res = TroubleshootBridge.triggerSnap(root: root, frames: 6, stride: 1)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let res {
+                    self.lastSnapStatus = "Saved \(res.label) (\(res.frames)f)"
+                } else {
+                    self.lastSnapStatus = "Snap trigger unavailable"
+                }
+            }
+        }
+    }
+
+    func resetCacheConfirmed() {
+        guard !running else { return }
+        cacheResetNotice = nil
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = TroubleshootBridge.resetCacheConfirmed(root: root)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if result.ok {
+                    self.cacheResetNotice = result.message
+                    self.lastPrewarmFingerprint = nil
+                    self.evaluatePrewarmIfNeeded()
+                } else {
+                    self.error = result.message
+                }
+            }
+        }
+    }
+
+    func refreshStorageCleanup() {
+        guard !scanningStorage, !cleaningStorage else { return }
+        scanningStorage = true
+        let repoRoot = root
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let report = Settings.probeStorageCleanup(root: repoRoot)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.storageCleanup = report
+                self.scanningStorage = false
+            }
+        }
+    }
+
+    func cleanStorage(includeWineRuntime: Bool) {
+        guard !running, !cleaningStorage else { return }
+        cleaningStorage = true
+        storageNotice = nil
+        let repoRoot = root
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Settings.runStorageCleanup(root: repoRoot, includeWineRuntime: includeWineRuntime)
+            let updatedState = InstallState.probe(root: repoRoot)
+            let updatedReport = Settings.probeStorageCleanup(root: repoRoot) ?? result.report
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.cleaningStorage = false
+                self.installState = updatedState
+                self.storageCleanup = updatedReport
+                if result.ok {
+                    if includeWineRuntime && !updatedState.arm64Installed,
+                       let currentRuntime = self.settings.values[wineRuntime.id],
+                       currentRuntime == "arm64-fex" || currentRuntime == "arm64-crossarch" {
+                        self.settings.values[wineRuntime.id] = nil
+                    }
+                    self.storageNotice = result.message
+                    self.refreshEffectiveConfig(immediate: true)
+                } else {
+                    self.error = result.message
+                }
+            }
+        }
     }
 
     var showsMetalWatchCallout: Bool {
@@ -391,6 +663,8 @@ final class Session: ObservableObject {
         lastSessionPeakRAMGB = storedPeak > 0 ? storedPeak : nil
         metalWatchSubmittedKey = defaults.string(forKey: profile.isolated ? "\(profile.key).metalWatchSubmittedKey" : "metalWatchSubmittedKey") ?? ""
         metalWatchDismissedKey = defaults.string(forKey: profile.isolated ? "\(profile.key).metalWatchDismissedKey" : "metalWatchDismissedKey") ?? ""
+        acknowledgedShaderHashes = defaults.stringArray(forKey: profile.isolated ? "\(profile.key).acknowledgedShaderHashes" : "hayt.acknowledgedShaderHashes") ?? []
+        experimentCardDismissed = defaults.bool(forKey: experimentCardDismissedDefaultsKey)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let detected = BuildMeta.detect(root: root)
             DispatchQueue.main.async {
@@ -402,6 +676,7 @@ final class Session: ObservableObject {
         if savesShared { SavesFolder.run(root: root, ["prepare"], environment: launchEnvironment) }
         savesFolder = SavesFolder.current(environment: launchEnvironment)
         refreshEffectiveConfig(immediate: true)
+        refreshWorkarounds()
     }
 
     struct PendingSaveImport: Identifiable {
@@ -509,6 +784,7 @@ final class Session: ObservableObject {
     var mastReady: Bool { installState.mastReady && !installState.mastNeedsUpgrade }
     var arm64Installed: Bool { installState.arm64Installed }
     var arm64CrossArch: Bool { installState.arm64CrossArch }
+    var arm64LegacyLoader: Bool { installState.arm64LegacyLoader }
 
     var needsSetup: Bool { checks.contains { !$0.1 } }
 
@@ -553,6 +829,31 @@ final class Session: ObservableObject {
             sampler.sample(rootPid: pid)
             updateLiveBenchmark(sampler: sampler)
         }
+        if running, !settingUp {
+            let parsed = LaunchPhase.parse(output: output, hasFrameTelemetry: liveBenchmark?.latestFPS != nil)
+            if launchPhase != .inGame && parsed != launchPhase {
+                launchPhase = parsed
+            }
+            if launchPhase.isPreparing {
+                let now = Date()
+                let totalElapsed = Int(now.timeIntervalSince(launchStartedAt ?? now))
+                if totalElapsed >= 2 {
+                    if totalElapsed >= 60 {
+                        launchElapsedText = String(format: "%d:%02d", totalElapsed / 60, totalElapsed % 60)
+                    } else {
+                        launchElapsedText = "\(totalElapsed)s"
+                    }
+                } else {
+                    launchElapsedText = ""
+                }
+                status = launchPhase.title
+            } else {
+                launchElapsedText = ""
+                status = benchmarkModeActive
+                    ? "Benchmarking (FG Off)"
+                    : (snapArmed ? "Game running · Visual Snap armed" : "Game running")
+            }
+        }
     }
 
     private func updateLiveBenchmark(sampler: LiveTelemetrySampler) {
@@ -577,23 +878,56 @@ final class Session: ObservableObject {
         if temporary, !running, let log { try? fm.removeItem(at: log) }
     }
 
-    func evaluatePrewarmIfNeeded() {
+    private func currentPrewarmFingerprint() -> String {
         let shaderKey = (effectiveConfig?.shader_hash).flatMap { $0.isEmpty ? nil : $0 } ?? settings.selectedProfile
         let cacheDir = settings.extra["HAYT_CACHE_DIR"] ?? ""
-        let fingerprint = "\(settings.exe)|\(activeTranslator)|\(cacheDir)|\(settings.prewarmDisabled)|\(isMemoryHardBlocked)|\(mastUpgradeBlocksPlay)|\(fsrUpdateBlocksPlay)|\(shaderKey)"
+        return "\(settings.exe)|\(activeTranslator)|\(cacheDir)|\(settings.prewarmDisabled)|\(isMemoryHardBlocked)|\(mastUpgradeBlocksPlay)|\(fsrUpdateBlocksPlay)|\(shaderKey)"
+    }
+
+    func evaluatePrewarmIfNeeded() {
+        let fingerprint = currentPrewarmFingerprint()
         if needsSetup || mastUpgradeBlocksPlay || fsrUpdateBlocksPlay || settings.exe.isEmpty || settings.problem(root: root) != nil || settings.prewarmDisabled || isMemoryHardBlocked {
+            prewarmCancelTimer?.invalidate()
+            prewarmCancelTimer = nil
             cancelBackgroundPrewarm()
             prewarmState = .idle
             lastPrewarmFingerprint = fingerprint
             return
         }
         if running { return }
+        if let task = prewarmTask, task.isRunning, let activeFP = activePrewarmFingerprint {
+            if fingerprint == activeFP {
+                prewarmCancelTimer?.invalidate()
+                prewarmCancelTimer = nil
+                lastPrewarmFingerprint = fingerprint
+                return
+            }
+            lastPrewarmFingerprint = fingerprint
+            prewarmCancelTimer?.invalidate()
+            prewarmCancelTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.prewarmCancelTimer != nil else { return }
+                    self.prewarmCancelTimer = nil
+                    guard !self.running else { return }
+                    if self.currentPrewarmFingerprint() != self.activePrewarmFingerprint {
+                        self.cancelBackgroundPrewarm()
+                        self.lastPrewarmFingerprint = nil
+                        self.evaluatePrewarmIfNeeded()
+                    }
+                }
+            }
+            return
+        }
+        prewarmCancelTimer?.invalidate()
+        prewarmCancelTimer = nil
         if fingerprint == lastPrewarmFingerprint && prewarmState != .idle { return }
         lastPrewarmFingerprint = fingerprint
         cancelBackgroundPrewarm()
         prewarmGeneration += 1
         let gen = prewarmGeneration
-        prewarmState = .checking
+        if prewarmState == .idle {
+            prewarmState = .checking
+        }
         let profileName = settings.selectedProfile
         let overrides = settings.launchEnvironment(fsrInstalled: fsrInstalled)
         let hostOverride = "runtime=\(activeTranslator)"
@@ -608,6 +942,7 @@ final class Session: ObservableObject {
             )
             DispatchQueue.main.async {
                 guard let self, self.prewarmGeneration == gen, !self.running else { return }
+                self.prewarmHasEarlyPipelines = result?.has_early_pipelines ?? false
                 if result?.warm == true {
                     self.prewarmState = .warm
                 } else {
@@ -643,6 +978,8 @@ final class Session: ObservableObject {
         let isManual = mode != "auto"
         prewarmTimer?.invalidate()
         prewarmTimer = nil
+        prewarmCancelTimer?.invalidate()
+        prewarmCancelTimer = nil
         if needsSetup || running || settings.exe.isEmpty { return }
         if isManual {
             if let issue = settings.problem(root: root) {
@@ -656,8 +993,10 @@ final class Session: ObservableObject {
         }
         prewarmGeneration += 1
         let gen = prewarmGeneration
+        let startedFP = currentPrewarmFingerprint()
         prewarmLogTail = ""
         prewarmLineBuffer = ""
+        prewarmMode = mode
         switch mode {
         case "pipelines": prewarmModeLabel = "All pipelines"
         case "recent": prewarmModeLabel = "Recent pipelines"
@@ -683,8 +1022,17 @@ final class Session: ObservableObject {
             errPipe.fileHandleForReading.readabilityHandler = nil
             DispatchQueue.main.async {
                 guard let self, self.prewarmGeneration == gen else { return }
+                let finishedFP = self.activePrewarmFingerprint
                 self.prewarmTask = nil
+                self.activePrewarmFingerprint = nil
+                self.prewarmCancelTimer?.invalidate()
+                self.prewarmCancelTimer = nil
                 if proc.terminationStatus == 0 {
+                    if let finishedFP, finishedFP != self.currentPrewarmFingerprint() {
+                        self.lastPrewarmFingerprint = nil
+                        self.evaluatePrewarmIfNeeded()
+                        return
+                    }
                     self.prewarmState = .warm
                     if self.launchAfterPrewarm {
                         self.launchAfterPrewarm = false
@@ -703,8 +1051,10 @@ final class Session: ObservableObject {
         do {
             try p.run()
             prewarmTask = p
+            activePrewarmFingerprint = startedFP
         } catch {
             launchAfterPrewarm = false
+            activePrewarmFingerprint = nil
             prewarmState = .failed("Could not start shader prep: \(error.localizedDescription)")
         }
     }
@@ -724,6 +1074,14 @@ final class Session: ObservableObject {
     }
 
     func armLaunchAfterPrewarm() {
+        if prewarmCancelTimer != nil {
+            prewarmCancelTimer?.invalidate()
+            prewarmCancelTimer = nil
+            cancelBackgroundPrewarm()
+            launchAfterPrewarm = true
+            startBackgroundPrewarm(fullSpeed: true)
+            return
+        }
         launchAfterPrewarm = true
         switch prewarmState {
         case .coldPending, .failed, .checking:
@@ -740,9 +1098,52 @@ final class Session: ObservableObject {
         launchAfterPrewarm = false
     }
 
+    nonisolated private static func childPIDs(of parentPid: Int32) -> [Int32] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-P", String(parentPid)]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return String(decoding: data, as: UTF8.self)
+                .split(whereSeparator: \.isNewline)
+                .compactMap { Int32($0.trimmingCharacters(in: .whitespaces)) }
+        } catch {
+            return []
+        }
+    }
+
+    nonisolated private static func terminateProcessTree(rootPid: Int32) {
+        for child in childPIDs(of: rootPid) {
+            terminateProcessTree(rootPid: child)
+        }
+        _ = Darwin.kill(rootPid, SIGTERM)
+    }
+
+    /// Cancel an in-progress pre-launch build or shader prep cleanly (terminating the full child tree).
+    func cancelPreparingLaunch() {
+        guard running, !settingUp, launchPhase.isPreparing, let p = task else { return }
+        launchCancelledByUser = true
+        status = "Cancelling…"
+        let rootPid = p.processIdentifier
+        DispatchQueue.global(qos: .userInitiated).async {
+            Self.terminateProcessTree(rootPid: rootPid)
+            if p.isRunning {
+                p.terminate()
+            }
+        }
+    }
+
     func cancelBackgroundPrewarm(resetToIdle: Bool = false) {
         prewarmTimer?.invalidate()
         prewarmTimer = nil
+        prewarmCancelTimer?.invalidate()
+        prewarmCancelTimer = nil
+        activePrewarmFingerprint = nil
         prewarmGeneration += 1
         launchAfterPrewarm = false
         if resetToIdle {
@@ -788,6 +1189,39 @@ final class Session: ObservableObject {
 
     func startBenchmark() {
         start(benchmarkMode: true)
+    }
+
+    func startTroubleshoot(options: TroubleshootLaunchOptions, candidate: TroubleshootCandidateDTO? = nil) {
+        guard !running else { return }
+        if let issue = settings.problem(root: root) { error = issue; return }
+        if needsSetup { error = "Missing components. See System for setup instructions."; return }
+        let switchingAwayFromMast = options.runtimeOverride != nil && options.runtimeOverride != "mast"
+        if mastUpgradeBlocksPlay && !switchingAwayFromMast {
+            error = "Mast \(Settings.recommendedMastVersion) or newer is required. Upgrade Mast before playing."
+            return
+        }
+        if fsrUpdateBlocksPlay {
+            error = "FSR 4 v5.3 update required. Reinstall FSR 4 in System, or switch Graphics → Upscaler to MetalFX temporal."
+            return
+        }
+        if candidate?.id == "disable-active-experiments" {
+            settings.disableAllExperiments()
+        } else if candidate?.id == "disable-mesh-pull" {
+            settings.setMeshPullTestEnabled(false)
+        }
+        if isMemoryHardBlocked && options.profileOverride != "16gb-safe" && options.extraOverrides["HAYT_RAYS"] != "0" {
+            error = "This configuration exceeds your Mac’s GPU memory limit. Switch to a lower-memory profile, or enable Allow launches over memory limit in Advanced."
+            return
+        }
+        snapArmed = options.armSnap
+        lastSnapStatus = nil
+        lastTroubleshootCandidate = candidate
+        run(
+            settings.process(root: root, troubleshoot: options),
+            setup: false,
+            benchmarkMode: false,
+            isGameplaySession: true
+        )
     }
 
     func setup() {
@@ -891,7 +1325,14 @@ final class Session: ObservableObject {
             if isGameplaySession {
                 benchmarkReport = nil
                 benchmarkReportDismissed = false
+                lastDiagnosis = nil
+                lastSessionExitCode = nil
+                diagnosisDismissed = false
+                lastSnapStatus = nil
+            } else {
+                snapArmed = false
             }
+            let wasSnapArmed = isGameplaySession && snapArmed
             liveBenchmark = nil
             benchmarkModeActive = benchmarkMode
             telemetrySampler = nil
@@ -905,7 +1346,10 @@ final class Session: ObservableObject {
                     guard let self else { return }
                     self.timer?.invalidate()
                     self.refresh()
-                    if isGameplaySession, let sampler = self.telemetrySampler, let logURL = self.log {
+                    let wasCancelled = self.launchCancelledByUser
+                    self.launchCancelledByUser = false
+                    if !wasCancelled, isGameplaySession, let sampler = self.telemetrySampler, let logURL = self.log {
+                        self.acknowledgeFirstRunShaderNote()
                         let finalSnapshot = sampler.finish(rootPid: nil)
                         if finalSnapshot.peakProcessTreeBytes > 0 {
                             let peakGB = Double(finalSnapshot.peakProcessTreeBytes) / 1_073_741_824.0
@@ -920,10 +1364,34 @@ final class Session: ObservableObject {
                             telemetry: finalSnapshot,
                             hardware: BenchmarkHardware.current(),
                             build: detectedBuild,
-                            benchmarkModeLaunch: self.benchmarkModeActive
+                            benchmarkModeLaunch: self.benchmarkModeActive,
+                            launchedExperiments: self.settings.activeExperimentTags
                         )
                         self.benchmarkReportDismissed = false
+                        let diagProfile = self.settings.selectedProfile
+                        let diagOverrides = self.settings.launchEnvironment(fsrInstalled: self.fsrInstalled)
+                        let exitCode = Int(proc.terminationStatus)
+                        self.lastSessionExitCode = exitCode
+                        DispatchQueue.global(qos: .utility).async { [weak self] in
+                            let diag = TroubleshootBridge.diagnose(
+                                root: root,
+                                logPath: logURL,
+                                profile: diagProfile,
+                                overrides: diagOverrides,
+                                includeSnaps: wasSnapArmed,
+                                exitCode: exitCode
+                            )
+                            DispatchQueue.main.async {
+                                guard let self else { return }
+                                self.lastDiagnosis = diag
+                                self.diagnosisDismissed = false
+                            }
+                        }
                     }
+                    self.snapArmed = false
+                    self.launchPhase = .starting
+                    self.launchElapsedText = ""
+                    self.launchStartedAt = nil
                     self.telemetrySampler = nil
                     self.benchmarkModeActive = false
                     self.liveBenchmark = nil
@@ -932,6 +1400,7 @@ final class Session: ObservableObject {
                     self.settingUp = false
                     self.setupKind = nil
                     self.setupProgress = nil
+                    self.refreshWorkarounds()
                     self.refreshInstallState(invalidateCache: true) { [weak self] in
                         guard let self else { return }
                         if setup && proc.terminationStatus == 0 {
@@ -942,25 +1411,36 @@ final class Session: ObservableObject {
                             self.evaluatePrewarmIfNeeded()
                         }
                     }
-                    self.status = proc.terminationStatus == 0 ? (setup ? "Setup complete" : "Session ended") : "Exit code \(proc.terminationStatus)"
-                    if proc.terminationStatus != 0 { self.error = "Hayt stopped. See Session for details.\n\n" + String(self.output.suffix(450)) }
+                    self.status = wasCancelled
+                        ? "Launch cancelled"
+                        : (proc.terminationStatus == 0 ? (setup ? "Setup complete" : "Session ended") : "Exit code \(proc.terminationStatus)")
+                    if !wasCancelled && proc.terminationStatus != 0 {
+                        self.error = "Hayt stopped. See Session for details.\n\n" + String(self.output.suffix(450))
+                    }
                     self.syncMemoryRefreshTimer()
                 }
             }
             try p.run()
             task = p
             output = ""
+            launchCancelledByUser = false
+            launchPhase = .starting
+            launchElapsedText = ""
+            launchStartedAt = setup ? nil : Date()
             running = true
             settingUp = setup
             syncMemoryRefreshTimer()
-            status = setup ? "Setting up" : (benchmarkMode ? "Benchmarking (FG Off)" : "Running")
+            status = setup ? "Setting up" : (benchmarkMode ? "Starting benchmark…" : LaunchPhase.starting.title)
             if isGameplaySession {
                 let sampler = LiveTelemetrySampler()
                 sampler.start(rootPid: p.processIdentifier)
                 telemetrySampler = sampler
                 updateLiveBenchmark(sampler: sampler)
             }
-            timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.refresh()
+            }
+            timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.refresh() }
             }
         } catch { self.error = error.localizedDescription }
