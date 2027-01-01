@@ -584,6 +584,10 @@ extension Settings {
         return "USB only. Check F10 → DualSense → Test speaker after launch. " + tip
     }
 
+    func padNativeInputEnabled(parent: [String: String] = PadOptions.inherited) -> Bool {
+        padValue(PadOptions.prefix, parent: parent) != "0"
+    }
+
     func padActive(_ key: String, parent: [String: String] = PadOptions.inherited) -> Bool {
         padRequirement(key, parent: parent) == nil
     }
@@ -599,7 +603,7 @@ extension Settings {
         if padValue("HAYT_HOST_PADS", parent: parent) == "0" {
             return "In Controls, turn on Game controllers."
         }
-        guard on("") else { return "Turn on Native input under Basic." }
+        guard padNativeInputEnabled(parent: parent) else { return "Turn on Native input under Basic." }
         if key == prefix + "_FEEDBACK" { return nil }
         if padValue(prefix + "_FEEDBACK", parent: parent) == "0" {
             return "Turn on Native feedback under Advanced → Input and prompts."
@@ -651,9 +655,10 @@ extension Settings {
             case "HAYT_PROMPTS":
                 let layout = padValue("HAYT_KEYMAP", parent: parent)
                 if layout == "xbox" { return "xbox" }
-                if padValue(PadOptions.prefix, parent: parent) == "1",
+                if padNativeInputEnabled(parent: parent),
                    padValue("HAYT_HOST_PADS", parent: parent) != "0" { return "auto" }
                 return layout == "legacy" ? "xbox" : "keyboard"
+            case "HAYT_DUALSENSE": return "1"
             case "HAYT_DUALSENSE_FEEDBACK": return "1"
             case "HAYT_DUALSENSE_GRIP", "HAYT_DUALSENSE_TRIGGER", "HAYT_DUALSENSE_GAIN": return "10"
             case "HAYT_DUALSENSE_RESISTANCE": return "20"
@@ -1921,8 +1926,13 @@ struct Settings: Codable {
         prepareRecent: Bool = false,
         prewarmMode: String? = nil,
         benchmarkMode: Bool = false,
-        troubleshoot: TroubleshootLaunchOptions? = nil
+        troubleshoot: TroubleshootLaunchOptions? = nil,
+        bypassExperiments: Bool = false
     ) -> Process {
+        var effective = self
+        if bypassExperiments && prewarmMode == nil && !prepareRecent && troubleshoot == nil {
+            effective.disableAllExperiments()
+        }
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = RunConfigBridge.cliBinary(root: root) ?? root.appendingPathComponent("target/release/hayt")
@@ -1933,11 +1943,11 @@ struct Settings: Codable {
         } else if let ts = troubleshoot {
             p.arguments = troubleshootCLIArguments(for: ts)
         } else {
-            p.arguments = Array(arguments.dropFirst())
+            p.arguments = Array(effective.arguments.dropFirst())
         }
         var base = Self.baseEnvironment
         for key in ignoredOverrides { base.removeValue(forKey: key) }
-        let launchEnv = launchEnvironment(fsrInstalled: Self.fsrInstalled(root: root))
+        let launchEnv = effective.launchEnvironment(fsrInstalled: Self.fsrInstalled(root: root))
         var launch = base.merging(launchEnv) { _, new in new }
         if benchmarkMode && prewarmMode == nil && !prepareRecent {
             launch["HAYT_METALFX_FG"] = "0"

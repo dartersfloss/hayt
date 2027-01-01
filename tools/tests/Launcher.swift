@@ -1253,6 +1253,12 @@ struct LauncherTests {
         recM4.enableRecommendedExperiments(from: m4_64_rt, ramGB: 64)
         precondition(recM4.isNoFenceEnabled && recM4.isRtLaneEnabled && !recM4.isMeshPullEnabled && !recM4.isRectVertexEnabled && !recM4.isNativeF16ValuEnabled)
 
+        // bypassExperiments: true strips active experiments from Process without mutating Settings.
+        let bypassProc = recM4.process(root: repo, bypassExperiments: true)
+        precondition(bypassProc.environment?["HAYT_NOFENCE"] == nil, "bypassExperiments must strip HAYT_NOFENCE")
+        precondition(bypassProc.environment?["HAYT_MTL4_RT_LANE"] == nil, "bypassExperiments must strip HAYT_MTL4_RT_LANE")
+        precondition(recM4.isNoFenceEnabled && recM4.isRtLaneEnabled, "bypassExperiments must not mutate caller settings")
+
         // 29. Storage cleanup JSON output parsing (including exit 1 with partial warnings)
         let cleanOkJson = Data(#"{"applied":true,"mast_ready":true,"build_bytes":0,"wine_build_bytes":0,"cargo_build_bytes":0,"wine_runtime_bytes":0,"freed_bytes":2097152,"items":[],"errors":[]}"#.utf8)
         let cleanOk = Settings.parseStorageCleanupOutput(exitCode: 0, stdout: cleanOkJson, stderr: Data())
@@ -1273,6 +1279,32 @@ struct LauncherTests {
         let stderrFallback = Settings.parseStorageCleanupOutput(exitCode: 1, stdout: Data("not json".utf8), stderr: Data("refusing to remove Wine".utf8))
         precondition(!stderrFallback.ok && stderrFallback.report == nil && stderrFallback.message == "refusing to remove Wine", "unexpected stderr fallback result: \(stderrFallback)")
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull + PreflightFix + ExperimentCard + StorageCleanup)")
+        // 30. DualSense default-on Native input & unlock gating
+        var ds = Settings(exe: exe.path, folder: temp.path)
+        precondition(ds.padNativeInputEnabled(parent: [:]))
+        precondition(ds.padDefault(PadOptions.byKey["HAYT_DUALSENSE"]!, parent: [:]) == "Default · On")
+        precondition(ds.padDefault(PadOptions.byKey["HAYT_PROMPTS"]!, parent: [:]) == "Default · Follow input")
+        precondition(ds.padActive("HAYT_DUALSENSE_NOTCH", parent: [:]))
+        precondition(ds.padDisabledReason("HAYT_DUALSENSE_NOTCH", parent: [:]) == nil)
+        precondition(!ds.padActive("HAYT_DUALSENSE_BRAKE", parent: [:]))
+
+        ds.values["HAYT_DUALSENSE_NOTCH"] = "1"
+        precondition(ds.environment["HAYT_DUALSENSE_NOTCH"] == "1")
+        precondition(ds.padActive("HAYT_DUALSENSE_BRAKE", parent: [:]))
+        precondition(ds.padActive("HAYT_DUALSENSE_EFFECTS", parent: [:]))
+        precondition(ds.padActive("HAYT_DUALSENSE_RESISTANCE", parent: [:]))
+
+        ds.values["HAYT_DUALSENSE"] = "0"
+        precondition(!ds.padNativeInputEnabled(parent: [:]))
+        precondition(!ds.padActive("HAYT_DUALSENSE_NOTCH", parent: [:]))
+        precondition(ds.padDisabledReason("HAYT_DUALSENSE_NOTCH", parent: [:]) == "Turn on Native input under Basic.")
+        precondition(ds.padDefault(PadOptions.byKey["HAYT_PROMPTS"]!, parent: [:]) == "Default · Keyboard")
+        precondition(ds.environment["HAYT_DUALSENSE_NOTCH"] == nil)
+
+        let dsInheritedOff = Settings(exe: exe.path, folder: temp.path)
+        precondition(!dsInheritedOff.padActive("HAYT_DUALSENSE_NOTCH", parent: ["HAYT_DUALSENSE": "0"]))
+        precondition(dsInheritedOff.padDefault(PadOptions.byKey["HAYT_DUALSENSE"]!, parent: ["HAYT_DUALSENSE": "0"]) == "Inherited · Off")
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull + PreflightFix + ExperimentCard + StorageCleanup + DualSenseDefaults)")
     }
 }

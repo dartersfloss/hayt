@@ -1513,6 +1513,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 FP_COUNT(o[0] == 2 ? o[8] : fp_rp);
                 u64 k = indirect_seen++, records = o[4];
                 if (!records) break;
+                if (cur_trail) {
+                    cur_trail->indirects++;
+                    if (o[0] == 2) mtl4_trail_add_pipe(cur_trail, o[8]);
+                }
                 u64 off = ~0ull;
                 if (o[0] == 2) {
                     if ((header >> 32) & 1) { M4_LANE_JOIN(); if (!ok) break; }

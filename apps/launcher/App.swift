@@ -85,6 +85,7 @@ struct Launcher: View {
     @ViewState private var copied = false
     @ViewState private var copiedReport = false
     @ViewState private var showReportPreview = false
+    @ViewState private var showExperimentReportSheet = false
     @ViewState private var confirmInlineSetup = false
     @ViewState private var confirmPlayMastUpgrade = false
     @ViewState private var confirmPlayFSR = false
@@ -1432,6 +1433,13 @@ struct Launcher: View {
                                 )
                             }
                             if report.hasActiveExperiments {
+                                if let base = s.matchedBaseline, let comp = report.compare(against: base) {
+                                    TelemetryChip(
+                                        text: comp.compactBannerSummary,
+                                        icon: "chart.line.uptrend.xyaxis",
+                                        tint: (comp.fpsDeltaPct >= 0 || comp.gpuMsDelta <= 0) ? ibad : spiceGlow
+                                    )
+                                }
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 8) {
                                         if let mp = report.meshPull {
@@ -1470,13 +1478,33 @@ struct Launcher: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                             HStack(spacing: 10) {
-                                if report.hasActiveExperiments, let expURL = report.experimentIssueURL() {
+                                if report.hasActiveExperiments {
                                     Button {
-                                        NSWorkspace.shared.open(expURL)
+                                        showExperimentReportSheet = true
                                     } label: {
                                         Label("Report Test Results ↗", systemImage: "ladybug")
                                     }
                                     .buttonStyle(Primary())
+                                    .sheet(isPresented: $showExperimentReportSheet) {
+                                        ExperimentReportSheet(
+                                            report: report,
+                                            matchedBaseline: s.matchedBaseline
+                                        ) { url in
+                                            NSWorkspace.shared.open(url)
+                                            showExperimentReportSheet = false
+                                        } onCancel: {
+                                            showExperimentReportSheet = false
+                                        }
+                                    }
+                                    if s.matchedBaseline == nil && report.warmCache {
+                                        Button {
+                                            s.startBaselineComparison()
+                                        } label: {
+                                            Label("Compare vs Baseline (Off)", systemImage: "arrow.left.arrow.right")
+                                        }
+                                        .buttonStyle(SecondaryCapsule())
+                                        .help("Runs one session with experiments temporarily off while keeping your toggles intact, then pairs the delta.")
+                                    }
                                     if let url = report.submitURL() {
                                         Button {
                                             s.markMetalWatchSubmitted(for: report)
@@ -2206,5 +2234,136 @@ private struct TestMetaTag: View {
             .padding(.vertical, 2)
             .background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 4))
             .allowsHitTesting(false)
+    }
+}
+
+private struct ExperimentReportSheet: View {
+    let report: BenchmarkReport
+    let matchedBaseline: BaselineSnapshot?
+    let onOpenURL: (URL) -> Void
+    let onCancel: () -> Void
+
+    @ViewState private var visuals: ExperimentFeedback.VisualsRating? = nil
+    @ViewState private var stability: ExperimentFeedback.StabilityRating? = nil
+    @ViewState private var notes = ""
+
+    private var comparison: ExperimentComparison? {
+        matchedBaseline.flatMap { report.compare(against: $0) }
+    }
+
+    private var canSubmit: Bool {
+        visuals != nil && stability != nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("Report Speed Boost Test Results", systemImage: "ladybug")
+                    .font(.headline)
+                    .foregroundStyle(spiceGlow)
+                Spacer()
+                Text("Text only · zero game files")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !report.activeExperimentTags.isEmpty {
+                Text("Active: \(report.activeExperimentTags.joined(separator: ", "))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let comp = comparison {
+                TelemetryChip(
+                    text: comp.compactBannerSummary,
+                    icon: "chart.line.uptrend.xyaxis",
+                    tint: (comp.fpsDeltaPct >= 0 || comp.gpuMsDelta <= 0) ? ibad : spiceGlow
+                )
+            } else if !report.warmCache {
+                Text("Cold shader cache run — no baseline delta will be attached.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("No matching warm baseline on file yet. You can still submit this stability datapoint, or run “Compare vs Baseline (Off)” first.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Visuals (required)")
+                    .font(.subheadline.weight(.semibold))
+                ForEach(ExperimentFeedback.VisualsRating.allCases) { option in
+                    Button {
+                        visuals = option
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: visuals == option ? "largecircle.fill.circle" : "circle")
+                                .foregroundStyle(visuals == option ? ibad : .secondary)
+                            Text(option.rawValue)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            (visuals == option ? ibad.opacity(0.14) : Color.white.opacity(0.04)),
+                            in: RoundedRectangle(cornerRadius: 8)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Stability (required)")
+                    .font(.subheadline.weight(.semibold))
+                ForEach(ExperimentFeedback.StabilityRating.allCases) { option in
+                    Button {
+                        stability = option
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: stability == option ? "largecircle.fill.circle" : "circle")
+                                .foregroundStyle(stability == option ? ibad : .secondary)
+                            Text(option.rawValue)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            (stability == option ? ibad.opacity(0.14) : Color.white.opacity(0.04)),
+                            in: RoundedRectangle(cornerRadius: 8)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Notes (optional)")
+                    .font(.subheadline.weight(.semibold))
+                TextField("Scene, time of day, or anything unusual…", text: $notes)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            HStack {
+                Button("Cancel", action: onCancel)
+                    .buttonStyle(SecondaryCapsule())
+                Spacer()
+                Button {
+                    let fb = ExperimentFeedback(visuals: visuals, stability: stability, notes: notes)
+                    if let url = report.experimentIssueURL(baseline: matchedBaseline, feedback: fb) {
+                        onOpenURL(url)
+                    }
+                } label: {
+                    Label("Open Pre-filled Issue on GitHub ↗", systemImage: "arrow.up.right.square")
+                }
+                .buttonStyle(Primary())
+                .disabled(!canSubmit)
+            }
+        }
+        .padding(20)
+        .frame(width: 500)
     }
 }
