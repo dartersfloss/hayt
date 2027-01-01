@@ -2650,7 +2650,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             };
             set(&mut entries, "HAYT_CONSOLE", "series-x", ValueSource::HardwarePolicy(rule));
             set(&mut entries, "HAYT_OUTPUT", "1920x1080", ValueSource::HardwarePolicy(rule));
-            set(&mut entries, "HAYT_VIRTUAL_4K_UI", "0", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_VIRTUAL_4K_UI", "1", ValueSource::HardwarePolicy(rule));
             set(&mut entries, "HAYT_RAYS", "1", ValueSource::HardwarePolicy(rule));
             set(&mut entries, "HAYT_CROWD_DENSITY", "0.5", ValueSource::HardwarePolicy(rule));
             set(&mut entries, "HAYT_TRAFFIC_DENSITY", "0.5", ValueSource::HardwarePolicy(rule));
@@ -2901,6 +2901,32 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                 "HAYT_VIRTUAL_4K_UI",
                 "0",
                 ValueSource::HardwarePolicy("series-s-output-fit"),
+            );
+        }
+    }
+    // Series X lays out its HUD and pause map for 3840x2160; enable Virtual-4K UI
+    // automatically at non-4K outputs unless a profile, workaround, or explicit env
+    // chose otherwise (and disable it when output is 3840x2160 or unset/native 4K).
+    let is_series_x = entries
+        .get("HAYT_CONSOLE")
+        .is_some_and(|e| e.value.trim().eq_ignore_ascii_case("series-x"));
+    if is_series_x
+        && entries.get("HAYT_VIRTUAL_4K_UI").is_none_or(|e| {
+            matches!(e.source, ValueSource::CompiledDefault | ValueSource::HardwarePolicy(_))
+        })
+    {
+        let out_val = entries.get("HAYT_OUTPUT").map(|e| e.value.trim()).unwrap_or("");
+        let want = if !out_val.is_empty() && !out_val.eq_ignore_ascii_case("3840x2160") {
+            "1"
+        } else {
+            "0"
+        };
+        if entries.get("HAYT_VIRTUAL_4K_UI").map(|e| e.value.trim()) != Some(want) {
+            set(
+                &mut entries,
+                "HAYT_VIRTUAL_4K_UI",
+                want,
+                ValueSource::HardwarePolicy("series-x-virtual-4k-ui"),
             );
         }
     }
@@ -5320,7 +5346,7 @@ mod tests {
         let m5_pro_24 = run_for(10, 24, ChipTier::Pro, false);
         assert_eq!(m5_pro_24.get("HAYT_CONSOLE"), "series-x");
         assert_eq!(m5_pro_24.get("HAYT_OUTPUT"), "1920x1080");
-        assert_eq!(m5_pro_24.get("HAYT_VIRTUAL_4K_UI"), "0");
+        assert_eq!(m5_pro_24.get("HAYT_VIRTUAL_4K_UI"), "1");
         assert_eq!(m5_pro_24.get("HAYT_RAYS"), "1");
         assert_eq!(m5_pro_24.get("HAYT_CROWD_DENSITY"), "0.5");
         assert_eq!(m5_pro_24.get("HAYT_TRAFFIC_DENSITY"), "0.5");
@@ -5404,6 +5430,98 @@ mod tests {
         assert_eq!(downgraded.get("HAYT_OUTPUT"), "1920x1080");
         assert_eq!(downgraded.get("HAYT_VIRTUAL_4K_UI"), "0");
         assert_eq!(downgraded.get("HAYT_SERIES_S_POOLS"), "fit");
+    }
+
+    #[test]
+    fn series_x_non_4k_auto_enables_virtual_4k_ui_and_respects_overrides() {
+        let default_pf = ProfileFile {
+            name: "default".to_owned(),
+            ..Default::default()
+        };
+        let a9_max_24 = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                ram_gb: 24,
+                chip_tier: ChipTier::Max,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                fanless: false,
+                ..HostCaps::default()
+            },
+            profile_file: Some(default_pf.clone()),
+            ..Default::default()
+        });
+        assert_eq!(a9_max_24.get("HAYT_CONSOLE"), "series-x");
+        assert_eq!(a9_max_24.get("HAYT_OUTPUT"), "1920x1080");
+        assert_eq!(a9_max_24.get("HAYT_VIRTUAL_4K_UI"), "1");
+
+        // Custom Series X non-4K profile omitting virtual_4k_ui auto-enables it.
+        let custom_pf = ProfileFile {
+            name: "custom-sx-1080p".to_owned(),
+            intent: UserIntentProfile {
+                console: Some("series-x".to_owned()),
+                output: Some("1920x1080".to_owned()),
+                virtual_4k_ui: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let custom_resolved = resolve(&ResolveInput {
+            host: a9_max_24.host.clone(),
+            profile_file: Some(custom_pf),
+            ..Default::default()
+        });
+        assert_eq!(custom_resolved.get("HAYT_VIRTUAL_4K_UI"), "1");
+
+        // Explicit profile virtual_4k_ui = false keeps it off.
+        let custom_off_pf = ProfileFile {
+            name: "custom-sx-1080p-off".to_owned(),
+            intent: UserIntentProfile {
+                console: Some("series-x".to_owned()),
+                output: Some("1920x1080".to_owned()),
+                virtual_4k_ui: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let custom_off = resolve(&ResolveInput {
+            host: a9_max_24.host.clone(),
+            profile_file: Some(custom_off_pf),
+            ..Default::default()
+        });
+        assert_eq!(custom_off.get("HAYT_VIRTUAL_4K_UI"), "0");
+
+        // Explicit env HAYT_VIRTUAL_4K_UI=0 keeps it off.
+        let mut off_env = BTreeMap::new();
+        off_env.insert("HAYT_VIRTUAL_4K_UI".to_owned(), "0".to_owned());
+        let env_off = resolve(&ResolveInput {
+            host: a9_max_24.host.clone(),
+            profile_file: Some(default_pf.clone()),
+            explicit_env: off_env,
+            ..Default::default()
+        });
+        assert_eq!(env_off.get("HAYT_VIRTUAL_4K_UI"), "0");
+
+        // Default on 64 GB M4 Max overridden to 3840x2160 turns Virtual-4K UI off.
+        let mut out_4k_env = BTreeMap::new();
+        out_4k_env.insert("HAYT_OUTPUT".to_owned(), "3840x2160".to_owned());
+        let out_4k = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                ram_gb: 64,
+                chip_tier: ChipTier::Max,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                fanless: false,
+                ..HostCaps::default()
+            },
+            profile_file: Some(default_pf),
+            explicit_env: out_4k_env,
+            ..Default::default()
+        });
+        assert_eq!(out_4k.get("HAYT_CONSOLE"), "series-x");
+        assert_eq!(out_4k.get("HAYT_OUTPUT"), "3840x2160");
+        assert_eq!(out_4k.get("HAYT_VIRTUAL_4K_UI"), "0");
     }
 
     #[test]
