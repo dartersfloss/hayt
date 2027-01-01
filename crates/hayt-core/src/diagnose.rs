@@ -1988,6 +1988,108 @@ pub fn analyze_session(
             changed_since_last_good: false,
             pinpointed: true,
         });
+    } else if let Some(exc) = &log_summary.guest_crash_exception
+        && exc.eq_ignore_ascii_case("0x80000003")
+        && log_summary
+            .guest_crash_site
+            .as_deref()
+            .is_some_and(|site| site.to_ascii_lowercase().ends_with("+0x2473e88"))
+    {
+        findings.push(DiagnosisFinding {
+            id: "render-target-page-pool-overflow".to_owned(),
+            severity: FindingSeverity::Critical,
+            title: "Render-target 64 KiB page pool overflow (0x80000003 at +0x2473e88)".to_owned(),
+            detail: "This frame's render targets exceeded the title's 64 KiB page pool (common at high output or internal resolution with Pro graphics, full-resolution reflections, or HDR). Lower the upscaler quality mode or output resolution.".to_owned(),
+            rule: "log:rt-page-pool-overflow".to_owned(),
+        });
+        let up_mode = resolved.get("HAYT_UPSCALER_MODE").trim().to_ascii_lowercase();
+        let output = resolved.get("HAYT_OUTPUT").trim().to_ascii_lowercase();
+        let high_output = output
+            .split_once('x')
+            .and_then(|(w, h)| Some(w.parse::<u64>().ok()? * h.parse::<u64>().ok()?))
+            .is_some_and(|px| px > 2560 * 1440)
+            || (output.is_empty()
+                && resolved.get("HAYT_CONSOLE").eq_ignore_ascii_case("series-x"));
+        let pro_look = resolved.get("HAYT_PRO_LOOK").trim();
+        let pro_on = pro_look == "1"
+            || pro_look.eq_ignore_ascii_case("true")
+            || pro_look.eq_ignore_ascii_case("on");
+        let candidate = if matches!(up_mode.as_str(), "quality" | "ultra-quality" | "native") {
+            let mut ov = BTreeMap::new();
+            ov.insert("HAYT_UPSCALER_MODE".to_owned(), "balanced".to_owned());
+            TroubleshootCandidate {
+                id: "page-pool-lower-upscaler-mode".to_owned(),
+                title: "Switch upscaler quality to Balanced (HAYT_UPSCALER_MODE=balanced)"
+                    .to_owned(),
+                reason: "Reduces internal frame render-target footprint so the frame fits within the 64 KiB page pool without rebuilding shaders."
+                    .to_owned(),
+                env_overrides: ov,
+                cli_flags: Vec::new(),
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: false,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: true,
+            }
+        } else if high_output {
+            let mut ov = BTreeMap::new();
+            ov.insert("HAYT_OUTPUT".to_owned(), "2560x1440".to_owned());
+            TroubleshootCandidate {
+                id: "page-pool-lower-output".to_owned(),
+                title: "Lower output resolution to 2560x1440 (HAYT_OUTPUT=2560x1440)".to_owned(),
+                reason: "Shrinks output and intermediate render targets below the 64 KiB page-pool ceiling without rebuilding shaders."
+                    .to_owned(),
+                env_overrides: ov,
+                cli_flags: Vec::new(),
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: false,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: true,
+            }
+        } else if pro_on {
+            let mut ov = BTreeMap::new();
+            ov.insert("HAYT_PRO_LOOK".to_owned(), "0".to_owned());
+            TroubleshootCandidate {
+                id: "page-pool-disable-pro-look".to_owned(),
+                title: "Disable Pro graphics (HAYT_PRO_LOOK=0)".to_owned(),
+                reason: "Cuts high-resolution reflection and render-target demand inside the 64 KiB page pool."
+                    .to_owned(),
+                env_overrides: ov,
+                cli_flags: Vec::new(),
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: true,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: true,
+            }
+        } else {
+            let mut ov = BTreeMap::new();
+            ov.insert("HAYT_UPSCALER_MODE".to_owned(), "balanced".to_owned());
+            TroubleshootCandidate {
+                id: "page-pool-lower-upscaler-mode".to_owned(),
+                title: "Switch upscaler quality to Balanced (HAYT_UPSCALER_MODE=balanced)"
+                    .to_owned(),
+                reason: "Reduces internal frame render-target footprint so the frame fits within the 64 KiB page pool without rebuilding shaders."
+                    .to_owned(),
+                env_overrides: ov,
+                cli_flags: Vec::new(),
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: false,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: true,
+            }
+        };
+        push_pinpointed(candidate);
     } else if let Some(exc) = &log_summary.guest_crash_exception {
         let title = match &log_summary.guest_crash_site {
             Some(site) => format!("Guest process crashed ({exc} at {site})"),
@@ -2030,7 +2132,14 @@ pub fn analyze_session(
         && pinpointed_candidates.is_empty()
         && !findings
             .iter()
-            .any(|f| matches!(f.id.as_str(), "guest-crash-exception" | "headless-window-session"))
+            .any(|f| {
+                matches!(
+                    f.id.as_str(),
+                    "guest-crash-exception"
+                        | "headless-window-session"
+                        | "render-target-page-pool-overflow"
+                )
+            })
     {
         let detail = if log_summary.gpu_errors_max > 0 {
             format!(
@@ -4493,6 +4602,46 @@ mod tests {
         assert_eq!(report.candidates[0].id, "redstone-to-metalfx");
         assert!(report.candidates.iter().any(|c| c.id == "fallback-metal3"));
         assert!(!report.candidates.iter().any(|c| c.id == "runtime-crossarch"));
+    }
+
+    #[test]
+    fn pinpoints_rt_page_pool_overflow_at_2473e88() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_UPSCALER_MODE".to_owned(), "quality".to_owned());
+        env.insert("HAYT_PRO_LOOK".to_owned(), "1".to_owned());
+        env.insert("HAYT_OUTPUT".to_owned(), "3840x2160".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(9, 128, WineRuntime::Arm64Mast),
+            explicit_env: env,
+            ..Default::default()
+        });
+        let log = "Hayt: unhandled exception 0x80000003 at title.dll+0x2473e88\n";
+        let report = analyze_session(
+            log,
+            None,
+            Some(3),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(report.confidence, TriageConfidence::Pinpointed);
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.id == "render-target-page-pool-overflow"));
+        assert!(!report.findings.iter().any(|f| f.id == "guest-crash-exception"));
+        assert!(!report.findings.iter().any(|f| f.id == "unclassified-failure"));
+        assert_eq!(report.candidates[0].id, "page-pool-lower-upscaler-mode");
+        assert_eq!(
+            report.candidates[0]
+                .env_overrides
+                .get("HAYT_UPSCALER_MODE")
+                .map(String::as_str),
+            Some("balanced")
+        );
+        assert!(report.candidates[0].pinpointed);
     }
 
     #[test]
