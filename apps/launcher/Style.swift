@@ -540,6 +540,337 @@ struct LauncherDisclosureButton: View {
     }
 }
 
+struct ControlButton: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        StyleBody(configuration: configuration)
+    }
+
+    private struct StyleBody: View {
+        let configuration: Configuration
+        @ViewState private var hovered = false
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            let activeHover = hovered && isEnabled && !configuration.isPressed
+            configuration.label
+                .font(LauncherType.control)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(activeHover ? .white : .white.opacity(0.90))
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(
+                    configuration.isPressed
+                        ? basaltRaised.opacity(0.98)
+                        : (activeHover ? Color(red: 0.165, green: 0.145, blue: 0.128) : basaltRaised),
+                    in: RoundedRectangle(cornerRadius: 8)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(activeHover ? spice.opacity(0.46) : Color.white.opacity(0.14), lineWidth: 1)
+                )
+                .shadow(color: activeHover ? spice.opacity(0.12) : .clear, radius: 6, x: 0, y: 2)
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+                .opacity(isEnabled ? 1.0 : 0.45)
+                .scaleEffect(configuration.isPressed && isEnabled ? 0.98 : 1.0)
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+                .onHover { hovered = $0 }
+                .pointerStyle(.link)
+        }
+    }
+}
+
+struct ControlPrimary: ButtonStyle {
+    enum Accent { case spice, ibad, destructive }
+    var accent: Accent = .spice
+
+    func makeBody(configuration: Configuration) -> some View {
+        StyleBody(configuration: configuration, accent: accent)
+    }
+
+    private struct StyleBody: View {
+        let configuration: Configuration
+        let accent: Accent
+        @ViewState private var hovered = false
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            let top: Color = switch accent {
+            case .spice: spiceGlow
+            case .ibad: Color(red: 0.48, green: 0.82, blue: 0.98)
+            case .destructive: Color(red: 0.98, green: 0.46, blue: 0.40)
+            }
+            let bottom: Color = switch accent {
+            case .spice: spice
+            case .ibad: ibad
+            case .destructive: coralAlert
+            }
+            let fg: Color = accent == .destructive ? .white : obsidian
+            let activeHover = hovered && isEnabled && !configuration.isPressed
+            configuration.label
+                .font(LauncherType.controlSelected)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(fg)
+                .padding(.horizontal, 12)
+                .frame(height: 28)
+                .background(
+                    LinearGradient(colors: [top, bottom], startPoint: .top, endPoint: .bottom),
+                    in: RoundedRectangle(cornerRadius: 8)
+                )
+                .overlay(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(activeHover ? 0.11 : 0)))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(activeHover ? 0.46 : 0.24), lineWidth: 1))
+                .shadow(
+                    color: bottom.opacity(configuration.isPressed ? 0.10 : (activeHover ? 0.40 : 0.20)),
+                    radius: activeHover ? 10 : 7,
+                    x: 0,
+                    y: 2
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+                .opacity(isEnabled ? (configuration.isPressed ? 0.86 : 1.0) : 0.45)
+                .scaleEffect(configuration.isPressed && isEnabled ? 0.98 : 1.0)
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+                .onHover { hovered = $0 }
+                .pointerStyle(.link)
+        }
+    }
+}
+
+struct ControlIconButton: ButtonStyle {
+    var size: CGFloat = 28
+
+    func makeBody(configuration: Configuration) -> some View {
+        StyleBody(configuration: configuration, size: size)
+    }
+
+    private struct StyleBody: View {
+        let configuration: Configuration
+        let size: CGFloat
+        @ViewState private var hovered = false
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            let activeHover = hovered && isEnabled && !configuration.isPressed
+            configuration.label
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(activeHover ? spiceGlow : .white.opacity(0.72))
+                .frame(width: size, height: size)
+                .background(
+                    activeHover ? spice.opacity(0.14) : basaltRaised.opacity(0.85),
+                    in: RoundedRectangle(cornerRadius: 7)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke(activeHover ? spice.opacity(0.42) : Color.white.opacity(0.12), lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7))
+                .opacity(isEnabled ? 1.0 : 0.40)
+                .scaleEffect(configuration.isPressed && isEnabled ? 0.95 : 1.0)
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+                .onHover { hovered = $0 }
+                .pointerStyle(.link)
+        }
+    }
+}
+
+struct SelectableChipButton: ButtonStyle {
+    var isSelected: Bool
+    var compact: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        StyleBody(configuration: configuration, isSelected: isSelected, compact: compact)
+    }
+
+    private struct StyleBody: View {
+        let configuration: Configuration
+        let isSelected: Bool
+        let compact: Bool
+        @ViewState private var hovered = false
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            let activeHover = hovered && isEnabled && !configuration.isPressed
+            let hPad: CGFloat = compact ? 10 : 12
+            let vPad: CGFloat = compact ? 5 : 7
+            let shape = RoundedRectangle(cornerRadius: compact ? 8 : 8)
+            configuration.label
+                .font(compact ? LauncherType.controlSelected : LauncherType.controlSelected)
+                .lineLimit(1)
+                .foregroundStyle(isSelected ? obsidian : (activeHover ? .white : .white.opacity(0.84)))
+                .padding(.horizontal, hPad)
+                .padding(.vertical, vPad)
+                .background(
+                    isSelected
+                        ? AnyShapeStyle(LinearGradient(colors: [spiceGlow, spice], startPoint: .top, endPoint: .bottom))
+                        : AnyShapeStyle(activeHover ? Color(red: 0.165, green: 0.145, blue: 0.128) : basaltRaised),
+                    in: shape
+                )
+                .overlay(shape.fill(Color.white.opacity(isSelected && activeHover ? 0.10 : 0)))
+                .overlay(
+                    shape.stroke(
+                        isSelected
+                            ? Color.white.opacity(activeHover ? 0.46 : 0.24)
+                            : (activeHover ? spice.opacity(0.46) : Color.white.opacity(0.12)),
+                        lineWidth: 1
+                    )
+                )
+                .shadow(color: isSelected && activeHover ? spice.opacity(0.28) : .clear, radius: 6, x: 0, y: 2)
+                .contentShape(shape)
+                .opacity(isEnabled ? 1.0 : 0.45)
+                .scaleEffect(configuration.isPressed && isEnabled ? 0.98 : 1.0)
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+                .onHover { hovered = $0 }
+                .pointerStyle(.link)
+        }
+    }
+}
+
+struct HaytTextFieldChrome: ViewModifier {
+    var minHeight: CGFloat = 28
+    @ViewState private var hovered = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    func body(content: Content) -> some View {
+        content
+            .textFieldStyle(.plain)
+            .font(.callout)
+            .foregroundStyle(isEnabled ? Color.white.opacity(0.94) : Color.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .frame(minHeight: minHeight)
+            .background(
+                hovered && isEnabled ? Color(red: 0.145, green: 0.130, blue: 0.116) : basaltRaised,
+                in: RoundedRectangle(cornerRadius: 8)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(hovered && isEnabled ? spice.opacity(0.38) : Color.white.opacity(0.13), lineWidth: 1)
+            )
+            .opacity(isEnabled ? 1.0 : 0.45)
+            .animation(.easeInOut(duration: 0.14), value: hovered)
+            .onHover { hovered = $0 }
+    }
+}
+
+extension View {
+    func haytTextField(minHeight: CGFloat = 28) -> some View {
+        modifier(HaytTextFieldChrome(minHeight: minHeight))
+    }
+}
+
+struct HaytSegment<Value: Hashable>: Identifiable {
+    let value: Value
+    let label: String
+    var id: Value { value }
+}
+
+struct HaytSegmentedControl<Value: Hashable>: View {
+    let items: [HaytSegment<Value>]
+    @Binding var selection: Value
+    var accessibilityLabel: String = ""
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(items) { item in
+                SegmentButton(
+                    label: item.label,
+                    selected: selection == item.value,
+                    isEnabled: isEnabled
+                ) {
+                    if selection != item.value {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            selection = item.value
+                        }
+                    }
+                }
+            }
+        }
+        .padding(3)
+        .background(basaltRaised, in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.white.opacity(0.11), lineWidth: 1))
+        .opacity(isEnabled ? 1.0 : 0.45)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(accessibilityLabel)
+    }
+
+    private struct SegmentButton: View {
+        let label: String
+        let selected: Bool
+        let isEnabled: Bool
+        let action: () -> Void
+        @ViewState private var hovered = false
+
+        var body: some View {
+            Button(action: action) {
+                Text(label)
+                    .font(selected ? LauncherType.controlSelected : LauncherType.control)
+                    .lineLimit(1)
+                    .foregroundStyle(selected ? obsidian : (hovered && isEnabled ? .white : .white.opacity(0.76)))
+                    .padding(.horizontal, 8)
+                    .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
+                    .background(
+                        selected
+                            ? AnyShapeStyle(LinearGradient(colors: [spiceGlow, spice], startPoint: .top, endPoint: .bottom))
+                            : AnyShapeStyle(hovered && isEnabled ? Color.white.opacity(0.07) : Color.clear),
+                        in: RoundedRectangle(cornerRadius: 6.5)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6.5)
+                            .stroke(selected ? Color.white.opacity(0.24) : Color.clear, lineWidth: 1)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 6.5))
+                    .animation(.easeInOut(duration: 0.14), value: hovered)
+            }
+            .buttonStyle(.plain)
+            .disabled(!isEnabled)
+            .onHover { hovered = $0 }
+            .pointerStyle(.link)
+        }
+    }
+}
+
+struct LauncherSectionDisclosure<Header: View, Content: View>: View {
+    @Binding var isExpanded: Bool
+    @ViewBuilder var header: () -> Header
+    @ViewBuilder var content: () -> Content
+    @ViewState private var hovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    header()
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(isExpanded || hovered ? spiceGlow : .white.opacity(0.58))
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                        .animation(.easeInOut(duration: 0.16), value: isExpanded)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(hovered ? Color.white.opacity(0.055) : .clear, in: RoundedRectangle(cornerRadius: 8))
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+                .animation(.easeInOut(duration: 0.14), value: hovered)
+            }
+            .buttonStyle(.plain)
+            .onHover { hovered = $0 }
+            .pointerStyle(.link)
+
+            if isExpanded {
+                content()
+                    .padding(.top, 8)
+            }
+        }
+    }
+}
+
 struct DropdownChoice: Equatable {
     let value: String?
     let label: String
@@ -630,18 +961,55 @@ struct HaytDropdown: View {
         .accessibilityLabel(accessibilityLabel)
         .accessibilityValue(selectedLabel)
         .popover(isPresented: $isOpen, arrowEdge: .bottom) {
-            dropdownMenu(list)
-                .padding(8)
-                .background(basalt)
-                .presentationBackground(basalt)
+            HaytDropdownPopover(
+                items: list,
+                selection: selection,
+                width: width,
+                separatorAfterFirst: separatorAfterFirst,
+                onSelect: { value in
+                    isOpen = false
+                    if value != selection {
+                        onSelect(value)
+                    }
+                }
+            )
+            .padding(8)
+            .background(basalt)
+            .presentationBackground(basalt)
+        }
+    }
+}
+
+private struct HaytDropdownPopover: View {
+    let items: [DropdownChoice]
+    let selection: String?
+    let width: CGFloat
+    let separatorAfterFirst: Bool
+    let onSelect: (String?) -> Void
+
+    @ViewState private var highlightedIndex: Int? = nil
+    @FocusState private var menuFocused: Bool
+
+    private func firstEnabledIndex() -> Int? {
+        items.firstIndex(where: { !$0.disabled })
+    }
+
+    private func moveHighlight(step: Int) {
+        guard !items.isEmpty else { return }
+        let start = highlightedIndex ?? items.firstIndex(where: { $0.value == selection && !$0.disabled }) ?? -1
+        for offset in 1...items.count {
+            let candidate = (start + step * offset + items.count * 2) % items.count
+            if !items[candidate].disabled {
+                highlightedIndex = candidate
+                return
+            }
         }
     }
 
-    @ViewBuilder
-    private func dropdownMenu(_ list: [DropdownChoice]) -> some View {
+    var body: some View {
         let rows = VStack(alignment: .leading, spacing: 2) {
-            ForEach(Array(list.enumerated()), id: \.offset) { idx, item in
-                if separatorAfterFirst && idx == 1 && list.first?.value == nil {
+            ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                if separatorAfterFirst && idx == 1 && items.first?.value == nil {
                     Divider()
                         .overlay(Color.white.opacity(0.08))
                         .padding(.vertical, 2)
@@ -649,24 +1017,53 @@ struct HaytDropdown: View {
                 HaytDropdownRow(
                     label: item.label,
                     selected: item.value == selection,
-                    disabled: item.disabled
-                ) {
-                    isOpen = false
-                    if item.value != selection {
-                        onSelect(item.value)
+                    highlighted: highlightedIndex == idx,
+                    disabled: item.disabled,
+                    onHoverChanged: { inside in
+                        if inside && !item.disabled {
+                            highlightedIndex = idx
+                        } else if !inside && highlightedIndex == idx {
+                            highlightedIndex = nil
+                        }
                     }
+                ) {
+                    onSelect(item.value)
                 }
             }
         }
         .frame(minWidth: max(width, 185), maxWidth: max(width + 75, 290))
 
-        if list.count > 10 {
-            ScrollView {
+        Group {
+            if items.count > 10 {
+                ScrollView {
+                    rows
+                }
+                .frame(maxHeight: 320)
+            } else {
                 rows
             }
-            .frame(maxHeight: 320)
-        } else {
-            rows
+        }
+        .focusable()
+        .focused($menuFocused)
+        .focusEffectDisabled()
+        .onAppear {
+            highlightedIndex = items.firstIndex(where: { $0.value == selection && !$0.disabled }) ?? firstEnabledIndex()
+            menuFocused = true
+        }
+        .onKeyPress(.downArrow) {
+            moveHighlight(step: 1)
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            moveHighlight(step: -1)
+            return .handled
+        }
+        .onKeyPress(.return) {
+            if let idx = highlightedIndex, items.indices.contains(idx), !items[idx].disabled {
+                onSelect(items[idx].value)
+                return .handled
+            }
+            return .ignored
         }
     }
 }
@@ -674,9 +1071,10 @@ struct HaytDropdown: View {
 private struct HaytDropdownRow: View {
     let label: String
     let selected: Bool
+    let highlighted: Bool
     let disabled: Bool
+    let onHoverChanged: (Bool) -> Void
     let action: () -> Void
-    @ViewState private var hovered = false
 
     var body: some View {
         Button(action: action) {
@@ -699,17 +1097,17 @@ private struct HaytDropdownRow: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(
-                hovered && !disabled
+                highlighted && !disabled
                     ? spice.opacity(0.14)
                     : (selected ? spice.opacity(0.08) : .clear),
                 in: RoundedRectangle(cornerRadius: 7)
             )
             .contentShape(RoundedRectangle(cornerRadius: 7))
-            .animation(.easeInOut(duration: 0.14), value: hovered)
+            .animation(.easeInOut(duration: 0.14), value: highlighted)
         }
         .buttonStyle(.plain)
         .disabled(disabled)
-        .onHover { hovered = $0 }
+        .onHover { onHoverChanged($0) }
         .pointerStyle(.link)
     }
 }

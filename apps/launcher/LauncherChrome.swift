@@ -84,10 +84,7 @@ struct MemoryFitCard: View {
                         Button("Unlock in Advanced…") {
                             onOpenAdvanced()
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .foregroundStyle(.white.opacity(0.84))
-                        .fixedSize()
+                        .buttonStyle(ControlButton())
                     }
                     if let fallbackID = warning.fallbackProfileID,
                        let buttonTitle = warning.fallbackButtonTitle,
@@ -95,10 +92,7 @@ struct MemoryFitCard: View {
                         Button(buttonTitle) {
                             onSwitchProfile(fallbackID)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(warnTint)
-                        .controlSize(.small)
-                        .fixedSize()
+                        .buttonStyle(ControlPrimary(accent: warnTint == coralAlert ? .destructive : .spice))
                     }
                 }
             }
@@ -119,9 +113,7 @@ struct MemoryFitCard: View {
                     Button("Switch to Series S") {
                         onSwitchProfile(staticSeriesSFallback)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .fixedSize()
+                    .buttonStyle(ControlButton())
                 }
             }
             .padding(.horizontal, alertsOnly ? 12 : 0)
@@ -149,10 +141,7 @@ struct MemoryFitCard: View {
                     Button(hwAdvisory.buttonTitle) {
                         onSwitchProfile(hwAdvisory.targetProfileID)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(spice)
-                    .controlSize(.small)
-                    .fixedSize()
+                    .buttonStyle(ControlPrimary(accent: .spice))
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 9)
@@ -338,8 +327,7 @@ struct MemoryFitCard: View {
                             copiedManifest = true
                             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedManifest = false }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .buttonStyle(ControlButton())
                     }
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(obsidian.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
@@ -921,6 +909,7 @@ struct PresetStrip: View {
                 hoveredID = id
             }
         }
+        .pointerStyle(.link)
     }
 }
 
@@ -1170,7 +1159,7 @@ struct OptionSection: View {
                             .buttonStyle(LauncherLink(.accent))
                         }
                     }
-                    .frame(minHeight: 20)
+                    .frame(minHeight: 26)
                     .padding(.top, 6)
                 }
 
@@ -1212,18 +1201,28 @@ struct OptionRow: View {
     ]
 
     private var rtEffective: Bool {
-        let raw = (s.settings.values["RAYS"] ?? s.effectiveConfig?.env["HAYT_RAYS"] ?? "0").lowercased()
+        let raw = (s.settings.values["RAYS"] ?? s.settings.extra["HAYT_RAYS"] ?? s.baselineValue(for: "RAYS") ?? "0").lowercased()
         return ["1", "hw", "hybrid", "compute"].contains(raw)
     }
 
     private var proLookEffective: Bool {
-        let raw = s.settings.values["HAYT_PRO_LOOK"] ?? s.effectiveConfig?.env["HAYT_PRO_LOOK"]
+        let raw = s.settings.values["HAYT_PRO_LOOK"] ?? s.settings.extra["HAYT_PRO_LOOK"] ?? s.baselineValue(for: "HAYT_PRO_LOOK")
         return raw == "1"
     }
 
     private var fpsOverlayEffective: Bool {
-        let raw = s.settings.values["HAYT_METAL_FPS_OVERLAY"] ?? s.effectiveConfig?.env["HAYT_METAL_FPS_OVERLAY"]
+        let raw = s.settings.values["HAYT_METAL_FPS_OVERLAY"] ?? s.settings.extra["HAYT_METAL_FPS_OVERLAY"] ?? s.baselineValue(for: "HAYT_METAL_FPS_OVERLAY")
         return raw == "1"
+    }
+
+    private var consoleIsSeriesXEffective: Bool {
+        if let saved = s.settings.values["HAYT_CONSOLE"]?.lowercased(), !saved.isEmpty {
+            return saved == "series-x"
+        }
+        if let base = s.baselineValue(for: "HAYT_CONSOLE")?.lowercased(), !base.isEmpty {
+            return base == "series-x"
+        }
+        return s.settings.effectiveIsSeriesX(effective: s.baselineConfig ?? s.effectiveConfig)
     }
 
     private var hdrBlocked: Bool {
@@ -1338,10 +1337,9 @@ struct OptionRow: View {
                             showDetail.toggle()
                         } label: {
                             Image(systemName: "questionmark.circle")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.caption2.weight(.semibold))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(ControlIconButton(size: 20))
                         .help("More about \(opt.name)")
                         .popover(isPresented: $showDetail, arrowEdge: .trailing) {
                             VStack(alignment: .leading, spacing: 8) {
@@ -1354,6 +1352,8 @@ struct OptionRow: View {
                             }
                             .frame(width: 320, alignment: .leading)
                             .padding(14)
+                            .background(basalt)
+                            .presentationBackground(basalt)
                         }
                     }
                     if let contextLabel {
@@ -1361,12 +1361,8 @@ struct OptionRow: View {
                             onJump?()
                         } label: {
                             Text(contextLabel)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background(basaltRaised, in: Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(LauncherLink(.utility))
                     }
                 }
                 if !hint.isEmpty {
@@ -1410,10 +1406,8 @@ struct OptionRow: View {
                         s.refreshEffectiveConfig(immediate: true)
                     } label: {
                         Image(systemName: "arrow.counterclockwise")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ControlIconButton(size: 26))
                     .help("Reset \(opt.name) to default")
                 }
 
@@ -1454,8 +1448,7 @@ struct OptionRow: View {
         }()
         let isOn: Bool = {
             if let saved = parseBool(s.settings.values[opt.id]) { return saved }
-            if opt.id == "HAYT_FULL_REFLECTIONS" { return proLookEffective && rtEffective }
-            if let eff = parseBool(s.effectiveConfig?.env[opt.id]) { return eff }
+            if let rawExtra = parseBool(s.settings.extra[opt.id]) { return rawExtra }
             return baselineIsOn
         }()
         let isDefault = s.settings.values[opt.id] == nil
@@ -1479,48 +1472,57 @@ struct OptionRow: View {
     @ViewBuilder
     private var segmentedControl: some View {
         if opt.id == "HAYT_CONSOLE" {
-            let effective = s.settings.values[opt.id] ?? (s.settings.effectiveIsSeriesX(effective: s.effectiveConfig) ? "series-x" : "series-s")
             let baselineVal = s.baselineValue(for: opt.id)?.lowercased()
-            Picker(opt.name, selection: Binding<String>(
-                get: { effective },
-                set: { newVal in
-                    s.settings.values[opt.id] = (baselineVal == newVal) ? nil : newVal
-                    if let size = s.settings.values["HAYT_OUTPUT"], !s.settings.supportsOutput(size, effective: s.effectiveConfig) {
-                        s.settings.values["HAYT_OUTPUT"] = nil
+                ?? (s.settings.effectiveIsSeriesX(effective: s.baselineConfig ?? s.effectiveConfig) ? "series-x" : "series-s")
+            let effective = s.settings.values[opt.id] ?? baselineVal
+            HaytSegmentedControl(
+                items: [
+                    HaytSegment(value: "series-s", label: "Series S"),
+                    HaytSegment(value: "series-x", label: "Series X"),
+                ],
+                selection: Binding<String>(
+                    get: { effective },
+                    set: { newVal in
+                        s.settings.values[opt.id] = (baselineVal == newVal) ? nil : newVal
+                        if let size = s.settings.values["HAYT_OUTPUT"], !s.settings.supportsOutput(size, effective: s.effectiveConfig) {
+                            s.settings.values["HAYT_OUTPUT"] = nil
+                        }
                     }
-                }
-            )) {
-                Text("Series S").tag("series-s")
-                Text("Series X").tag("series-x")
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+                ),
+                accessibilityLabel: opt.name
+            )
             .frame(width: 215)
         } else if opt.id == "HAYT_METAL_ASPECT_16_9" {
-            Picker(opt.name, selection: Binding<String?>(
-                get: { s.settings.values[opt.id] },
-                set: { s.settings.values[opt.id] = $0 }
-            )) {
-                Text("Fit 16:9").tag(nil as String?)
-                Text("Stretch").tag(Optional("0"))
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            HaytSegmentedControl(
+                items: [
+                    HaytSegment(value: "fit", label: "Fit 16:9"),
+                    HaytSegment(value: "0", label: "Stretch"),
+                ],
+                selection: Binding<String>(
+                    get: { s.settings.values[opt.id] == "0" ? "0" : "fit" },
+                    set: { newVal in
+                        s.settings.values[opt.id] = (newVal == "0") ? "0" : nil
+                    }
+                ),
+                accessibilityLabel: opt.name
+            )
             .frame(width: 215)
         } else if opt.id == "HAYT_SERIES_S_POOLS" {
-            let baselineVal = s.baselineValue(for: opt.id) == "fit" ? "fit" : "0"
-            let effective = s.settings.values[opt.id] ?? (s.effectiveConfig?.env[opt.id] == "fit" ? "fit" : "0")
-            Picker(opt.name, selection: Binding<String>(
-                get: { effective },
-                set: { newVal in
-                    s.settings.values[opt.id] = (newVal == baselineVal) ? nil : newVal
-                }
-            )) {
-                Text("Fit").tag("fit")
-                Text("Game").tag("0")
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            let defaultVal = consoleIsSeriesXEffective ? "0" : "fit"
+            let effective = s.settings.values[opt.id] ?? defaultVal
+            HaytSegmentedControl(
+                items: [
+                    HaytSegment(value: "fit", label: "Fit"),
+                    HaytSegment(value: "0", label: "Game"),
+                ],
+                selection: Binding<String>(
+                    get: { effective },
+                    set: { newVal in
+                        s.settings.values[opt.id] = (newVal == defaultVal) ? nil : newVal
+                    }
+                ),
+                accessibilityLabel: opt.name
+            )
             .frame(width: 215)
         } else {
             pickerControl
@@ -1542,11 +1544,7 @@ struct OptionRow: View {
                 Button("Quality") {
                     s.settings.values[opt.id] = isQuality ? nil : "quality"
                 }
-                .buttonStyle(.plain)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(isQuality ? obsidian : .white.opacity(0.8))
-                .padding(.horizontal, 7).padding(.vertical, 3)
-                .background(isQuality ? spice : basaltRaised, in: Capsule())
+                .buttonStyle(SelectableChipButton(isSelected: isQuality, compact: true))
                 Slider(
                     value: Binding(
                         get: { numericPct },
@@ -1676,7 +1674,7 @@ struct OptionRow: View {
         if opt.id == "HAYT_TITLE_FIELD_global_illumination_quality" && proLookEffective && rtEffective {
             return "Default (Pro: High)"
         }
-        guard let cfg = s.effectiveConfig else { return opt.defaultLabel }
+        guard let cfg = s.baselineConfig ?? s.effectiveConfig else { return opt.defaultLabel }
         switch opt.id {
         case "HAYT_PROFILE":
             let console = cfg.env["HAYT_CONSOLE"]?.lowercased() == "series-x" ? "Series X" : "Series S"
@@ -1821,7 +1819,7 @@ struct StickyLaunchBar: View {
         }()
         let buttonTitle: String = s.settingUp
             ? "View log"
-            : s.running ? "View session"
+            : s.running ? "View logs"
             : s.needsSetup ? s.setupActionTitle
             : mastBlocked ? "Upgrade Mast"
             : fsrBlocked ? "Update FSR 4"
@@ -1905,22 +1903,19 @@ struct StickyLaunchBar: View {
                     Button("Prepare now") {
                         s.startBackgroundPrewarm(fullSpeed: true)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(ControlButton())
                 case .warming:
                     if !s.launchAfterPrewarm {
                         Button("Cancel") {
                             s.cancelBackgroundPrewarm(resetToIdle: true)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(ControlButton())
                     }
                 case .failed:
                     Button("Retry") {
                         s.startBackgroundPrewarm(fullSpeed: true)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(ControlButton())
                 case .checking, .warm, .idle:
                     EmptyView()
                 }

@@ -368,7 +368,7 @@ let controlsMore = [
 let inputOptions = controlsPrimary + controlsMore
 let wineRuntime = Option("WINE_RUNTIME", "Runtime / translator",
     "arm64-mast:Mast Framework (recommended)|arm64-crossarch:Apple CrossArch|arm64-fex:FEX-darwin",
-    "Hayt recommends Mast Framework (installed automatically). Native ARM64 Wine 12 (CrossArch or FEX) is optional.")
+    "Mast Framework is faster, simpler, and recommended. Native ARM64 Wine 12 (CrossArch or FEX) is optional and not recommended for most players.")
 let systemRuntimeOptions = [wineRuntime]
 let advancedDisplayFixes = [
     Option("METALFX_FG_CLEAN", "Motion clean-up", "1:On|0:Off",
@@ -1032,8 +1032,8 @@ struct Settings: Codable {
         switch value {
         case "arm64-crossarch":
             if arm64Installed && legacyLoader { return label + " (needs SDK 13+ loader)" }
-            return (arm64Installed && crossArch) ? label : label + " (not installed)"
-        case "arm64-fex": return arm64Installed ? label : label + " (not installed)"
+            return (arm64Installed && crossArch) ? label + " (not recommended)" : label + " (not installed)"
+        case "arm64-fex": return arm64Installed ? label + " (not recommended)" : label + " (not installed)"
         case "arm64-mast": return mastInstalled ? label : label + " (not installed)"
         default: return label
         }
@@ -1042,21 +1042,21 @@ struct Settings: Codable {
     func runtimeHint(arm64Installed: Bool, crossArch: Bool, mastInstalled: Bool = false, legacyLoader: Bool = false) -> String {
         if mastInstalled && arm64Installed {
             if legacyLoader {
-                return "Mast Framework is ready (recommended and faster). Native ARM64 Wine 12 is installed with a macOS 12 SDK loader (FEX only; Apple CrossArch requires an SDK 13+ signed loader)."
+                return "Mast Framework is ready and recommended (faster). Native ARM64 Wine 12 is installed with a macOS 12 SDK loader (FEX only; Apple CrossArch requires an SDK 13+ signed loader) and is not recommended for everyday play."
             }
-            return "Mast Framework is ready (recommended). Native ARM64 Wine 12 is also installed."
+            return "Mast Framework is ready and recommended (faster). Native ARM64 Wine 12 is also installed as an optional fallback (not recommended for everyday play)."
         }
         if mastInstalled {
-            return "Mast Framework is ready."
+            return "Mast Framework is ready and recommended. Native ARM64 Wine is optional and not recommended for most players."
         }
         if arm64Installed && legacyLoader {
             return "Native ARM64 Wine 12 is running with the auto-fetched macOS 12 SDK loader, which supports FEX-darwin only (Apple CrossArch requires an SDK 13+ signed loader). Mast Framework is faster and recommended."
         }
         if arm64Installed && crossArch {
-            return "Native ARM64 Wine 12 is installed with Apple CrossArchitecture.framework and FEX-darwin. Install Mast Framework on System to switch."
+            return "Native ARM64 Wine 12 is installed with Apple CrossArchitecture.framework and FEX-darwin (not recommended vs Mast). Install Mast Framework above for better performance."
         }
         if arm64Installed {
-            return "Native ARM64 Wine 12 is installed with FEX-darwin. Install Mast Framework (recommended) or CrossArch on System."
+            return "Native ARM64 Wine 12 is installed with FEX-darwin (not recommended vs Mast). Install Mast Framework above for better performance."
         }
         return "Run ./setup.sh (or System → Setup) to install Mast Framework automatically."
     }

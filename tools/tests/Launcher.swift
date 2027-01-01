@@ -847,6 +847,18 @@ struct LauncherTests {
             uncapSet.runtimeHint(arm64Installed: true, crossArch: true, mastInstalled: false, legacyLoader: true).contains("FEX-darwin"),
             "legacy loader hint must explain FEX-only support"
         )
+        precondition(
+            uncapSet.runtimeLabel("arm64-fex", "FEX-darwin", arm64Installed: true, crossArch: false, mastInstalled: true).contains("not recommended"),
+            "installed FEX runtime label must indicate not recommended"
+        )
+        precondition(
+            uncapSet.runtimeLabel("arm64-crossarch", "Apple CrossArch", arm64Installed: true, crossArch: true, mastInstalled: true, legacyLoader: false).contains("not recommended"),
+            "installed CrossArch runtime label must indicate not recommended"
+        )
+        precondition(
+            uncapSet.runtimeHint(arm64Installed: false, crossArch: false, mastInstalled: true).lowercased().contains("not recommended"),
+            "Mast-ready runtime hint must mark Native ARM64 Wine as not recommended"
+        )
 
         // 20c. Storage cleanup report decoding and byte formatting
         precondition(Settings.formatByteCount(0) == "0 MB")
