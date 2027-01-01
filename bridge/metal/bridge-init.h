@@ -744,7 +744,7 @@ static u64 rs_work_pw, rs_work_ph, rs_work_pfmt, rs_work_pusage;
 static u64 rs_work_sw, rs_work_sh, rs_work_sfmt, rs_work_susage;
 static u64 rs_work_ow, rs_work_oh, rs_work_ofmt, rs_work_ousage;
 static int rs_work_prev_valid;
-static int rs_prev_layered = -1;
+static RsHudMode rs_prev_hud_mode = RS_HUD_UNKNOWN;
 static int rs_need_history_reset = 1;
 // Shared fg-scene.h state (used by both Metal 3 and Metal 4 presenters).
 static id<MTLTexture> fg_scene_cover;
@@ -865,8 +865,15 @@ static void mfx_fg_init_once(void)
             mfx_redstone_enabled = 1;
             mfx_fg_enabled = 1;
             mfx_fg_env = 2;
-            fprintf(stderr, "hayt_metal: AMD Redstone frame generation enabled (multiplier=%dx, pacing=%s)\n",
-                    redstone_multiplier(), redstone_pacing_enabled() ? "even" : "legacy");
+            unsigned lim_fps = hayt_cfg_frame_rate();
+            unsigned cap_fps = hayt_cfg_fps_cap();
+            if (lim_fps || cap_fps) {
+                fprintf(stderr, "hayt_metal: AMD Redstone frame generation enabled (multiplier=%dx, pacing=%s, limit=%u, cap=%u)\n",
+                        redstone_multiplier(), redstone_pacing_enabled() ? "even" : "legacy", lim_fps, cap_fps);
+            } else {
+                fprintf(stderr, "hayt_metal: AMD Redstone frame generation enabled (multiplier=%dx, pacing=%s)\n",
+                        redstone_multiplier(), redstone_pacing_enabled() ? "even" : "legacy");
+            }
             return;
         }
         fprintf(stderr, "hayt_metal: AMD Redstone unavailable (%s); falling back to MetalFX\n", rs_why);
@@ -1175,6 +1182,13 @@ static id<MTLTexture> mfx_ensure_private_tex(
 }
 
 #include "fg-pass-capture.h"
+
+static RsHudMode rs_hud_present_mode(id<MTLTexture> src, id<MTLTexture> overlay, BOOL has_coverage)
+{
+    if (has_coverage) return RS_HUD_LAYER;
+    if (src && overlay && !fg_pass_tex_aliases(src, overlay)) return RS_HUD_PLANE;
+    return RS_HUD_LEARNT;
+}
 
 #if HAYT_HAVE_MFX_FG
 API_AVAILABLE(macos(26.0))

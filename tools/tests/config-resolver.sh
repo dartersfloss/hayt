@@ -10,11 +10,36 @@ if [ ! -x "$CLI_BIN" ]; then
     CARGO_INCREMENTAL=0 cargo build -p hayt-cli
 fi
 
-# 1. List all 9 declarative profiles.
+# 1. List all 12 declarative profiles.
 profiles=$("$CLI_BIN" config profiles)
-for p in default 16gb-safe series-s-1080p-rt seriesx-1440p-rt seriesx-1440p-high-rt seriesx-1440p-pro-rt seriesx-4k-rt seriesx-4k-pro-rt bench-seriesx-1440p-nofg; do
+for p in default 16gb-safe max-fps-720p max-fps-1080p performance-1080p-rt series-s-1080p-rt seriesx-1440p-rt seriesx-1440p-high-rt seriesx-1440p-pro-rt seriesx-4k-rt seriesx-4k-pro-rt bench-seriesx-1440p-nofg; do
     printf '%s\n' "$profiles" | grep -qx "$p" || { echo "missing profile: $p" >&2; exit 1; }
 done
+
+# 1b. Fanless MacBook Air default profile (16 GB & 32 GB) thermal-steady verification.
+json_air16=$("$CLI_BIN" config --effective --profile default --host gpu=apple10,ram=16,macos=27,runtime=mast,fsr4=1,redstone=1,fanless=1 --format json)
+python3 - "$json_air16" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+v = data["env"]
+assert v.get("HAYT_OUTPUT") == "1280x720", v.get("HAYT_OUTPUT")
+assert v.get("HAYT_UPSCALER_MODE") == "performance", v.get("HAYT_UPSCALER_MODE")
+assert v.get("HAYT_FRAME_RATE") == "20", v.get("HAYT_FRAME_RATE")
+assert v.get("HAYT_REDSTONE_NEURAL") == "3", v.get("HAYT_REDSTONE_NEURAL")
+assert v.get("HAYT_FRAME_BUDGET", "") == "", v.get("HAYT_FRAME_BUDGET")
+assert not data.get("fallbacks"), data.get("fallbacks")
+PY
+json_air32=$("$CLI_BIN" config --effective --profile default --host gpu=apple10,ram=32,macos=27,runtime=mast,fsr4=1,redstone=1,fanless=1 --format json)
+python3 - "$json_air32" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+v = data["env"]
+assert v.get("HAYT_RAYS") == "1", v.get("HAYT_RAYS")
+assert v.get("HAYT_UPSCALER_MODE") == "performance", v.get("HAYT_UPSCALER_MODE")
+assert v.get("HAYT_FRAME_RATE") == "20", v.get("HAYT_FRAME_RATE")
+assert v.get("HAYT_REDSTONE_NEURAL") == "3", v.get("HAYT_REDSTONE_NEURAL")
+assert not data.get("fallbacks"), data.get("fallbacks")
+PY
 
 # 2. Apple 7 / 16 GB safety clamp & macOS 26 fallback JSON verification.
 json_a7=$("$CLI_BIN" config --effective --profile 16gb-safe --host gpu=apple7,ram=16,macos=15,runtime=crossarch,fsr4=0 --format json)
@@ -28,7 +53,10 @@ v = data["env"]
 assert v.get("HAYT_RAYS") == "0", f"expected HAYT_RAYS=0 on 16gb-safe, got {v.get('HAYT_RAYS')}"
 assert v.get("HAYT_METALFX_FG") == "0", f"expected FG=0 on macOS 15, got {v.get('HAYT_METALFX_FG')}"
 assert v.get("HAYT_AGX_FAST_VALU") == "0", f"expected AGX_FAST_VALU=0 on apple7, got {v.get('HAYT_AGX_FAST_VALU')}"
-assert v.get("HAYT_DSTORAGE_MEMCACHE_MB") == "256", f"expected 256MB memcache on 16GB, got {v.get('HAYT_DSTORAGE_MEMCACHE_MB')}"
+assert v.get("HAYT_DSTORAGE_MEMCACHE") == "0", f"expected MEMCACHE=0 on 16GB, got {v.get('HAYT_DSTORAGE_MEMCACHE')}"
+assert v.get("HAYT_DSTORAGE_MEMCACHE_ZLIB") == "0", f"expected MEMCACHE_ZLIB=0 on 16GB, got {v.get('HAYT_DSTORAGE_MEMCACHE_ZLIB')}"
+assert v.get("HAYT_DSTORAGE_MEMCACHE_MB") == "0", f"expected 0MB memcache on 16GB, got {v.get('HAYT_DSTORAGE_MEMCACHE_MB')}"
+assert v.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB") == "0", f"expected 0MB zlib memcache on 16GB, got {v.get('HAYT_DSTORAGE_MEMCACHE_ZLIB_MB')}"
 mem = data.get("memory_estimate")
 assert isinstance(mem, dict), f"missing memory_estimate: {data}"
 for key in ("low_mb", "high_mb", "overflow_mb", "working_set_mb", "effective_budget_mb", "host_ram_mb", "status", "headline", "advice", "breakdown"):
@@ -200,4 +228,4 @@ test ! -d "$DIAG_TMP/cache/shaders"
 test ! -d "$DIAG_TMP/cache/pipelines"
 test -f "$DIAG_TMP/cache/saves/slot0.sav"
 
-echo "config-resolver: PASS (9 profiles, Apple 7/9 clamps, Pro RT auto-follow, JSON/TOML/env, --strict, --allow-var, doctor --json, safe mode, diagnose, workarounds, confirmed cache reset)"
+echo "config-resolver: PASS (12 profiles, fanless Air defaults, Apple 7/9 clamps, Pro RT auto-follow, JSON/TOML/env, --strict, --allow-var, doctor --json, safe mode, diagnose, workarounds, confirmed cache reset)"

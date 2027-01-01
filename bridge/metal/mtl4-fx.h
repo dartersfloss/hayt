@@ -15,6 +15,26 @@
 
 #include "fg-on-step-show.h"
 
+static void mtl4_sync_before_fx(id<MTL4CommandBuffer> cb) API_AVAILABLE(macos(26.0))
+{
+    if (!cb || !mtl4_fence) return;
+    if (!mtl4_rfence_armed && !mtl4_need_queue_bar && !atomic_load(&mtl4_post_fault_bar)) return;
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    if (!ce) return;
+    const MTLStages ce_all = MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure;
+    [ce waitForFence:mtl4_fence beforeEncoderStages:ce_all];
+    if (mtl4_rfence_armed && mtl4_rfence) [ce waitForFence:mtl4_rfence beforeEncoderStages:ce_all];
+    if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
+        [ce barrierAfterQueueStages:MTLStageAll beforeStages:ce_all
+                  visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+        mtl4_need_queue_bar = 0;
+    }
+    [ce updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:ce_all];
+    [ce endEncoding];
+    mtl4_rfence_armed = 0;
+    rl_adjacent = 0;
+}
+
 #ifndef GT_MFX_TEMPORAL
 #define GT_MFX_TEMPORAL 0x4F7000ull
 #define GT_MFX_SPATIAL  0x4F7100ull
@@ -176,6 +196,39 @@ static void mtl4_detach_disp_residency(void)
     }
 }
 
+static void mtl4_refresh_stuck_pres_slots(void)
+{
+    if (@available(macOS 26.0, *)) {
+        int made_ubuf = 0;
+        for (int i = 0; i < MTL4_PRES_RING; i++) {
+            if (mtl4_pres_sem[i] && dispatch_semaphore_wait(mtl4_pres_sem[i], DISPATCH_TIME_NOW) == 0) {
+                dispatch_semaphore_signal(mtl4_pres_sem[i]);
+                continue;
+            }
+            id<MTL4CommandAllocator> na = [device newCommandAllocator];
+            id<MTL4CommandBuffer> nc = [device newCommandBuffer];
+            dispatch_semaphore_t ns = dispatch_semaphore_create(1);
+            id<MTLBuffer> nu = [device newBufferWithLength:MTL4_PRES_UBUF_BYTES
+                                                    options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+            if (na && nc && ns && nu) {
+                if (mtl4_pres_sem[i] && mtl4_retired_queues) {
+                    [mtl4_retired_queues addObject:mtl4_pres_sem[i]];
+                }
+                if (mtl4_pres_ubuf[i] && mtl4_retired_queues) {
+                    [mtl4_retired_queues addObject:mtl4_pres_ubuf[i]];
+                }
+                make_resident(nu);
+                mtl4_pres_alloc[i] = na;
+                mtl4_pres_cb[i] = nc;
+                mtl4_pres_sem[i] = ns;
+                mtl4_pres_ubuf[i] = nu;
+                made_ubuf = 1;
+            }
+        }
+        if (made_ubuf) residency_commit_dirty(NULL);
+    }
+}
+
 static void mtl4_fx_init(void)
 {
     if (!device) return;
@@ -226,6 +279,7 @@ static void mtl4_fx_init(void)
         mtl4_fx_compiler = comp;
         mtl4_disp_queue = dq4;
         mtl4_detach_disp_residency_fn = mtl4_detach_disp_residency;
+        mtl4_refresh_pres_ring_fn = mtl4_refresh_stuck_pres_slots;
         mtl4_disp_fence = df4;
         mtl4_disp_ev = dev_disp_ev;
         atomic_store_explicit(&mtl4_disp_val, 0, memory_order_release);
@@ -747,11 +801,12 @@ static int fg_pass_capture_mtl4(
             fg_motion_result(YES);
         }
     }
-    [ce updateFence:mtl4_fence afterEncoderStages:MTLStageDispatch];
+    [ce updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:MTLStageDispatch];
     [ce endEncoding];
     [cb_cap4 endCommandBuffer];
     mtl4_rfence_armed = 0;
     mtl4_last_was_render = 0;
+    rl_adjacent = 0;
 
     [cap_retain addObject:t->depth];
     [cap_retain addObject:t->motion];
@@ -950,7 +1005,8 @@ static BOOL fg_project_encode_mtl4(
         fg_prev_ui_valid = YES;
     }
     if (!fg_async) {
-        [ce updateFence:mtl4_fence afterEncoderStages:(MTLStageBlit | MTLStageDispatch)];
+        [ce updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:(MTLStageBlit | MTLStageDispatch)];
+        rl_adjacent = 0;
     }
     [ce endEncoding];
 
@@ -1101,15 +1157,17 @@ static BOOL present_mtl4_body_impl(
                 made_target = nil;
             } else {
                 rs_handled = YES;
-                BOOL rs_layered = layered && fg_scene_cover != nil;
+                RsHudMode rs_hud_mode = rs_hud_present_mode(src, a->overlay && overlay_pipeline ? OBJ(a->overlay) : nil,
+                                                           layered && fg_scene_cover != nil);
+                BOOL rs_layered = rs_hud_mode == RS_HUD_LAYER;
                 BOOL rs_need_conv = (rs_net_fmt != src.pixelFormat);
                 MTLTextureUsage rs_col_u = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
                 id<MTLTexture> rs_prev = fg_prev_color;
                 int rs_prev_ok = atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
                     && rs_prev != nil && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
                     && fg_prev_fmt == (u64)src.pixelFormat;
-                int rs_layer_flip = (rs_prev_layered >= 0 && rs_prev_layered != (int)rs_layered);
-                int rs_pair_reset = fg_need_reset || fg_snap_reset || rs_layer_flip;
+                BOOL rs_mode_changed = rs_hud_mode_changed(&rs_hud, rs_prev_hud_mode, rs_hud_mode);
+                int rs_pair_reset = fg_need_reset || fg_snap_reset || rs_mode_changed;
                 if (!rs_prev_ok || !made_target) {
                     rs_stat_no_prev++;
                     id<MTLTexture> seed = mfx_ensure_private_tex(
@@ -1122,7 +1180,7 @@ static BOOL present_mtl4_body_impl(
                         fg_need_reset = 1;
                         rs_need_history_reset = 1;
                         rs_work_prev_valid = 0;
-                        rs_prev_layered = (int)rs_layered;
+                        rs_prev_hud_mode = rs_hud_mode;
                         fg_timing_seed();
                     }
                     made_target = nil;
@@ -1152,7 +1210,7 @@ static BOOL present_mtl4_body_impl(
                         fg_need_reset = 1;
                         rs_need_history_reset = 1;
                         rs_work_prev_valid = 0;
-                        rs_prev_layered = (int)rs_layered;
+                        rs_prev_hud_mode = rs_hud_mode;
                         made_target = nil;
                     } else {
                     // The network needs a reset after repeating frames while the HUD learns.
@@ -1208,6 +1266,11 @@ static BOOL present_mtl4_body_impl(
                         if (rs_disp_wait > 0) [rcb encodeWaitForEvent:mtl4_disp_ev value:rs_disp_wait];
                         hayt_fn_encode_turn_wait(rcb);
                         [rcb encodeWaitForEvent:mtl4_xev value:rs_sync];
+                        void (^commit_rs_cb)(id<MTLCommandBuffer>) = ^(id<MTLCommandBuffer> cb) {
+                            if (rs_disp_wait > 0 && mtl4_disp_ev) hg_rs_wait(mtl4_disp_ev, rs_disp_wait);
+                            if (mtl4_xev) hg_rs_wait(mtl4_xev, rs_sync);
+                            hg_rs_commit(cb);
+                        };
                         if (!rs_layered) {
                             id<MTLBlitCommandEncoder> rbe = [rcb blitCommandEncoder];
                             [rbe copyFromTexture:src toTexture:rs_cur];
@@ -1221,10 +1284,8 @@ static BOOL present_mtl4_body_impl(
                                 rs_work_prev_valid = 1;
                             }
                         }
-                        int rs_learnt_ready = 0;
-                        if (!rs_layered) {
-                            rs_learnt_ready = rs_hud_encode_learn(&rs_hud, rcb, rs_hud.fence, rs_cur, rs_prev, rs_motion[rs_motion_turn], rs_pair_reset);
-                        }
+                        BOOL rs_hud_ready = rs_hud_mode != RS_HUD_LEARNT
+                            || rs_hud_encode_learn(&rs_hud, rcb, rs_hud.fence, rs_cur, rs_prev, rs_motion[rs_motion_turn], rs_pair_reset);
                         id<MTLTexture> r_depth = rs_depth[rs_turn];
                         int r_prev_turn = (rs_turn + 3) % 4;
                         id<MTLTexture> r_old = (!rs_reset && rs_depth_no[r_prev_turn] == rs_depth_used)
@@ -1253,6 +1314,10 @@ static BOOL present_mtl4_body_impl(
                             rs_fg_plan.own = 1;
                             rs_fg_plan.any = (bt_st == 1) ? 1 : 0;
                             rs_fg_plan.most = (rs_mult_eff >= 3) ? (rs_mult_eff - 1) : 1;
+                            unsigned lim_fps = hayt_cfg_frame_rate();
+                            unsigned cap_fps = hayt_cfg_fps_cap();
+                            rs_fg_plan.limit = (lim_fps >= 10u) ? (1.0 / (double)lim_fps) : 0.0;
+                            rs_fg_plan.cap = (cap_fps >= 10u) ? (1.0 / (double)cap_fps) : 0.0;
                             double ane_sure = hayt_fn_estimate_ready(job->called_s, CACurrentMediaTime());
                             if (ane_sure > 0.0) {
                                 rs_fg_plan.sure = ane_sure;
@@ -1303,7 +1368,7 @@ static BOOL present_mtl4_body_impl(
                         if (r_old) [rs_retain addObject:r_old];
                         if (r_motion) [rs_retain addObject:r_motion];
                         if (rs_cover) [rs_retain addObject:rs_cover];
-                        if (!rs_layered && !rs_learnt_ready) {
+                        if (!rs_hud_ready) {
                             // Advance the real-frame history while HUD learning is still in progress.
                             rs_stat_hud_lrn++;
                             rs_need_history_reset = 1;
@@ -1326,13 +1391,11 @@ static BOOL present_mtl4_body_impl(
                             int *made_count_p = &disp_made_count;
                             BOOL rs_pq = (a->pq != 0);
                             MTLPixelFormat src_fmt = src.pixelFormat;
+                            id<MTLTexture> rs_real_hud = rs_layered ? src : rs_cur;
                             int (^encode_post)(id<MTLCommandBuffer>, id<MTLFence>, int) = ^int(id<MTLCommandBuffer> post_cb, id<MTLFence> post_fence, int from_neural) {
                                 if (!use_paced_row) {
-                                    if (rs_layered) {
-                                        rs_hud_encode_put_layer(&rs_hud, post_cb, post_fence, rs_net_out, src, rs_cur, rs_cover, rs_dst, rs_pq);
-                                    } else {
-                                        rs_hud_encode_put_learnt(&rs_hud, post_cb, post_fence, rs_net_out, rs_cur, rs_dst);
-                                    }
+                                    rs_hud_encode_output(&rs_hud, post_cb, post_fence, rs_hud_mode, rs_net_out,
+                                                         rs_real_hud, rs_cur, rs_cover, rs_dst, rs_pq);
                                     out_row_p[0] = rs_dst;
                                     *made_count_p = 1;
                                     return 1;
@@ -1367,11 +1430,8 @@ static BOOL present_mtl4_body_impl(
                                         &rs_out_extra_fmt[out_n - 1], &rs_out_extra_usage[out_n - 1],
                                         out_w, out_h, src_fmt, rs_col_u | MTLTextureUsageRenderTarget, rs_retain);
                                     if (!dst_tex) continue;
-                                    if (rs_layered) {
-                                        rs_hud_encode_put_layer(&rs_hud, post_cb, post_fence, src_net, src, rs_cur, rs_cover, dst_tex, rs_pq);
-                                    } else {
-                                        rs_hud_encode_put_learnt(&rs_hud, post_cb, post_fence, src_net, rs_cur, dst_tex);
-                                    }
+                                    rs_hud_encode_output(&rs_hud, post_cb, post_fence, rs_hud_mode, src_net,
+                                                         rs_real_hud, rs_cur, rs_cover, dst_tex, rs_pq);
                                     out_row_p[out_n] = dst_tex;
                                     made_at_p[out_n] = made_at_p[ri];
                                     made_last_p[out_n] = made_last_p[ri];
@@ -1402,6 +1462,7 @@ static BOOL present_mtl4_body_impl(
                                     ^int(id<MTLCommandBuffer> act2_cb, id<MTLFence> act2_fence) {
                                         return encode_post(act2_cb, act2_fence, 1);
                                     },
+                                    commit_rs_cb,
                                     &ane_cb0_committed, &ane_turn_busy, make_why, sizeof make_why);
                                 if (ane_got == -2) {
                                     rs_stat_ane_fb++;
@@ -1452,7 +1513,7 @@ static BOOL present_mtl4_body_impl(
                                         if (done.status == MTLCommandBufferStatusError && error_word)
                                             atomic_fetch_add(error_word, 1);
                                     }];
-                                    [rcb commit];
+                                    commit_rs_cb(rcb);
                                     mtl4_fg_done_val = rs_done;
                                     fg_async_committed = rs_have_out ? 1 : 0;
                                 } else {
@@ -1463,7 +1524,7 @@ static BOOL present_mtl4_body_impl(
                                         if (done.status == MTLCommandBufferStatusError && error_word)
                                             atomic_fetch_add(error_word, 1);
                                     }];
-                                    [rcb commit];
+                                    commit_rs_cb(rcb);
                                     hg_wait(q4, mtl4_xev, rs_done);
                                 }
                             }
@@ -1497,7 +1558,7 @@ static BOOL present_mtl4_body_impl(
                                     fprintf(stderr, "hayt_metal: AMD Redstone active (%lux%lu -> %lux%lu, %s, hud=%s%s, mult=%dx, pacing=%s%s)\n",
                                             (unsigned long)in_w, (unsigned long)in_h,
                                             (unsigned long)out_w, (unsigned long)out_h, redstone_way(),
-                                            rs_layered ? "layer" : "learnt",
+                                            rs_layered ? "layer" : rs_hud_mode == RS_HUD_PLANE ? "plane" : "learnt",
                                             a->pq ? ", HDR10" : ", SDR",
                                             rs_mult_eff, use_paced_row ? "even" : "legacy", ane_str);
                                 });
@@ -1506,7 +1567,7 @@ static BOOL present_mtl4_body_impl(
                                 made_target = nil;
                             }
                             fg_need_reset = 0;
-                            rs_prev_layered = (int)rs_layered;
+                            rs_prev_hud_mode = rs_hud_mode;
                             if (redstone_neural_asked() && redstone_neural()) {
                                 id<MTLTexture> old_prev = fg_prev_color;
                                 u64 op_w = fg_prev_w, op_h = fg_prev_h, op_f = fg_prev_fmt, op_u = fg_prev_usage;
@@ -1735,10 +1796,11 @@ static BOOL present_mtl4_body_impl(
                                             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(out_w, out_h, 1)
                                                toTexture:cur_c destinationSlice:0 destinationLevel:0
                                        destinationOrigin:MTLOriginMake(0, 0, 0)];
-                                    [bce updateFence:mtl4_fence afterEncoderStages:MTLStageBlit];
+                                    [bce updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:MTLStageBlit];
                                     [bce endEncoding];
                                     mtl4_rfence_armed = 0;
                                     mtl4_last_was_render = 0;
+                                    rl_adjacent = 0;
                                     [cb_sn4 endCommandBuffer];
                                     NSMutableArray *sn_retain = [NSMutableArray new];
                                     if (src) [sn_retain addObject:src];
@@ -1805,9 +1867,10 @@ static BOOL present_mtl4_body_impl(
                                         sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(out_w, out_h, 1)
                                            toTexture:cur_c destinationSlice:0 destinationLevel:0
                                    destinationOrigin:MTLOriginMake(0, 0, 0)];
-                                [bce updateFence:mtl4_fence afterEncoderStages:MTLStageBlit];
+                                [bce updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:MTLStageBlit];
                                 [bce endEncoding];
                                 mtl4_rfence_armed = 0;
+                                rl_adjacent = 0;
                             }
 
                             BOOL reset_fg = fg_need_reset || fg_snap_reset;
@@ -1857,9 +1920,10 @@ static BOOL present_mtl4_body_impl(
                                 }
                                 [again copyFromTexture:src toTexture:out_c];
                                 if (!fg_async) {
-                                    [again updateFence:mtl4_fence afterEncoderStages:MTLStageBlit];
+                                    [again updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:MTLStageBlit];
                                     mtl4_rfence_armed = 0;
                                     mtl4_last_was_render = 0;
+                                    rl_adjacent = 0;
                                 }
                                 [again endEncoding];
                             } else if (!projected) {
@@ -1896,6 +1960,7 @@ static BOOL present_mtl4_body_impl(
                                     mtl4_need_queue_bar = 1;
                                     mtl4_rfence_armed = 0;
                                     mtl4_last_was_render = 0;
+                                    rl_adjacent = 0;
                                 }
                             } else if (settle) {
                                 if (unsplit || layered) fg_ui_note_play();
@@ -2080,10 +2145,11 @@ static BOOL present_mtl4_body_impl(
                     sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(present_src.width, present_src.height, 1)
                        toTexture:fg_seed_dst destinationSlice:0 destinationLevel:0
                destinationOrigin:MTLOriginMake(0, 0, 0)];
-            [sce updateFence:mtl4_fence afterEncoderStages:MTLStageBlit];
+            [sce updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:MTLStageBlit];
             [sce endEncoding];
             mtl4_rfence_armed = 0;
             mtl4_last_was_render = 0;
+            rl_adjacent = 0;
 
             [cb_seed4 endCommandBuffer];
             NSMutableArray *seed_retain = [NSMutableArray new];

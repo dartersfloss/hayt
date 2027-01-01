@@ -607,13 +607,24 @@ pub struct SessionLogSummary {
     pub mtl4_halted: bool,
     pub mtl4_semaphore_timeout: bool,
     pub mtl4_queue_recovery_limit: bool,
+    pub handoff_gate_timeouts: u32,
+    pub fg_presenter_timed_out: bool,
+    pub late_cb_count: u32,
+    pub late_cb_max_ms: Option<u32>,
+    pub mtl4_silent_stall: bool,
+    pub mtl4_queue_replaces: u32,
     pub access_revoked: bool,
     pub oom_detected: bool,
+    pub jetsam_sigkill: bool,
+    pub thermal_pressure_max: u8,
+    pub headless_window_error: bool,
     pub shader_cache_error: bool,
     pub redstone_error: bool,
     pub fsr4_fallback: bool,
     pub mast_sigbus: bool,
     pub guest_crash_exception: Option<String>,
+    pub guest_crash_site: Option<String>,
+    pub guest_crash_null_write: bool,
     pub ir_misses_total: Option<u32>,
     pub gameplay_windows: u32,
     pub active_gameplay_windows: u32,
@@ -629,6 +640,7 @@ pub struct SessionLogSummary {
     pub redstone_ane_untested: bool,
     pub redstone_ane_fallbacks: u32,
     pub redstone_ane_busy_total: u32,
+    pub mesh_pull_dropped_total: u32,
     pub snap_markers: Vec<SnapMarker>,
 }
 
@@ -669,10 +681,36 @@ pub fn parse_session_log(
     let mut s = SessionLogSummary {
         has_log: !clean_log.trim().is_empty(),
         exit_code,
+        jetsam_sigkill: exit_code == Some(137),
         ..Default::default()
     };
     let mut fps_samples: Vec<f64> = Vec::new();
     let mut gpu_ms_samples: Vec<f64> = Vec::new();
+    let mut saw_unhandled_exc = false;
+
+    let record_guest_crash =
+        |s: &mut SessionLogSummary, line: &str, lower: &str, saw_unhandled: &mut bool| {
+            let is_unhandled = lower.contains("unhandled exception");
+            if let Some(exc) = extract_exception_code(line)
+                && (is_unhandled || !*saw_unhandled)
+                && (is_unhandled || s.guest_crash_exception.is_none())
+            {
+                s.guest_crash_exception = Some(exc);
+                if let Some(site) = extract_exception_site(line) {
+                    s.guest_crash_site = Some(site);
+                }
+                if is_unhandled {
+                    *saw_unhandled = true;
+                }
+            } else if is_unhandled
+                && let Some(site) = extract_exception_site(line)
+            {
+                s.guest_crash_site = Some(site);
+            }
+            if is_real_exception_line(lower) && lower.contains("(write 0x0") {
+                s.guest_crash_null_write = true;
+            }
+        };
 
     for raw_line in clean_log.lines() {
         let line = raw_line.trim();
@@ -766,6 +804,37 @@ pub fn parse_session_log(
             s.mtl4_queue_recovery_limit = true;
             s.mtl4_halted = true;
         }
+        if lower.contains("handoff gate:") && lower.contains("was not there after") {
+            s.handoff_gate_timeouts = s.handoff_gate_timeouts.saturating_add(1);
+        }
+        if lower.contains("fg presenter composition timed out") {
+            s.fg_presenter_timed_out = true;
+        }
+        if lower.contains("late command buffer (") {
+            s.late_cb_count = s.late_cb_count.saturating_add(1);
+            if let Some(ms) = extract_done_ms(&lower) {
+                s.late_cb_max_ms = Some(s.late_cb_max_ms.map_or(ms, |cur| cur.max(ms)));
+            }
+        }
+        if lower.contains("mtl4 silent stall detected")
+            || lower.contains("reason=silent-stall")
+            || lower.contains("mtl4 queue probe timed out")
+        {
+            s.mtl4_silent_stall = true;
+        }
+        if lower.contains("mtl4 replaced command queue #")
+            || lower.contains("mtl4 replaced display queue #")
+        {
+            s.mtl4_queue_replaces = s.mtl4_queue_replaces.saturating_add(1);
+        }
+        if lower.contains("0x80070578") || lower.contains("error_invalid_window_handle") {
+            s.headless_window_error = true;
+        }
+        if let Some(lvl) = extract_thermal_pressure_level(&lower)
+            && lvl > s.thermal_pressure_max
+        {
+            s.thermal_pressure_max = lvl;
+        }
         if lower.contains("macos revoked gpu access")
             || lower.contains("access-revoked")
             || lower.contains("0xc00002b6")
@@ -788,10 +857,21 @@ pub fn parse_session_log(
                 || lower.contains("error")
                 || lower.contains("deserialize")
                 || lower.contains("invalid"))
+            && !lower.contains("0 failed")
+            && !lower.contains("failed=0")
+            && !lower.contains("0 error")
+            && !lower.contains("errors=0")
+            && !lower.contains("error=0")
         {
             s.shader_cache_error = true;
         }
-        if lower.contains("are on the neural engine") {
+        if lower.contains("are on the neural engine")
+            || lower.contains("redstone over the neural engine")
+            || (lower.contains("amd redstone active")
+                && (lower.contains("ane=worker")
+                    || lower.contains("ane=on")
+                    || lower.contains("ane=force")))
+        {
             s.redstone_ane_active = true;
         }
         if lower.contains("stay on the graphics chip")
@@ -809,6 +889,11 @@ pub fn parse_session_log(
             && let Some(busy) = extract_u32_kv(line, "busy=")
         {
             s.redstone_ane_busy_total = s.redstone_ane_busy_total.saturating_add(busy);
+        }
+        if lower.contains("mesh-pull (5 s):")
+            && let Some(dropped) = extract_u32_kv(line, "dropped=")
+        {
+            s.mesh_pull_dropped_total = s.mesh_pull_dropped_total.saturating_add(dropped);
         }
         if lower.contains("redstone")
             && !lower.contains("falling back to gpu redstone")
@@ -832,11 +917,7 @@ pub fn parse_session_log(
         {
             s.mast_sigbus = true;
         }
-        if s.guest_crash_exception.is_none()
-            && let Some(exc) = extract_exception_code(line)
-        {
-            s.guest_crash_exception = Some(exc);
-        }
+        record_guest_crash(&mut s, line, &lower, &mut saw_unhandled_exc);
         if let Some(idx) = line.find("hayt-snap:") {
             let body = line[idx + "hayt-snap:".len()..].trim();
             if let Some(marker) = parse_snap_marker(body) {
@@ -847,7 +928,7 @@ pub fn parse_session_log(
 
     if let Some(crash) = crash_log_text {
         let clean_crash = strip_ansi_sgr(crash);
-        for raw_line in clean_crash.lines() {
+        for raw_line in latest_crash_record(&clean_crash).lines() {
             let line = raw_line.trim();
             let lower = line.to_ascii_lowercase();
             if lower.contains("out of memory") || lower.contains("host heap") {
@@ -856,11 +937,7 @@ pub fn parse_session_log(
             if lower.contains("sigbus") || lower.contains("exc_bad_access") {
                 s.mast_sigbus = true;
             }
-            if s.guest_crash_exception.is_none()
-                && let Some(exc) = extract_exception_code(line)
-            {
-                s.guest_crash_exception = Some(exc);
-            }
+            record_guest_crash(&mut s, line, &lower, &mut saw_unhandled_exc);
         }
     }
 
@@ -951,15 +1028,81 @@ fn heavy_settings_active(resolved: &ResolvedConfig) -> Vec<&'static str> {
     active
 }
 
+fn extract_done_ms(lower_line: &str) -> Option<u32> {
+    let idx = lower_line.find("done ")?;
+    let rest = &lower_line[idx + "done ".len()..];
+    let digits: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let after = &rest[digits.len()..];
+    if after.starts_with(" ms after commit") {
+        digits.parse::<u32>().ok()
+    } else {
+        None
+    }
+}
+
+fn extract_exception_site(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    if !lower.contains("exception") {
+        return None;
+    }
+    let idx = lower.find(" at ")?;
+    let rest = line[idx + " at ".len()..].trim_start();
+    let tok = rest
+        .split_whitespace()
+        .next()?
+        .trim_end_matches([',', ';', ')', ':']);
+    if tok.contains("+0x") {
+        Some(tok.to_owned())
+    } else {
+        None
+    }
+}
+
+fn latest_crash_record(text: &str) -> &str {
+    if let Some(idx) = text.rfind("\nunix time ") {
+        return &text[idx + 1..];
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some(idx) = lower.rfind("\nhayt: unhandled exception ") {
+        return &text[idx + 1..];
+    }
+    text
+}
+
+fn is_real_exception_line(lower: &str) -> bool {
+    lower.contains("unhandled exception")
+        || lower.contains("first-chance exception")
+        || lower.contains("exception code")
+        || lower.contains("exception 0x")
+        || lower.contains("crashed with")
+}
+
+fn extract_thermal_pressure_level(lower: &str) -> Option<u8> {
+    let idx = lower.find("thermal pressure level ")?;
+    let rest = &lower[idx + "thermal pressure level ".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u8>().ok()
+    }
+}
+
 fn extract_exception_code(line: &str) -> Option<String> {
     let lower = line.to_ascii_lowercase();
-    if !lower.contains("exception") && !lower.contains("crash") && !lower.contains("fault") {
+    if !is_real_exception_line(&lower) {
         return None;
     }
     for tok in line.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | ':')) {
         let t = tok.trim();
         if t.len() == 10
-            && (t.starts_with("0xc0") || t.starts_with("0xC0") || t.starts_with("0x80"))
+            && (t.starts_with("0xc000") || t.starts_with("0xC000") || t.starts_with("0x8000"))
             && t[2..].bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Some(t.to_ascii_lowercase());
@@ -1174,10 +1317,12 @@ pub fn analyze_session(
         });
     }
 
-    // Rule 2: GPU access revoked or OOM / Jetsam
-    if log_summary.oom_detected || log_summary.access_revoked {
+    // Rule 2: GPU access revoked, OOM, or SIGKILL / Jetsam (exit 137)
+    if log_summary.oom_detected || log_summary.access_revoked || log_summary.jetsam_sigkill {
         let title = if log_summary.oom_detected {
             "Out-of-memory or host heap exhaustion detected".to_owned()
+        } else if log_summary.jetsam_sigkill {
+            "Process killed by SIGKILL (exit 137) — likely macOS Jetsam memory limit".to_owned()
         } else {
             "macOS revoked GPU access during the session".to_owned()
         };
@@ -1232,6 +1377,35 @@ pub fn analyze_session(
                 pinpointed: true,
             });
         }
+        if resolved.get("HAYT_PIN_TABLES").trim() != "0" {
+            let mut ov = BTreeMap::new();
+            ov.insert("HAYT_PIN_TABLES".to_owned(), "0".to_owned());
+            push_pinpointed(TroubleshootCandidate {
+                id: "unpin-descriptor-tables".to_owned(),
+                title: "Unpin descriptor tables (HAYT_PIN_TABLES=0)".to_owned(),
+                reason: "Frees ~32 MB of wired RAM when macOS or background apps are competing for unified memory.".to_owned(),
+                env_overrides: ov,
+                cli_flags: Vec::new(),
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: false,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: true,
+            });
+        }
+    }
+
+    // Rule 2b: Headless SSH / missing Aqua WindowServer session (0x80070578)
+    if log_summary.headless_window_error {
+        findings.push(DiagnosisFinding {
+            id: "headless-window-session".to_owned(),
+            severity: FindingSeverity::Critical,
+            title: "No macOS Aqua WindowServer access (0x80070578)".to_owned(),
+            detail: "Wine/Metal cannot create a display surface from a background SSH shell. Launch from a logged-in macOS GUI session (Terminal.app or an Aqua tmux session).".to_owned(),
+            rule: "log:headless-window".to_owned(),
+        });
     }
 
     // Rule 3: AMD Redstone FG init/runtime failure
@@ -1241,6 +1415,7 @@ pub fn analyze_session(
         .trim()
         .eq_ignore_ascii_case("redstone");
     let ane_enabled = !matches!(resolved.get("HAYT_REDSTONE_NEURAL").trim(), "" | "0" | "off");
+    let ane_active = ane_enabled || log_summary.redstone_ane_active;
 
     if log_summary.redstone_error {
         findings.push(DiagnosisFinding {
@@ -1282,7 +1457,7 @@ pub fn analyze_session(
 
     // Rule 3b: ANE repeated late fallbacks or busy cascades -> surgical rollback to GPU Redstone
     if log_summary.redstone_ane_fallbacks >= 2
-        || (ane_enabled && log_summary.redstone_ane_busy_total >= 10)
+        || (ane_active && log_summary.redstone_ane_busy_total >= 10)
     {
         findings.push(DiagnosisFinding {
             id: "redstone-ane-fallback".to_owned(),
@@ -1316,7 +1491,7 @@ pub fn analyze_session(
     // Rule 3c: GPU-bound Apple 9+ Redstone session -> recommend ANE worker offload (non-pinpointed tip)
     // Only consider active gameplay windows (gpu_ms >= 5.0, matching #147's loading-screen filter).
     if fg_is_redstone
-        && !ane_enabled
+        && !ane_active
         && resolved.host.gpu_family >= 9
         && log_summary.active_gameplay_windows >= 3
         && let Some(fps) = log_summary.gameplay_fps_median
@@ -1352,7 +1527,7 @@ pub fn analyze_session(
     }
 
     // Rule 3d: High-FPS session with ANE fallbacks -> note GPU Redstone is faster
-    if ane_enabled
+    if ane_active
         && log_summary.redstone_ane_fallbacks > 0
         && let Some(fps) = log_summary.gameplay_fps_median
         && fps >= 52.0
@@ -1365,6 +1540,162 @@ pub fn analyze_session(
             ),
             detail: "At 52+ native fps, GPU Redstone has lower latency than Core ML/ANE; consider `--fg-ane off` to avoid worker startup overhead.".to_owned(),
             rule: "config:redstone-ane-high-fps".to_owned(),
+        });
+    }
+
+    // Rule 3c: Opt-in Speed Boost experiments active during a crash, GPU fault, or mesh-pull ring drop
+    let (active_exp_names, active_exp_rollbacks, active_exp_rebuilds_shaders) = {
+        let mut names: Vec<&'static str> = Vec::new();
+        let mut rollbacks: BTreeMap<String, String> = BTreeMap::new();
+        let mut rebuilds = false;
+        let is_opt_in = |key: &str| {
+            resolved
+                .entries
+                .get(key)
+                .is_some_and(|e| matches!(e.source, ValueSource::ExplicitEnv | ValueSource::Workaround(_)))
+        };
+        let mp = resolved.get("HAYT_METAL_MESH_PULL").trim().to_ascii_lowercase();
+        if matches!(mp.as_str(), "1" | "all" | "depth") {
+            names.push("Faster 3D geometry (Mesh-Pull)");
+            rollbacks.insert("HAYT_METAL_MESH_PULL".to_owned(), "0".to_owned());
+            rebuilds = true;
+        }
+        if resolved.get("HAYT_METAL_RECT_VERTEX").trim() == "1" {
+            names.push("Faster 2D effects & menus");
+            rollbacks.insert("HAYT_METAL_RECT_VERTEX".to_owned(), "0".to_owned());
+            rebuilds = true;
+        }
+        let bounds = resolved.get("HAYT_METAL_BOUNDS").trim().to_ascii_lowercase();
+        if matches!(bounds.as_str(), "nobounds_compute" | "graphics") {
+            names.push("Faster background GPU work");
+            rollbacks.insert(
+                "HAYT_METAL_BOUNDS".to_owned(),
+                if resolved.host.gpu_family <= 8 { "1" } else { "0" }.to_owned(),
+            );
+            rebuilds = true;
+        }
+        if resolved.host.gpu_family <= 8 {
+            let f16_on = is_opt_in("HAYT_NATIVE_F16") && resolved.get("HAYT_NATIVE_F16").trim() == "1";
+            let valu_on = is_opt_in("HAYT_AGX_FAST_VALU") && resolved.get("HAYT_AGX_FAST_VALU").trim() == "1";
+            if f16_on || valu_on {
+                names.push("Faster 16-bit GPU math");
+                rollbacks.insert("HAYT_NATIVE_F16".to_owned(), "0".to_owned());
+                rollbacks.insert("HAYT_AGX_FAST_VALU".to_owned(), "0".to_owned());
+                rebuilds = true;
+            }
+            let dic = resolved.get("HAYT_METAL_DIRECT_INDIRECT_COMPUTE").trim();
+            if is_opt_in("HAYT_METAL_DIRECT_INDIRECT_COMPUTE") && !dic.is_empty() && dic != "0" {
+                names.push("Faster GPU compute dispatch");
+                rollbacks.insert("HAYT_METAL_DIRECT_INDIRECT_COMPUTE".to_owned(), "0".to_owned());
+            }
+            if is_opt_in("HAYT_MTL4_CLAMP_BARRIER") && resolved.get("HAYT_MTL4_CLAMP_BARRIER").trim() == "1" {
+                names.push("Lighter Metal 4 barriers");
+                rollbacks.insert("HAYT_MTL4_CLAMP_BARRIER".to_owned(), "0".to_owned());
+            }
+            if is_opt_in("HAYT_METAL_NATIVE_LOD_BIAS") && resolved.get("HAYT_METAL_NATIVE_LOD_BIAS").trim() == "1" {
+                names.push("Native texture sharpness math");
+                rollbacks.insert("HAYT_METAL_NATIVE_LOD_BIAS".to_owned(), "0".to_owned());
+            }
+        }
+        let nf = resolved.get("HAYT_NOFENCE").trim();
+        if !nf.is_empty() && nf != "0" {
+            names.push("Faster fog & lighting");
+            rollbacks.insert("HAYT_NOFENCE".to_owned(), "0".to_owned());
+            rebuilds = true;
+        }
+        let rtl = resolved.get("HAYT_MTL4_RT_LANE").trim();
+        if !rtl.is_empty() && rtl != "0" {
+            names.push("Parallel ray-tracing updates");
+            rollbacks.insert("HAYT_MTL4_RT_LANE".to_owned(), "0".to_owned());
+        }
+        if resolved.host.gpu_family <= 9 {
+            if is_opt_in("HAYT_DIRECT_TEXTURES") && resolved.get("HAYT_DIRECT_TEXTURES").trim() == "1" {
+                names.push("Direct texture memory");
+                rollbacks.insert("HAYT_DIRECT_TEXTURES".to_owned(), "0".to_owned());
+            }
+            if is_opt_in("HAYT_METAL_TARGET_EVICT_ANY") && resolved.get("HAYT_METAL_TARGET_EVICT_ANY").trim() == "1" {
+                names.push("Free idle render targets");
+                rollbacks.insert("HAYT_METAL_TARGET_EVICT_ANY".to_owned(), "0".to_owned());
+            }
+        }
+        if resolved.get("HAYT_FIRST_LEVEL").trim() == "1" {
+            names.push("Lower memory spikes");
+            rollbacks.insert("HAYT_FIRST_LEVEL".to_owned(), "0".to_owned());
+        }
+        (names, rollbacks, rebuilds)
+    };
+    let mesh_pull_active = active_exp_rollbacks.contains_key("HAYT_METAL_MESH_PULL");
+    if log_summary.mesh_pull_dropped_total > 0 && mesh_pull_active {
+        findings.push(DiagnosisFinding {
+            id: "mesh-pull-ring-dropped".to_owned(),
+            severity: FindingSeverity::Warning,
+            title: format!(
+                "Faster 3D geometry (Mesh-Pull) ring overflowed ({} dropped draw(s))",
+                log_summary.mesh_pull_dropped_total
+            ),
+            detail: "The compute mesh-pull scratch ring ran out of room during busy frames. Step down to Safe full / Depth only, or turn Mesh-Pull off.".to_owned(),
+            rule: "log:mesh-pull-ring-dropped".to_owned(),
+        });
+        let mut ov = BTreeMap::new();
+        ov.insert("HAYT_METAL_MESH_PULL".to_owned(), "0".to_owned());
+        push_pinpointed(TroubleshootCandidate {
+            id: "disable-mesh-pull".to_owned(),
+            title: "Turn off Faster 3D geometry (Mesh-Pull)".to_owned(),
+            reason: "Stops mesh-pull scratch ring drops while keeping all other settings intact."
+                .to_owned(),
+            env_overrides: ov,
+            cli_flags: Vec::new(),
+            safe_mode: SafeMode::Off,
+            cache_bypass: false,
+            rebuilds_shaders: true,
+            requires_confirmation: false,
+            confirmation_prompt: None,
+            changed_since_last_good: false,
+            pinpointed: true,
+        });
+    }
+    let experiment_fault_seen = log_summary.gpu_errors_max > 0
+        || log_summary.mtl4_halted
+        || log_summary.mtl4_semaphore_timeout
+        || log_summary.mtl4_queue_recovery_limit
+        || log_summary.mtl4_silent_stall
+        || log_summary.guest_crash_exception.is_some()
+        || log_summary.exit_code.is_some_and(|c| c != 0);
+    if experiment_fault_seen && !active_exp_names.is_empty() {
+        let severity = if log_summary.gpu_errors_max > 0
+            || log_summary.mtl4_halted
+            || log_summary.guest_crash_exception.is_some()
+        {
+            FindingSeverity::Critical
+        } else {
+            FindingSeverity::Warning
+        };
+        findings.push(DiagnosisFinding {
+            id: "active-experiments-fault".to_owned(),
+            severity,
+            title: format!(
+                "Session hit an error while opt-in speed experiments were active ({})",
+                active_exp_names.join(", ")
+            ),
+            detail: "Turn off the active speed experiments and retry to confirm whether one of them caused the crash or GPU error.".to_owned(),
+            rule: "config:active-experiments-fault".to_owned(),
+        });
+        push_pinpointed(TroubleshootCandidate {
+            id: "disable-active-experiments".to_owned(),
+            title: "Turn off active speed experiments".to_owned(),
+            reason: format!(
+                "Disables {} and retries on proven baseline defaults.",
+                active_exp_names.join(", ")
+            ),
+            env_overrides: active_exp_rollbacks,
+            cli_flags: Vec::new(),
+            safe_mode: SafeMode::Off,
+            cache_bypass: false,
+            rebuilds_shaders: active_exp_rebuilds_shaders,
+            requires_confirmation: false,
+            confirmation_prompt: None,
+            changed_since_last_good: false,
+            pinpointed: true,
         });
     }
 
@@ -1424,6 +1755,158 @@ pub fn analyze_session(
         }
     }
 
+    // Rule 4b: Metal 4 cross-queue / handoff-gate / FG presenter / silent stall
+    let mtl4_queue_stall = log_summary.handoff_gate_timeouts > 0
+        || log_summary.fg_presenter_timed_out
+        || log_summary.late_cb_max_ms.is_some_and(|ms| ms >= 2000)
+        || log_summary.mtl4_silent_stall;
+    if mtl4_queue_stall {
+        let mut evidence = Vec::new();
+        if log_summary.handoff_gate_timeouts > 0 {
+            evidence.push(format!(
+                "{} handoff gate timeout(s)",
+                log_summary.handoff_gate_timeouts
+            ));
+        }
+        if log_summary.fg_presenter_timed_out {
+            evidence.push("FG presenter composition timed out".to_owned());
+        }
+        if let Some(max_ms) = log_summary.late_cb_max_ms {
+            evidence.push(format!(
+                "{} late command buffer(s), max {max_ms} ms",
+                log_summary.late_cb_count
+            ));
+        }
+        if log_summary.mtl4_silent_stall {
+            evidence.push("silent Metal 4 queue stall".to_owned());
+        }
+        let sev = if log_summary.guest_crash_exception.is_some()
+            || log_summary.exit_code.is_some_and(|c| c != 0)
+            || log_summary.late_cb_max_ms.is_some_and(|ms| ms >= 4000)
+            || log_summary.mtl4_silent_stall
+        {
+            FindingSeverity::Critical
+        } else {
+            FindingSeverity::Warning
+        };
+        let mut detail = format!(
+            "Observed {} before session end.",
+            evidence.join(", ")
+        );
+        if log_summary.guest_crash_exception.is_some() {
+            detail.push_str(
+                " A subsequent guest fault (especially a null write 0xc0000005) after a multi-second GPU/queue stall is typically a hang or watchdog crash rather than a Mast CPU translator bug.",
+            );
+        } else {
+            detail.push_str(
+                " Try switching frame generation or disabling async Metal 4 presentation before changing runtimes.",
+            );
+        }
+        findings.push(DiagnosisFinding {
+            id: "mtl4-queue-stall".to_owned(),
+            severity: sev,
+            title: "Metal 4 queue or cross-queue handoff stalled".to_owned(),
+            detail,
+            rule: "log:mtl4-queue-stall".to_owned(),
+        });
+        if fg_is_redstone {
+            let mut ov = BTreeMap::new();
+            ov.insert("HAYT_METALFX_FG".to_owned(), "1".to_owned());
+            push_pinpointed(TroubleshootCandidate {
+                id: "redstone-to-metalfx".to_owned(),
+                title: "Switch FG to Apple MetalFX (HAYT_METALFX_FG=1)".to_owned(),
+                reason: "Bypasses Redstone's separate Metal 3 queue cross-queue event wait without rebuilding shaders."
+                    .to_owned(),
+                env_overrides: ov,
+                cli_flags: Vec::new(),
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: false,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: true,
+            });
+        } else if resolved.get("HAYT_MTL4_FG_ASYNC_Q").trim() == "1" {
+            let mut ov = BTreeMap::new();
+            ov.insert("HAYT_MTL4_FG_ASYNC_Q".to_owned(), "0".to_owned());
+            push_pinpointed(TroubleshootCandidate {
+                id: "disable-fg-async-q".to_owned(),
+                title: "Disable async MetalFX FG queue (HAYT_MTL4_FG_ASYNC_Q=0)".to_owned(),
+                reason: "Keeps MetalFX frame generation on the main Metal 4 queue to avoid cross-queue stalls."
+                    .to_owned(),
+                env_overrides: ov,
+                cli_flags: Vec::new(),
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: false,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: true,
+            });
+        }
+        let mut ov = BTreeMap::new();
+        ov.insert("HAYT_METAL4_CMD".to_owned(), "0".to_owned());
+        push_pinpointed(TroubleshootCandidate {
+            id: "fallback-metal3".to_owned(),
+            title: "Fall back to Metal 3 command queues (HAYT_METAL4_CMD=0)".to_owned(),
+            reason: "Avoids Metal 4 cross-queue handoff stalls without rebuilding shaders."
+                .to_owned(),
+            env_overrides: ov,
+            cli_flags: Vec::new(),
+            safe_mode: SafeMode::Off,
+            cache_bypass: false,
+            rebuilds_shaders: false,
+            requires_confirmation: false,
+            confirmation_prompt: None,
+            changed_since_last_good: false,
+            pinpointed: true,
+        });
+    }
+
+    // Rule 4c: Hang watchdog explicitly re-enabled + null-write crash
+    if resolved.get("HAYT_NO_HANG_WATCHDOG").trim() == "0" && log_summary.guest_crash_null_write {
+        findings.push(DiagnosisFinding {
+            id: "hang-watchdog-re-enabled".to_owned(),
+            severity: FindingSeverity::Warning,
+            title: "Title hang watchdog was explicitly re-enabled (HAYT_NO_HANG_WATCHDOG=0)".to_owned(),
+            detail: "A null-write exception (write 0x0) matches the title's intentional hang-watchdog abort. Restore the default HAYT_NO_HANG_WATCHDOG=1.".to_owned(),
+            rule: "config:hang-watchdog-override".to_owned(),
+        });
+        let mut ov = BTreeMap::new();
+        ov.insert("HAYT_NO_HANG_WATCHDOG".to_owned(), "1".to_owned());
+        push_pinpointed(TroubleshootCandidate {
+            id: "restore-no-hang-watchdog".to_owned(),
+            title: "Disable title hang watchdog (HAYT_NO_HANG_WATCHDOG=1)".to_owned(),
+            reason: "Restores the default patch that prevents long stalls from aborting intentionally."
+                .to_owned(),
+            env_overrides: ov,
+            cli_flags: Vec::new(),
+            safe_mode: SafeMode::Off,
+            cache_bypass: false,
+            rebuilds_shaders: false,
+            requires_confirmation: false,
+            confirmation_prompt: None,
+            changed_since_last_good: false,
+            pinpointed: true,
+        });
+    }
+
+    // Rule 4d: Recovered Metal 4 queue replacements mid-session
+    if log_summary.mtl4_queue_replaces > 0 && !log_summary.mtl4_halted && !mtl4_queue_stall {
+        findings.push(DiagnosisFinding {
+            id: "mtl4-queue-replaced".to_owned(),
+            severity: FindingSeverity::Warning,
+            title: format!(
+                "Metal 4 command queue recovered {} time(s) during play",
+                log_summary.mtl4_queue_replaces
+            ),
+            detail: "Metal 4 live queue recovery replaced a stalled or faulted queue mid-session. If visual glitches or hangs follow, test Metal 3 command queues (HAYT_METAL4_CMD=0).".to_owned(),
+            rule: "log:mtl4-queue-replaced".to_owned(),
+        });
+    }
+
     // Rule 5: Pipeline / binary archive cache corruption (always requires confirmation)
     if log_summary.shader_cache_error {
         findings.push(DiagnosisFinding {
@@ -1452,25 +1935,48 @@ pub fn analyze_session(
         });
     }
 
-    // Rule 6: Mast guest SIGBUS or unhandled guest exception
-    if resolved.host.runtime == WineRuntime::Arm64Mast
-        && (log_summary.mast_sigbus || log_summary.guest_crash_exception.is_some())
-    {
-        let code_note = log_summary
-            .guest_crash_exception
-            .as_deref()
-            .unwrap_or("SIGBUS");
+    // Rule 6: Guest crash / host signal triage (never blame Mast when a concrete prior cause exists,
+    // and never pinpoint generic guest exceptions to CrossArch without host-level signal evidence).
+    let has_prior_root_cause = log_summary.oom_detected
+        || log_summary.jetsam_sigkill
+        || log_summary.headless_window_error
+        || log_summary.access_revoked
+        || log_summary.mtl4_halted
+        || log_summary.mtl4_semaphore_timeout
+        || log_summary.mtl4_queue_recovery_limit
+        || mtl4_queue_stall
+        || log_summary.shader_cache_error
+        || log_summary.redstone_error;
+    let auto_pipeline_stalls =
+        log_summary.pipeline_skips_total >= 150 || log_summary.pipeline_skip_windows >= 3;
+
+    if has_prior_root_cause {
+        if let Some(exc) = &log_summary.guest_crash_exception {
+            let loc = log_summary
+                .guest_crash_site
+                .as_deref()
+                .map(|s| format!(" at {s}"))
+                .unwrap_or_default();
+            findings.push(DiagnosisFinding {
+                id: "guest-crash-secondary".to_owned(),
+                severity: FindingSeverity::Warning,
+                title: format!("Guest exception followed earlier fault ({exc}{loc})"),
+                detail: "A guest exception occurred after an earlier GPU, memory, or cache error. Address the primary finding above first instead of switching runtimes.".to_owned(),
+                rule: "log:guest-crash-secondary".to_owned(),
+            });
+        }
+    } else if resolved.host.runtime == WineRuntime::Arm64Mast && log_summary.mast_sigbus {
         findings.push(DiagnosisFinding {
-            id: "mast-guest-crash".to_owned(),
+            id: "mast-host-signal".to_owned(),
             severity: FindingSeverity::Critical,
-            title: format!("Guest process faulted under Mast ({code_note})"),
-            detail: "Retry once with ARM64 Wine CrossArch (--runtime crossarch) to confirm whether this fault is Mast-specific.".to_owned(),
-            rule: "log:mast-guest-crash".to_owned(),
+            title: "Host process faulted under Mast (SIGBUS / EXC_BAD_ACCESS)".to_owned(),
+            detail: "A host-level signal under Mast with no prior GPU or memory error may be runtime-specific. If ARM64 Wine CrossArch is installed, retry once with --runtime crossarch, or test Fast Safe Mode (--safe).".to_owned(),
+            rule: "log:mast-host-signal".to_owned(),
         });
         push_pinpointed(TroubleshootCandidate {
             id: "runtime-crossarch".to_owned(),
             title: "Test with ARM64 CrossArch runtime (--runtime crossarch)".to_owned(),
-            reason: "Isolates whether the guest crash is specific to the Mast translator."
+            reason: "Isolates whether the host-level signal is specific to the Mast translator."
                 .to_owned(),
             env_overrides: BTreeMap::new(),
             cli_flags: vec!["--runtime".to_owned(), "crossarch".to_owned()],
@@ -1482,11 +1988,50 @@ pub fn analyze_session(
             changed_since_last_good: false,
             pinpointed: true,
         });
+    } else if let Some(exc) = &log_summary.guest_crash_exception {
+        let title = match &log_summary.guest_crash_site {
+            Some(site) => format!("Guest process crashed ({exc} at {site})"),
+            None => format!("Guest process crashed ({exc})"),
+        };
+        let detail = if auto_pipeline_stalls {
+            "A generic guest exception does not pinpoint a single subsystem or prove Mast is at fault. Run Prepare all pipelines first, try Fast Safe Mode (--safe), and share the tail of crashes.log if it repeats.".to_owned()
+        } else {
+            "A generic guest exception does not pinpoint a single subsystem or prove Mast is at fault. Try Fast Safe Mode (--safe) and share the tail of crashes.log if it repeats.".to_owned()
+        };
+        findings.push(DiagnosisFinding {
+            id: "guest-crash-exception".to_owned(),
+            severity: FindingSeverity::Critical,
+            title,
+            detail,
+            rule: "log:guest-crash-exception".to_owned(),
+        });
+        if resolved.host.runtime == WineRuntime::Arm64Mast {
+            tip_candidates.push(TroubleshootCandidate {
+                id: "runtime-crossarch".to_owned(),
+                title: "Optional: test with ARM64 CrossArch if installed (--runtime crossarch)".to_owned(),
+                reason: "Only needed to cross-check whether an unexplained guest crash repeats outside Mast."
+                    .to_owned(),
+                env_overrides: BTreeMap::new(),
+                cli_flags: vec!["--runtime".to_owned(), "crossarch".to_owned()],
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: false,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: false,
+            });
+        }
     }
 
     // Rule 7: Unclassified GPU errors or non-zero exit
     let abnormal_exit = log_summary.exit_code.is_some_and(|c| c != 0);
-    if (log_summary.gpu_errors_max > 0 || abnormal_exit) && pinpointed_candidates.is_empty() {
+    if (log_summary.gpu_errors_max > 0 || abnormal_exit)
+        && pinpointed_candidates.is_empty()
+        && !findings
+            .iter()
+            .any(|f| matches!(f.id.as_str(), "guest-crash-exception" | "headless-window-session"))
+    {
         let detail = if log_summary.gpu_errors_max > 0 {
             format!(
                 "Session reported gpu_errors={} without a single pinpointed signature. Try Fast Safe Mode (--safe) next.",
@@ -1544,24 +2089,41 @@ pub fn analyze_session(
             id: "cold-shader-cache".to_owned(),
             severity: FindingSeverity::Tip,
             title: format!("Cold shader cache during play ({misses} IR misses)"),
-            detail: "Run `hayt prewarm <game.exe>` before playing to eliminate shader-translation stutter.".to_owned(),
+            detail: "Run `hayt prewarm <game.exe>` before playing to reduce shader-translation stutter.".to_owned(),
             rule: "log:cold-cache".to_owned(),
         });
     }
 
-    // Rule 8b: Sustained in-game pipeline compilation skips
-    let auto_pipeline_stalls =
-        log_summary.pipeline_skips_total >= 150 || log_summary.pipeline_skip_windows >= 3;
+    // Rule 8b: In-game pipeline compilation skips (distinguish clean warming vs cache/GPU errors)
+    let clean_caching_session = !log_summary.shader_cache_error
+        && log_summary.gpu_errors_max == 0
+        && !log_summary.mtl4_halted;
     if auto_pipeline_stalls {
+        let (title, detail) = if clean_caching_session {
+            (
+                "New in-game effects saved during play".to_owned(),
+                "New areas and visual effects compiled once as you visited them and are now saved for future runs. No need to reset your shader cache — or click Prepare all pipelines to build more upfront.".to_owned(),
+            )
+        } else {
+            (
+                "In-game shader compilation stalled during an error".to_owned(),
+                "New effects were compiling alongside a cache or GPU error. Fix the primary error above first, then run Prepare all pipelines.".to_owned(),
+            )
+        };
         findings.push(DiagnosisFinding {
             id: "pipeline-compile-skips".to_owned(),
             severity: FindingSeverity::Warning,
-            title: format!(
-                "In-game pipeline compilation stalls ({} skipped draw(s) across {} window(s))",
-                log_summary.pipeline_skips_total, log_summary.pipeline_skip_windows
-            ),
-            detail: "New Metal pipelines compiled during play. Run Graphics -> Prepare all pipelines (or `hayt prewarm --mode pipelines <game.exe>`) before your next launch to eliminate pipeline hitches.".to_owned(),
+            title,
+            detail,
             rule: "log:pipeline-skips".to_owned(),
+        });
+    } else if log_summary.pipeline_skips_total >= 20 && clean_caching_session {
+        findings.push(DiagnosisFinding {
+            id: "first-run-shader-caching".to_owned(),
+            severity: FindingSeverity::Tip,
+            title: "Normal first-run effect caching".to_owned(),
+            detail: "New scene-specific effects compiled once during play and are now saved in your shader cache, so future visits to those areas will be smoother. Do not reset your shader cache unless you see visual corruption or load errors.".to_owned(),
+            rule: "log:first-run-caching".to_owned(),
         });
     }
 
@@ -1589,6 +2151,25 @@ pub fn analyze_session(
             title: format!("Frequent gameplay frame hitches ({summary_counts})"),
             detail: "Multiple active gameplay windows exceeded 150 ms frame time. Check Low Power Mode, prewarm pipelines, or test frame-generation pacing switches in Troubleshoot.".to_owned(),
             rule: "log:frame-pacing-stutter".to_owned(),
+        });
+    }
+
+    // Rule 8d: macOS thermal pressure throttling
+    if log_summary.thermal_pressure_max >= 2 {
+        let label = if log_summary.thermal_pressure_max >= 3 {
+            "critical"
+        } else {
+            "serious"
+        };
+        findings.push(DiagnosisFinding {
+            id: "thermal-throttling".to_owned(),
+            severity: FindingSeverity::Warning,
+            title: format!(
+                "macOS thermal throttling reached level {} ({label})",
+                log_summary.thermal_pressure_max
+            ),
+            detail: "Sustained thermal pressure throttles Apple Silicon CPU/GPU clocks and causes mid-session FPS drops or stutter. Improve airflow, cap FPS, or lower render load.".to_owned(),
+            rule: "host:thermal-pressure".to_owned(),
         });
     }
 
@@ -1692,6 +2273,26 @@ pub fn analyze_session(
                 pinpointed: true,
             });
         }
+        if resolved.get("HAYT_PIN_TABLES").trim() != "0"
+            && seen_candidate_ids.insert("unpin-descriptor-tables".to_owned())
+        {
+            let mut ov = BTreeMap::new();
+            ov.insert("HAYT_PIN_TABLES".to_owned(), "0".to_owned());
+            tip_candidates.push(TroubleshootCandidate {
+                id: "unpin-descriptor-tables".to_owned(),
+                title: "Unpin descriptor tables (HAYT_PIN_TABLES=0)".to_owned(),
+                reason: "Frees ~32 MB of wired RAM when macOS or background apps are competing for unified memory.".to_owned(),
+                env_overrides: ov,
+                cli_flags: Vec::new(),
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: false,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: false,
+            });
+        }
     }
 
     // Rule 9c: M1/M2 (Apple 7-8) heavy GPU settings on >18 GB Macs
@@ -1759,19 +2360,15 @@ pub fn analyze_session(
             }
         }
         if !changed_since_last_good.is_empty() {
-            let names: Vec<&str> = changed_since_last_good
-                .iter()
-                .map(|c| c.key.as_str())
-                .collect();
             findings.push(DiagnosisFinding {
                 id: "changed-since-last-good".to_owned(),
                 severity: FindingSeverity::Tip,
                 title: format!(
-                    "{} default(s) changed since your last clean session on v{}",
+                    "{} engine default(s) updated since your last clean session (v{})",
                     changed_since_last_good.len(),
                     lkg.version
                 ),
-                detail: format!("Changed soaking defaults: {}", names.join(", ")),
+                detail: "No action needed if the game runs fine — your next clean session updates this baseline automatically. If a new glitch or crash started after updating, try the marked rollback test in Suggested Fixes below.".to_owned(),
                 rule: "history:last-known-good".to_owned(),
             });
         }
@@ -1787,7 +2384,7 @@ pub fn analyze_session(
     let has_pinpointed = !candidates.is_empty();
 
     let mut soak_candidates: Vec<TroubleshootCandidate> = Vec::new();
-    if ane_enabled
+    if ane_active
         && resolved.host.gpu_family >= 9
         && symptom.is_none_or(|s| {
             matches!(
@@ -1866,7 +2463,11 @@ pub fn analyze_session(
         (!c.changed_since_last_good, !matches_stutter, c.rebuilds_shaders)
     });
 
-    let unclear_failure = (log_summary.gpu_errors_max > 0 || abnormal_exit) && !has_pinpointed;
+    let unclear_failure = (log_summary.gpu_errors_max > 0
+        || abnormal_exit
+        || log_summary.guest_crash_exception.is_some()
+        || log_summary.mast_sigbus)
+        && !has_pinpointed;
 
     let fast_safe = TroubleshootCandidate {
         id: "safe-mode-fast".to_owned(),
@@ -1939,7 +2540,19 @@ pub fn analyze_session(
             }
         }
         TriageConfidence::Unclear => {
-            "Session failed without a single clear cause; try Fast Safe Mode (--safe).".to_owned()
+            if let Some(exc) = &log_summary.guest_crash_exception {
+                if auto_pipeline_stalls {
+                    format!(
+                        "Guest crashed ({exc}) during heavy pipeline compilation; run Prepare all pipelines first, then retry or share crashes.log."
+                    )
+                } else {
+                    format!(
+                        "Guest crashed ({exc}) without a single pinpointed cause; try Fast Safe Mode (--safe) or share crashes.log."
+                    )
+                }
+            } else {
+                "Session failed without a single clear cause; try Fast Safe Mode (--safe).".to_owned()
+            }
         }
         TriageConfidence::Suspected => {
             if let Some(sym) = symptom {
@@ -1955,19 +2568,16 @@ pub fn analyze_session(
                     .unwrap_or_default();
                 format!("Frequent gameplay hitches detected{worst}. Top pacing checks:")
             } else if auto_pipeline_stalls {
-                format!(
-                    "In-game pipeline compilation stalls detected ({} skipped draws). Run Prepare all pipelines before playing.",
-                    log_summary.pipeline_skips_total
-                )
+                "New in-game effects compiled during play. They are now saved for future visits, or run Prepare all pipelines to build more upfront.".to_owned()
             } else {
-                "Session log is clean; defaults changed since your last clean session.".to_owned()
+                "Session log looks clean. An engine default changed since your last clean session — no action needed unless you noticed a new issue (see Suggested Fixes below).".to_owned()
             }
         }
         TriageConfidence::Clean => {
             if log_summary.has_log {
-                "Session log looks clean (0 GPU errors). Pass --symptom <water|flicker|fg|stutter|crash|memory> for guided checks.".to_owned()
+                "Session log looks clean (0 GPU errors). Choose a symptom above if you noticed an issue.".to_owned()
             } else {
-                "No session log found yet. Pass --symptom <water|flicker|fg|stutter|crash|memory> for guided checks.".to_owned()
+                "No session log found yet. Play a session or choose a symptom above for guided checks.".to_owned()
             }
         }
     };
@@ -1976,6 +2586,8 @@ pub fn analyze_session(
         .manifest_line
         .clone()
         .unwrap_or_else(|| resolved.manifest_line());
+
+    findings.sort_by_key(|f| f.severity);
 
     DiagnosisReport {
         confidence,
@@ -2071,6 +2683,48 @@ impl DiagnosisReport {
             }
             if self.log_summary.redstone_ane_fallbacks > 0 {
                 out.push_str(&format!(" ane_fb={}", self.log_summary.redstone_ane_fallbacks));
+            }
+            if self.log_summary.handoff_gate_timeouts > 0 {
+                out.push_str(&format!(
+                    " handoff_gate_timeouts={}",
+                    self.log_summary.handoff_gate_timeouts
+                ));
+            }
+            if self.log_summary.fg_presenter_timed_out {
+                out.push_str(" fg_presenter_timeout=1");
+            }
+            if let Some(ms) = self.log_summary.late_cb_max_ms {
+                out.push_str(&format!(
+                    " late_cb={} max_late_ms={ms}",
+                    self.log_summary.late_cb_count
+                ));
+            }
+            if self.log_summary.mtl4_silent_stall {
+                out.push_str(" mtl4_silent_stall=1");
+            }
+            if self.log_summary.mtl4_queue_replaces > 0 {
+                out.push_str(&format!(
+                    " mtl4_queue_replaces={}",
+                    self.log_summary.mtl4_queue_replaces
+                ));
+            }
+            if self.log_summary.jetsam_sigkill {
+                out.push_str(" jetsam_sigkill=1");
+            }
+            if self.log_summary.thermal_pressure_max >= 2 {
+                out.push_str(&format!(
+                    " thermal_level={}",
+                    self.log_summary.thermal_pressure_max
+                ));
+            }
+            if self.log_summary.headless_window_error {
+                out.push_str(" headless_window=1");
+            }
+            if let Some(exc) = &self.log_summary.guest_crash_exception {
+                out.push_str(&format!(" crash={exc}"));
+                if let Some(site) = &self.log_summary.guest_crash_site {
+                    out.push_str(&format!("@{site}"));
+                }
             }
             if !self.log_summary.snap_markers.is_empty() {
                 out.push_str(&format!(" snaps={}", self.log_summary.snap_markers.len()));
@@ -2203,12 +2857,50 @@ impl DiagnosisReport {
             self.log_summary.mtl4_halted
         ));
         out.push_str(&format!(
+            "    \"handoff_gate_timeouts\": {},\n",
+            self.log_summary.handoff_gate_timeouts
+        ));
+        out.push_str(&format!(
+            "    \"fg_presenter_timed_out\": {},\n",
+            self.log_summary.fg_presenter_timed_out
+        ));
+        out.push_str(&format!(
+            "    \"late_cb_count\": {},\n",
+            self.log_summary.late_cb_count
+        ));
+        out.push_str(&format!(
+            "    \"late_cb_max_ms\": {},\n",
+            self.log_summary
+                .late_cb_max_ms
+                .map_or_else(|| "null".to_owned(), |n| n.to_string())
+        ));
+        out.push_str(&format!(
+            "    \"mtl4_silent_stall\": {},\n",
+            self.log_summary.mtl4_silent_stall
+        ));
+        out.push_str(&format!(
+            "    \"mtl4_queue_replaces\": {},\n",
+            self.log_summary.mtl4_queue_replaces
+        ));
+        out.push_str(&format!(
             "    \"access_revoked\": {},\n",
             self.log_summary.access_revoked
         ));
         out.push_str(&format!(
             "    \"oom_detected\": {},\n",
             self.log_summary.oom_detected
+        ));
+        out.push_str(&format!(
+            "    \"jetsam_sigkill\": {},\n",
+            self.log_summary.jetsam_sigkill
+        ));
+        out.push_str(&format!(
+            "    \"thermal_pressure_max\": {},\n",
+            self.log_summary.thermal_pressure_max
+        ));
+        out.push_str(&format!(
+            "    \"headless_window_error\": {},\n",
+            self.log_summary.headless_window_error
         ));
         out.push_str(&format!(
             "    \"shader_cache_error\": {},\n",
@@ -2225,6 +2917,14 @@ impl DiagnosisReport {
         out.push_str(&format!(
             "    \"guest_crash_exception\": {},\n",
             opt_json_str(self.log_summary.guest_crash_exception.as_deref())
+        ));
+        out.push_str(&format!(
+            "    \"guest_crash_site\": {},\n",
+            opt_json_str(self.log_summary.guest_crash_site.as_deref())
+        ));
+        out.push_str(&format!(
+            "    \"guest_crash_null_write\": {},\n",
+            self.log_summary.guest_crash_null_write
         ));
         out.push_str(&format!(
             "    \"ir_misses_total\": {},\n",
@@ -2291,6 +2991,10 @@ impl DiagnosisReport {
         out.push_str(&format!(
             "    \"redstone_ane_busy_total\": {},\n",
             self.log_summary.redstone_ane_busy_total
+        ));
+        out.push_str(&format!(
+            "    \"mesh_pull_dropped_total\": {},\n",
+            self.log_summary.mesh_pull_dropped_total
         ));
         out.push_str(&format!(
             "    \"snap_markers_count\": {}\n",
@@ -2423,6 +3127,19 @@ fn is_internal_override_key(key: &str) -> bool {
             | "HAYT_VISUAL_SHOT_FG"
             | "HAYT_HOST_CAPS"
             | "HAYT_METAL_CACHE"
+            | "HAYT_ARM64_TRANSLATOR"
+            | "HAYT_WINE_ARM64"
+            | "HAYT_GPU"
+            | "HAYT_GAME_DIR"
+            | "HAYT_CACHE_DIR"
+            | "HAYT_DATA_DIR"
+            | "HAYT_LAUNCHER_PRESET"
+            | "HAYT_APP"
+            | "HAYT_TITLE_PROFILE"
+            | "HAYT_METAL_HITCH_MS"
+            | "HAYT_DISPLAY_MODE_EXPLICIT"
+            | "HAYT_PREFERRED_DISPLAY_EXPLICIT"
+            | "HAYT_PREFERRED_DISPLAY_NAME"
     )
 }
 
@@ -2562,13 +3279,50 @@ pub fn render_clean_room_issue(
     lines.push(String::new());
     lines.push("### Session Counters".to_owned());
     lines.push(format!(
-        "- `gpu_errors_max={}` | `gameplay_windows={}` | `mtl4_halted={}` | `oom_detected={}` | `access_revoked={}`",
+        "- `gpu_errors_max={}` | `gameplay_windows={}` | `mtl4_halted={}` | `mtl4_silent_stall={}` | `mtl4_queue_replaces={}` | `oom_detected={}` | `jetsam_sigkill={}` | `access_revoked={}`",
         report.log_summary.gpu_errors_max,
         report.log_summary.gameplay_windows,
         report.log_summary.mtl4_halted,
+        report.log_summary.mtl4_silent_stall,
+        report.log_summary.mtl4_queue_replaces,
         report.log_summary.oom_detected,
+        report.log_summary.jetsam_sigkill,
         report.log_summary.access_revoked,
     ));
+    if report.log_summary.thermal_pressure_max >= 2 || report.log_summary.headless_window_error {
+        lines.push(format!(
+            "- `thermal_pressure_max={}` | `headless_window_error={}`",
+            report.log_summary.thermal_pressure_max,
+            report.log_summary.headless_window_error,
+        ));
+    }
+    if report.log_summary.handoff_gate_timeouts > 0
+        || report.log_summary.fg_presenter_timed_out
+        || report.log_summary.late_cb_count > 0
+    {
+        lines.push(format!(
+            "- `handoff_gate_timeouts={}` | `fg_presenter_timed_out={}` | `late_cb_count={}` | `late_cb_max_ms={}`",
+            report.log_summary.handoff_gate_timeouts,
+            report.log_summary.fg_presenter_timed_out,
+            report.log_summary.late_cb_count,
+            report
+                .log_summary
+                .late_cb_max_ms
+                .map_or_else(|| "none".to_owned(), |n| n.to_string()),
+        ));
+    }
+    if let Some(exc) = &report.log_summary.guest_crash_exception {
+        let site = report
+            .log_summary
+            .guest_crash_site
+            .as_deref()
+            .unwrap_or("unknown");
+        lines.push(format!(
+            "- `guest_crash_exception={exc}` | `guest_crash_site={}` | `guest_crash_null_write={}`",
+            sanitize_clean_room(site),
+            report.log_summary.guest_crash_null_write,
+        ));
+    }
     if let Some(code) = report.log_summary.exit_code {
         lines.push(format!("- `exit_code={code}`"));
     }
@@ -3246,6 +4000,11 @@ mod tests {
         env.insert("HAYT_REPO_ROOT".to_owned(), "/tmp/repo".to_owned());
         env.insert("HAYT_WORKAROUNDS_FILE".to_owned(), "/tmp/wa.toml".to_owned());
         env.insert("HAYT_VISUAL_SHOT_DIR".to_owned(), "/tmp/snaps".to_owned());
+        env.insert("HAYT_ARM64_TRANSLATOR".to_owned(), "mast".to_owned());
+        env.insert("HAYT_WINE_ARM64".to_owned(), "1".to_owned());
+        env.insert("HAYT_GPU".to_owned(), "metal".to_owned());
+        env.insert("HAYT_GAME_DIR".to_owned(), "Z:\\Users\\tester\\game".to_owned());
+        env.insert("HAYT_CACHE_DIR".to_owned(), "/tmp/cache".to_owned());
         env.insert("HAYT_METAL_CANONICAL_SPANS".to_owned(), "0".to_owned());
         let resolved = resolve(&ResolveInput {
             host: sample_host(9, 64, WineRuntime::Arm64Mast),
@@ -3294,7 +4053,49 @@ mod tests {
         assert_eq!(clean_report.log_summary.stutter_windows, 0);
         assert_eq!(clean_report.log_summary.pipeline_skips_total, 80);
         assert_eq!(clean_report.log_summary.pipeline_skip_windows, 1);
-        assert!(clean_report.findings.is_empty());
+        assert!(
+            !clean_report
+                .findings
+                .iter()
+                .any(|f| matches!(f.severity, FindingSeverity::Critical | FindingSeverity::Warning))
+        );
+        assert!(clean_report.findings.iter().any(|f| {
+            f.id == "first-run-shader-caching"
+                && f.severity == FindingSeverity::Tip
+                && f.detail.contains("Do not reset your shader cache")
+        }));
+
+        // 1b. Warm cache (0 skips) produces zero findings; shader_cache_error suppresses first-run tip.
+        let warm_log = "\
+            metal frame summary frame=250 fps=30.0 gpu_ms=29.1 gpu_errors=0 worst_ms=42 hitches=0 skipped=0\n";
+        let warm_report = analyze_session(
+            warm_log,
+            None,
+            Some(0),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(warm_report.confidence, TriageConfidence::Clean);
+        assert!(warm_report.findings.is_empty());
+
+        let cache_err_log = "\
+            hayt_metal: MTLBinaryArchive deserialize failed\n\
+            metal frame summary frame=250 fps=30.0 gpu_ms=29.1 gpu_errors=0 worst_ms=56 hitches=0 skipped=60\n";
+        let cache_err_report = analyze_session(
+            cache_err_log,
+            None,
+            Some(0),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(cache_err_report.findings.iter().any(|f| f.id == "shader-cache-error"));
+        assert!(!cache_err_report.findings.iter().any(|f| f.id == "first-run-shader-caching"));
 
         // 2. Active gameplay hitches (3 windows with gpu_ms>=5 and worst_ms>=150) triggers frame-pacing-stutter.
         let hitch_log = "\
@@ -3495,6 +4296,40 @@ mod tests {
         );
         assert!(!rep_fast.findings.iter().any(|f| f.rule == "perf:suggest-redstone-ane"));
 
+        // Must NOT suggest ANE when the log already shows ANE active, even if HAYT_REDSTONE_NEURAL was not passed.
+        let ane_startup_log = format!(
+            "hayt_metal: AMD Redstone's networks for 2560x1440 are on the Neural Engine, opened in 1200 ms\n{gpu_bound_log}"
+        );
+        let rep_ane_log = analyze_session(
+            &ane_startup_log,
+            None,
+            Some(0),
+            &resolved_gpu,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(rep_ane_log.log_summary.redstone_ane_active);
+        assert!(!rep_ane_log.findings.iter().any(|f| f.rule == "perf:suggest-redstone-ane"));
+        assert!(!rep_ane_log.candidates.iter().any(|c| c.id == "enable-redstone-ane-worker"));
+
+        let ane_tail_log = format!(
+            "hayt_metal: AMD Redstone over the Neural Engine (60 s): 1800 pictures, 1800 shown, 0 late\n{gpu_bound_log}"
+        );
+        let rep_ane_tail = analyze_session(
+            &ane_tail_log,
+            None,
+            Some(0),
+            &resolved_gpu,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(rep_ane_tail.log_summary.redstone_ane_active);
+        assert!(!rep_ane_tail.findings.iter().any(|f| f.rule == "perf:suggest-redstone-ane"));
+
         // Repeated ANE fallbacks pinpoint surgical rollback to GPU Redstone (not MetalFX).
         let mut ane_env = rs_env.clone();
         ane_env.insert("HAYT_REDSTONE_NEURAL".to_owned(), "worker".to_owned());
@@ -3547,5 +4382,467 @@ mod tests {
         assert!(rep_untested.findings.iter().any(|f| f.rule == "log:redstone-ane-untested"));
         assert!(rep_untested.candidates.iter().any(|c| c.id == "redstone-ane"));
         assert!(rep_untested.format_json().contains("\"redstone_ane_untested\": true"));
+    }
+
+    #[test]
+    fn diagnose_offers_unpin_descriptor_tables_on_memory_pressure() {
+        let host = sample_host(10, 16, WineRuntime::Arm64Mast);
+        let oom_log = "XMemAllocDefault: the host heap is out of memory\n";
+        let resolved_on = resolve(&ResolveInput {
+            host: host.clone(),
+            ..Default::default()
+        });
+        assert_eq!(resolved_on.get("HAYT_PIN_TABLES"), "1");
+        let rep_on = analyze_session(
+            oom_log,
+            None,
+            Some(1),
+            &resolved_on,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        let cand = rep_on
+            .candidates
+            .iter()
+            .find(|c| c.id == "unpin-descriptor-tables")
+            .expect("expected unpin-descriptor-tables candidate");
+        assert_eq!(
+            cand.env_overrides.get("HAYT_PIN_TABLES").map(String::as_str),
+            Some("0")
+        );
+
+        let mut env_off = BTreeMap::new();
+        env_off.insert("HAYT_PIN_TABLES".to_owned(), "0".to_owned());
+        let resolved_off = resolve(&ResolveInput {
+            host,
+            explicit_env: env_off,
+            ..Default::default()
+        });
+        let rep_off = analyze_session(
+            oom_log,
+            None,
+            Some(1),
+            &resolved_off,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(
+            !rep_off
+                .candidates
+                .iter()
+                .any(|c| c.id == "unpin-descriptor-tables")
+        );
+    }
+
+    #[test]
+    fn pinpoints_mtl4_queue_stall_over_mast_on_handoff_and_watchdog_crash() {
+        let host = sample_host(9, 96, WineRuntime::Arm64Mast);
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env.insert("HAYT_MTL4_FG_ASYNC_Q".to_owned(), "1".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host,
+            explicit_env: env,
+            ..Default::default()
+        });
+        let log = "\
+            hayt-run: profile=seriesx-1440p-pro-rt intent=e1b035a0 effective=700414b2 | host=apple9/96g/macos27/arm64-mast\n\
+            hayt_metal: handoff gate: what the display queue waits for was not there after 502 ms (the event is at 141516, it waits for 141518): it waits on the GPU from here on\n\
+            hayt_metal: FG presenter composition timed out, returning to inline presentation\n\
+            hayt_metal: handoff gate: what the main queue waits for was not there after 501 ms (the event is at 35944, it waits for 35945): it waits on the GPU from here on\n\
+            hayt_metal: handoff gate: what the display queue waits for was not there after 502 ms (the event is at 141516, it waits for 141520): it waits on the GPU from here on\n\
+            hayt_metal: handoff gate: what the main queue waits for was not there after 501 ms (the event is at 105572, it waits for 105573): it waits on the GPU from here on\n\
+            hayt_metal: handoff gate: what the display queue waits for was not there after 501 ms (the event is at 35944, it waits for 35946): it waits on the GPU from here on\n\
+            hayt_metal: late command buffer (present): committed at 781430.187 s, done 5520 ms after commit; kernel start +-1 end +-1, gpu start +4517 end +4517 ms; xev 141516/141520 inflight 21\n\
+            hayt_metal: late command buffer (present of a made frame): committed at 781430.216 s, done 5490 ms after commit; kernel start +-1 end +-1, gpu start +5490 end +5490 ms; xev 141516/141520 inflight 21\n\
+            hayt_metal: late command buffer (present): committed at 781430.216 s, done 5490 ms after commit; kernel start +-1 end +-1, gpu start +5490 end +5490 ms; xev 141516/141520 inflight 21\n\
+            Hayt: first-chance exception 0xc0000005 at title.dll+0x112233 (write 0x0: reserved, never committed)\n\
+            Hayt: unhandled exception 0xc0000005 at title.dll+0x112233 (write 0x0: reserved, never committed)\n";
+        let report = analyze_session(
+            log,
+            None,
+            Some(1),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(report.confidence, TriageConfidence::Pinpointed);
+        assert_eq!(report.log_summary.handoff_gate_timeouts, 5);
+        assert!(report.log_summary.fg_presenter_timed_out);
+        assert_eq!(report.log_summary.late_cb_count, 3);
+        assert_eq!(report.log_summary.late_cb_max_ms, Some(5520));
+        assert_eq!(
+            report.log_summary.guest_crash_exception.as_deref(),
+            Some("0xc0000005")
+        );
+        assert_eq!(
+            report.log_summary.guest_crash_site.as_deref(),
+            Some("title.dll+0x112233")
+        );
+        assert!(report.log_summary.guest_crash_null_write);
+        assert!(report.findings.iter().any(|f| f.id == "mtl4-queue-stall"));
+        assert!(report.findings.iter().any(|f| f.id == "guest-crash-secondary"));
+        assert!(!report.findings.iter().any(|f| f.id == "mast-host-signal"));
+        assert!(!report.findings.iter().any(|f| f.id == "guest-crash-exception"));
+        assert_eq!(report.candidates[0].id, "redstone-to-metalfx");
+        assert!(report.candidates.iter().any(|c| c.id == "fallback-metal3"));
+        assert!(!report.candidates.iter().any(|c| c.id == "runtime-crossarch"));
+    }
+
+    #[test]
+    fn generic_guest_exception_under_mast_is_unclear_not_pinpointed_to_crossarch() {
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(9, 96, WineRuntime::Arm64Mast),
+            ..Default::default()
+        });
+        let log = "\
+            metal frame summary frame=100 fps=29.2 gpu_ms=33.4 gpu_errors=0 worst_ms=48 hitches=0 skipped=1000\n\
+            metal frame summary frame=250 fps=29.1 gpu_ms=33.5 gpu_errors=0 worst_ms=49 hitches=0 skipped=1000\n\
+            metal frame summary frame=400 fps=29.3 gpu_ms=33.2 gpu_errors=0 worst_ms=47 hitches=0 skipped=770\n\
+            Hayt: unhandled exception 0xc0000005 at title.dll+0x123456\n";
+        let report = analyze_session(
+            log,
+            None,
+            Some(1),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(report.confidence, TriageConfidence::Unclear);
+        assert!(report.findings.iter().any(|f| f.id == "guest-crash-exception"));
+        assert!(!report.findings.iter().any(|f| f.id == "unclassified-failure"));
+        assert!(report.headline.contains("Prepare all pipelines"));
+        assert_eq!(report.candidates[0].safe_mode, SafeMode::Fast);
+        let crossarch = report.candidates.iter().find(|c| c.id == "runtime-crossarch");
+        assert!(crossarch.is_some());
+        assert!(!crossarch.unwrap().pinpointed);
+    }
+
+    #[test]
+    fn host_sigbus_under_mast_without_gpu_fault_pinpoints_crossarch() {
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            ..Default::default()
+        });
+        let log = "mast: caught SIGBUS at address 0x0\n";
+        let report = analyze_session(
+            log,
+            None,
+            Some(138),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(report.confidence, TriageConfidence::Pinpointed);
+        assert!(report.findings.iter().any(|f| f.id == "mast-host-signal"));
+        assert_eq!(report.candidates[0].id, "runtime-crossarch");
+        assert!(report.candidates[0].pinpointed);
+    }
+
+    #[test]
+    fn guest_exception_after_oom_does_not_blame_mast() {
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(10, 16, WineRuntime::Arm64Mast),
+            profile_name: Some("series-s-1080p-rt".to_owned()),
+            ..Default::default()
+        });
+        let log = "\
+            XMemAllocDefault: the host heap is out of memory\n\
+            Hayt: unhandled exception 0xc0000005 at title.dll+0xdeadbeef\n";
+        let report = analyze_session(
+            log,
+            None,
+            Some(1),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(report.confidence, TriageConfidence::Pinpointed);
+        assert_eq!(report.candidates[0].id, "profile-16gb-safe");
+        assert!(report.findings.iter().any(|f| f.id == "guest-crash-secondary"));
+        assert!(!report.candidates.iter().any(|c| c.id == "runtime-crossarch"));
+    }
+
+    #[test]
+    fn mtl4_silent_stall_triggers_queue_stall_and_serializes_json_and_issue() {
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            ..Default::default()
+        });
+        let log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple9/64g/macos27/arm64-mast\n\
+            hayt_metal: mtl4 silent stall detected (stalled_ms=8200 inflight=21 wait_serial=100 ev=99 xev=10/12 probe=late); replacing command queue\n\
+            hayt_metal: mtl4 replaced command queue #1 (reason=silent-stall, at_serial=100, probe=ran) gen=2\n\
+            Hayt: unhandled exception 0xc0000005 at title.dll+0x112233 (write 0x0: reserved, never committed)\n";
+        let report = analyze_session(
+            log,
+            None,
+            Some(1),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(report.log_summary.mtl4_silent_stall);
+        assert!(report.findings.iter().any(|f| f.id == "mtl4-queue-stall"));
+        let json = report.format_json();
+        assert!(json.contains("\"mtl4_silent_stall\": true"));
+        assert!(json.contains("\"guest_crash_site\": \"title.dll+0x112233\""));
+        assert!(json.contains("\"guest_crash_null_write\": true"));
+        let (_, body) = render_clean_room_issue(&report, None, None);
+        assert!(body.contains("mtl4_silent_stall=true"));
+        assert!(body.contains("guest_crash_site=title.dll+0x112233"));
+        assert!(body.contains("guest_crash_null_write=true"));
+    }
+
+    #[test]
+    fn ignores_guest_addresses_on_write_fault_lines_and_zero_count_cache_lines() {
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            ..Default::default()
+        });
+        let log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple9/64g/macos27/arm64-mast\n\
+            INFO hayt_gpu::descriptor::reports: the last write faults on their blocks from: 0x80b00000\n\
+            INFO hayt_metal: shader cache: 0 failed, 0 errors\n\
+            INFO hayt_metal: binary archive: loaded cleanly (failed=0)\n\
+            metal frame summary frame=100 fps=30.0 gpu_ms=18.0 gpu_errors=0 worst_ms=42 hitches=0 skipped=0\n";
+        let report = analyze_session(
+            log,
+            None,
+            Some(0),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(report.confidence, TriageConfidence::Clean);
+        assert_eq!(report.log_summary.guest_crash_exception, None);
+        assert!(!report.log_summary.shader_cache_error);
+        assert!(report.findings.is_empty());
+    }
+
+    #[test]
+    fn uses_only_latest_crash_log_record_ignoring_stale_oom() {
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            ..Default::default()
+        });
+        let crashes = "\
+            unix time 1700000001, process 100\n\
+            XMemAllocDefault: the host heap is out of memory\n\
+            Hayt: unhandled exception 0xc0000005 at title.dll+0x00aaaa\n\
+            unix time 1700009999, process 200\n\
+            Hayt: unhandled exception 0xc0000005 at title.dll+0x00bbbb\n";
+        let report = analyze_session(
+            "hayt-run: profile=default intent=11111111 effective=22222222\n",
+            Some(crashes),
+            Some(1),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(!report.log_summary.oom_detected);
+        assert_eq!(
+            report.log_summary.guest_crash_site.as_deref(),
+            Some("title.dll+0x00bbbb")
+        );
+    }
+
+    #[test]
+    fn detects_jetsam_sigkill_thermal_pressure_headless_window_and_sorts_findings_by_severity() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env.insert("HAYT_REDSTONE_NEURAL".to_owned(), "0".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(9, 16, WineRuntime::Arm64Mast),
+            explicit_env: env,
+            ..Default::default()
+        });
+        let log = "\
+            hayt-run: profile=seriesx-1440p-rt intent=11111111 effective=22222222 | host=apple9/16g/macos27/arm64-mast\n\
+            metal frame summary frame=100 fps=28.0 gpu_ms=32.0 gpu_errors=0 worst_ms=45 hitches=0 skipped=0\n\
+            metal frame summary frame=200 fps=29.0 gpu_ms=31.0 gpu_errors=0 worst_ms=45 hitches=0 skipped=0\n\
+            metal frame summary frame=300 fps=28.5 gpu_ms=33.0 gpu_errors=0 worst_ms=45 hitches=0 skipped=0\n\
+            hayt_metal: thermal pressure level 2 (serious)\n\
+            hayt_metal: mtl4 replaced command queue #1 (reason=timeout-hung, at_serial=10, probe=ran) gen=2\n\
+            ERROR_INVALID_WINDOW_HANDLE (0x80070578)\n";
+        let report = analyze_session(
+            log,
+            None,
+            Some(137),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(report.log_summary.jetsam_sigkill);
+        assert_eq!(report.log_summary.thermal_pressure_max, 2);
+        assert_eq!(report.log_summary.mtl4_queue_replaces, 1);
+        assert!(report.log_summary.headless_window_error);
+        assert!(report.findings.iter().any(|f| f.id == "memory-or-gpu-revoked"));
+        assert!(report.findings.iter().any(|f| f.id == "headless-window-session"));
+        assert!(report.findings.iter().any(|f| f.id == "thermal-throttling"));
+        assert!(report.findings.iter().any(|f| f.id == "mtl4-queue-replaced"));
+        assert!(report.findings.iter().any(|f| f.id == "suggest-redstone-ane"));
+        // Verify findings are strictly ordered Critical <= Warning <= Tip.
+        for pair in report.findings.windows(2) {
+            assert!(
+                pair[0].severity <= pair[1].severity,
+                "finding {:?} ({}) came before {:?} ({})",
+                pair[0].severity,
+                pair[0].id,
+                pair[1].severity,
+                pair[1].id
+            );
+        }
+    }
+
+    #[test]
+    fn active_experiments_fault_pinpoints_rollback_and_clean_run_stays_quiet() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_NOFENCE".to_owned(), "1".to_owned());
+        env.insert("HAYT_METAL_RECT_VERTEX".to_owned(), "1".to_owned());
+        env.insert("HAYT_METAL_BOUNDS".to_owned(), "nobounds_compute".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(7, 16, WineRuntime::Arm64Mast),
+            explicit_env: env,
+            ..Default::default()
+        });
+
+        let fault_log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple7/16g/macos27/arm64-mast\n\
+            metal frame summary frame=100 fps=22.0 gpu_ms=40.0 gpu_errors=1 worst_ms=90 hitches=0 skipped=0\n";
+        let fault_report = analyze_session(
+            fault_log,
+            None,
+            Some(1),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(fault_report.confidence, TriageConfidence::Pinpointed);
+        assert!(fault_report.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        let top = &fault_report.candidates[0];
+        assert_eq!(top.id, "disable-active-experiments");
+        assert!(top.rebuilds_shaders);
+        assert_eq!(top.env_overrides.get("HAYT_NOFENCE").map(String::as_str), Some("0"));
+        assert_eq!(top.env_overrides.get("HAYT_METAL_RECT_VERTEX").map(String::as_str), Some("0"));
+        assert_eq!(top.env_overrides.get("HAYT_METAL_BOUNDS").map(String::as_str), Some("1"));
+
+        let clean_log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple7/16g/macos27/arm64-mast\n\
+            metal frame summary frame=100 fps=25.0 gpu_ms=35.0 gpu_errors=0 worst_ms=45 hitches=0 skipped=0\n";
+        let clean_report = analyze_session(
+            clean_log,
+            None,
+            Some(0),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(!clean_report.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        assert!(!clean_report.candidates.iter().any(|c| c.id == "disable-active-experiments"));
+    }
+
+    #[test]
+    fn mesh_pull_ring_drops_pinpoint_disable_mesh_pull() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_METAL_MESH_PULL".to_owned(), "all".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(7, 16, WineRuntime::Arm64Mast),
+            explicit_env: env,
+            ..Default::default()
+        });
+        let log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple7/16g/macos27/arm64-mast\n\
+            hayt_metal: mesh-pull (5 s): draws=4100 groups=82000 peak=255.8/256 MiB dropped=12\n\
+            metal frame summary frame=100 fps=24.0 gpu_ms=38.0 gpu_errors=0 worst_ms=48 hitches=0 skipped=0\n";
+        let report = analyze_session(
+            log,
+            None,
+            Some(0),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(report.log_summary.mesh_pull_dropped_total, 12);
+        assert_eq!(report.confidence, TriageConfidence::Pinpointed);
+        assert!(report.findings.iter().any(|f| f.id == "mesh-pull-ring-dropped"));
+        assert_eq!(report.candidates[0].id, "disable-mesh-pull");
+        assert_eq!(report.candidates[0].env_overrides.get("HAYT_METAL_MESH_PULL").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn cross_family_opt_in_experiments_only_trigger_rollback_where_not_default() {
+        let fault_log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple7/16g/macos27/arm64-mast\n\
+            metal frame summary frame=100 fps=22.0 gpu_ms=40.0 gpu_errors=1 worst_ms=60 hitches=0 skipped=0\n";
+
+        // 1. Apple 7 with opt-in HAYT_NATIVE_F16=1 -> pinpoints rollback with shader rebuild.
+        let mut a7_env = BTreeMap::new();
+        a7_env.insert("HAYT_NATIVE_F16".to_owned(), "1".to_owned());
+        let a7_res = resolve(&ResolveInput {
+            host: sample_host(7, 16, WineRuntime::Arm64Mast),
+            explicit_env: a7_env,
+            ..Default::default()
+        });
+        let a7_rep = analyze_session(fault_log, None, Some(0), &a7_res, &sample_health(), &WorkaroundsFile::default(), None, None);
+        assert!(a7_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        assert_eq!(a7_rep.candidates[0].id, "disable-active-experiments");
+        assert!(a7_rep.candidates[0].rebuilds_shaders);
+        assert_eq!(a7_rep.candidates[0].env_overrides.get("HAYT_NATIVE_F16").map(String::as_str), Some("0"));
+
+        // 2. Apple 9 with DEFAULT HAYT_NATIVE_F16=1 -> must NOT flag active-experiments-fault.
+        let a9_def = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            ..Default::default()
+        });
+        let a9_def_rep = analyze_session(fault_log, None, Some(0), &a9_def, &sample_health(), &WorkaroundsFile::default(), None, None);
+        assert!(!a9_def_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+
+        // 3. Apple 9 with opt-in HAYT_DIRECT_TEXTURES=1 -> pinpoints rollback (no shader rebuild).
+        let mut a9_dt_env = BTreeMap::new();
+        a9_dt_env.insert("HAYT_DIRECT_TEXTURES".to_owned(), "1".to_owned());
+        let a9_dt_res = resolve(&ResolveInput {
+            host: sample_host(9, 24, WineRuntime::Arm64Mast),
+            explicit_env: a9_dt_env,
+            ..Default::default()
+        });
+        let a9_dt_rep = analyze_session(fault_log, None, Some(0), &a9_dt_res, &sample_health(), &WorkaroundsFile::default(), None, None);
+        assert!(a9_dt_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        assert!(!a9_dt_rep.candidates[0].rebuilds_shaders);
+        assert_eq!(a9_dt_rep.candidates[0].env_overrides.get("HAYT_DIRECT_TEXTURES").map(String::as_str), Some("0"));
+
+        // 4. Apple 10 16 GB where HAYT_DIRECT_TEXTURES=1 is default -> must NOT flag active-experiments-fault.
+        let a10_def = resolve(&ResolveInput {
+            host: sample_host(10, 16, WineRuntime::Arm64Mast),
+            ..Default::default()
+        });
+        let a10_def_rep = analyze_session(fault_log, None, Some(0), &a10_def, &sample_health(), &WorkaroundsFile::default(), None, None);
+        assert!(!a10_def_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
     }
 }

@@ -28,7 +28,7 @@ from weights import wide                                             # noqa: E40
 
 BYTES = amd.MODEL[1]
 CLANG = shutil.which('clang++')
-METAL = shutil.which('xcrun') and not subprocess.run(['xcrun', '-f', 'metal'], stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode
+METAL = shutil.which('xcrun') and not subprocess.run(['xcrun', 'metal', '--version'], stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode
 
 
 def read(data):

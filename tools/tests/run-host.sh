@@ -27,7 +27,7 @@ test -f "$TMP/metal-arm64/mast-bridges/hayt-metal/libhayt_metal_mast.dylib"
 export BRIDGE_DYLIB="$TMP/metal-arm64/arm64-unix/hayt_metal.dylib"
 export BRIDGE_MAST_DYLIB="$TMP/metal-arm64/mast-bridges/hayt-metal/libhayt_metal_mast.dylib"
 
-step "Rust <-> Obj-C BridgeConfig ABI 42 parity"
+step "Rust <-> Obj-C BridgeConfig ABI 43 parity"
 sh tools/tests/bridge-abi-parity.sh
 
 step "CLI config resolver & doctor --json"
@@ -125,16 +125,20 @@ for test_script in \
     tools/tests/picture-viewport.sh \
     tools/tests/indirect-scratch.sh \
     tools/tests/rt-overlap.sh \
+    tools/tests/rt-index-batch.sh \
+    tools/tests/rt-lane.sh \
     tools/tests/fg-drawable.sh \
     tools/tests/fg-ui-bindings.sh \
     tools/tests/fg-guard-ui-split.sh \
     tools/tests/fg-ui-split.sh \
     tools/tests/hdr-shadows.sh \
     tools/tests/hud-thermal.sh \
+    tools/tests/thread-qos.sh \
     tools/tests/shadow-backoff.sh \
     tools/tests/tex-census.sh \
     tools/tests/frame-pace.sh \
     tools/tests/clamp-barrier.sh \
+    tools/tests/indirect-compact.sh \
     tools/tests/drain-gpu-shared.sh \
     tools/tests/command-errors.sh \
     tools/tests/saves-folder.sh \
@@ -148,6 +152,7 @@ for test_script in \
     tools/tests/hdr-present.sh \
     tools/tests/ambient-hold-cache.sh \
     tools/tests/tile-kinds.sh \
+    tools/tests/dualsense-sticks.sh \
     tools/tests/metal-occlusion.sh \
     tools/tests/character-graph.sh \
     tools/tests/direct-textures.sh \

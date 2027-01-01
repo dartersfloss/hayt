@@ -1019,10 +1019,14 @@ enum {
     K_QUERY_END = 48,   // heap_buf, index
     K_QUERY_RESOLVE = 49, // heap_buf, kind, first, count, dst_buf, dst_off
     K_CHARACTER_GRAPH = 51, // character-graph.h
+    K_RT_LANE = 52, // HAYT_MTL4_RT_LANE: word count | (wide << 32) of commands that may run beside what follows
+    K_RT_JOIN = 53, // HAYT_MTL4_RT_LANE: wait for any structure work running beside the stream
+    K_PULL_ARGS = 54, // mesh-pull.h
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 #include "occlusion-query.h"
 #include "character-graph.h"
+#include "mesh-pull.h"
 
 #include "fg-ui-split.h"
 
@@ -1966,6 +1970,15 @@ static inline int direct_dispatch(const u64 *o, int mode)
     return mode > 0 && o[0] == 2 && o[1] && o[4] == 1 && !o[5];
 }
 
+// The first indirect dispatch behind a K_DRAIN keeps its clamped copy: HAYT_DRAIN_BEFORE names the program whose stale
+// group count makes far scenery blink, and read by the GPU's front end it can still be the old one after the commit. A
+// copy made by a dispatch is not. `drained` is set by K_DRAIN and taken by the next indirect dispatch that has records.
+static inline int direct_behind(const u64 *o, int mode, int drained)
+{
+    return !drained && direct_dispatch(o, mode);
+}
+static inline int takes_drain(const u64 *o) { return o[0] == 2 && o[4]; }
+
 enum indirect_fence { IND_NONE, IND_BARRIER, IND_SWITCH };
 static inline enum indirect_fence indirect_fence_for(int mode, int barrier, int changed, u64 previous, u64 buffer)
 {
@@ -1975,9 +1988,9 @@ static inline enum indirect_fence indirect_fence_for(int mode, int barrier, int 
     return IND_NONE;
 }
 
-static inline u64 clamp_bytes(const u64 *o, int mode)
+static inline u64 clamp_bytes(const u64 *o, int mode, int drained)
 {
-    if (direct_dispatch(o, mode)) return 0;
+    if (direct_behind(o, mode, drained)) return 0;
     u64 stride = o[0] >= 4 ? 32 : 20;
     return ((o[4] * stride + 15) & ~15ull) + sizeof(struct clamp_job);
 }

@@ -32,6 +32,7 @@ use hayt_core::ensure_outside_repo;
 use hayt_core::run_config::{
     HostCaps, ResolveInput, ResolvedConfig, SafeMode, WineRuntime, collect_process_env,
     list_profiles, load_profile, parse_settings_ini, registry_spec, resolve,
+    wine_loader_sdk_major, wine_loader_supports_crossarch,
 };
 
 #[derive(Parser)]
@@ -45,6 +46,7 @@ struct Cli {
     command: TopCommand,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum TopCommand {
     /// Launch a title under Native ARM64 Wine using a declarative profile & hardware policy.
@@ -69,6 +71,9 @@ enum TopCommand {
         /// Redstone Apple Neural Engine offload mode: off, on, force, or worker.
         #[arg(long)]
         fg_ane: Option<String>,
+        /// Target displayed frame-rate cap (10-240, uncapped, or off). Hayt coordinates frame generation automatically.
+        #[arg(long, alias = "fps-cap")]
+        fps: Option<String>,
         /// HDR10 toggle: on or off.
         #[arg(long)]
         hdr: Option<String>,
@@ -264,6 +269,9 @@ enum TopCommand {
         /// Ignore saved workarounds from workarounds.toml during diagnosis.
         #[arg(long)]
         no_workarounds: bool,
+        /// Optional exit code from the session process (used by Launcher post-exit triage).
+        #[arg(long)]
+        exit_code: Option<i32>,
     },
 
     /// Trigger a local visual burst capture in a running `hayt run --snap` session.
@@ -292,6 +300,25 @@ enum TopCommand {
     Cache {
         #[command(subcommand)]
         sub: CacheSub,
+    },
+
+    /// Inspect or clean up reclaimable one-time Wine/FEX/Rust build intermediates.
+    Clean {
+        /// Delete matching items (default is dry-run preview).
+        #[arg(long)]
+        apply: bool,
+        /// Emit machine-readable JSON output (used by the SwiftUI Launcher).
+        #[arg(long)]
+        json: bool,
+        /// Include Cargo compiler intermediates (preserves final release binaries).
+        #[arg(long)]
+        cargo: bool,
+        /// Also remove the optional ARM64 Wine toolchain & runtime (preserves Mast and saves/prefixes).
+        #[arg(long)]
+        wine_runtime: bool,
+        /// Clean both Wine/FEX build dirs and Cargo compiler intermediates (default when --apply has no scope flags).
+        #[arg(long)]
+        all_build: bool,
     },
 
     /// Clean-room standardized benchmarking, visual A/B, and temporal flicker checks.
@@ -456,6 +483,21 @@ fn parse_fg_ane_flag(raw: &str) -> Result<&'static str> {
         "2" | "force" => Ok("2"),
         "3" | "worker" => Ok("3"),
         other => bail!("invalid --fg-ane '{other}' (expected off, on, force, or worker)"),
+    }
+}
+
+fn parse_fps_cap_flag(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "0" | "off" | "none" | "false" | "default") {
+        return Ok("0".to_owned());
+    }
+    if lower == "uncapped" {
+        return Ok("uncapped".to_owned());
+    }
+    match trimmed.parse::<u32>() {
+        Ok(v) if (10..=240).contains(&v) => Ok(v.to_string()),
+        _ => bail!("invalid --fps '{trimmed}' (expected 10..=240, uncapped, or off)"),
     }
 }
 
@@ -1548,6 +1590,17 @@ fn run_native_prewarm(
     }
     configure_mast_native_prewarm_cache(&mut cmd, repo_root, resolved, false, no_build)?;
     let status = cmd.status().context("running native offline prewarm")?;
+    if status.success() {
+        if matches!(mode, "pipelines" | "full" | "all" | "recent") {
+            eprintln!(
+                "hayt: offline shader & pipeline prep finished. Some scene-specific effects may still cache once on first sight in game, then stay saved."
+            );
+        } else {
+            eprintln!(
+                "hayt: base shader prep finished. New areas and effects in game will cache their remaining pipelines once on first sight, then stay saved."
+            );
+        }
+    }
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
@@ -2325,6 +2378,14 @@ fn prepare_saves_folder(repo_root: &Path, resolved: &ResolvedConfig) -> Option<P
 fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
     let host = HostCaps::detect(repo_root, None);
     let wine = find_arm64_wine(repo_root);
+    let wine_dir = wine.as_deref().and_then(Path::parent).and_then(Path::parent);
+    let arm64_wine_loader_sdk = wine_dir.and_then(wine_loader_sdk_major);
+    let crossarch_compatible = wine_dir.is_some_and(|dir| {
+        dir.join("lib/external/CrossArchitecture.framework").is_dir()
+            && dir.join("lib/wine/aarch64-unix/libcrossarchitecture.so").is_file()
+            && dir.join("lib/wine/aarch64-windows/libcrossarchitecture.dll").is_file()
+            && wine_loader_supports_crossarch(dir)
+    });
     let mast = find_mast_framework(repo_root);
     let sdk = find_arm64ec_sdk(repo_root);
     let mingw = find_llvm_mingw(repo_root);
@@ -2348,11 +2409,15 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
 
     if as_json {
         let mast_ver_json = match &mast_version {
-            Some(v) => format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")),
+            Some(v) => format!("\"{}\"", json_escape(v)),
+            None => "null".to_owned(),
+        };
+        let sdk_json = match arm64_wine_loader_sdk {
+            Some(v) => v.to_string(),
             None => "null".to_owned(),
         };
         println!(
-            "{{\n  \"host\": \"{}\",\n  \"gpu_family\": {},\n  \"chip_tier\": \"{}\",\n  \"fanless\": {},\n  \"ram_gb\": {},\n  \"macos_major\": {},\n  \"runtime\": \"{}\",\n  \"arm64_wine\": {},\n  \"mast_framework\": {},\n  \"mast_external_bridges_ok\": {},\n  \"mast_version\": {},\n  \"mast_needs_upgrade\": {},\n  \"arm64ec_sdk\": {},\n  \"arm64ec_runtime\": {},\n  \"x86_64_runtime\": {},\n  \"llvm_mingw\": {},\n  \"bridge_so\": {},\n  \"bridge_dll\": {},\n  \"mast_bridge\": {},\n  \"mast_native_bridge\": {},\n  \"fsr4_installed\": {},\n  \"redstone_installed\": {},\n  \"low_power_mode\": {},\n  \"chromium_gpu_helpers\": {}\n}}",
+            "{{\n  \"host\": \"{}\",\n  \"gpu_family\": {},\n  \"chip_tier\": \"{}\",\n  \"fanless\": {},\n  \"ram_gb\": {},\n  \"macos_major\": {},\n  \"runtime\": \"{}\",\n  \"arm64_wine\": {},\n  \"arm64_wine_loader_sdk\": {},\n  \"crossarch_compatible\": {},\n  \"mast_framework\": {},\n  \"mast_external_bridges_ok\": {},\n  \"mast_version\": {},\n  \"mast_needs_upgrade\": {},\n  \"arm64ec_sdk\": {},\n  \"arm64ec_runtime\": {},\n  \"x86_64_runtime\": {},\n  \"llvm_mingw\": {},\n  \"bridge_so\": {},\n  \"bridge_dll\": {},\n  \"mast_bridge\": {},\n  \"mast_native_bridge\": {},\n  \"fsr4_installed\": {},\n  \"redstone_installed\": {},\n  \"low_power_mode\": {},\n  \"chromium_gpu_helpers\": {}\n}}",
             host.summary(),
             host.gpu_family,
             host.chip_tier.as_str(),
@@ -2361,6 +2426,8 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
             host.macos_major,
             host.runtime.as_str(),
             wine.is_some(),
+            sdk_json,
+            crossarch_compatible,
             mast.is_some(),
             mast_external_bridges_ok,
             mast_ver_json,
@@ -2394,6 +2461,18 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| missing_wine_note.to_owned())
     );
+    if wine.is_some() {
+        let note = match (arm64_wine_loader_sdk, crossarch_compatible) {
+            (Some(sdk), _) if sdk < 13 => format!(
+                "incompatible with macOS SDK {sdk} loader (< 13.0; use --runtime mast or --runtime fex, or rebuild with an SDK 13+ signed loader)"
+            ),
+            (Some(sdk), true) => format!("ok (loader SDK {sdk})"),
+            (Some(sdk), false) => format!("not staged (loader SDK {sdk} supports it)"),
+            (None, true) => "ok".to_owned(),
+            (None, false) => "not staged".to_owned(),
+        };
+        println!("  crossarch:       {note}");
+    }
     println!(
         "  mast framework:  {}",
         mast.as_ref()
@@ -2935,6 +3014,14 @@ fn post_run_diagnose_and_record(
         && !no_workarounds
         && summary.gpu_errors_max == 0
         && !summary.mtl4_halted
+        && !summary.mtl4_silent_stall
+        && summary.mtl4_queue_replaces == 0
+        && summary.handoff_gate_timeouts == 0
+        && !summary.fg_presenter_timed_out
+        && !summary.late_cb_max_ms.is_some_and(|ms| ms >= 2000)
+        && summary.guest_crash_exception.is_none()
+        && !summary.jetsam_sigkill
+        && !summary.headless_window_error
         && !summary.oom_detected
         && summary.hitches_total < 3
         && summary.stutter_windows < 3
@@ -2950,6 +3037,12 @@ fn post_run_diagnose_and_record(
     let failed = !status.success()
         || summary.gpu_errors_max > 0
         || summary.mtl4_halted
+        || summary.mtl4_silent_stall
+        || summary.handoff_gate_timeouts > 0
+        || summary.fg_presenter_timed_out
+        || summary.guest_crash_exception.is_some()
+        || summary.jetsam_sigkill
+        || summary.headless_window_error
         || summary.oom_detected
         || summary.access_revoked;
     if failed {
@@ -3041,6 +3134,7 @@ fn run_diagnose(
     confirmed_workaround: Option<&str>,
     snaps: bool,
     no_workarounds: bool,
+    exit_code: Option<i32>,
 ) -> Result<ExitCode> {
     let symptom = symptom_raw.map(SymptomCategory::parse).transpose()?;
     let kv = parse_kv_overrides(overrides)?;
@@ -3075,7 +3169,7 @@ fn run_diagnose(
     let report = analyze_session(
         &log_text,
         None,
-        None,
+        exit_code,
         &resolved,
         &health,
         &wf,
@@ -3413,6 +3507,7 @@ fn main() -> Result<ExitCode> {
             fg,
             fg_multiplier,
             fg_ane,
+            fps,
             hdr,
             runtime,
             app,
@@ -3479,6 +3574,9 @@ fn main() -> Result<ExitCode> {
                 if fg.is_none() && !kv.contains_key("HAYT_METALFX_FG") {
                     kv.insert("HAYT_METALFX_FG".to_owned(), "0".to_owned());
                 }
+                if fps.is_none() && !kv.contains_key("HAYT_FPS_CAP") {
+                    kv.insert("HAYT_FPS_CAP".to_owned(), "0".to_owned());
+                }
                 kv.entry("HAYT_METAL_STATS".to_owned())
                     .or_insert_with(|| "1".to_owned());
                 kv.entry("HAYT_METAL_HITCH_MS".to_owned())
@@ -3511,6 +3609,10 @@ fn main() -> Result<ExitCode> {
             if let Some(v) = fg_ane {
                 let ane = parse_fg_ane_flag(&v)?;
                 kv.insert("HAYT_REDSTONE_NEURAL".to_owned(), ane.to_owned());
+            }
+            if let Some(v) = fps {
+                let cap = parse_fps_cap_flag(&v)?;
+                kv.insert("HAYT_FPS_CAP".to_owned(), cap);
             }
             if let Some(v) = hdr {
                 kv.insert("HAYT_HDR".to_owned(), parse_on_off("hdr", &v)?.to_owned());
@@ -3649,6 +3751,7 @@ fn main() -> Result<ExitCode> {
                 let mut guest_env = mast_guest_env(&resolved, std::env::vars());
                 for key in [
                     "HAYT_TITLE_PROFILE",
+                    "HAYT_MODS_DIR",
                     "HAYT_SHADERS_DIR",
                     "HAYT_SHADER_REPLACE_DIR",
                 ] {
@@ -3891,6 +3994,16 @@ fn main() -> Result<ExitCode> {
             }
             let wine_bin =
                 wine.context("ARM64 Wine not found; run ./setup.sh or set HAYT_WINE_DIR")?;
+            if resolved.host.runtime == WineRuntime::Arm64CrossArch
+                && let Some(wine_dir) = wine_bin.parent().and_then(Path::parent)
+                && let Some(sdk_major) = wine_loader_sdk_major(wine_dir)
+                && sdk_major < 13
+            {
+                bail!(
+                    "Apple CrossArchitecture.framework cannot run under this macOS SDK {sdk_major} (< 13.0) wine.app loader: libcrossarchitecture.so calls os_set_custom_x18_abi_enabled directly and traps.\n\
+                     Use --runtime mast (recommended and faster), --runtime fex (works with this loader), or rebuild ARM64 Wine with a macOS 13+ SDK signed wine.app loader (self-signed Apple Developer profile or CrossOver Preview)."
+                );
+            }
             if !no_build {
                 ensure_metal_bridge(&repo_root, &bridge_dir, is_fsr4, true)?;
                 ensure_arm64ec_runtime(&repo_root, &rt_exe)?;
@@ -4109,6 +4222,7 @@ fn main() -> Result<ExitCode> {
             confirmed_workaround,
             snaps,
             no_workarounds,
+            exit_code,
         } => run_diagnose(
             &repo_root,
             log,
@@ -4122,6 +4236,7 @@ fn main() -> Result<ExitCode> {
             confirmed_workaround.as_deref(),
             snaps,
             no_workarounds,
+            exit_code,
         ),
         TopCommand::Snap {
             frames,
@@ -4133,6 +4248,17 @@ fn main() -> Result<ExitCode> {
         TopCommand::Cache { sub } => match sub {
             CacheSub::Reset { yes, dir, dry_run } => run_cache_reset(yes, dir, dry_run),
         },
+        TopCommand::Clean {
+            apply,
+            json,
+            cargo,
+            wine_runtime,
+            all_build,
+        } => {
+            let home = std::env::var("HOME").unwrap_or_default();
+            let cache_root = PathBuf::from(home).join("Library/Caches/hayt-macos-arm64");
+            run_clean(&repo_root, &cache_root, apply, json, cargo, wine_runtime, all_build)
+        }
         TopCommand::Bench { subcommand, args } => run_bench(&repo_root, &subcommand, &args),
         TopCommand::Test {
             tier1,
@@ -4162,6 +4288,9 @@ mod tests {
         for expected in [
             "default",
             "16gb-safe",
+            "max-fps-720p",
+            "max-fps-1080p",
+            "performance-1080p-rt",
             "series-s-1080p-rt",
             "seriesx-1440p-rt",
             "seriesx-1440p-high-rt",
@@ -4227,6 +4356,31 @@ mod tests {
             assert_eq!(parse_fg_multiplier_flag(raw).unwrap(), want, "raw={raw:?}");
         }
         assert!(parse_fg_multiplier_flag("5x").is_err());
+
+        for (raw, want) in [
+            ("40", "40"),
+            ("60", "60"),
+            ("off", "0"),
+            ("default", "0"),
+            ("uncapped", "uncapped"),
+            ("0", "0"),
+        ] {
+            assert_eq!(parse_fps_cap_flag(raw).unwrap(), want, "raw={raw:?}");
+        }
+        assert!(parse_fps_cap_flag("5").is_err());
+        assert!(parse_fps_cap_flag("241").is_err());
+        let parsed_fps = Cli::try_parse_from(["hayt", "run", "--fps", "40", "/tmp/game.exe"])
+            .expect("parse run --fps 40");
+        assert!(matches!(
+            parsed_fps.command,
+            TopCommand::Run { fps: Some(ref f), .. } if f == "40"
+        ));
+        let parsed_fps_alias = Cli::try_parse_from(["hayt", "run", "--fps-cap", "60", "/tmp/game.exe"])
+            .expect("parse run --fps-cap 60");
+        assert!(matches!(
+            parsed_fps_alias.command,
+            TopCommand::Run { fps: Some(ref f), .. } if f == "60"
+        ));
 
         let parsed_ane = Cli::try_parse_from([
             "hayt",
@@ -5012,6 +5166,37 @@ exit 1\n";
     }
 
     #[test]
+    fn mast_guest_env_preserves_hayt_mods_and_maps_game_mods_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = workspace_root();
+        let game = tmp.path().join("game");
+        let mods = game.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("HAYT_MODS".to_owned(), "1".to_owned());
+        overrides.insert("HAYT_MODS_DIR".to_owned(), mods.to_str().unwrap().to_owned());
+        let resolved = resolve_cli_config(
+            &root,
+            "default",
+            Some("gpu=apple9,ram=64,macos=27,runtime=mast"),
+            None,
+            overrides,
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolved.warning_count(), 0);
+        assert!(!resolved.has_conflicts());
+        let guest_env = mast_guest_env(&resolved, []);
+        assert_eq!(guest_env.get("HAYT_MODS").map(String::as_str), Some("1"));
+        assert_eq!(
+            rewrite_mast_posix_path(guest_env.get("HAYT_MODS_DIR").unwrap(), &game).as_deref(),
+            Some(r"E:\mods")
+        );
+    }
+
+    #[test]
     fn parse_codesign_field_extracts_team_and_authority() {
         let signed = "\
 Executable=/tmp/mast
@@ -5314,6 +5499,8 @@ TeamIdentifier=ABCDE12345
             "water",
             "--json",
             "--snaps",
+            "--exit-code",
+            "137",
         ])
         .unwrap();
         assert!(matches!(
@@ -5321,6 +5508,7 @@ TeamIdentifier=ABCDE12345
             TopCommand::Diagnose {
                 json: true,
                 snaps: true,
+                exit_code: Some(137),
                 ..
             }
         ));
@@ -5484,4 +5672,567 @@ TeamIdentifier=ABCDE12345
             RedstoneNeuralStatus::NeedsRebuild { stale_build: false }
         );
     }
+
+    #[test]
+    fn clean_inventory_dedups_symlinked_cache_and_preserves_runtime_assets() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let cache = dir.path().join("cache");
+        let target = repo.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, cache.join("target")).unwrap();
+
+        // Reclaimable Wine/FEX build dirs and tarballs.
+        std::fs::create_dir_all(target.join("wine-arm64-build")).unwrap();
+        std::fs::write(target.join("wine-arm64-build/obj.o"), vec![1u8; 64]).unwrap();
+        std::fs::create_dir_all(target.join("wine-arm64-src")).unwrap();
+        std::fs::write(target.join("wine-arm64-src/a.c"), vec![2u8; 32]).unwrap();
+        std::fs::write(target.join("llvm-mingw-20261202-ucrt.tar.xz"), vec![3u8; 16]).unwrap();
+
+        // Reclaimable Cargo intermediates vs preserved final binaries.
+        std::fs::create_dir_all(target.join("release/deps")).unwrap();
+        std::fs::write(target.join("release/deps/libfoo.rlib"), vec![4u8; 40]).unwrap();
+        std::fs::write(target.join("release/hayt"), b"bin").unwrap();
+        std::fs::write(target.join("release/hayt-rt"), b"bin").unwrap();
+        std::fs::create_dir_all(target.join("x86_64-pc-windows-gnullvm/release/deps")).unwrap();
+        std::fs::write(target.join("x86_64-pc-windows-gnullvm/release/deps/x.rlib"), vec![5u8; 20]).unwrap();
+        std::fs::write(target.join("x86_64-pc-windows-gnullvm/release/hayt-rt.exe"), b"exe").unwrap();
+        std::fs::create_dir_all(target.join("arm64ec-pc-windows-msvc/release/deps")).unwrap();
+        std::fs::write(target.join("arm64ec-pc-windows-msvc/release/deps/a.rlib"), vec![9u8; 30]).unwrap();
+        std::fs::write(target.join("arm64ec-pc-windows-msvc/release/hayt-rt.exe"), vec![10u8; 15]).unwrap();
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        std::fs::write(target.join("debug/dbg"), vec![6u8; 10]).unwrap();
+
+        // Optional ARM64 Wine runtime assets.
+        std::fs::create_dir_all(target.join("wine-arm64/bin")).unwrap();
+        std::fs::write(target.join("wine-arm64/bin/wine"), vec![7u8; 50]).unwrap();
+        std::fs::create_dir_all(cache.join("arm64ec-sdk")).unwrap();
+        std::fs::write(cache.join("arm64ec-sdk/a.lib"), vec![8u8; 25]).unwrap();
+
+        // Preserved assets that must never be listed or removed.
+        std::fs::create_dir_all(target.join("mast")).unwrap();
+        std::fs::write(target.join("mast/keep"), b"keep").unwrap();
+        std::fs::create_dir_all(target.join("metal-arm64")).unwrap();
+        std::fs::write(target.join("metal-arm64/keep"), b"keep").unwrap();
+        std::fs::create_dir_all(target.join("wineprefix-arm64-play")).unwrap();
+        std::fs::write(target.join("wineprefix-arm64-play/keep"), b"keep").unwrap();
+
+        let inv = collect_cleanup_inventory(&repo, &cache);
+        assert_eq!(inv.wine_build_bytes, 64 + 32 + 16);
+        // `arm64ec-pc-windows-msvc/release/deps` (30 B) counts under cargo_build only;
+        // `arm64ec-pc-windows-msvc/release/hayt-rt.exe` (15 B) counts under wine_runtime only.
+        assert_eq!(inv.cargo_build_bytes, 40 + 20 + 30 + 10);
+        assert_eq!(inv.wine_runtime_bytes, 50 + 25 + 15);
+        assert_eq!(
+            inv.wine_build_bytes + inv.cargo_build_bytes + inv.wine_runtime_bytes,
+            64 + 32 + 16 + 40 + 20 + 30 + 10 + 50 + 25 + 15
+        );
+
+        let (freed, errors) = apply_cleanup(&repo, &cache, &mut collect_cleanup_inventory(&repo, &cache).items, true, true, false);
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(freed, 64 + 32 + 16 + 40 + 20 + 30 + 10);
+        assert!(!target.join("wine-arm64-build").exists());
+        assert!(!target.join("release/deps").exists());
+        assert!(!target.join("arm64ec-pc-windows-msvc/release/deps").exists());
+        assert!(target.join("release/hayt").is_file());
+        assert!(target.join("release/hayt-rt").is_file());
+        assert!(target.join("x86_64-pc-windows-gnullvm/release/hayt-rt.exe").is_file());
+        assert!(target.join("arm64ec-pc-windows-msvc/release/hayt-rt.exe").is_file());
+        assert!(target.join("wine-arm64/bin/wine").is_file());
+        assert!(target.join("mast/keep").is_file());
+        assert!(target.join("metal-arm64/keep").is_file());
+        assert!(target.join("wineprefix-arm64-play/keep").is_file());
+
+        // Opt-in wine_runtime removal deletes wine-arm64 + arm64ec-sdk + remaining arm64ec dir
+        // while keeping prefixes & Mast.
+        let mut items2 = collect_cleanup_inventory(&repo, &cache).items;
+        let (freed2, errors2) = apply_cleanup(&repo, &cache, &mut items2, false, false, true);
+        assert!(errors2.is_empty(), "unexpected errors: {errors2:?}");
+        assert_eq!(freed2, 50 + 25 + 15);
+        assert!(!target.join("wine-arm64").exists());
+        assert!(!target.join("arm64ec-pc-windows-msvc").exists());
+        assert!(!cache.join("arm64ec-sdk").exists());
+        assert!(target.join("wineprefix-arm64-play/keep").is_file());
+        assert!(target.join("mast/keep").is_file());
+
+        // When target/release/hayt is absent, target/debug/hayt must be preserved while
+        // target/debug/deps is still cleaned.
+        std::fs::remove_file(target.join("release/hayt")).unwrap();
+        std::fs::create_dir_all(target.join("debug/deps")).unwrap();
+        std::fs::write(target.join("debug/deps/libbar.rlib"), vec![11u8; 22]).unwrap();
+        std::fs::write(target.join("debug/hayt"), b"debug-cli").unwrap();
+        let inv_dbg = collect_cleanup_inventory(&repo, &cache);
+        assert_eq!(inv_dbg.cargo_build_bytes, 22);
+        let mut items_dbg = inv_dbg.items;
+        let (freed_dbg, errs_dbg) = apply_cleanup(&repo, &cache, &mut items_dbg, false, true, false);
+        assert!(errs_dbg.is_empty(), "unexpected errors: {errs_dbg:?}");
+        assert_eq!(freed_dbg, 22);
+        assert!(target.join("debug/hayt").is_file());
+        assert!(!target.join("debug/deps").exists());
+
+        // Adversarial symlinks pointing at Saves must never follow into or modify Saves.
+        let saves_dir = dir.path().join("Saves");
+        std::fs::create_dir_all(&saves_dir).unwrap();
+        let sentinel = saves_dir.join("important.sav");
+        std::fs::write(&sentinel, b"precious-save-bytes").unwrap();
+        std::fs::create_dir_all(target.join("wine-arm64-build")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&sentinel, target.join("wine-arm64-build/escape.sav"))
+                .unwrap();
+            std::os::unix::fs::symlink(&saves_dir, target.join("launcher-cache")).unwrap();
+        }
+        let mut items_sym = collect_cleanup_inventory(&repo, &cache).items;
+        let (_, errs_sym) = apply_cleanup(&repo, &cache, &mut items_sym, true, false, false);
+        assert!(errs_sym.is_empty(), "unexpected errors: {errs_sym:?}");
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"precious-save-bytes");
+        assert!(saves_dir.is_dir());
+    }
+
+    #[test]
+    fn clean_allows_external_symlinked_cache_target_and_preserves_wine_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let cache = dir.path().join("cache");
+        let external_target = dir.path().join("other_checkout/target");
+        std::fs::create_dir_all(repo.join("target")).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(external_target.join("wine-arm64-build")).unwrap();
+        std::fs::write(external_target.join("wine-arm64-build/obj.o"), vec![1u8; 64]).unwrap();
+        std::fs::create_dir_all(external_target.join("wine-arm64/bin")).unwrap();
+        std::fs::write(external_target.join("wine-arm64/bin/wine"), vec![2u8; 32]).unwrap();
+        std::fs::create_dir_all(external_target.join("wineprefix-arm64-play")).unwrap();
+        std::fs::write(external_target.join("wineprefix-arm64-play/keep"), b"keep").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external_target, cache.join("target")).unwrap();
+
+        let mut inv = collect_cleanup_inventory(&repo, &cache);
+        assert_eq!(inv.wine_build_bytes, 64);
+        let (freed, errors) = apply_cleanup(&repo, &cache, &mut inv.items, true, true, false);
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(freed, 64);
+        assert!(!external_target.join("wine-arm64-build").exists());
+        assert!(external_target.join("wine-arm64/bin/wine").is_file());
+        assert!(external_target.join("wineprefix-arm64-play/keep").is_file());
+    }
+
+    #[test]
+    fn clean_skips_cache_target_symlink_to_non_target_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let cache = dir.path().join("cache");
+        let not_target = dir.path().join("not_target");
+        std::fs::create_dir_all(repo.join("target")).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(not_target.join("wine-arm64-build")).unwrap();
+        std::fs::write(not_target.join("wine-arm64-build/obj.o"), vec![1u8; 64]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&not_target, cache.join("target")).unwrap();
+
+        let mut inv = collect_cleanup_inventory(&repo, &cache);
+        assert_eq!(inv.wine_build_bytes, 0);
+        assert_eq!(inv.cargo_build_bytes, 0);
+        assert_eq!(inv.wine_runtime_bytes, 0);
+        assert!(inv.items.is_empty(), "unexpected items: {:?}", inv.items);
+        let (freed, errors) = apply_cleanup(&repo, &cache, &mut inv.items, true, true, true);
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(freed, 0);
+        assert!(not_target.join("wine-arm64-build/obj.o").is_file());
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
+}
+
+#[derive(Debug, Clone)]
+struct CleanupItem {
+    category: &'static str,
+    label: String,
+    path: PathBuf,
+    bytes: u64,
+    removed: bool,
+}
+
+#[derive(Debug, Default)]
+struct CleanupInventory {
+    wine_build_bytes: u64,
+    cargo_build_bytes: u64,
+    wine_runtime_bytes: u64,
+    items: Vec<CleanupItem>,
+}
+
+fn path_size_nofollow(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            total = total.saturating_add(path_size_nofollow(&entry.path()));
+        }
+    }
+    total
+}
+
+fn cleanup_allowed_roots(repo_root: &Path, cache_root: &Path) -> Vec<PathBuf> {
+    let mut allowed = Vec::new();
+    for r in [repo_root.join("target"), cache_root.to_path_buf()] {
+        if let Ok(canon) = std::fs::canonicalize(&r)
+            && !allowed.contains(&canon)
+        {
+            allowed.push(canon);
+        }
+    }
+    let cache_target = cache_root.join("target");
+    if let Ok(canon) = std::fs::canonicalize(&cache_target)
+        && canon.is_dir()
+        && canon.file_name().and_then(|n| n.to_str()) == Some("target")
+        && !allowed.contains(&canon)
+    {
+        allowed.push(canon);
+    }
+    allowed
+}
+
+fn collect_cleanup_inventory(repo_root: &Path, cache_root: &Path) -> CleanupInventory {
+    let mut inv = CleanupInventory::default();
+    let mut seen = BTreeSet::<PathBuf>::new();
+    let allowed = cleanup_allowed_roots(repo_root, cache_root);
+
+    let mut push_item = |category: &'static str, label: String, path: PathBuf| -> u64 {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return 0;
+        };
+        if meta.file_type().is_symlink() {
+            return 0;
+        }
+        if !is_safe_cleanup_target(&path, &allowed) {
+            return 0;
+        }
+        let Ok(canon) = std::fs::canonicalize(&path) else {
+            return 0;
+        };
+        if !seen.insert(canon.clone()) {
+            return 0;
+        }
+        let bytes = path_size_nofollow(&path);
+        match category {
+            "wine_build" => inv.wine_build_bytes = inv.wine_build_bytes.saturating_add(bytes),
+            "cargo_build" => inv.cargo_build_bytes = inv.cargo_build_bytes.saturating_add(bytes),
+            "wine_runtime" => inv.wine_runtime_bytes = inv.wine_runtime_bytes.saturating_add(bytes),
+            _ => {}
+        }
+        inv.items.push(CleanupItem {
+            category,
+            label,
+            path,
+            bytes,
+            removed: false,
+        });
+        bytes
+    };
+
+    let target_roots = [repo_root.join("target"), cache_root.join("target")];
+    for troot in &target_roots {
+        for (name, label) in [
+            ("wine-arm64-build", "Wine 12 build directory"),
+            ("wine-arm64-src", "Wine 12 source checkout"),
+            ("fex-darwin-src", "FEX-darwin source & build directory"),
+            ("launcher", "Launcher build scratch"),
+            ("launcher-cache", "Launcher compiler module cache"),
+        ] {
+            push_item("wine_build", label.to_owned(), troot.join(name));
+        }
+        if let Ok(entries) = std::fs::read_dir(troot) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("llvm-mingw-") && name.contains(".tar.xz") {
+                    push_item("wine_build", format!("Downloaded toolchain archive ({name})"), entry.path());
+                }
+            }
+        }
+    }
+
+    let repo_target = repo_root.join("target");
+    let mut arm64ec_cargo_bytes = 0u64;
+    for (rel_base, label_prefix) in [
+        ("release", "Rust release"),
+        ("x86_64-pc-windows-gnullvm/release", "Rust x86_64 release"),
+        ("arm64ec-pc-windows-msvc/release", "Rust ARM64EC release"),
+    ] {
+        let base = repo_target.join(rel_base);
+        for sub in ["deps", "build", "incremental", ".fingerprint", "examples"] {
+            let added = push_item(
+                "cargo_build",
+                format!("{label_prefix} {sub}"),
+                base.join(sub),
+            );
+            if rel_base == "arm64ec-pc-windows-msvc/release" {
+                arm64ec_cargo_bytes = arm64ec_cargo_bytes.saturating_add(added);
+            }
+        }
+    }
+    if repo_target.join("release/hayt").is_file() {
+        push_item(
+            "cargo_build",
+            "Rust debug build directory".to_owned(),
+            repo_target.join("debug"),
+        );
+    } else {
+        let debug_base = repo_target.join("debug");
+        for sub in ["deps", "build", "incremental", ".fingerprint", "examples"] {
+            push_item(
+                "cargo_build",
+                format!("Rust debug {sub}"),
+                debug_base.join(sub),
+            );
+        }
+    }
+
+    for troot in &target_roots {
+        for (name, label) in [
+            ("wine-arm64", "Installed ARM64 Wine runtime"),
+            ("llvm-mingw", "llvm-mingw cross-compiler toolchain"),
+        ] {
+            push_item("wine_runtime", label.to_owned(), troot.join(name));
+        }
+    }
+    // Subtract already-counted `arm64ec-pc-windows-msvc/release/{deps,build,...}` bytes so
+    // `cargo_build_bytes` and `wine_runtime_bytes` are strictly disjoint.
+    let arm64ec_dir = repo_target.join("arm64ec-pc-windows-msvc");
+    let arm64ec_full = push_item(
+        "wine_runtime",
+        "ARM64EC guest runtime target".to_owned(),
+        arm64ec_dir.clone(),
+    );
+    push_item(
+        "wine_runtime",
+        "Cached ARM64EC SDK import libraries".to_owned(),
+        cache_root.join("arm64ec-sdk"),
+    );
+    push_item(
+        "wine_runtime",
+        "Cached signed ARM64 Wine loader".to_owned(),
+        cache_root.join("loader"),
+    );
+    if arm64ec_full > 0 && arm64ec_cargo_bytes > 0 {
+        let overlap = arm64ec_full.min(arm64ec_cargo_bytes);
+        if let Some(item) = inv.items.iter_mut().find(|i| i.path == arm64ec_dir) {
+            item.bytes = item.bytes.saturating_sub(overlap);
+        }
+        inv.wine_runtime_bytes = inv.wine_runtime_bytes.saturating_sub(overlap);
+    }
+
+    inv
+}
+
+fn is_safe_cleanup_target(path: &Path, allowed_roots: &[PathBuf]) -> bool {
+    let Some(base_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if base_name.starts_with("wineprefix-")
+        || matches!(
+            base_name,
+            "mast" | "metal-arm64" | "metal-arm64-fsr4" | "Saves" | "saves"
+        )
+    {
+        return false;
+    }
+    let Ok(parent) = path.parent().map(std::fs::canonicalize).transpose() else {
+        return false;
+    };
+    let Some(canon_parent) = parent else {
+        return false;
+    };
+    allowed_roots
+        .iter()
+        .any(|root| canon_parent.starts_with(root))
+}
+
+fn apply_cleanup(
+    repo_root: &Path,
+    cache_root: &Path,
+    items: &mut [CleanupItem],
+    clean_wine_build: bool,
+    clean_cargo_build: bool,
+    clean_wine_runtime: bool,
+) -> (u64, Vec<String>) {
+    let allowed = cleanup_allowed_roots(repo_root, cache_root);
+    let mut freed = 0u64;
+    let mut errors = Vec::new();
+    for item in items.iter_mut() {
+        let selected = match item.category {
+            "wine_build" => clean_wine_build,
+            "cargo_build" => clean_cargo_build,
+            "wine_runtime" => clean_wine_runtime,
+            _ => false,
+        };
+        if !selected {
+            continue;
+        }
+        if !is_safe_cleanup_target(&item.path, &allowed) {
+            errors.push(format!("refused unsafe path: {}", item.path.display()));
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&item.path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let actual_bytes = path_size_nofollow(&item.path);
+        let res = if meta.is_dir() {
+            std::fs::remove_dir_all(&item.path)
+        } else {
+            std::fs::remove_file(&item.path)
+        };
+        match res {
+            Ok(()) => {
+                item.removed = true;
+                item.bytes = actual_bytes;
+                freed = freed.saturating_add(actual_bytes);
+            }
+            Err(e) => {
+                errors.push(format!("{}: {e}", item.path.display()));
+            }
+        }
+    }
+    (freed, errors)
+}
+
+fn run_clean(
+    repo_root: &Path,
+    cache_root: &Path,
+    apply: bool,
+    as_json: bool,
+    cargo: bool,
+    wine_runtime: bool,
+    all_build: bool,
+) -> Result<ExitCode> {
+    let mut inv = collect_cleanup_inventory(repo_root, cache_root);
+    let mast_ready = find_mast_framework(repo_root)
+        .is_some_and(|fw| mast_allows_external_bridges(repo_root, &fw))
+        && repo_root
+            .join("target/metal-arm64/mast-bridges/hayt-metal/libhayt_metal_mast.dylib")
+            .is_file()
+        && repo_root
+            .join("target/metal-arm64/mast-bridges/hayt-native/libhayt_native_mast.dylib")
+            .is_file();
+
+    if apply && wine_runtime && !mast_ready {
+        bail!(
+            "refusing to remove ARM64 Wine runtime while Mast Framework is not ready; install Mast first so you keep a working runtime"
+        );
+    }
+
+    let (clean_wine_build, clean_cargo_build, clean_wine_runtime) = if !apply {
+        (false, false, false)
+    } else if all_build || (!cargo && !wine_runtime) {
+        (true, true, wine_runtime)
+    } else {
+        (true, cargo, wine_runtime)
+    };
+
+    let (freed_bytes, errors) = if apply {
+        apply_cleanup(
+            repo_root,
+            cache_root,
+            &mut inv.items,
+            clean_wine_build,
+            clean_cargo_build,
+            clean_wine_runtime,
+        )
+    } else {
+        (0, Vec::new())
+    };
+
+    let build_bytes = inv.wine_build_bytes.saturating_add(inv.cargo_build_bytes);
+
+    if as_json {
+        let mut items_json = String::from("[");
+        for (i, item) in inv.items.iter().enumerate() {
+            if i > 0 {
+                items_json.push(',');
+            }
+            items_json.push_str(&format!(
+                "{{\"category\":\"{}\",\"label\":\"{}\",\"path\":\"{}\",\"bytes\":{},\"removed\":{}}}",
+                item.category,
+                json_escape(&item.label),
+                json_escape(&item.path.display().to_string()),
+                item.bytes,
+                item.removed,
+            ));
+        }
+        items_json.push(']');
+        let mut errs_json = String::from("[");
+        for (i, e) in errors.iter().enumerate() {
+            if i > 0 {
+                errs_json.push(',');
+            }
+            errs_json.push_str(&format!("\"{}\"", json_escape(e)));
+        }
+        errs_json.push(']');
+        println!(
+            "{{\"applied\":{},\"mast_ready\":{},\"build_bytes\":{},\"wine_build_bytes\":{},\"cargo_build_bytes\":{},\"wine_runtime_bytes\":{},\"freed_bytes\":{},\"items\":{},\"errors\":{}}}",
+            apply,
+            mast_ready,
+            build_bytes,
+            inv.wine_build_bytes,
+            inv.cargo_build_bytes,
+            inv.wine_runtime_bytes,
+            freed_bytes,
+            items_json,
+            errs_json,
+        );
+        return Ok(if errors.is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
+    }
+
+    let fmt_mb = |b: u64| {
+        if b >= 1_073_741_824 {
+            format!("{:.1} GB", b as f64 / 1_073_741_824.0)
+        } else {
+            format!("{:.0} MB", b as f64 / 1_048_576.0)
+        }
+    };
+    println!(
+        "Hayt Storage Cleanup ({})",
+        if apply { "applied" } else { "dry-run" }
+    );
+    println!("  wine/fex build:  {}", fmt_mb(inv.wine_build_bytes));
+    println!("  cargo build:     {}", fmt_mb(inv.cargo_build_bytes));
+    println!("  total build:     {}", fmt_mb(build_bytes));
+    println!("  optional wine:   {}", fmt_mb(inv.wine_runtime_bytes));
+    if apply {
+        println!("  freed:           {}", fmt_mb(freed_bytes));
+    } else if build_bytes > 0 {
+        println!("  run `hayt clean --apply` to remove one-time build files (preserves runtimes, saves, and caches)");
+    }
+    for e in &errors {
+        eprintln!("hayt clean error: {e}");
+    }
+    Ok(if errors.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }

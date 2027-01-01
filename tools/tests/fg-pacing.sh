@@ -221,6 +221,69 @@ static void run_vrr_composited_switch_scenario(void)
            shift_cleared_at, recovered_at);
 }
 
+static void run_fps_cap_scenario(double least, double fine, double native_fps, double cap_fps, int most, double want_min_avg, double want_max_avg, const char *label)
+{
+    FGPlan s = {
+        .least = least,
+        .fine = fine,
+        .limit = 1.0 / native_fps,
+        .cap = 1.0 / cap_fps,
+        .own = 1,
+        .any = 1,
+        .most = most,
+    };
+    double t = 10.0;
+    double dt = 1.0 / native_fps;
+    int sum_made = 0;
+    int measured = 0;
+    int max_made = 0;
+
+    for (int i = 0; i < 140; i++) {
+        double called = t;
+        int ask = plan_many(&s, called);
+        FGPair p = { .many = ask };
+        int planned = plan_pair(&s, &p, called, 0.0, 0, i == 0);
+        p.given = called + 0.002;
+        p.begun = called + 0.003;
+        p.ready = called + 0.010;
+        plan_done(&s, &p);
+
+        if (planned && p.row) {
+            for (int k = 0; k < p.n; k++) {
+                p.got[k] = p.ready;
+                p.was[k] = p.at[k];
+            }
+            p.got[PLAN_MOST] = p.ready;
+            p.shown_real = p.real;
+            p.shown_made = p.n ? p.was[0] : p.real;
+            if (i >= 60) {
+                sum_made += p.n;
+                if (p.n > max_made) max_made = p.n;
+                measured++;
+            }
+        } else if (planned) {
+            p.got[0] = p.ready;
+            p.shown_made = p.made;
+            p.shown_real = p.real;
+            if (i >= 60) {
+                sum_made += 1;
+                if (max_made < 1) max_made = 1;
+                measured++;
+            }
+        } else {
+            p.shown_made = called + 0.012;
+            p.shown_real = fmax(s.seen + least, called + 0.016);
+        }
+        plan_shown(&s, &p);
+        t += dt;
+    }
+
+    assert(measured > 0);
+    double avg = (double)sum_made / (double)measured;
+    assert(avg >= want_min_avg && avg <= want_max_avg);
+    printf("fg-pacing: %s -> avg_made=%.2f max_made=%d ok\n", label, avg, max_made);
+}
+
 int main(void)
 {
     // 60 Hz fixed: 30 fps (2x), 40 fps (no multi-frame pileup).
@@ -242,6 +305,11 @@ int main(void)
     run_ane_jitter_scenario();
     // 240 Hz VRR composited (+1 vblank shift) <-> Direct-to-Display VRR recovery.
     run_vrr_composited_switch_scenario();
+
+    // Displayed FPS cap + native frame-rate limit coordination on 120 Hz ProMotion.
+    run_fps_cap_scenario(1.0 / 120.0, 1.0 / 240.0, 30.0, 60.0, 3, 0.99, 1.01, "120Hz cap=60 limit=30 most=3 (stays 2x)");
+    run_fps_cap_scenario(1.0 / 120.0, 1.0 / 240.0, 30.0, 90.0, 3, 1.99, 2.01, "120Hz cap=90 limit=30 most=3 (stays 3x)");
+    run_fps_cap_scenario(1.0 / 120.0, 1.0 / 240.0, 40.0, 120.0, 2, 1.90, 2.05, "120Hz cap=120 limit=40 most=2 (steady 3x)");
     puts("fg-pacing: PASS");
     return 0;
 }

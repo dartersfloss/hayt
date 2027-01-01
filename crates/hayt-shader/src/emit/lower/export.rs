@@ -242,6 +242,16 @@ impl<'a> Lower<'a> {
                 channel.3 = self.s.m.bin(c, Bin::Mul, channel.3, scale);
             }
         }
+        if mesh && !primitive && self.x.mac.mesh_pull {
+            let mut vertex = Vec::with_capacity(ready.len());
+            for (id, col, suffix, x) in ready {
+                let bits = if suffix == ".f32" { self.as_int(x) } else { x };
+                vertex.push((id, col, bits));
+            }
+            self.pull_vertex(&vertex);
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         for (id, col, suffix, x) in ready {
             let mut args = vec![
                 self.s.m.i32(id as u32),
@@ -276,13 +286,26 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let z = self.s.m.i32(0);
         let culled = self.s.m.cmp(c, pred::SLT, x, z);
-        let mut args = vec![self.mesh_thread()];
+        let mut raw_idx = Vec::with_capacity(3);
         for k in 0..3 {
             let (shift, mask) = (self.s.m.i32(10 * k), self.s.m.i32(0x1FF));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
-            args.push(self.s.m.select(c, culled, z, i));
+            raw_idx.push(self.s.m.select(c, culled, z, i));
         }
+        if self.x.mac.mesh_pull {
+            let (_, _, _, first) = self.pull_base();
+            let c = self.cur;
+            let mut indices = [first; 3];
+            for (k, slot) in indices.iter_mut().enumerate() {
+                *slot = self.s.m.bin(c, Bin::Add, first, raw_idx[k]);
+            }
+            self.pull_indices(indices);
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
+        let mut args = vec![self.mesh_thread()];
+        args.extend(raw_idx);
         let void = self.s.t.void;
         self.s
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
