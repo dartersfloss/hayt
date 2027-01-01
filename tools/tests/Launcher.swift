@@ -991,8 +991,8 @@ struct LauncherTests {
         var mpSet = Settings(exe: exe.path, folder: temp.path)
         let mpKeys = [
             "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN",
-            "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_AB",
-            "HAYT_METAL_MESH_PULL_MB",
+            "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD",
+            "HAYT_METAL_MESH_PULL_AB", "HAYT_METAL_MESH_PULL_MB",
         ]
         let baseEnv = mpSet.environment
         for k in mpKeys {
@@ -1005,7 +1005,8 @@ struct LauncherTests {
         let mpOnEnv = mpSet.environment
         precondition(mpOnEnv["HAYT_METAL_MESH_PULL"] == "all")
         precondition(mpOnEnv["HAYT_METAL_MESH_PULL_MORE"] == "clip,linked")
-        precondition(mpOnEnv["HAYT_METAL_PULL_LEAN"] == "reads")
+        precondition(mpOnEnv["HAYT_METAL_PULL_LEAN"] == "reads,f16")
+        precondition(mpOnEnv["HAYT_METAL_PULL_ONCE"] == "1")
         precondition(mpOnEnv["HAYT_METAL_PULL_ONE_ENC"] == "1")
         precondition(mpOnEnv["HAYT_METAL_MESH_PULL_AHEAD"] == "1")
 
@@ -1014,7 +1015,8 @@ struct LauncherTests {
         let mp256Env = mpSet.environment
         precondition(mp256Env["HAYT_METAL_MESH_PULL"] == "all")
         precondition(mp256Env["HAYT_METAL_MESH_PULL_MORE"] == "clip,linked")
-        precondition(mp256Env["HAYT_METAL_PULL_LEAN"] == "reads")
+        precondition(mp256Env["HAYT_METAL_PULL_LEAN"] == "reads,f16")
+        precondition(mp256Env["HAYT_METAL_PULL_ONCE"] == "1")
         precondition(mp256Env["HAYT_METAL_PULL_ONE_ENC"] == "1")
         precondition(mp256Env["HAYT_METAL_MESH_PULL_AHEAD"] == nil)
         precondition(mp256Env["HAYT_METAL_MESH_PULL_MB"] == "256")
@@ -1024,6 +1026,7 @@ struct LauncherTests {
         precondition(mpSafeEnv["HAYT_METAL_MESH_PULL"] == "all")
         precondition(mpSafeEnv["HAYT_METAL_MESH_PULL_MORE"] == nil)
         precondition(mpSafeEnv["HAYT_METAL_PULL_LEAN"] == "reads")
+        precondition(mpSafeEnv["HAYT_METAL_PULL_ONCE"] == nil)
         precondition(mpSafeEnv["HAYT_METAL_PULL_ONE_ENC"] == "1")
         precondition(mpSafeEnv["HAYT_METAL_MESH_PULL_AHEAD"] == nil)
         precondition(mpSafeEnv["HAYT_METAL_MESH_PULL_MB"] == nil)
@@ -1032,7 +1035,8 @@ struct LauncherTests {
         let mpDepthEnv = mpSet.environment
         precondition(mpDepthEnv["HAYT_METAL_MESH_PULL"] == "depth")
         precondition(mpDepthEnv["HAYT_METAL_MESH_PULL_MORE"] == nil)
-        precondition(mpDepthEnv["HAYT_METAL_PULL_LEAN"] == "reads")
+        precondition(mpDepthEnv["HAYT_METAL_PULL_LEAN"] == "reads,f16")
+        precondition(mpDepthEnv["HAYT_METAL_PULL_ONCE"] == "1")
         precondition(mpDepthEnv["HAYT_METAL_PULL_ONE_ENC"] == "1")
         precondition(mpDepthEnv["HAYT_METAL_MESH_PULL_AHEAD"] == nil)
         precondition(mpDepthEnv["HAYT_METAL_MESH_PULL_MB"] == nil)
@@ -1043,14 +1047,17 @@ struct LauncherTests {
         // Explicit extra overrides take precedence over companion defaults.
         mpSet.extra["HAYT_METAL_PULL_ONE_ENC"] = "0"
         mpSet.extra["HAYT_METAL_MESH_PULL_AHEAD"] = "0"
+        mpSet.extra["HAYT_METAL_PULL_ONCE"] = "0"
         mpSet.extra["HAYT_METAL_MESH_PULL_MB"] = "256"
         let mpOverrideEnv = mpSet.environment
         precondition(mpOverrideEnv["HAYT_METAL_PULL_ONE_ENC"] == "0")
         precondition(mpOverrideEnv["HAYT_METAL_MESH_PULL_AHEAD"] == "0")
+        precondition(mpOverrideEnv["HAYT_METAL_PULL_ONCE"] == "0")
         precondition(mpOverrideEnv["HAYT_METAL_MESH_PULL_MB"] == "256")
 
         mpSet.extra.removeValue(forKey: "HAYT_METAL_PULL_ONE_ENC")
         mpSet.extra.removeValue(forKey: "HAYT_METAL_MESH_PULL_AHEAD")
+        mpSet.extra.removeValue(forKey: "HAYT_METAL_PULL_ONCE")
         mpSet.extra.removeValue(forKey: "HAYT_METAL_MESH_PULL_MB")
         mpSet.setMeshPullTestEnabled(false)
         precondition(!mpSet.isMeshPullEnabled && mpSet.meshPullMode == nil)
@@ -1259,7 +1266,7 @@ struct LauncherTests {
         expSet.disableAllExperiments()
         precondition(!expSet.anyExperimentActive && expSet.activeExperimentTags.isEmpty)
         let expOffEnv = expSet.environment
-        for k in ["HAYT_MTL4_RT_LANE", "HAYT_FIRST_LEVEL", "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_BOUNDS", "HAYT_METAL_NULL_GUARD", "HAYT_NATIVE_F16", "HAYT_AGX_FAST_VALU", "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "HAYT_MTL4_CLAMP_BARRIER", "HAYT_METAL_NATIVE_LOD_BIAS", "HAYT_DIRECT_TEXTURES", "HAYT_METAL_TARGET_EVICT_ANY", "HAYT_NOFENCE", "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
+        for k in ["HAYT_MTL4_RT_LANE", "HAYT_FIRST_LEVEL", "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_BOUNDS", "HAYT_METAL_NULL_GUARD", "HAYT_NATIVE_F16", "HAYT_AGX_FAST_VALU", "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "HAYT_MTL4_CLAMP_BARRIER", "HAYT_METAL_NATIVE_LOD_BIAS", "HAYT_DIRECT_TEXTURES", "HAYT_METAL_TARGET_EVICT_ANY", "HAYT_NOFENCE", "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
             precondition(expOffEnv[k] == nil, "experiment key \(k) leaked after disableAllExperiments()")
         }
 

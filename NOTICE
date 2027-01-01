@@ -100,12 +100,15 @@ Adapted code
   32-shader volumetric-light compute list, adapted from earlier
   GPL-3.0-or-later compatibility-layer projects (including ZverDVD and
   MarvinCdr/WinMac_M1_M2) for Hayt's Direct-AIR 2.7 backend.
-- crates/hayt-shader/src/emit/lower/mesh.rs, crates/hayt-gpu/src/pipeline/,
-  crates/hayt-gpu/src/list/metal.rs, and bridge/metal/mesh-pull.h: opt-in
-  compute mesh-pull pipeline (`HAYT_METAL_MESH_PULL`, scratch ring, GPU prep
-  kernel, pass-lookahead compute hoisting, paired pixel-read channel pruning,
-  and live A/B toggle) adapted from ZverDVD
-  (https://github.com/Animacustoms/ZverDVD, GPL-3.0-or-later) and
+- crates/hayt-shader/src/emit/lower/mesh.rs,
+  crates/hayt-shader/src/emit/lower/pull_once.rs,
+  crates/hayt-gpu/src/pipeline/, crates/hayt-gpu/src/list/metal.rs, and
+  bridge/metal/mesh-pull.h: opt-in compute mesh-pull pipeline
+  (`HAYT_METAL_MESH_PULL`, scratch ring, GPU prep kernel, pass-lookahead
+  compute hoisting, paired pixel-read channel pruning, packed 16-bit float
+  vertex attributes via `HAYT_METAL_PULL_LEAN=f16`, single-write primitive
+  emission via `HAYT_METAL_PULL_ONCE=1`, and live A/B toggle) adapted from
+  ZverDVD (https://github.com/Animacustoms/ZverDVD, GPL-3.0-or-later) and
   WinMac_M1_M2 (https://github.com/MarvinCdr/WinMac_M1_M2, GPL-3.0-or-later),
   re-implemented natively for Hayt's Direct-AIR 2.7 compiler and Metal 3/4
   bridge.

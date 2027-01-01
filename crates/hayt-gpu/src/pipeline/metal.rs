@@ -1658,7 +1658,8 @@ impl PullPipeline {
             Some(_orig_ps) if !is_linked => Some(base.stages.get(1)?.0.clone()),
             Some(orig_ps) => Some(unlinked_pixel(orig_ps, &base.stages.get(1)?.0, &targets, &ms_dxil)?),
         };
-        let keep = if super::pull_lean_reads() {
+        let (lean_reads, lean_f16) = super::pull_lean();
+        let mut keep = if lean_reads {
             let frag_dxil = frag_shader.as_ref().and_then(|s| s.dxil());
             match hayt_shader::emit::pull_keep(&ms_dxil, frag_dxil.as_deref()) {
                 hayt_shader::emit::PullKept::Lean(k) => Some(k),
@@ -1671,6 +1672,16 @@ impl PullPipeline {
         } else {
             None
         };
+        if lean_f16 {
+            let base = keep.or_else(|| hayt_shader::emit::pull_keep_all(&ms_dxil));
+            if let Some(mut k) = base
+                && let Some(raw) = ms.raw_container()
+                && hayt_shader::emit::pull_packs(&raw, &k)
+            {
+                k.half = true;
+                keep = Some(k);
+            }
+        }
         let pulled = super::translate_pull(ms, keep)?;
         let cs_tr = pulled.compute.translated()?;
         let cs_dxil = pulled.compute.dxil()?;

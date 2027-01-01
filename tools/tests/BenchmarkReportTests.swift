@@ -502,6 +502,24 @@ struct BenchmarkReportTests {
         precondition(iq("body")?.contains("Compute Mesh-Pull:") == true, "missing Compute Mesh-Pull line in issue body")
         precondition(iq("body")?.contains("/Users/") == false, "user path leaked in issue body")
 
+        // 13b. Mesh-pull reads,f16 and once=1 scraping
+        let f16Log = mpLog.replacingOccurrences(
+            of: "lean_reads=true clip=true linked=true",
+            with: "lean_reads=true lean_f16=true once=true clip=true linked=true"
+        )
+        let f16Parsed = BenchmarkReport.parse(
+            logText: f16Log,
+            telemetry: sampleTelemetry(),
+            hardware: m1Hardware,
+            build: sampleBuild(),
+            benchmarkModeLaunch: true
+        )
+        guard case .ready(let f16Report) = f16Parsed, let f16Mp = f16Report.meshPull else {
+            fatalError("expected .ready f16 mesh-pull report")
+        }
+        precondition(f16Mp.leanReads == true && f16Mp.leanF16 == true && f16Mp.once == true)
+        precondition(f16Report.markdown.contains("lean=reads,f16, once=1"), "unexpected f16 markdown: \(f16Report.markdown)")
+
         // 14. Combined multi-experiment scraping & sanitized experimentIssueURL
         let multiExpLog = [
             "hayt-run: profile=default intent=11111111 effective=22222222 | console=series-x out=2560x1440 up=fsr4/58% rays=1 fg=0 hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=3 fallbacks=0 warnings=0",

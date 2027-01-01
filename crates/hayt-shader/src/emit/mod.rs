@@ -1213,8 +1213,11 @@ pub struct Options {
     /// lowered compute + vertex-pull pair. Keys the shader cache.
     pub mesh_pull_clip: bool,
     /// With [`Options::mesh_pull`]: retain only the listed arbitrary vertex
-    /// output channels in [`PULL_RING`] (`HAYT_METAL_PULL_LEAN=reads`).
+    /// output channels in [`PULL_RING`] (`HAYT_METAL_PULL_LEAN=reads,f16`).
     pub pull_keep: Option<PullKeep>,
+    /// With [`Options::mesh_pull`]: emit each thread's primitive indices once
+    /// after its last reachable export (`HAYT_METAL_PULL_ONCE=1`). Keys the shader cache.
+    pub mesh_pull_once: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1371,11 +1374,14 @@ pub fn mesh_pullable_with(dxil: &[u8], clip: bool) -> bool {
         )
 }
 
-/// Per-output kept channel spans for `HAYT_METAL_PULL_LEAN=reads`.
+/// Per-output kept channel spans for `HAYT_METAL_PULL_LEAN=reads,f16`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PullKeep {
     pub count: u8,
     pub masks: [u8; 32],
+    /// When true, console 16-bit float arbitrary outputs stay packed two per
+    /// 32-bit dword in [`PULL_RING`] and are widened by the vertex-pull shader.
+    pub half: bool,
 }
 
 /// Result of analyzing a paired pixel shader against a mesh-pull vertex program.
@@ -1448,6 +1454,7 @@ pub fn pull_keep(vertex: &[u8], pixel: Option<&[u8]>) -> PullKept {
     let mut keep = PullKeep {
         count: outputs.len() as u8,
         masks: [0; 32],
+        half: false,
     };
     let mut less = false;
     for (k, e) in outputs.iter().enumerate() {
@@ -1468,6 +1475,42 @@ pub fn pull_keep(vertex: &[u8], pixel: Option<&[u8]>) -> PullKept {
     } else {
         PullKept::Whole
     }
+}
+
+/// Returns a [`PullKeep`] retaining every channel of every vertex output in
+/// `vertex` (`half: false`), so `HAYT_METAL_PULL_LEAN=f16` can pack 16-bit
+/// outputs without pruning unread channels.
+pub fn pull_keep_all(vertex: &[u8]) -> Option<PullKeep> {
+    let outputs = Container::parse(vertex)
+        .ok()
+        .and_then(|c| signature(c.part(FourCC::OSG1)?.data).ok())?;
+    let count = u8::try_from(outputs.len()).ok().filter(|&n| n <= 32)?;
+    let mut masks = [0u8; 32];
+    for (k, e) in outputs.iter().enumerate() {
+        masks[k] = lower::mesh::all_channels(e);
+    }
+    Some(PullKeep {
+        count,
+        masks,
+        half: false,
+    })
+}
+
+/// Returns whether the raw console mesh container `raw_container` has at least
+/// one kept 16-bit float output that `PullKeep { half: true, ..*keep }` packs.
+/// Shaders with none stay on `half: false` so they share the `reads` cache key.
+pub fn pull_packs(raw_container: &[u8], keep: &PullKeep) -> bool {
+    let Some(outputs) = Container::parse(raw_container)
+        .ok()
+        .and_then(|c| signature(c.part(FourCC::OSG1)?.data).ok())
+    else {
+        return false;
+    };
+    let half = PullKeep { half: true, ..*keep };
+    lower::mesh::pull_places(&outputs, Some(&half))
+        .0
+        .iter()
+        .any(|p| p.is_some_and(|p| p.packed))
 }
 
 struct Prepared<'a> {
@@ -2153,6 +2196,7 @@ fn emit_form_with_fused(
             mesh_pull: options.mesh_pull,
             mesh_pull_clip: options.mesh_pull_clip,
             pull_keep: options.pull_keep,
+            mesh_pull_once: options.mesh_pull_once,
         },
     };
     let mut killed: Option<(structure::Structured, resource::Resources)> = None;

@@ -406,6 +406,8 @@ struct BenchmarkReport: Equatable {
         var totalDropped: Int
         var windows: Int
         var leanReads: Bool? = nil
+        var leanF16: Bool? = nil
+        var once: Bool? = nil
         var clip: Bool? = nil
         var linked: Bool? = nil
         var oneEnc: Bool? = nil
@@ -795,6 +797,8 @@ struct BenchmarkReport: Equatable {
         var pullDropped = 0
         var pullWindows = 0
         var pullLeanReads: Bool?
+        var pullLeanF16: Bool?
+        var pullOnce: Bool?
         var pullClip: Bool?
         var pullLinked: Bool?
         var pullOneEnc: Bool?
@@ -888,6 +892,8 @@ struct BenchmarkReport: Equatable {
                         if !cleanedMode.isEmpty { pullMode = cleanedMode }
                     }
                     if let b = parseBoolFlag(pkv["lean_reads"]) { pullLeanReads = b }
+                    if let b = parseBoolFlag(pkv["lean_f16"]) { pullLeanF16 = b }
+                    if let b = parseBoolFlag(pkv["once"]) { pullOnce = b }
                     if let b = parseBoolFlag(pkv["clip"]) { pullClip = b }
                     if let b = parseBoolFlag(pkv["linked"]) { pullLinked = b }
                 } else if let m = meshPullRingRegex.firstMatch(in: line, range: range),
@@ -1061,6 +1067,8 @@ struct BenchmarkReport: Equatable {
                 totalDropped: pullDropped,
                 windows: pullWindows,
                 leanReads: pullLeanReads,
+                leanF16: pullLeanF16,
+                once: pullOnce,
                 clip: pullClip,
                 linked: pullLinked,
                 oneEnc: pullOneEnc,
@@ -1237,8 +1245,15 @@ struct BenchmarkReport: Equatable {
             } else if mp.clip == false && mp.linked == false {
                 parts.append("more=off")
             }
-            if mp.leanReads == true {
+            if mp.leanReads == true && mp.leanF16 == true {
+                parts.append("lean=reads,f16")
+            } else if mp.leanReads == true {
                 parts.append("lean=reads")
+            } else if mp.leanF16 == true {
+                parts.append("lean=f16")
+            }
+            if mp.once == true {
+                parts.append("once=1")
             }
             if mp.oneEnc == true {
                 parts.append("one_enc=1")

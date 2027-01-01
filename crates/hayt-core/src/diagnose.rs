@@ -1556,11 +1556,15 @@ pub fn analyze_session(
         };
         let mp = resolved.get("HAYT_METAL_MESH_PULL").trim().to_ascii_lowercase();
         let pull_ahead_active = resolved.get("HAYT_METAL_MESH_PULL_AHEAD").trim() == "1";
+        let pull_once_active = resolved.get("HAYT_METAL_PULL_ONCE").trim() == "1";
         if matches!(mp.as_str(), "1" | "all" | "depth") {
             names.push("Faster 3D geometry (Mesh-Pull)");
             rollbacks.insert("HAYT_METAL_MESH_PULL".to_owned(), "0".to_owned());
             if pull_ahead_active {
                 rollbacks.insert("HAYT_METAL_MESH_PULL_AHEAD".to_owned(), "0".to_owned());
+            }
+            if pull_once_active {
+                rollbacks.insert("HAYT_METAL_PULL_ONCE".to_owned(), "0".to_owned());
             }
             rebuilds = true;
         }
@@ -1650,6 +1654,9 @@ pub fn analyze_session(
         ov.insert("HAYT_METAL_MESH_PULL".to_owned(), "0".to_owned());
         if resolved.get("HAYT_METAL_MESH_PULL_AHEAD").trim() == "1" {
             ov.insert("HAYT_METAL_MESH_PULL_AHEAD".to_owned(), "0".to_owned());
+        }
+        if resolved.get("HAYT_METAL_PULL_ONCE").trim() == "1" {
+            ov.insert("HAYT_METAL_PULL_ONCE".to_owned(), "0".to_owned());
         }
         push_pinpointed(TroubleshootCandidate {
             id: "disable-mesh-pull".to_owned(),

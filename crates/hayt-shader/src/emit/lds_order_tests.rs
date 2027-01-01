@@ -71,6 +71,7 @@ const ORDER: Mac = Mac {
     mesh_pull: false,
     mesh_pull_clip: false,
     pull_keep: None,
+    mesh_pull_once: false,
 };
 
 /// `v_mov_b32 v<dst>, <k>`.

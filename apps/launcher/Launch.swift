@@ -1257,6 +1257,20 @@ struct Settings: Codable {
             case .lowRAM, .safeFull, .depthOnly: false
             }
         }
+
+        var leanMode: String {
+            switch self {
+            case .full, .lowRAM, .depthOnly: "reads,f16"
+            case .safeFull: "reads"
+            }
+        }
+
+        var pullOnce: Bool {
+            switch self {
+            case .full, .lowRAM, .depthOnly: true
+            case .safeFull: false
+            }
+        }
     }
 
     var meshPullStep: MeshPullStep? {
@@ -1576,7 +1590,7 @@ struct Settings: Codable {
         for exp in ExperimentID.allCases {
             setExperiment(exp, enabled: false)
         }
-        for key in ["HAYT_METAL_NULL_GUARD", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
+        for key in ["HAYT_METAL_NULL_GUARD", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
             values.removeValue(forKey: key)
             extra.removeValue(forKey: key)
         }
@@ -1826,7 +1840,10 @@ struct Settings: Codable {
                 result["HAYT_METAL_MESH_PULL_MORE"] = more
             }
             if (result["HAYT_METAL_PULL_LEAN"] ?? "").isEmpty {
-                result["HAYT_METAL_PULL_LEAN"] = "reads"
+                result["HAYT_METAL_PULL_LEAN"] = step?.leanMode ?? "reads,f16"
+            }
+            if step?.pullOnce == true, (result["HAYT_METAL_PULL_ONCE"] ?? "").isEmpty {
+                result["HAYT_METAL_PULL_ONCE"] = "1"
             }
             if (result["HAYT_METAL_PULL_ONE_ENC"] ?? "").isEmpty {
                 result["HAYT_METAL_PULL_ONE_ENC"] = "1"
