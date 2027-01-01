@@ -106,6 +106,22 @@ int main(void)
         int level = hud_read_thermal_level();
         check(level >= 0 && level <= 4, "live hud_read_thermal_level() in [0, 4]");
 
+        // 2a. Verify Row 1 FPS, presented ms, and muted base-FPS formatting
+        {
+            char f[16], m[16], r[16];
+            hud_format_primary_metrics(f, sizeof(f), m, sizeof(m), r, sizeof(r), -1.0, -1.0);
+            check(strcmp(f, "--.-") == 0 && strcmp(m, "--.-") == 0 && r[0] == '\0', "startup placeholder metrics");
+
+            hud_format_primary_metrics(f, sizeof(f), m, sizeof(m), r, sizeof(r), 38.8, -1.0);
+            check(strcmp(f, "38.8") == 0 && strcmp(m, "25.8") == 0 && r[0] == '\0', "native FPS and ms");
+
+            hud_format_primary_metrics(f, sizeof(f), m, sizeof(m), r, sizeof(r), 25.0, 50.0);
+            check(strcmp(f, "50.0") == 0 && strcmp(m, "20.0") == 0 && strcmp(r, "(25 real)") == 0, "FG 2x presented ms and base FPS");
+
+            hud_format_primary_metrics(f, sizeof(f), m, sizeof(m), r, sizeof(r), 29.8, 119.2);
+            check(strcmp(f, "119.2") == 0 && strcmp(m, "8.4") == 0 && strcmp(r, "(30 real)") == 0, "FG 4x presented ms and rounded base FPS");
+        }
+
         // 2b. Verify plain-language shader caching row formatting and big-batch ETA gating
         {
             char l[40], r[32];
@@ -148,8 +164,11 @@ int main(void)
         test_state("hud-normal", &s1);
 
         struct hud_state s2 = s1;
-        strcpy(s2.fps_str, "73.7");
-        strcpy(s2.ms_str, "27.1");
+        hud_format_primary_metrics(
+            s2.fps_str, sizeof(s2.fps_str),
+            s2.ms_str, sizeof(s2.ms_str),
+            s2.real_fps_str, sizeof(s2.real_fps_str),
+            36.9, 73.7);
         strcpy(s2.cpu_str, "58%");
         strcpy(s2.ram_str, "16.8 GB");
         s2.fg_active = 1;
