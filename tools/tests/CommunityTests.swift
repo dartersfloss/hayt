@@ -108,6 +108,9 @@ struct CommunityTests {
     }
 
     static func main() throws {
+        // The expectations below are those of an M3 or newer, where FSR 4 Lite is the default upscaler:
+        // say so, whatever chip the test runs on (a CI Mac is an older one).
+        Settings.fsrDefaultOnChip = true
         try fileTests()
         // The built-in sets mirror tools/community/seed.sql: ids unique, every switch shareable and shell-safe.
         precondition(!builtinConfigs.isEmpty, "built-in configs are missing")
@@ -131,6 +134,49 @@ struct CommunityTests {
         precondition(pasted == ["RAYS": "1", "HAYT_OUTPUT": "1280x720"], "pasted line: \(pasted)")
         precondition(!SwitchLine.safeValue("$(id)") && !SwitchLine.safeValue("a b") && !SwitchLine.safeValue("x'y"))
         precondition(SwitchLine.safeValue("0.5") && SwitchLine.safeValue("55%") && SwitchLine.safeValue("1920x1080"))
+
+        // Foreign-prefixed switch lines remap known shareable keys to HAYT_* and report unrecognized keys.
+        let foreignLine = """
+            export RAYS='0' ALT_AUDIO_CUSHION_MS='20' ALT_CROWD_DENSITY='0.3' ALT_DARK_EDGES='0'
+            ALT_DEPTH_OF_FIELD='0' ALT_DRAW_SCALE='0.3' ALT_DSTORAGE_BATCH='1'
+            ALT_FIDELITYFX_METALFX='temporal' ALT_FRAME_RATE='15' ALT_HEAT_HAZE='0'
+            ALT_METALFX_FG_PROJECT='0' ALT_METALFX_SHARPNESS='0' ALT_METAL_F16_RNE='1'
+            ALT_METAL_GOVERNOR='1' ALT_METAL_RETINA='0' ALT_METAL_SINGLE_CLAMP='1'
+            ALT_METAL_TEX_MIP_DROP='1' ALT_OUTPUT='1280x720' ALT_SET='16gb' ALT_SHADOW_26='1'
+            ALT_TRAFFIC_DENSITY='0.3' ALT_UPSCALER_MODE='44%' ALT_VIGNETTE='0' hayt run game.exe
+            """
+        let foreign = SwitchLine.parseDetailed(foreignLine)
+        precondition(foreign.switches.count == 22, "expected 22 switches, got \(foreign.switches.count): \(foreign.switches.keys.sorted())")
+        precondition(foreign.remapped.count == 21, "expected 21 remapped, got \(foreign.remapped.count): \(foreign.remapped)")
+        precondition(foreign.switches["RAYS"] == "0" && foreign.switches["HAYT_OUTPUT"] == "1280x720")
+        precondition(foreign.switches["HAYT_UPSCALER_MODE"] == "44%" && foreign.switches["HAYT_FRAME_RATE"] == "15")
+        precondition(foreign.switches["HAYT_METAL_TEX_MIP_DROP"] == "1" && foreign.switches["HAYT_DRAW_SCALE"] == "0.3")
+        precondition(foreign.remapped["ALT_OUTPUT"] == "HAYT_OUTPUT")
+        precondition(foreign.skipped == ["ALT_SET"], "expected [ALT_SET] skipped, got \(foreign.skipped)")
+
+        let raysRemap = SwitchLine.parseDetailed("ALT_RAYS='1'")
+        precondition(raysRemap.switches == ["RAYS": "1"] && raysRemap.remapped == ["ALT_RAYS": "RAYS"] && raysRemap.skipped.isEmpty)
+
+        // Two-word prefixes only remap multi-word suffixes to avoid accidental collisions.
+        let twoWord = SwitchLine.parseDetailed("MY_PORT_METAL_TEX_MIP_DROP='1' MY_PORT_OUTPUT='1280x720'")
+        precondition(twoWord.switches == ["HAYT_METAL_TEX_MIP_DROP": "1"], "unexpected two-word switches: \(twoWord.switches)")
+        precondition(twoWord.remapped == ["MY_PORT_METAL_TEX_MIP_DROP": "HAYT_METAL_TEX_MIP_DROP"])
+        precondition(twoWord.skipped == ["MY_PORT_OUTPUT"])
+
+        // System/toolchain env vars are never remapped into HAYT_*.
+        let sysVars = SwitchLine.parseDetailed("RUST_LOG=debug CARGO_PROFILE=release WINE_PREFIX=/tmp SSH_CONFIG=/etc/ssh")
+        precondition(sysVars.switches.isEmpty && sysVars.remapped.isEmpty)
+        precondition(sysVars.skipped == ["RUST_LOG", "CARGO_PROFILE", "WINE_PREFIX", "SSH_CONFIG"])
+
+        // Native HAYT_* always wins over foreign-prefixed equivalents regardless of order.
+        let nativeLast = SwitchLine.parseDetailed("ALT_OUTPUT='1280x720' HAYT_OUTPUT='1920x1080'")
+        let nativeFirst = SwitchLine.parseDetailed("HAYT_OUTPUT='1920x1080' ALT_OUTPUT='1280x720'")
+        precondition(nativeLast.switches == ["HAYT_OUTPUT": "1920x1080"] && nativeLast.remapped.isEmpty && nativeLast.skipped.isEmpty)
+        precondition(nativeFirst.switches == ["HAYT_OUTPUT": "1920x1080"] && nativeFirst.remapped.isEmpty && nativeFirst.skipped.isEmpty)
+
+        // Non-assignment tokens are ignored rather than reported as skipped.
+        let shellTokens = SwitchLine.parseDetailed("export HAYT_OUTPUT='1280x720' hayt run game.exe")
+        precondition(shellTokens.switches == ["HAYT_OUTPUT": "1280x720"] && shellTokens.skipped.isEmpty)
 
         // GPU families follow Apple's: M1 = 7, M2 = 8, M3/M4 = 9, M5 = 10.
         precondition(MacHardware.family(of: "M1 Max") == 7 && MacHardware.family(of: "M2") == 8)
@@ -213,18 +259,49 @@ struct CommunityTests {
         precondition(decoded.isNew(now: decoded.created!.addingTimeInterval(86400)))
         precondition(!decoded.isNew(now: decoded.created!.addingTimeInterval(5 * 86400)))
 
-        // Local folder/path switches (_DIR/_PATH) survive applying shared and saved configs (#640).
+        // Local folder/path switches (_DIR/_PATH) and HAYT_MODS survive applying shared and saved configs (#640).
         var withPaths = mine
         withPaths.extra["HAYT_DATA_DIR"] = "/opt/local/data"
         withPaths.extra["HAYT_SHADERS_DIR"] = "/opt/local/shaders"
+        withPaths.extra["HAYT_MODS"] = "1"
+        precondition(ConfigMapping.switches(from: withPaths)["HAYT_MODS"] == nil, "HAYT_MODS must not be exported in shared configs")
         let appliedPaths = ConfigMapping.apply(m5.switches, to: withPaths)
         precondition(appliedPaths.extra["HAYT_DATA_DIR"] == "/opt/local/data"
-                     && appliedPaths.extra["HAYT_SHADERS_DIR"] == "/opt/local/shaders",
-                     "shared config apply must keep local _DIR/_PATH switches")
+                     && appliedPaths.extra["HAYT_SHADERS_DIR"] == "/opt/local/shaders"
+                     && appliedPaths.extra["HAYT_MODS"] == "1",
+                     "shared config apply must keep local _DIR/_PATH switches and HAYT_MODS")
         let savedPaths = SavedConfig(name: "Saved", from: applied).apply(to: withPaths)
         precondition(savedPaths.extra["HAYT_DATA_DIR"] == "/opt/local/data"
-                     && savedPaths.extra["HAYT_SHADERS_DIR"] == "/opt/local/shaders",
-                     "saved config apply must keep local _DIR/_PATH switches")
+                     && savedPaths.extra["HAYT_SHADERS_DIR"] == "/opt/local/shaders"
+                     && savedPaths.extra["HAYT_MODS"] == "1",
+                     "saved config apply must keep local _DIR/_PATH switches and HAYT_MODS")
+
+        // Switch-line merge preserves existing graphics overrides, RT, controls, and HAYT_MODS.
+        var mergeBase = applied
+        mergeBase.values["HAYT_MOUSE_SENS"] = "2"
+        mergeBase.values[upscaler.id] = "fsr4-full"
+        mergeBase.extra["HAYT_MODS"] = "1"
+        let (mergedMovie, movieCount) = ConfigMapping.merge(["HAYT_SKIP_MOVIES": "log"], into: mergeBase)
+        precondition(movieCount == 1)
+        precondition(mergedMovie.values["HAYT_SKIP_MOVIES"] == "log")
+        precondition(mergedMovie.values["RAYS"] == "1" && mergedMovie.values["HAYT_OUTPUT"] == "1920x1080",
+                     "merge must preserve existing graphics overrides and RT")
+        precondition(mergedMovie.values["HAYT_MOUSE_SENS"] == "2" && mergedMovie.extra["HAYT_MODS"] == "1",
+                     "merge must preserve controls and HAYT_MODS")
+
+        let (mergedMods, modsCount) = ConfigMapping.merge(["HAYT_MODS": "1"], into: applied)
+        precondition(modsCount == 1 && mergedMods.extra["HAYT_MODS"] == "1" && mergedMods.values["RAYS"] == "1",
+                     "merging HAYT_MODS must enable mods without wiping graphics overrides")
+
+        let (mergedDefaultFsr, fsrCount) = ConfigMapping.merge(["HAYT_FSR4": "1", "HAYT_FSR4_MODE": "lite"], into: mergeBase)
+        precondition(fsrCount == 2 && mergedDefaultFsr.values[upscaler.id] == nil,
+                     "merging default fsr4-lite must clear previous fsr4-full override")
+
+        let (mergedIgnored, ignoredCount) = ConfigMapping.merge(["HAYT_PROMPTS": "xbox", "HAYT_GAME_DIR": "/tmp/evil"], into: mergeBase)
+        precondition(ignoredCount == 0
+                     && mergedIgnored.values == mergeBase.values
+                     && mergedIgnored.extra == mergeBase.extra,
+                     "merge must ignore personal controls and machine path switches")
 
         // Verify RunConfigBridge decodes live `hayt config --effective --format json` cleanly.
         let repoRoot = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
@@ -243,6 +320,34 @@ struct CommunityTests {
             precondition(!eff!.fallbacks.isEmpty, "macOS 26 fallback must be surfaced in UI banner")
             precondition(eff!.manifest.hasPrefix("hayt-run: profile=seriesx-1440p-rt"))
         }
+
+        // HAYT_METAL_RECT_VERTEX is accepted cleanly by SwitchLine.parseDetailed.
+        let rvParsed = SwitchLine.parseDetailed("HAYT_METAL_RECT_VERTEX='1'")
+        precondition(rvParsed.switches == ["HAYT_METAL_RECT_VERTEX": "1"] && rvParsed.skipped.isEmpty)
+
+        // HAYT_METAL_BOUNDS=nobounds_compute and HAYT_METAL_NULL_GUARD=1 are accepted cleanly by SwitchLine.parseDetailed.
+        let nbParsed = SwitchLine.parseDetailed("HAYT_METAL_BOUNDS='nobounds_compute' HAYT_METAL_NULL_GUARD='1'")
+        precondition(
+            nbParsed.switches == ["HAYT_METAL_BOUNDS": "nobounds_compute", "HAYT_METAL_NULL_GUARD": "1"]
+                && nbParsed.skipped.isEmpty
+        )
+
+        // HAYT_NOFENCE is accepted cleanly by SwitchLine.parseDetailed.
+        let nfParsed = SwitchLine.parseDetailed("HAYT_NOFENCE='1'")
+        precondition(nfParsed.switches == ["HAYT_NOFENCE": "1"] && nfParsed.skipped.isEmpty)
+
+        // Mesh-pull switches are recognized directly and remapped from foreign prefixes.
+        let mpParsed = SwitchLine.parseDetailed("HAYT_METAL_MESH_PULL=all HAYT_METAL_PULL_LEAN=reads")
+        precondition(mpParsed.switches["HAYT_METAL_MESH_PULL"] == "all")
+        precondition(mpParsed.switches["HAYT_METAL_PULL_LEAN"] == "reads")
+        precondition(mpParsed.skipped.isEmpty, "unexpected skipped keys: \(mpParsed.skipped)")
+        let mpRemapped = SwitchLine.parseDetailed("OTHER_METAL_MESH_PULL=all")
+        precondition(mpRemapped.switches["HAYT_METAL_MESH_PULL"] == "all")
+        precondition(mpRemapped.remapped["OTHER_METAL_MESH_PULL"] == "HAYT_METAL_MESH_PULL")
+
+        // HAYT_MTL4_RT_LANE is accepted cleanly by SwitchLine.parseDetailed.
+        let rtLaneParsed = SwitchLine.parseDetailed("HAYT_MTL4_RT_LANE='1'")
+        precondition(rtLaneParsed.switches == ["HAYT_MTL4_RT_LANE": "1"] && rtLaneParsed.skipped.isEmpty)
 
         print("Community tests passed")
     }

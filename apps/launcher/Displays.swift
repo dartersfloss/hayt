@@ -15,4 +15,14 @@ enum Displays {
             return ConnectedDisplay(uuid: text.uppercased(), name: screen.localizedName, builtin: CGDisplayIsBuiltin(id) != 0)
         }
     }
+
+    /// True when any connected screen reports EDR (HDR) headroom above SDR 1.0.
+    static var hasHDRDisplay: Bool {
+        NSScreen.screens.contains { $0.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0 }
+    }
+
+    /// Highest refresh rate (Hz) reported across connected displays.
+    static var maxDisplayHz: Int {
+        NSScreen.screens.map(\.maximumFramesPerSecond).max() ?? 60
+    }
 }

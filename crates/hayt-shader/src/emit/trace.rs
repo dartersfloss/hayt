@@ -106,12 +106,17 @@ fn put(out: &mut Vec<u8>, data: &[u8]) {
 macro_rules! options {
     ($($flag:ident),+ $(,)?) => {
         fn write_options(out: &mut Vec<u8>, opts: Options) {
-            let Options { $($flag,)+ bvh_branch, join_reads, shader_clean, frame_seconds_at, reflection_limit } = opts;
+            let Options { $($flag,)+ bvh_branch, join_reads, shader_clean, frame_seconds_at, reflection_limit, pull_keep } = opts;
             out.extend([$($flag as u8,)+ bvh_branch, join_reads]);
             out.extend(shader_clean.to_le_bytes());
             for value in [frame_seconds_at, reflection_limit] {
                 out.push(value.is_some() as u8);
                 if let Some(n) = value { out.extend(n.to_le_bytes()); }
+            }
+            out.push(pull_keep.is_some() as u8);
+            if let Some(keep) = pull_keep {
+                out.push(keep.count);
+                out.extend_from_slice(&keep.masks);
             }
         }
         fn read_options(r: &mut Reader<'_>) -> Option<Options> {
@@ -122,6 +127,16 @@ macro_rules! options {
                 shader_clean: r.word()?,
                 frame_seconds_at: r.optional()?,
                 reflection_limit: r.optional()?,
+                pull_keep: if r.flag()? {
+                    let count = r.byte()?;
+                    let mut masks = [0u8; 32];
+                    for slot in &mut masks {
+                        *slot = r.byte()?;
+                    }
+                    Some(emit::PullKeep { count, masks })
+                } else {
+                    None
+                },
             })
         }
     }
@@ -164,6 +179,8 @@ options! {
     meet_together,
     first_lane,
     typed_fuse,
+    rect_vertices,
+    own_reads,
     thread_counts,
     halves_whole_wave,
     halves_whole_wave_no_lds,
@@ -183,6 +200,7 @@ options! {
     agx_fast_valu,
     air_direct,
     air_bounds_check,
+    air_bounds_graphics_only,
     native_atomics,
     hair_order,
     dual_source,
@@ -190,6 +208,8 @@ options! {
     no_write_marks,
     host_read_marks,
     read_marks_verify,
+    mesh_pull,
+    mesh_pull_clip,
 }
 
 // These inputs are latched in the compiler. Reject a mismatch before translating.

@@ -928,6 +928,101 @@ class BenchReportTests(unittest.TestCase):
             self.assertIn("measured /", q["stability"])
             self.assertIn("Frame Generation OFF", q["fg_mode"])
 
+    def test_standalone_warm_cache_scales_skipped_draws_by_windows(self) -> None:
+        def _run_with_skipped(per_window: int) -> dict[str, object]:
+            with tempfile.TemporaryDirectory(prefix="hayt-report-warm-") as td:
+                log = Path(td) / "hayt.log"
+                lines = [
+                    "hayt-run: profile=default intent=aaaa1111 effective=bbbb2222 | console=series-s out=1920x1080 up=metalfx/balanced rays=0 fg=0 hdr=0 | host=apple7/32g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                    "hayt_metal: shader cache /tmp/cache (compiler=metal4, 119 shards read, req_tpg=1)",
+                    "2026-12-28T06:00:01.000Z INFO shaders from the cache and translated so far hits=3600 misses=1",
+                ]
+                for i in range(52):
+                    lines.append(
+                        _synthetic_summary(
+                            5 + i * 5,
+                            12.0,
+                            83.3,
+                            80.0,
+                            skipped=per_window,
+                        )
+                    )
+                log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                return report_bench.generate_report(
+                    log,
+                    chip_override="Apple M1 Max",
+                    ram_gb_override=32,
+                    sha_override="abcdef0",
+                    dirty_override=False,
+                )
+
+        warm_res = _run_with_skipped(5)
+        self.assertEqual(warm_res["overall"]["windows"], 40)
+        self.assertEqual(warm_res["overall"]["skipped_draws"], 200)
+        self.assertTrue(warm_res["warm_cache"])
+
+        cold_res = _run_with_skipped(10)
+        self.assertEqual(cold_res["overall"]["windows"], 40)
+        self.assertEqual(cold_res["overall"]["skipped_draws"], 400)
+        self.assertFalse(cold_res["warm_cache"])
+        self.assertIn("flight_skipped_draws=400>240", cold_res["cache"]["cold_reasons"])
+
+    def test_metal3_pipeline_archives_read_marks_warm_cache(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-bench-m3-") as td:
+            run_dir = Path(td)
+            markers = [
+                {"event": "pass", "name": "1", "qpc_ticks": 1000, "qpc_hz": 1000, "wall_utc": "2026-12-23T01:00:00Z"},
+                {"event": "phase", "name": "flight", "qpc_ticks": 2000, "qpc_hz": 1000, "wall_utc": "2026-12-23T01:00:00Z"},
+                {"event": "finish", "name": "flyover", "qpc_ticks": 22000, "qpc_hz": 1000, "wall_utc": "2026-12-23T01:00:20Z"},
+            ]
+            (run_dir / "phase-markers.json").write_text(json.dumps(markers), encoding="utf-8")
+            log_lines = [
+                f"2026-12-23T00:59:55Z INFO {SAMPLE_MANIFEST_A}",
+                "2026-12-23T00:59:56Z hayt_metal: shader cache /tmp/cache (compiler=metal3, 42 pipeline archives read)",
+                "2026-12-23T00:59:58Z INFO shaders from the cache and translated so far hits=3000 misses=1",
+                "2026-12-23T01:00:08Z INFO metal frame summary frame=300 fps=22.0 frame_ms=45.4 gpu_ms=40.0 upload_ms=0.4 present_ms=0.2 worst_ms=50 hitches=0 gpu_errors=0 skipped=0",
+                "2026-12-23T01:00:14Z INFO metal frame summary frame=500 fps=22.5 frame_ms=44.4 gpu_ms=39.5 upload_ms=0.3 present_ms=0.2 worst_ms=49 hitches=0 gpu_errors=0 skipped=0",
+            ]
+            (run_dir / "hayt.log").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+            res = score_log.score_run(run_dir)
+            self.assertEqual(res["cache"]["compiler"], "metal3")
+            self.assertEqual(res["cache"]["shards_read"], 42)
+            self.assertTrue(res["cache"]["warm"], res["cache"])
+
+        def _standalone(cache_line: str) -> dict[str, object]:
+            with tempfile.TemporaryDirectory(prefix="hayt-report-m3-") as td:
+                log = Path(td) / "hayt.log"
+                lines = [
+                    "hayt-run: profile=16gb-safe intent=aaaa1111 effective=bbbb2222 | console=series-s out=1280x720 up=metalfx/50% rays=0 fg=0 hdr=0 | host=apple7/16g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                    cache_line,
+                    "2026-12-28T06:00:01.000Z INFO shaders from the cache and translated so far hits=3000 misses=1",
+                ]
+                for i in range(5):
+                    lines.append(_synthetic_summary(5 + i * 5, 22.0, 45.4, 40.0, skipped=0))
+                log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                return report_bench.generate_report(
+                    log,
+                    chip_override="Apple M1",
+                    ram_gb_override=16,
+                    sha_override="abcdef0",
+                    dirty_override=False,
+                )
+
+        pruned = _standalone(
+            "hayt_metal: shader cache /tmp/cache (compiler=metal3, 18 pipeline archives read, some made by another macOS removed)"
+        )
+        self.assertEqual(pruned["cache"]["compiler"], "metal3")
+        self.assertEqual(pruned["cache"]["shards_read"], 18)
+        self.assertTrue(pruned["warm_cache"])
+        self.assertIn("WARM (18 Metal shards read, metal3)", pruned["markdown"])
+
+        cold = _standalone(
+            "hayt_metal: shader cache /tmp/cache (compiler=metal3, 0 pipeline archives read)"
+        )
+        self.assertEqual(cold["cache"]["compiler"], "metal3")
+        self.assertEqual(cold["cache"]["shards_read"], 0)
+        self.assertFalse(cold["warm_cache"])
+
     def test_long_standalone_log_trims_12_warmup_windows(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             log = Path(td) / "hayt.log"
@@ -1010,7 +1105,7 @@ class BenchReportTests(unittest.TestCase):
             self.assertEqual(q["scene"], "VIrage Reference (6-Zone Standard Benchmark)")
             self.assertNotIn("track", q)
 
-    def test_rejects_frame_gen_and_insecure_submit_base_and_supports_cli_modes(self) -> None:
+    def test_supports_frame_gen_sessions_require_fg_off_latest_and_cli_modes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fg_log = Path(td) / "fg.log"
             fg_log.write_text(
@@ -1018,15 +1113,69 @@ class BenchReportTests(unittest.TestCase):
                     [
                         "2026-12-28T06:00:00.000Z INFO hayt-run: console=series-x fg=1 out=2560x1440 up=metalfx/balanced rays=1 hdr=0 | host=apple9/64g/macos27/arm64-mast",
                         _synthetic_summary(5, 40.0, 25.0, 24.0),
-                        _synthetic_summary(10, 40.0, 25.0, 24.0),
-                        _synthetic_summary(15, 40.0, 25.0, 24.0),
+                        _synthetic_summary(10, 42.0, 23.8, 23.0),
                     ]
                 )
                 + "\n",
                 encoding="utf-8",
             )
+            fg_res = report_bench.generate_report(fg_log, chip_override="Apple M4 Max", ram_gb_override=64)
+            self.assertEqual(fg_res["frame_gen_mode"], "metalfx")
+            self.assertEqual(
+                fg_res["fg_mode"],
+                "FG ON during run, reporting rendered-only native FPS (includes FG GPU cost)",
+            )
+            self.assertIn("MetalFX FG ON", fg_res["markdown"])
+            fg_q = self._query_map(fg_res["submit_url"])
+            self.assertEqual(fg_q["fg_mode"], fg_res["fg_mode"])
+            self.assertIn("(FG on)", fg_q["title"])
+            self.assertNotIn("track", fg_q)
             with self.assertRaises(report_bench.ReportError):
-                report_bench.generate_report(fg_log)
+                report_bench.generate_report(fg_log, require_fg_off=True)
+
+            rs_log = Path(td) / "fg_redstone.log"
+            rs_log.write_text(
+                "\n".join(
+                    [
+                        "2026-12-28T06:00:00.000Z INFO hayt-run: console=series-x fg=redstone out=2560x1440 up=fsr4/balanced rays=1 hdr=0 | host=apple9/64g/macos27/arm64-mast",
+                        _synthetic_summary(5, 38.0, 26.3, 25.0),
+                        _synthetic_summary(10, 40.0, 25.0, 24.0),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rs_res = report_bench.generate_report(rs_log, chip_override="Apple M4 Max", ram_gb_override=64)
+            self.assertEqual(rs_res["frame_gen_mode"], "redstone")
+            self.assertEqual(
+                rs_res["fg_mode"],
+                "FG ON during run, reporting rendered-only native FPS (includes FG GPU cost)",
+            )
+            self.assertIn("AMD Redstone FG ON", rs_res["markdown"])
+            with self.assertRaises(report_bench.ReportError):
+                report_bench.generate_report(rs_log, require_fg_off=True)
+
+            for fg_tok, expected_variant in (
+                ("redstone/ane-worker", "ANE Worker"),
+                ("redstone/3x/ane-worker", "3x, ANE Worker"),
+            ):
+                var_log = Path(td) / f"fg_{fg_tok.replace('/', '_')}.log"
+                var_log.write_text(
+                    "\n".join(
+                        [
+                            f"2026-12-28T06:00:00.000Z INFO hayt-run: console=series-s fg={fg_tok} out=1920x1080 up=fsr4/balanced rays=1 hdr=0 | host=apple10/16g/macos27/arm64-mast",
+                            _synthetic_summary(5, 22.0, 45.4, 40.0),
+                            _synthetic_summary(10, 24.0, 41.6, 38.0),
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                var_res = report_bench.generate_report(var_log, chip_override="Apple M5", ram_gb_override=16)
+                self.assertEqual(var_res["frame_gen_mode"], "redstone")
+                self.assertIn(f"AMD Redstone FG ON ({expected_variant};", var_res["markdown"])
+                with self.assertRaises(report_bench.ReportError):
+                    report_bench.generate_report(var_log, require_fg_off=True)
 
             ok_log = Path(td) / "ok.log"
             ok_log.write_text(
@@ -1045,7 +1194,9 @@ class BenchReportTests(unittest.TestCase):
                 report_bench.generate_report(ok_log, submit_base="http://insecure.example/new")
 
             old_env = os.environ.get("HAYT_BENCHMARK_SUBMIT_URL")
+            old_xdg = os.environ.get("XDG_CACHE_HOME")
             os.environ["HAYT_BENCHMARK_SUBMIT_URL"] = "https://example.org/issues/new"
+            os.environ["XDG_CACHE_HOME"] = str(Path(td) / "xdg")
             try:
                 out_json = Path(td) / "report.json"
                 buf = io.StringIO()
@@ -1061,11 +1212,34 @@ class BenchReportTests(unittest.TestCase):
                     rc = report_bench.main([str(ok_log), "--url-only"])
                 self.assertEqual(rc, 0)
                 self.assertTrue(url_buf.getvalue().strip().startswith("https://example.org/issues/new?"))
+
+                # --require-fg-off CLI flag rejects FG-on logs with exit code 2
+                err_buf = io.StringIO()
+                with redirect_stdout(err_buf):
+                    rc = report_bench.main([str(fg_log), "--require-fg-off"])
+                self.assertEqual(rc, 2)
+
+                # Omitted target / --latest reads $XDG_CACHE_HOME/hayt/last-session.log
+                latest_path = Path(td) / "xdg" / "hayt" / "last-session.log"
+                latest_path.parent.mkdir(parents=True, exist_ok=True)
+                latest_path.write_text(fg_log.read_text(encoding="utf-8"), encoding="utf-8")
+                sum_buf = io.StringIO()
+                with redirect_stdout(sum_buf):
+                    rc = report_bench.main(["--summary-only"])
+                self.assertEqual(rc, 0)
+                sum_text = sum_buf.getvalue()
+                self.assertIn("MetalWatch report ready (RENDERED FPS · METALFX FG", sum_text)
+                self.assertIn("hayt bench report --open", sum_text)
+                self.assertIn("hayt run --benchmark", sum_text)
             finally:
                 if old_env is None:
                     os.environ.pop("HAYT_BENCHMARK_SUBMIT_URL", None)
                 else:
                     os.environ["HAYT_BENCHMARK_SUBMIT_URL"] = old_env
+                if old_xdg is None:
+                    os.environ.pop("XDG_CACHE_HOME", None)
+                else:
+                    os.environ["XDG_CACHE_HOME"] = old_xdg
 
 
     def test_console_inherits_profile_unless_overridden(self) -> None:

@@ -27,7 +27,7 @@ while (( $# > 0 )); do
     --all) setup_mode="all" ;;
     -h|--help)
       print "Usage: ./setup.sh [--auto | --mast | --wine | --all]"
-      print "  --auto  (default) Auto-install official signed Mast Framework 1.0.3+, bridges, runtime & CLI (~2 min, zero signing)"
+      print "  --auto  (default) Auto-install official signed Mast Framework 1.0.40+, bridges, runtime & CLI (~2 min, zero signing)"
       print "  --mast  Auto-install signed Mast Framework, bridges, runtime & CLI (~2 min)"
       print "  --wine  Build optional Native ARM64 Wine 12 + CrossArch/FEX runtime (~20 min)"
       print "  --all   Install Mast Framework and also build Native ARM64 Wine 12"
@@ -39,7 +39,7 @@ while (( $# > 0 )); do
 done
 
 if [[ $setup_mode == auto ]]; then
-  say "auto-installing official signed Mast Framework 1.0.3+ (zero signing required; pass --wine for Native ARM64 Wine)"
+  say "auto-installing official signed Mast Framework 1.0.40+ (zero signing required; pass --wine for Native ARM64 Wine)"
   setup_mode="mast"
 fi
 
@@ -118,6 +118,9 @@ if [[ -z $LLVM_MINGW || ! -x $LLVM_MINGW/bin/arm64ec-w64-mingw32-clang ]]; then
     || die "failed to extract $tar_path"
   rm -rf "$LLVM_MINGW"
   mv "$LLVM_MINGW.tmp" "$LLVM_MINGW"
+  if [[ ${HAYT_KEEP_BUILD_DIRS:-0} != 1 ]]; then
+    rm -f "$tar_path"
+  fi
 else
   say "llvm-mingw already installed at $LLVM_MINGW"
 fi
@@ -405,7 +408,29 @@ else
   fi
 fi
 
-# 8. Initialize ARM64 Wine prefix (CrossArch if staged, else FEX) + enable SDL controller input.
+# 8. Initialize ARM64 Wine prefix (CrossArch if staged and loader supports it, else FEX) + enable SDL controller input.
+crossarch_usable=$has_crossarch
+if (( has_crossarch )); then
+  wine_sdk_ver="$(otool -arch arm64 -l "$WINE_APP/Contents/MacOS/wine" 2>/dev/null | python3 -c '
+import re, sys
+in_ver = False
+for line in sys.stdin:
+    parts = line.split()
+    if len(parts) >= 2 and parts[0] == "Load" and parts[1] == "command":
+        in_ver = False
+    elif len(parts) >= 2 and parts[0] == "cmd" and parts[1] in ("LC_BUILD_VERSION", "LC_VERSION_MIN_MACOSX"):
+        in_ver = True
+    elif in_ver and len(parts) >= 2 and parts[0] == "sdk":
+        print(parts[1])
+        break
+' || true)"
+  wine_sdk_major="${wine_sdk_ver%%.*}"
+  if [[ $wine_sdk_major == <-> ]] && (( wine_sdk_major > 0 && wine_sdk_major < 13 )); then
+    warn "CrossArchitecture.framework requires a macOS 13+ SDK signed wine.app loader; installed loader is linked against macOS SDK ${wine_sdk_ver}. Using FEX-darwin instead."
+    crossarch_usable=0
+  fi
+fi
+
 configure_prefix() {
   local pfx="$1" emulator="$2"
   WINEDEBUG=-all "$WINE_APP/Contents/MacOS/wine" --version > /dev/null 2>&1 \
@@ -427,13 +452,17 @@ configure_prefix() {
     "$WINE_DIR/bin/wine" reg add 'HKLM\System\CurrentControlSet\Services\winebus' /v DisableHidraw /t REG_DWORD /d 1 /f > /dev/null 2>&1 || true
 }
 
-if (( has_crossarch )); then
+if (( crossarch_usable )); then
   say "configuring CrossArchitecture Wine prefix (target/wineprefix-arm64-play-crossarch)"
   configure_prefix "$ROOT/target/wineprefix-arm64-play-crossarch" "libcrossarchitecture.dll"
 else
   say "configuring FEX Wine prefix (target/wineprefix-arm64-play)"
   configure_prefix "$ROOT/target/wineprefix-arm64-play" "xtajit64.dll"
-  warn "FEX is ready now. To upgrade to Apple CrossArchitecture.framework later, download Game Porting Toolkit 4.0 beta 4+ from https://developer.apple.com/download/all/?q=game%20porting%20toolkit into ~/Downloads and re-run ./setup.sh."
+  if (( has_crossarch )); then
+    warn "FEX is ready now. Apple CrossArchitecture.framework is staged, but requires rebuilding ARM64 Wine with a macOS 13+ SDK signed wine.app loader (self-signed or CrossOver Preview)."
+  else
+    warn "FEX is ready now. To upgrade to Apple CrossArchitecture.framework later, download Game Porting Toolkit 4.0 beta 4+ from https://developer.apple.com/download/all/?q=game%20porting%20toolkit into ~/Downloads and re-run ./setup.sh."
+  fi
 fi
 
 # 9. Build native ARM64 Metal bridge and verify arm64ec hayt.exe starts under ARM64 Wine.
@@ -449,14 +478,21 @@ fi
 fsr_noted="$(cat "$ROOT/target/metal-arm64-fsr4/fsr4-root" 2>/dev/null || cat "$ROOT/target/metal-fsr4/fsr4-root" 2>/dev/null || true)"
 fsr_root="${HAYT_FSR4_ROOT:-${fsr_noted:-}}"
 if [[ -z $fsr_root ]]; then
-  for cand in \
-    "$HOME/Library/Application Support/Hayt/fsr4-native-macos-v4.7" \
-    "$HOME/Library/Application Support/fsr4-native-macos"; do
-    [[ -d $cand/src && -d $cand/build/fsr412_native_1080 ]] && { fsr_root="$cand"; break; }
-  done
+  cand="$HOME/Library/Application Support/Hayt/fsr4-native-macos-v5.3"
+  [[ -d $cand/src && -d $cand/build/fsr412_native_1080 ]] && fsr_root="$cand"
+fi
+fsr_just_installed=0
+if [[ -z $fsr_root ]]; then
+  say "setting up FSR 4 v5.3 upscaler (source-only, no full Xcode required)"
+  if sh "$ROOT/bridge/fsr4/install.sh"; then
+    fsr_just_installed=1
+    fsr_root="$(cat "$ROOT/target/metal-arm64-fsr4/fsr4-root" 2>/dev/null || printf '%s' "$HOME/Library/Application Support/Hayt/fsr4-native-macos-v5.3")"
+  else
+    warn "FSR 4 v5.3 setup failed; MetalFX temporal upscales until sh bridge/fsr4/install.sh succeeds"
+  fi
 fi
 fsr_arm64_dll="$ROOT/target/metal-arm64-fsr4/aarch64-windows/hayt_metal.dll"
-if [[ -n $fsr_root && -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 ]] &&
+if [[ $fsr_just_installed -eq 0 && -n $fsr_root && -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 ]] &&
    [[ ! -f $fsr_arm64_dll || tools/macos/build-metal-bridge.sh -nt $fsr_arm64_dll || bridge/fsr4/build.sh -nt $fsr_arm64_dll ||
       bridge/fsr4/simd_kernels.py -nt $fsr_arm64_dll || bridge/fsr4/simd_kernels.metal -nt $fsr_arm64_dll ||
       bridge/fsr4/simd_epilogue.h -nt $fsr_arm64_dll ]]; then
@@ -467,17 +503,28 @@ if [[ -n $fsr_root && -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 
     || warn "the ARM64 FSR 4 bridge failed to build; MetalFX temporal upscales until sh bridge/fsr4/install.sh succeeds"
 fi
 
+if [[ ! -f "$HOME/Library/Application Support/Hayt/redstone/plan.json" ]]; then
+  say "setting up AMD Redstone frame generation"
+  sh "$ROOT/bridge/redstone/install.sh" \
+    || warn "AMD Redstone setup failed; MetalFX frame generation will be used until sh bridge/redstone/install.sh succeeds"
+fi
+
 say "building native Hayt host CLI (hayt)"
 [[ -f hayt.toml ]] || cp hayt.example.toml hayt.toml
 cargo build --release -p hayt-cli || die "failed to build hayt CLI"
-say "building Hayt.app launcher"
-bash "$ROOT/Build Launcher.command" || warn "Hayt.app build failed; you can still launch titles with ./target/release/hayt run"
+if [[ ${HAYT_SKIP_LAUNCHER_BUILD:-0} != 1 ]]; then
+  say "building Hayt.app launcher"
+  bash "$ROOT/Build Launcher.command" || warn "Hayt.app build failed; you can still launch titles with ./target/release/hayt run"
+fi
+sh "$ROOT/tools/macos/install-app-link.sh" || true
 "$ROOT/target/release/hayt" doctor || true
 
 print
 print -P "%F{green}Hayt ARM64 setup finished.%f"
-if (( has_crossarch )); then
+if (( crossarch_usable )); then
   print "Translator: Apple CrossArchitecture.framework (use --runtime fex to select FEX instead)."
+elif (( has_crossarch )); then
+  print "Translator: FEX-darwin (Apple CrossArchitecture.framework requires a macOS 13+ SDK signed wine.app loader)."
 else
   print "Translator: FEX-darwin (drop GPTK 4.0 beta 4+ .dmg in ~/Downloads and re-run ./setup.sh for CrossArchitecture)."
 fi

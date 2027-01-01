@@ -40,10 +40,15 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+/// Returns the translator-keyed subdirectory inside `dir` without creating it.
+pub fn cache_bucket_dir(dir: PathBuf) -> PathBuf {
+    dir.join(&blake3::Hash::from(*build()).to_hex()[..16])
+}
+
 /// Keeps translated shaders in a folder of `dir` from now on: the folder
 /// of this translator, `None` if it cannot be opened.
 pub fn use_shader_cache(dir: PathBuf) -> Option<PathBuf> {
-    let dir = dir.join(&blake3::Hash::from(*build()).to_hex()[..16]);
+    let dir = cache_bucket_dir(dir);
     match Cache::open(&dir) {
         Ok(cache) => {
             tracing::info!(dir = %dir.display(), "shader cache");
@@ -708,6 +713,20 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     } else {
         key
     };
+    // And compute mesh-pull (`HAYT_METAL_MESH_PULL`, `_MORE=clip`, `_LEAN=reads`); off, nothing.
+    let key = if options.mesh_pull {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"mesh pull");
+        h.update(&[u8::from(options.mesh_pull_clip)]);
+        if let Some(keep) = options.pull_keep {
+            h.update(&[1, keep.count]);
+            h.update(&keep.masks[..usize::from(keep.count).min(keep.masks.len())]);
+        }
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the float shortcuts (`HAYT_FAST_MATH=1`); off, nothing.
     let key = if options.fast_math {
         let mut h = blake3::Hasher::new();
@@ -821,6 +840,22 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
     } else {
         key
     };
+    let key = if options.rect_vertices {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"rect vertices 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if options.own_reads {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"own reads 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.join_reads != 0 {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -850,6 +885,14 @@ pub(crate) fn translation_build(options: hayt_shader::emit::Options) -> &'static
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"air bounds check");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if options.air_bounds_graphics_only {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"air bounds graphics only");
         *h.finalize().as_bytes()
     } else {
         key
@@ -984,6 +1027,9 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         first_lane: crate::mac_switches::first_lane(),
         typed_fuse: crate::mac_switches::typed_fuse(),
         join_reads: crate::mac_switches::join_reads(),
+        // Only for a vertex shader's second translation (`Shader::translate_rectangles`).
+        rect_vertices: false,
+        own_reads: crate::mac_switches::nofence(),
         descriptor_as_data: descriptor_as_data(),
         halves_whole_wave: crate::mac_switches::whole_wave(),
         // Per program (`host_shader_with`, `HAYT_HALVES_WHOLE_WAVE_LDS`).
@@ -1010,10 +1056,14 @@ pub(crate) fn runtime_options() -> hayt_shader::emit::Options {
         agx_fast_valu: crate::mac_switches::agx_fast_valu(),
         air_direct: crate::mac_switches::air_direct(),
         air_bounds_check: crate::mac_switches::air_bounds_check(),
+        air_bounds_graphics_only: crate::mac_switches::air_bounds_graphics_only(),
         native_atomics: crate::mac_switches::native_atomics(),
         hair_order: !crate::mac_switches::native_atomics() && crate::mac_switches::hair_order(),
         dual_source: false,
         reflection_limit: None,
+        mesh_pull: false,
+        mesh_pull_clip: false,
+        pull_keep: None,
         // mac (prep115): `HAYT_READ_MARKS`, `HAYT_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
         no_write_marks: !crate::marks::write_marks(),
@@ -1175,6 +1225,12 @@ pub(crate) fn host_shader_with_path(
         options.air_bounds_check = true;
         tracing::info!(hash = %hash16, "selective Direct-AIR buffer bounds check enabled");
     }
+    if options.own_reads {
+        options.own_reads = crate::mac_switches::nofence_for_hash(&hash16);
+        if options.own_reads {
+            tracing::info!(hash = %hash16, "HAYT_NOFENCE: own_reads pass enabled for compute shader");
+        }
+    }
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
     // A program's walks as host ray queries (mac): not a replaced program's, and one program at
@@ -1211,7 +1267,7 @@ pub(crate) fn host_shader_with_path(
     let full = crate::full_reflections::on()
         && hayt_shader::emit::full_reflections_for(&blake3::hash(container).to_hex()[..16]);
     let bounded = makeup_fix_on() && hayt_shader::emit::view_ends_for(&blake3::hash(container).to_hex()[..16]);
-    let translate = |c: &[u8]| {
+    let unguarded = |c: &[u8]| {
         // The water's and the fog classifier's fixes wrap every translation of this program (below).
         let translate = |opts: hayt_shader::emit::Options| {
             hayt_shader::native::CODE_EDITS.set(edits.clone().unwrap_or_default());
@@ -1285,6 +1341,7 @@ pub(crate) fn host_shader_with_path(
         }
         made.map_err(|e| e.to_string())
     };
+    let translate = |c: &[u8]| guarded(blake3::hash(c), || unguarded(c));
     // Diagnostic (`HAYT_HALVES_REPORT=<16-digit hashes>`, comma list, or `all`): these
     // programs are translated again, past the cache, and the log says how their wave64 halves
     // were handled.
@@ -1416,7 +1473,7 @@ pub(crate) fn host_linked(
         ..options
     };
     let input = linked_key(translation_build(options), mesh_hash, pixel_hash, merge_rows);
-    let translate = move || {
+    let unguarded = move || {
         let (mesh, pixel) = load();
         let invoke = || hayt_shader::emit::translate_linked(&mesh, pixel.as_deref(), options, merge_rows);
         #[cfg(windows)]
@@ -1430,6 +1487,7 @@ pub(crate) fn host_linked(
         let made = invoke();
         made.map_err(|e| e.to_string())
     };
+    let translate = move || guarded(blake3::Hash::from(*mesh_hash), &unguarded);
     match CACHE.get() {
         Some(cache) => cached_linked(cache, &input, translate),
         None => (translate(), false),
@@ -1505,6 +1563,23 @@ fn cached_linked(
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (take_made().unwrap_or_else(|| (converter.translate)()), false)
+}
+
+/// Runs one translation, and turns a panic in the translator into the refusal of that program:
+/// a translation runs on the title's own threads, where a panic that unwinds out of the layer
+/// ends the game. A stack overflow or a memory fault is not caught.
+fn guarded<T>(hash: blake3::Hash, translate: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(translate)).unwrap_or_else(|panic| {
+        // Set for one translation and cleared at its end, which a panic skips.
+        hayt_shader::native::CODE_EDITS.set(Vec::new());
+        let why = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("?");
+        tracing::error!(hash = %&hash.to_hex()[..16], panic = why, "shader translator panicked; program refused");
+        Err(format!("the translator panicked: {why}"))
+    })
 }
 
 /// [`translation_build`]'s part for the marks (mac, prep115): each kind of
@@ -2235,6 +2310,14 @@ mod tests {
     }
 
     #[test]
+    fn a_translator_panic_is_a_refusal_of_that_program() {
+        let hash = blake3::hash(b"program");
+        let got: Result<(), String> = super::guarded(hash, || panic!("no such opcode {}", 7));
+        assert_eq!(got.unwrap_err(), "the translator panicked: no such opcode 7");
+        assert_eq!(super::guarded(hash, || Ok(3)), Ok(3));
+    }
+
+    #[test]
     fn linked_translations_round_trip_and_cache() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path()).unwrap();
@@ -2261,6 +2344,17 @@ mod tests {
     }
 
     #[test]
+    fn the_cache_keys_on_rect_vertices() {
+        let off = hayt_shader::emit::Options::default();
+        let on = hayt_shader::emit::Options { rect_vertices: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(hayt_shader::emit::Options { rect_vertices: false, ..off })
+        );
+    }
+
+    #[test]
     fn the_cache_keys_on_halves_group_skip() {
         let off = hayt_shader::emit::Options::default();
         let on = hayt_shader::emit::Options { halves_group_skip: true, ..off };
@@ -2268,6 +2362,30 @@ mod tests {
         assert_eq!(
             translation_build(off),
             translation_build(hayt_shader::emit::Options { halves_group_skip: false, ..off })
+        );
+    }
+
+    #[test]
+    fn the_cache_keys_on_air_bounds_graphics_only() {
+        let off = hayt_shader::emit::Options::default();
+        let all = hayt_shader::emit::Options { air_bounds_check: true, ..off };
+        let gfx = hayt_shader::emit::Options { air_bounds_graphics_only: true, ..off };
+        assert_ne!(translation_build(off), translation_build(gfx));
+        assert_ne!(translation_build(all), translation_build(gfx));
+        assert_eq!(
+            translation_build(off),
+            translation_build(hayt_shader::emit::Options { air_bounds_graphics_only: false, ..off })
+        );
+    }
+
+    #[test]
+    fn the_cache_keys_on_own_reads() {
+        let off = hayt_shader::emit::Options::default();
+        let on = hayt_shader::emit::Options { own_reads: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(hayt_shader::emit::Options { own_reads: false, ..off })
         );
     }
 }

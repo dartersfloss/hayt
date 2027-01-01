@@ -132,123 +132,124 @@ struct HaytMark: View {
     }
 }
 
-// Cinematic Arrakis desert twilight panorama for the Play hero card.
+/// Branded Fluxer vector mark (#4641D9 circle with white wave emblem).
+struct FluxerMark: View {
+    var size: CGFloat = 16
+    var body: some View {
+        Canvas { ctx, s in
+            let w = s.width, h = s.height
+            let circle = Path(ellipseIn: CGRect(x: 0.5, y: 0.5, width: w - 1, height: h - 1))
+            ctx.fill(circle, with: .color(Color(red: 0.275, green: 0.255, blue: 0.851)))
+            var wave = Path()
+            wave.move(to: CGPoint(x: w * 0.23, y: h * 0.56))
+            wave.addCurve(
+                to: CGPoint(x: w * 0.50, y: h * 0.50),
+                control1: CGPoint(x: w * 0.28, y: h * 0.34),
+                control2: CGPoint(x: w * 0.42, y: h * 0.36)
+            )
+            wave.addCurve(
+                to: CGPoint(x: w * 0.77, y: h * 0.44),
+                control1: CGPoint(x: w * 0.58, y: h * 0.64),
+                control2: CGPoint(x: w * 0.72, y: h * 0.66)
+            )
+            ctx.stroke(
+                wave,
+                with: .color(.white),
+                style: StrokeStyle(lineWidth: max(1.6, w * 0.145), lineCap: .round, lineJoin: .round)
+            )
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// Branded GitHub Invertocat vector mark (crisp monochrome white silhouette).
+struct GitHubMark: View {
+    var size: CGFloat = 16
+    var body: some View {
+        Canvas { ctx, s in
+            let sx = s.width / 24.0
+            let sy = s.height / 24.0
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x * sx, y: y * sy) }
+            var p = Path()
+            p.move(to: pt(12, 1.5))
+            p.addCurve(to: pt(1.5, 12.1), control1: pt(6.2, 1.5), control2: pt(1.5, 6.2))
+            p.addCurve(to: pt(8.7, 22.1), control1: pt(1.5, 16.8), control2: pt(4.5, 20.8))
+            p.addCurve(to: pt(9.4, 21.5), control1: pt(9.2, 22.2), control2: pt(9.4, 21.9))
+            p.addLine(to: pt(9.4, 19.3))
+            p.addCurve(to: pt(5.8, 17.8), control1: pt(6.5, 19.9), control2: pt(5.9, 18.0))
+            p.addCurve(to: pt(4.6, 16.4), control1: pt(5.3, 16.6), control2: pt(4.6, 16.4))
+            p.addCurve(to: pt(4.7, 16.1), control1: pt(3.7, 15.8), control2: pt(4.7, 16.1))
+            p.addCurve(to: pt(6.4, 17.3), control1: pt(5.7, 16.2), control2: pt(6.2, 17.0))
+            p.addCurve(to: pt(9.5, 18.1), control1: pt(7.3, 18.8), control2: pt(8.8, 18.4))
+            p.addCurve(to: pt(10.1, 16.7), control1: pt(9.6, 17.4), control2: pt(9.8, 17.0))
+            p.addCurve(to: pt(5.6, 11.7), control1: pt(7.8, 16.4), control2: pt(5.6, 15.5))
+            p.addCurve(to: pt(6.6, 8.9), control1: pt(5.6, 10.6), control2: pt(6.0, 9.7))
+            p.addCurve(to: pt(6.7, 6.2), control1: pt(6.5, 8.6), control2: pt(6.2, 7.6))
+            p.addCurve(to: pt(9.6, 7.4), control1: pt(6.7, 6.2), control2: pt(7.5, 5.9))
+            p.addCurve(to: pt(14.4, 7.4), control1: pt(11.1, 7.0), control2: pt(12.9, 7.0))
+            p.addCurve(to: pt(17.3, 6.2), control1: pt(16.5, 5.9), control2: pt(17.3, 6.2))
+            p.addCurve(to: pt(17.4, 8.9), control1: pt(17.8, 7.6), control2: pt(17.5, 8.6))
+            p.addCurve(to: pt(18.4, 11.7), control1: pt(18.0, 9.7), control2: pt(18.4, 10.6))
+            p.addCurve(to: pt(13.9, 16.7), control1: pt(18.4, 15.5), control2: pt(16.2, 16.4))
+            p.addCurve(to: pt(14.7, 18.6), control1: pt(14.3, 17.1), control2: pt(14.7, 17.8))
+            p.addLine(to: pt(14.7, 21.5))
+            p.addCurve(to: pt(15.4, 22.1), control1: pt(14.7, 21.9), control2: pt(14.9, 22.2))
+            p.addCurve(to: pt(22.5, 12.1), control1: pt(19.5, 20.8), control2: pt(22.5, 16.8))
+            p.addCurve(to: pt(12, 1.5), control1: pt(22.5, 6.2), control2: pt(17.8, 1.5))
+            p.closeSubpath()
+            ctx.fill(p, with: .color(.white.opacity(0.92)))
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// Branded Radicle pixel-art seedling vector mark (#5555FF).
+struct RadicleMark: View {
+    var size: CGFloat = 16
+    private static let pixels: [(Int, Int)] = [
+        (1, 1), (2, 1), (6, 1), (7, 1),
+        (1, 2), (2, 2), (3, 2), (5, 2), (6, 2), (7, 2),
+        (2, 3), (3, 3), (4, 3), (5, 3), (6, 3),
+        (4, 4),
+        (4, 5),
+        (3, 6), (4, 6), (5, 6),
+        (2, 7), (4, 7), (6, 7),
+    ]
+    var body: some View {
+        Canvas { ctx, s in
+            let cell = s.width / 9.0
+            let radBlue = Color(red: 0.333, green: 0.333, blue: 1.0)
+            for (x, y) in Self.pixels {
+                let r = CGRect(x: CGFloat(x) * cell, y: CGFloat(y) * cell, width: cell + 0.15, height: cell + 0.15)
+                ctx.fill(Path(r), with: .color(radBlue))
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+// Minimal obsidian-and-amber backdrop for the Play hero card (brand mark stays in the sidebar).
 struct DunesHorizon: View {
     var body: some View {
-        Canvas { ctx, size in
-            let w = size.width, h = size.height
-            let sun = CGPoint(x: w * 0.80, y: h * 0.36)
-
-            // Twilight obsidian-to-amber sky.
-            ctx.fill(
-                Path(CGRect(origin: .zero, size: size)),
-                with: .linearGradient(
-                    Gradient(colors: [
-                        obsidian,
-                        Color(red: 0.095, green: 0.068, blue: 0.050),
-                        Color(red: 0.19, green: 0.12, blue: 0.065),
-                    ]),
-                    startPoint: CGPoint(x: 0, y: 0),
-                    endPoint: CGPoint(x: w, y: h)
-                )
-            )
-
-            // Deterministic starlight specks across the upper-right sky.
-            let stars: [(Double, Double, Double, Double)] = [
-                (0.56, 0.14, 1.4, 0.55), (0.62, 0.23, 1.1, 0.35), (0.68, 0.11, 1.8, 0.65),
-                (0.73, 0.19, 1.0, 0.30), (0.88, 0.15, 1.5, 0.60), (0.93, 0.26, 1.2, 0.40),
-                (0.51, 0.28, 1.0, 0.25), (0.95, 0.10, 1.3, 0.45), (0.85, 0.08, 1.0, 0.30),
-            ]
-            for (sx, sy, r, a) in stars {
-                let p = CGRect(x: w * sx, y: h * sy, width: r, height: r)
-                let starColor = sx == 0.68 ? ibad.opacity(0.85) : spiceGlow.opacity(a)
-                ctx.fill(Path(ellipseIn: p), with: .color(starColor))
-            }
-
-            // Radiant spice halo behind the eclipsed sun.
-            ctx.fill(
-                Path(CGRect(origin: .zero, size: size)),
-                with: .radialGradient(
-                    Gradient(colors: [
-                        spiceGlow.opacity(0.46),
-                        spice.opacity(0.24),
-                        copper.opacity(0.10),
-                        .clear,
-                    ]),
-                    center: sun, startRadius: 6, endRadius: w * 0.44
-                )
-            )
-
-            // True transparent-cutout crescent Arrakis solar disc.
-            ctx.drawLayer { sunLayer in
-                let r: CGFloat = min(h * 0.25, 42)
-                sunLayer.fill(
-                    Path(ellipseIn: CGRect(x: sun.x - r, y: sun.y - r, width: r * 2, height: r * 2)),
-                    with: .linearGradient(
-                        Gradient(colors: [spiceGlow, spice]),
-                        startPoint: CGPoint(x: sun.x, y: sun.y - r),
-                        endPoint: CGPoint(x: sun.x, y: sun.y + r)
-                    )
-                )
-                sunLayer.blendMode = .destinationOut
-                let cr = r * 0.92
-                sunLayer.fill(
-                    Path(ellipseIn: CGRect(x: sun.x - cr - r * 0.36, y: sun.y - cr - r * 0.26, width: cr * 2, height: cr * 2)),
-                    with: .color(.black)
-                )
-            }
-
-            // Back dune (deep burnished copper).
-            var crest1 = Path()
-            crest1.move(to: CGPoint(x: 0, y: h * 0.66))
-            crest1.addCurve(to: CGPoint(x: w, y: h * 0.60),
-                            control1: CGPoint(x: w * 0.36, y: h * 0.44),
-                            control2: CGPoint(x: w * 0.68, y: h * 0.78))
-            var dune1 = crest1
-            dune1.addLine(to: CGPoint(x: w, y: h))
-            dune1.addLine(to: CGPoint(x: 0, y: h))
-            dune1.closeSubpath()
-            ctx.fill(dune1, with: .linearGradient(
-                Gradient(colors: [copper.opacity(0.68), Color(red: 0.16, green: 0.10, blue: 0.06)]),
-                startPoint: CGPoint(x: w * 0.7, y: h * 0.55), endPoint: CGPoint(x: w * 0.5, y: h)
-            ))
-            ctx.stroke(crest1, with: .color(spiceGlow.opacity(0.28)), lineWidth: 1)
-
-            // Mid sweeping sunlit dune.
-            var crest2 = Path()
-            crest2.move(to: CGPoint(x: 0, y: h * 0.82))
-            crest2.addCurve(to: CGPoint(x: w, y: h * 0.66),
-                            control1: CGPoint(x: w * 0.40, y: h * 0.88),
-                            control2: CGPoint(x: w * 0.66, y: h * 0.46))
-            var dune2 = crest2
-            dune2.addLine(to: CGPoint(x: w, y: h))
-            dune2.addLine(to: CGPoint(x: 0, y: h))
-            dune2.closeSubpath()
-            ctx.fill(dune2, with: .linearGradient(
-                Gradient(colors: [spice.opacity(0.50), Color(red: 0.24, green: 0.14, blue: 0.07)]),
-                startPoint: CGPoint(x: w * 0.82, y: h * 0.62), endPoint: CGPoint(x: w * 0.4, y: h)
-            ))
-            ctx.stroke(crest2, with: .color(spiceGlow.opacity(0.52)), lineWidth: 1.2)
-
-            // Foreground basalt shadow ridge.
-            var crest3 = Path()
-            crest3.move(to: CGPoint(x: 0, y: h * 0.94))
-            crest3.addCurve(to: CGPoint(x: w, y: h * 0.84),
-                            control1: CGPoint(x: w * 0.42, y: h * 0.80),
-                            control2: CGPoint(x: w * 0.72, y: h * 0.96))
-            var dune3 = crest3
-            dune3.addLine(to: CGPoint(x: w, y: h))
-            dune3.addLine(to: CGPoint(x: 0, y: h))
-            dune3.closeSubpath()
-            ctx.fill(dune3, with: .color(obsidian.opacity(0.92)))
-            ctx.stroke(crest3, with: .color(spice.opacity(0.20)), lineWidth: 1)
-        }
-        .overlay(
+        ZStack {
             LinearGradient(
-                colors: [obsidian.opacity(0.94), obsidian.opacity(0.76), .clear],
-                startPoint: .leading,
-                endPoint: .trailing
+                colors: [
+                    basalt,
+                    obsidian,
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
             )
-        )
+            RadialGradient(
+                colors: [
+                    spice.opacity(0.11),
+                    copper.opacity(0.05),
+                    .clear,
+                ],
+                center: .topTrailing,
+                startRadius: 10,
+                endRadius: 340
+            )
+        }
     }
 }

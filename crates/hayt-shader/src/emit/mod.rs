@@ -386,7 +386,7 @@ pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
     ATOMIC_LOCKS_GAVE_UP_AT, DESC_ENTRY_BYTES, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    NULL_STRUCTURE_VIEW, ROOT_CBV_SPACE, SAMPLER_SPACE, TEX_HEAP_BYTE_OFFSET, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
+    NULL_STRUCTURE_VIEW, PULL_INDEX_BYTES, PULL_PART, PULL_RECORD, PULL_RING, ROOT_CBV_SPACE, SAMPLER_SPACE, TEX_HEAP_BYTE_OFFSET, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
     VIEW_READS, VIEW_READS_VERIFY, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
     VIEW_WRITES, VIEW_WRITES_BYTES,
 };
@@ -999,6 +999,11 @@ pub struct Options {
     /// branch that comes together again. The same results, where the
     /// converter adds no bounds checks. The shader cache keys on it. Mac.
     pub join_reads: u8,
+    /// `HAYT_METAL_RECT_VERTEX=1`: vertex programs for rectangle lists emit
+    /// six triangle vertices directly instead of going through geometry/mesh
+    /// expansion (`bitcode::rect_vertices`). Ineligible programs are unchanged.
+    /// Keys the shader cache only when `true`.
+    pub rect_vertices: bool,
     /// A compute program for dispatches whose counts are threads, not groups
     /// (the console's `DispatchX` with its thread-dimensions flag): the last
     /// group in a dimension is partial. The host runs whole groups, rounded
@@ -1144,6 +1149,10 @@ pub struct Options {
     /// on floating-point DXIL binary ops (`HAYT_DXIL_FAST_MATH=1`). Off by default;
     /// the shader cache keys on it. Mac.
     pub dxil_fast_math: bool,
+    /// `HAYT_NOFENCE`: in compute shaders, re-annotate pre-write heap UAV
+    /// texture loads as read-only SRV views so Direct-AIR emits `access::read`
+    /// without texture fences. Off by default; the shader cache keys on it.
+    pub own_reads: bool,
     /// Opt-in bit-exact Apple GPU (family 7–10) DAZ/FTZ float lowering,
     /// exponent-interval tracking, and `f32` guarded writes
     /// (`HAYT_AGX_FAST_VALU=1`). Off by default; the shader cache keys on it.
@@ -1155,6 +1164,12 @@ pub struct Options {
     /// Emit explicit per-access heap buffer bounds checks in Direct-AIR when
     /// `HAYT_METAL_BOUNDS` is enabled; `false` matches `HAYT_METAL_BOUNDS=0` on Apple 9/10.
     pub air_bounds_check: bool,
+    /// Emit explicit per-access heap buffer bounds checks in Direct-AIR for
+    /// graphics stages only (`Vs`, `Ps`, `Ms`, fused geometry), omitting them
+    /// from regular compute stages (`Cs`) unless `air_bounds_check` is also set
+    /// (for example selective compute shaders in `HAYT_AIR_BOUNDS_FOR`).
+    /// Mirrors `HAYT_METAL_BOUNDS=nobounds_compute` / `graphics`.
+    pub air_bounds_graphics_only: bool,
     /// Use native hardware 64-bit typed texture `umax`/`umin` atomics when
     /// `air_direct` is enabled instead of `locked_atomic64` spinloops (Apple 9+ only).
     /// Off by default; the shader cache keys on it when paired with `air_direct`.
@@ -1196,6 +1211,15 @@ pub struct Options {
     /// [`VIEW_READS_VERIFY`], so the host can count reads it did not work
     /// out. The shader cache keys on it.
     pub read_marks_verify: bool,
+    /// Lower eligible mesh shaders as compute + vertex-pull (`VPUL` part) for
+    /// Apple GPU families 7–8 (opt-in; see NOTICE). Keys the shader cache.
+    pub mesh_pull: bool,
+    /// With [`Options::mesh_pull`]: allow `SV_ClipDistance` outputs in the
+    /// lowered compute + vertex-pull pair. Keys the shader cache.
+    pub mesh_pull_clip: bool,
+    /// With [`Options::mesh_pull`]: retain only the listed arbitrary vertex
+    /// output channels in [`PULL_RING`] (`HAYT_METAL_PULL_LEAN=reads`).
+    pub pull_keep: Option<PullKeep>,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1319,6 +1343,136 @@ pub fn mesh_outputs(dxil: &[u8]) -> Option<MeshOutputs> {
         }
     };
     Some(MeshOutputs::of(&elements(FourCC::OSG1)?, &elements(FourCC::PSG1)?, half(12), half(14)))
+}
+
+/// Extracts `(vertex_stride_bytes, vertex_container, compute_container)` from a
+/// lowered compute mesh-pull container (`PULL_PART`).
+pub fn pull_parts(dxil: &[u8]) -> Option<(u32, Vec<u8>, Vec<u8>)> {
+    let (data, rest) = lower::mesh::take_part(dxil, &shader::PULL_PART)?;
+    let stride = u32::from_le_bytes(data.get(..4)?.try_into().ok()?);
+    Some((stride, data[4..].to_vec(), rest))
+}
+
+/// Returns whether translated mesh shader `dxil` is eligible for compute mesh-pull.
+pub fn mesh_pullable(dxil: &[u8]) -> bool {
+    mesh_pullable_with(dxil, false)
+}
+
+/// Like [`mesh_pullable`], optionally allowing `SV_ClipDistance` outputs.
+pub fn mesh_pullable_with(dxil: &[u8], clip: bool) -> bool {
+    let Ok(c) = Container::parse(dxil) else {
+        return false;
+    };
+    let elements = |fourcc| -> Option<Vec<container::SigElement>> {
+        match c.part(fourcc) {
+            Some(part) => signature(part.data).ok(),
+            None => Some(Vec::new()),
+        }
+    };
+    mesh_outputs(dxil).is_some()
+        && matches!(
+            (elements(FourCC::OSG1), elements(FourCC::PSG1)),
+            (Some(o), Some(p)) if lower::mesh::pull_refused(&o, &p, clip).is_none()
+        )
+}
+
+/// Per-output kept channel spans for `HAYT_METAL_PULL_LEAN=reads`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PullKeep {
+    pub count: u8,
+    pub masks: [u8; 32],
+}
+
+/// Result of analyzing a paired pixel shader against a mesh-pull vertex program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullKept {
+    Lean(PullKeep),
+    Whole,
+    Refused(&'static str),
+}
+
+impl PullKept {
+    pub fn lean(self) -> Option<PullKeep> {
+        match self {
+            PullKept::Lean(keep) => Some(keep),
+            _ => None,
+        }
+    }
+}
+
+/// Computes which vertex output channels a paired pixel shader actually reads
+/// so the compute mesh-pull form can omit unread channels from [`PULL_RING`].
+pub fn pull_keep(vertex: &[u8], pixel: Option<&[u8]>) -> PullKept {
+    let Some(outputs) = Container::parse(vertex)
+        .ok()
+        .and_then(|c| signature(c.part(FourCC::OSG1)?.data).ok())
+    else {
+        return PullKept::Refused("vertex outputs unreadable");
+    };
+    if outputs.len() > 32 {
+        return PullKept::Refused("more than 32 vertex outputs");
+    }
+    let reads = match pixel {
+        None => lower::KeptOutputs::new(),
+        Some(ps) => {
+            let Ok(c) = Container::parse(ps) else {
+                return PullKept::Refused("pixel container unreadable");
+            };
+            let Some(isg) = c.part(FourCC::ISG1) else {
+                return PullKept::Refused("pixel input signature missing");
+            };
+            let Ok(inputs) = signature(isg.data) else {
+                return PullKept::Refused("pixel input signature unreadable");
+            };
+            if inputs.iter().any(|e| VERTEX_DELTAS.contains(&e.name.as_str())) {
+                return PullKept::Refused("pixel shader reads vertex deltas");
+            }
+            let Ok(reads) = pixel_input_reads(ps) else {
+                return PullKept::Refused("pixel input reads unreadable");
+            };
+            for inp in inputs.iter().filter(|e| e.kind == 0) {
+                let key = (inp.name.to_ascii_uppercase(), inp.index);
+                let used = reads.get(&key).copied().unwrap_or(0);
+                if used == 0 {
+                    continue;
+                }
+                let ok = outputs.iter().any(|o| {
+                    o.kind == 0
+                        && o.row == inp.row
+                        && o.name.eq_ignore_ascii_case(&inp.name)
+                        && o.index == inp.index
+                        && (used >> o.col) & ((1u8 << o.cols) - 1) != 0
+                });
+                if !ok {
+                    return PullKept::Refused("pixel input unmatched in vertex outputs");
+                }
+            }
+            reads
+        }
+    };
+    let mut keep = PullKeep {
+        count: outputs.len() as u8,
+        masks: [0; 32],
+    };
+    let mut less = false;
+    for (k, e) in outputs.iter().enumerate() {
+        let all = lower::mesh::all_channels(e);
+        keep.masks[k] = if e.kind != 0 {
+            all
+        } else {
+            let read = reads
+                .get(&(e.name.to_ascii_uppercase(), e.index))
+                .copied()
+                .unwrap_or(0);
+            lower::mesh::kept_run((read >> e.col) & all)
+        };
+        less |= keep.masks[k] != all;
+    }
+    if less {
+        PullKept::Lean(keep)
+    } else {
+        PullKept::Whole
+    }
 }
 
 struct Prepared<'a> {
@@ -1671,17 +1825,23 @@ fn set_halves_report(form: &str, reads: &[&'static str]) {
     HALVES_REPORT.with(|r| *r.borrow_mut() = Some(text));
 }
 
-/// Effective clean-up pass mask for `options`.
+/// Whether Direct-AIR emits per-access heap buffer bounds checks for `stage`.
+fn stage_air_bounds_check(options: Options, stage: HwStage) -> bool {
+    options.air_bounds_check || (options.air_bounds_graphics_only && stage != HwStage::Cs)
+}
+
+/// Effective clean-up pass mask for `options` on `stage`.
 ///
 /// Apple's AGX LLVM backend (`MTLCompilerService`) crashes inside
 /// `DominatorTreeBase<MachineBasicBlock>::eraseNode` / `FPPassManager` when
 /// `clean::JOIN` (`split_joins`, bit 512) combines with `clean::NEED` (64)
 /// and Direct-AIR per-load bounds diamonds (`air_bounds_check`). Dropping
-/// `clean::JOIN` under `air_direct && air_bounds_check` avoids the backend
-/// crash while keeping `NEED`, `FLAT`, `SUPEROPT`, and default
-/// `HAYT_METAL_BOUNDS=0` paths unchanged.
-fn effective_shader_clean(options: Options) -> u32 {
-    if options.air_direct && options.air_bounds_check {
+/// `clean::JOIN` under `air_direct && stage_air_bounds_check` avoids the
+/// backend crash while keeping `NEED`, `FLAT`, `SUPEROPT`, compute stages
+/// under `air_bounds_graphics_only`, and default `HAYT_METAL_BOUNDS=0` paths
+/// unchanged.
+fn effective_shader_clean_for(options: Options, stage: HwStage) -> u32 {
+    if options.air_direct && stage_air_bounds_check(options, stage) {
         options.shader_clean & !clean::JOIN
     } else {
         options.shader_clean
@@ -1689,15 +1849,21 @@ fn effective_shader_clean(options: Options) -> u32 {
 }
 
 /// A read of four past the end of a view may give 0 for dwords the view still
-/// holds where the converter checks bounds, for every program
-/// (`HAYT_METAL_BOUNDS=1`) or for this one (`HAYT_AIR_BOUNDS_FOR`), so reads
-/// are not joined there.
-fn effective_join_reads(options: Options) -> u8 {
-    if options.air_direct && options.air_bounds_check {
+/// holds where the converter checks bounds for `stage`, for every program
+/// (`HAYT_METAL_BOUNDS=1`), for the graphics stages
+/// (`HAYT_METAL_BOUNDS=graphics`) or for this one (`HAYT_AIR_BOUNDS_FOR`), so
+/// reads are not joined there.
+fn effective_join_reads(options: Options, stage: HwStage) -> u8 {
+    if options.air_direct && stage_air_bounds_check(options, stage) {
         0
     } else {
         options.join_reads
     }
+}
+
+#[cfg(test)]
+fn effective_shader_clean(options: Options) -> u32 {
+    effective_shader_clean_for(options, HwStage::Cs)
 }
 
 fn emit_pruned(
@@ -1707,13 +1873,15 @@ fn emit_pruned(
 ) -> Result<HostShader, ShaderError> {
     // Mac (`Options::shader_clean`): the modules made from here on get the
     // clean-up passes.
-    let _clean = shader::CleanScope::new(effective_shader_clean(options));
+    let _clean = shader::CleanScope::new(effective_shader_clean_for(options, input.native.stage));
     let _counted_loops = shader::CountedLoopsScope::new(options.counted_loops);
     let _no_loop_discard = shader::NoLoopDiscardScope::new(options.no_loop_discard);
     let _meet_together = shader::MeetTogetherScope::new(options.meet_together);
     let _first_lane = shader::FirstLaneScope::new(options.first_lane);
     let _typed_fuse = shader::TypedFuseScope::new(options.typed_fuse);
-    let _join_reads = shader::JoinReadsScope::new(effective_join_reads(options));
+    let _join_reads = shader::JoinReadsScope::new(effective_join_reads(options, input.native.stage));
+    let _rect_vertices = shader::RectVerticesScope::new(options.rect_vertices);
+    let _own_reads = shader::OwnReadsScope::new(options.own_reads);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     // Mac (`Options::ray_queries`): the program with its walks of a
@@ -1829,7 +1997,7 @@ pub fn translate_fused_geom(
         io: &prep.io,
         res: &prep.res,
     };
-    let _clean = shader::CleanScope::new(effective_shader_clean(options));
+    let _clean = shader::CleanScope::new(effective_shader_clean_for(options, HwStage::Vs));
     let host = emit_form_with_fused(&input, options, None, None, Some(geom))?;
     air::extract_hair_part(&host.dxil)
         .map(|h| h.to_vec())
@@ -1991,7 +2159,7 @@ fn emit_form_with_fused(
             dxil_fast_math: options.dxil_fast_math,
             agx_fast_valu: options.agx_fast_valu,
             air_direct: options.air_direct,
-            air_bounds_check: options.air_bounds_check,
+            air_bounds_check: stage_air_bounds_check(options, native.stage),
             native_atomics,
             hair_order,
             dual_source: options.dual_source,
@@ -2001,6 +2169,9 @@ fn emit_form_with_fused(
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
+            mesh_pull: options.mesh_pull,
+            mesh_pull_clip: options.mesh_pull_clip,
+            pull_keep: options.pull_keep,
         },
     };
     let mut killed: Option<(structure::Structured, resource::Resources)> = None;

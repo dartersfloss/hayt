@@ -158,12 +158,8 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
     // ordering across runs.
     let candidates: Vec<PathBuf> = paths
         .iter()
-        .flat_map(|root| {
-            walkdir::WalkDir::new(root)
-                .into_iter()
-                .filter_map(Result::ok)
-        })
-        .filter(|e| e.file_type().is_file() && e.metadata().is_ok_and(|m| m.len() <= MAX_FILE))
+        .flat_map(|root| crate::discovery::files(root))
+        .filter(|e| e.metadata().is_ok_and(|m| m.len() <= MAX_FILE))
         .map(|e| e.into_path())
         .collect();
     let io_workers = threads.clamp(1, 4).min(candidates.len().max(1));
@@ -393,6 +389,9 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
     // First every record's key, which needs no translation: what a
     // pre-build put in the library is skipped, what an earlier run drew
     // with is made first.
+    if metal && keys_only.is_none() {
+        pipeline::prepare_metal_prebuild();
+    }
     let lines: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let todo: Mutex<Vec<(bool, Job)>> = Mutex::new(Vec::new());
     let selected = Mutex::new(HashSet::new());
@@ -410,7 +409,8 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
             if recent && !lock(&selected).insert(key.clone()) {
                 return;
             }
-            if pipeline::prebuilt(&key) {
+            let is_compute = matches!(job, Job::Compute(_));
+            if pipeline::prebuilt_for_kind(&key, is_compute) {
                 listed.fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -484,7 +484,6 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         });
     });
     if metal {
-        pipeline::save_pipeline_cache();
         let [hits, added, failed, saved] = pipeline::finish_metal_prebuild()
             .ok_or_else(|| anyhow::anyhow!("Metal prebuild did not create a device"))?;
         let shards_loaded = pipeline::metal_archive_shards_loaded();
@@ -510,6 +509,9 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
             metal_archive_usable(saved, hits, added, failed, listed, shards_loaded),
             "no usable Metal archive persisted"
         );
+        // Only persist prebuilt-metal-pipelines.txt after the Metal binary archive
+        // flush succeeded and passed usability checks.
+        pipeline::save_pipeline_cache();
         return Ok(());
     }
     pipeline::save_pipeline_cache();

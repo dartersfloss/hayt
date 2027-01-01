@@ -14,6 +14,7 @@
 #include "dualsense.h"
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+#include "redstone.h"
 #ifdef HAYT_HAVE_FSR4
 #include "hayt_fsr4.h"
 #endif
@@ -107,6 +108,7 @@ static int drain_gpu_shared_enabled(void)
 static id<MTLFence> fence;
 // HAYT_METALFX_FG: MetalFX frame interpolation is on and this Mac has it.
 static int mfx_fg_enabled;
+static int mfx_redstone_enabled;
 // Immutable after device setup. Pipeline creation can run on worker threads.
 static BOOL fg_project_enabled;
 static BOOL fg_ui_split_enabled;
@@ -167,6 +169,7 @@ static _Atomic u64 bar_auto;
 // Indirect compute dispatches run from the title's own arguments (HAYT_METAL_DIRECT_INDIRECT_COMPUTE), those run from
 // clamped copies, the clamp dispatches made for them, and the encoders ended for a direct one (`=2`).
 static _Atomic u64 ind_direct, ind_clamped, ind_clamp_batches, ind_direct_splits, ind_switch_splits;
+static _Atomic u64 ind_zero_seen, ind_nonzero_seen, ind_zero_skipped;
 // Render passes that follow one another with nothing between: all / same targets / same targets and no clear (one pass would do).
 static _Atomic u64 bp_pairs, bp_same, bp_merge, bp_bar, bp_passes;
 // Of the pairs with only barriers between: same targets / same targets and no clear.
@@ -254,6 +257,10 @@ static double pool_gib(NSMutableArray<id<MTLHeap>> *pool, int *n, double *used)
 static _Atomic long long placed_heaps, placed_heap_bytes;
 static _Atomic long long direct_tex_heaps, direct_tex_heap_bytes;
 static id<MTLBuffer> rt_diag_buf;
+static _Atomic u64 rt_index_batches_n, rt_index_jobs_batched;
+static _Atomic u64 rt_index_packed_batches_n, rt_index_packed_jobs_batched, rt_index_pass0_scalar_n;
+static _Atomic int rl_due;
+static _Atomic u64 rl_n[4]; // encoders beside, marked parts, waits, empty spacers
 static void say_memory(const char *when)
 {
     int nt = 0, nr = 0, nb = 0;
@@ -289,6 +296,30 @@ static void say_memory(const char *when)
                     rd[0], rd[1], rd[2], rd[3], rd[4], rd[5]);
         }
     }
+    u64 rib = atomic_load(&rt_index_batches_n);
+    u64 rip_scalar = atomic_load(&rt_index_pass0_scalar_n);
+    if (rib || rip_scalar) {
+        u64 rij = atomic_load(&rt_index_jobs_batched);
+        u64 ripb = atomic_load(&rt_index_packed_batches_n);
+        u64 ripj = atomic_load(&rt_index_packed_jobs_batched);
+        fprintf(stderr,
+                "hayt_metal: rt index batch (total): batches=%llu jobs=%llu saved_dispatches=%llu "
+                "(packed: batches=%llu jobs=%llu, pass0_scalar=%llu)\n",
+                (unsigned long long)rib, (unsigned long long)rij,
+                (unsigned long long)(rij - rib),
+                (unsigned long long)ripb, (unsigned long long)ripj,
+                (unsigned long long)rip_scalar);
+    }
+    u64 rl_enc = atomic_load(&rl_n[0]);
+    u64 rl_parts = atomic_load(&rl_n[1]);
+    u64 rl_waits = atomic_load(&rl_n[2]);
+    u64 rl_empty_n = atomic_load(&rl_n[3]);
+    if (rl_enc || rl_parts || rl_waits || rl_empty_n) {
+        fprintf(stderr,
+                "hayt_metal: rt lane (total): encoders=%llu parts=%llu waits=%llu empty=%llu\n",
+                (unsigned long long)rl_enc, (unsigned long long)rl_parts,
+                (unsigned long long)rl_waits, (unsigned long long)rl_empty_n);
+    }
 }
 
 // HAYT_METAL_CPU_TIMES=1: time spent waiting for the residency lock and adding in make_resident, and committing the set in submit.
@@ -304,25 +335,52 @@ static int ct_on(void)
 #include "frame-pace.h"
 #include "fg-spacing.h"
 
+#define HAYT_HAVE_FG_DISPLAY_VRR_ATOM 1
+static _Atomic int fg_display_vrr_high_hz;
+
 static FGSpacing spacing;
 static int spacing_slow; // presenting thread, under submit_lock
 static os_unfair_lock spacing_lock = OS_UNFAIR_LOCK_INIT;
-static BOOL spacing_enabled(void)
+
+static int spacing_display_vrr_high_hz(void)
+{
+    return atomic_load_explicit(&fg_display_vrr_high_hz, memory_order_relaxed) != 0;
+}
+
+// 0 = off, 1 = on, 2 = auto (on when display is VRR or >= 115 Hz).
+static int spacing_mode(void)
 {
     static dispatch_once_t once;
-    static BOOL on;
+    static int mode;
     dispatch_once(&once, ^{
 #ifdef HAYT_BRIDGE_CONFIG_VERSION
         if (g_bridge_cfg_set) {
-            on = g_bridge_cfg.fg_spacing != 0;
+            mode = (g_bridge_cfg.fg_spacing <= 2) ? (int)g_bridge_cfg.fg_spacing : 1;
         } else
 #endif
         {
             const char *v = getenv("HAYT_METALFX_FG_SPACING");
-            on = v && !strcmp(v, "1");
+            if (!v || !strcasecmp(v, "auto") || !strcmp(v, "2")) mode = 2;
+            else if (!*v || !strcmp(v, "0") || !strcasecmp(v, "false") || !strcasecmp(v, "off")) mode = 0;
+            else mode = 1;
         }
     });
-    return on;
+    return mode;
+}
+
+static BOOL spacing_enabled(void)
+{
+    int mode = spacing_mode();
+    return mode == 1 || (mode == 2 && spacing_display_vrr_high_hz());
+}
+
+static void spacing_note_active(int vrr_high_hz)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fprintf(stderr, "hayt_metal: FG spacing active (%s, closed-loop 50/50 cadence)\n",
+                vrr_high_hz ? "VRR/high-Hz display" : "low-FPS display");
+    });
 }
 
 // Handlers may arrive out of order. Each pair owns its timestamps and

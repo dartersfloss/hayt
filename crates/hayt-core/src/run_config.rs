@@ -80,6 +80,7 @@ pub enum ValueSource {
     HardwarePolicy(&'static str),
     Profile(String),
     SettingsIni,
+    Workaround(String),
     ExplicitEnv,
     Fallback(&'static str),
 }
@@ -91,6 +92,13 @@ impl ValueSource {
             Self::HardwarePolicy(rule) => format!("hw:{rule}"),
             Self::Profile(name) => format!("profile:{name}"),
             Self::SettingsIni => "settings.ini".to_owned(),
+            Self::Workaround(ver) => {
+                if ver.is_empty() {
+                    "workaround".to_owned()
+                } else {
+                    format!("workaround:{ver}")
+                }
+            }
             Self::ExplicitEnv => "env".to_owned(),
             Self::Fallback(rule) => format!("fallback:{rule}"),
         }
@@ -98,6 +106,30 @@ impl ValueSource {
 
     pub fn is_non_default(&self) -> bool {
         !matches!(self, Self::CompiledDefault)
+    }
+}
+
+/// Safe Mode escalation level for troubleshooting visual or stability regressions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SafeMode {
+    #[default]
+    Off,
+    /// Fast safe mode: reverts active soaking runtime/bridge defaults WITHOUT changing
+    /// any `affects_shader_cache == true` setting (zero shader recompilation).
+    Fast,
+    /// Full safe mode: also reverts shader-cache-affecting optimizations (Metal 3 fallback,
+    /// converter bounds checks, conservative shader codegen). Requires user confirmation.
+    Full,
+}
+
+impl SafeMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Fast => "fast",
+            Self::Full => "full",
+        }
     }
 }
 
@@ -160,6 +192,47 @@ impl fmt::Display for FormFactor {
     }
 }
 
+/// Apple Silicon chip tier for workload sizing (distinct from GPU family generation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChipTier {
+    #[default]
+    Unknown,
+    Base,
+    Pro,
+    Max,
+    Ultra,
+}
+
+impl ChipTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Base => "base",
+            Self::Pro => "pro",
+            Self::Max => "max",
+            Self::Ultra => "ultra",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "unknown" | "" => Ok(Self::Unknown),
+            "base" | "standard" => Ok(Self::Base),
+            "pro" => Ok(Self::Pro),
+            "max" => Ok(Self::Max),
+            "ultra" => Ok(Self::Ultra),
+            other => bail!("unknown chip tier '{other}' (expected base, pro, max, ultra, or unknown)"),
+        }
+    }
+}
+
+impl fmt::Display for ChipTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Hardware and OS capability descriptor detected from host or simulated via `--host`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostCaps {
@@ -173,12 +246,21 @@ pub struct HostCaps {
     pub runtime: WineRuntime,
     /// Whether an external FSR 4 runtime is installed.
     pub fsr4_installed: bool,
+    /// Whether AMD Redstone frame generation is installed.
+    #[serde(default)]
+    pub redstone_installed: bool,
     /// Physical form factor (laptop vs desktop), when detectable.
     #[serde(default)]
     pub form_factor: FormFactor,
     /// Whether this Mac uses passive (fanless) cooling (MacBook Air).
     #[serde(default)]
     pub fanless: bool,
+    /// Apple Silicon chip tier (Base / Pro / Max / Ultra), when detectable.
+    #[serde(default)]
+    pub chip_tier: ChipTier,
+    /// Actual Metal `recommendedMaxWorkingSetSize` in MiB, when probed by a host caller.
+    #[serde(default)]
+    pub working_set_mb: Option<u32>,
 }
 
 impl Default for HostCaps {
@@ -189,8 +271,11 @@ impl Default for HostCaps {
             macos_major: 27,
             runtime: WineRuntime::Arm64CrossArch,
             fsr4_installed: false,
+            redstone_installed: false,
             form_factor: FormFactor::Unknown,
             fanless: false,
+            chip_tier: ChipTier::Unknown,
+            working_set_mb: None,
         }
     }
 }
@@ -210,7 +295,8 @@ impl HostCaps {
                 if detect_mast_usable(repo_root) {
                     WineRuntime::Arm64Mast
                 } else if let Some(wine_dir) = detect_arm64_wine_dir(repo_root)
-                    && !wine_has_crossarch(&wine_dir)
+                    && (!wine_has_crossarch(&wine_dir)
+                        || !wine_loader_supports_crossarch(&wine_dir))
                 {
                     WineRuntime::Arm64Fex
                 } else {
@@ -219,16 +305,21 @@ impl HostCaps {
             }
         };
         let fsr4_installed = detect_fsr4_installed_in(repo_root);
+        let redstone_installed = detect_redstone_installed();
         let form_factor = detect_form_factor();
         let fanless = detect_fanless();
+        let chip_tier = detect_chip_tier();
         Self {
             gpu_family,
             ram_gb,
             macos_major,
             runtime,
             fsr4_installed,
+            redstone_installed,
             form_factor,
             fanless,
+            chip_tier,
+            working_set_mb: None,
         }
     }
 
@@ -263,11 +354,25 @@ impl HostCaps {
                 "fsr4" => {
                     out.fsr4_installed = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
                 }
+                "redstone" => {
+                    out.redstone_installed = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+                }
                 "form" | "form_factor" => {
                     out.form_factor = FormFactor::parse(v)?;
                 }
                 "fanless" => {
                     out.fanless = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+                }
+                "tier" | "chip_tier" => {
+                    out.chip_tier = ChipTier::parse(v)?;
+                }
+                "working_set" | "working_set_mb" => {
+                    let s = v.trim().to_ascii_lowercase();
+                    let raw = s.trim_end_matches("mib").trim_end_matches("mb");
+                    let val: u32 = raw
+                        .parse()
+                        .with_context(|| format!("invalid working_set '{v}'"))?;
+                    out.working_set_mb = if val > 0 { Some(val) } else { None };
                 }
                 other => bail!("unknown --host field '{other}'"),
             }
@@ -286,7 +391,7 @@ impl HostCaps {
     }
 
     pub fn to_spec(&self) -> String {
-        let mut out = format!(
+        let mut spec = format!(
             "gpu=apple{},ram={},macos={},runtime={},fsr4={}",
             self.gpu_family,
             self.ram_gb,
@@ -294,13 +399,22 @@ impl HostCaps {
             self.runtime.as_str(),
             if self.fsr4_installed { 1 } else { 0 },
         );
+        if self.redstone_installed {
+            spec.push_str(",redstone=1");
+        }
         if self.form_factor != FormFactor::Unknown {
-            out.push_str(&format!(",form={}", self.form_factor.as_str()));
+            spec.push_str(&format!(",form={}", self.form_factor.as_str()));
         }
         if self.fanless {
-            out.push_str(",fanless=1");
+            spec.push_str(",fanless=1");
         }
-        out
+        if self.chip_tier != ChipTier::Unknown {
+            spec.push_str(&format!(",tier={}", self.chip_tier.as_str()));
+        }
+        if let Some(ws) = self.working_set_mb {
+            spec.push_str(&format!(",working_set={ws}"));
+        }
+        spec
     }
 }
 
@@ -438,6 +552,37 @@ fn classify_fanless_name(name: &str) -> bool {
     lower.contains("macbook air") || lower.contains("macbookair")
 }
 
+fn classify_chip_tier(brand: &str) -> ChipTier {
+    let lower = brand.trim().to_ascii_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let is_apple_m = words.iter().any(|w| {
+        w.starts_with('m') && w.len() >= 2 && w[1..].chars().all(|c| c.is_ascii_digit())
+    });
+    if !is_apple_m {
+        return ChipTier::Unknown;
+    }
+    if words.contains(&"ultra") {
+        ChipTier::Ultra
+    } else if words.contains(&"max") {
+        ChipTier::Max
+    } else if words.contains(&"pro") {
+        ChipTier::Pro
+    } else {
+        ChipTier::Base
+    }
+}
+
+fn detect_chip_tier() -> ChipTier {
+    std::process::Command::new("sysctl")
+        .args(["-n", "machdep.cpu.brand_string"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|brand| classify_chip_tier(&brand))
+        .unwrap_or(ChipTier::Unknown)
+}
+
 fn detect_fanless() -> bool {
     let model = std::process::Command::new("sysctl")
         .args(["-n", "hw.model"])
@@ -565,29 +710,100 @@ fn wine_has_crossarch(wine_dir: &Path) -> bool {
         && wine_dir.join("lib/wine/aarch64-windows/libcrossarchitecture.dll").is_file()
 }
 
+/// Parses the major macOS SDK version from `otool -arch arm64 -l` output for a `wine.app` loader.
+/// Returns `None` if no `LC_BUILD_VERSION` or `LC_VERSION_MIN_MACOSX` `sdk` entry is found.
+pub fn parse_loader_sdk_major(otool_output: &str) -> Option<u32> {
+    let mut in_ver = false;
+    for line in otool_output.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else { continue };
+        let second = parts.next();
+        if first == "Load" && second == Some("command") {
+            in_ver = false;
+        } else if first == "cmd"
+            && matches!(second, Some("LC_BUILD_VERSION" | "LC_VERSION_MIN_MACOSX"))
+        {
+            in_ver = true;
+        } else if in_ver
+            && first == "sdk"
+            && let Some(ver) = second
+        {
+            let major_str = ver.split('.').next().unwrap_or(ver);
+            return major_str.parse::<u32>().ok().filter(|&m| m > 0);
+        }
+    }
+    None
+}
+
+/// Returns the major macOS SDK version that `<wine_dir>/lib/wine/aarch64-unix/wine.app` was linked
+/// against, or `None` when unavailable (e.g. non-macOS hosts or non-Mach-O test stubs).
+pub fn wine_loader_sdk_major(wine_dir: &Path) -> Option<u32> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = wine_dir;
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let bin = wine_dir.join("lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine");
+        if !bin.is_file() {
+            return None;
+        }
+        let out = std::process::Command::new("otool")
+            .args(["-arch", "arm64", "-l"])
+            .arg(&bin)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        parse_loader_sdk_major(&text)
+    }
+}
+
+/// Whether the installed ARM64 `wine.app` loader supports Apple `CrossArchitecture.framework`.
+/// Apple's `libcrossarchitecture.so` calls `os_set_custom_x18_abi_enabled` directly, which traps
+/// under loaders linked against a macOS SDK older than 13.0. Unknown/non-Mach-O loaders return `true`.
+pub fn wine_loader_supports_crossarch(wine_dir: &Path) -> bool {
+    wine_loader_sdk_major(wine_dir).is_none_or(|major| major >= 13)
+}
+
+fn is_fsr4_v53_dir(dir: &Path) -> bool {
+    dir.join("src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal").is_file()
+        && dir.join("build/fsr412_native_1080").is_dir()
+        && dir.file_name().and_then(|s| s.to_str()) != Some("fsr4-native-macos-v4.7")
+}
+
 fn detect_fsr4_installed_in(repo_root: &Path) -> bool {
     if let Ok(root) = std::env::var("HAYT_FSR4_ROOT")
         && !root.trim().is_empty()
     {
-        return Path::new(root.trim()).is_dir();
+        return is_fsr4_v53_dir(Path::new(root.trim()));
     }
     let noted = repo_root.join("target/metal-arm64-fsr4/fsr4-root");
     if let Ok(text) = std::fs::read_to_string(noted)
         && let Some(line) = text.lines().next()
         && !line.trim().is_empty()
-        && Path::new(line.trim()).is_dir()
+        && is_fsr4_v53_dir(Path::new(line.trim()))
     {
         return true;
     }
     if let Ok(home) = std::env::var("HOME") {
-        let base = Path::new(&home).join("Library/Application Support");
-        if base.join("Hayt/fsr4-native-macos-v4.7").is_dir()
-            || base.join("fsr4-native-macos").is_dir()
-        {
+        let v53 = Path::new(&home).join("Library/Application Support/Hayt/fsr4-native-macos-v5.3");
+        if is_fsr4_v53_dir(&v53) {
             return true;
         }
     }
     false
+}
+
+fn detect_redstone_installed() -> bool {
+    std::env::var("HOME").ok().is_some_and(|home| {
+        Path::new(&home)
+            .join("Library/Application Support/Hayt/redstone/plan.json")
+            .is_file()
+    })
 }
 
 /// Declarative TOML profile loaded from `profiles/<name>.toml`.
@@ -615,16 +831,22 @@ pub struct UserIntentProfile {
     pub upscaler: Option<String>,
     pub upscaler_mode: Option<String>,
     pub frame_generation: Option<bool>,
+    pub fg_ane: Option<String>,
     pub hdr: Option<bool>,
     pub lighting: Option<String>,
     pub crowd_density: Option<String>,
     pub traffic_density: Option<String>,
     pub draw_scale: Option<String>,
     pub frame_rate: Option<u32>,
+    pub fps_cap: Option<u32>,
     pub keymap: Option<String>,
     pub retina: Option<bool>,
     pub pro_look: Option<bool>,
     pub full_reflections: Option<bool>,
+    pub frame_budget: Option<String>,
+    pub frame_budget_target_fps: Option<u32>,
+    pub frame_budget_min_pct: Option<u32>,
+    pub frame_budget_max_pct: Option<u32>,
 }
 
 /// Metadata entry for every managed configuration variable.
@@ -645,12 +867,15 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_UPSCALER", category: SettingCategory::UserIntent, default_value: "metalfx", affects_shader_cache: false },
     SettingSpec { key: "HAYT_UPSCALER_MODE", category: SettingCategory::UserIntent, default_value: "balanced", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG", category: SettingCategory::UserIntent, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FG_MULTIPLIER", category: SettingCategory::UserIntent, default_value: "2", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_REDSTONE_NEURAL", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HDR", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_RAYS", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_CROWD_DENSITY", category: SettingCategory::UserIntent, default_value: "0.5", affects_shader_cache: false },
     SettingSpec { key: "HAYT_TRAFFIC_DENSITY", category: SettingCategory::UserIntent, default_value: "0.5", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DRAW_SCALE", category: SettingCategory::UserIntent, default_value: "0.7", affects_shader_cache: false },
     SettingSpec { key: "HAYT_FRAME_RATE", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FPS_CAP", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_KEYMAP", category: SettingCategory::UserIntent, default_value: "pc", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RETINA", category: SettingCategory::UserIntent, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_TITLE_SET", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
@@ -717,7 +942,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_NATIVE_F16", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_AGX_FAST_VALU", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_FSR4_KERNELS", category: SettingCategory::HardwarePolicy, default_value: "hayt", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_METALFX_FG_SPACING", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METALFX_FG_SPACING", category: SettingCategory::HardwarePolicy, default_value: "auto", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_PRESENT_FILTER", category: SettingCategory::HardwarePolicy, default_value: "linear", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_SETTLE", category: SettingCategory::HardwarePolicy, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_FLOW_DIV", category: SettingCategory::HardwarePolicy, default_value: "2", affects_shader_cache: false },
@@ -729,6 +954,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_BUF_HEAP_MB", category: SettingCategory::HardwarePolicy, default_value: "256", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TEX_HEAP_MB", category: SettingCategory::HardwarePolicy, default_value: "32", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_KEPT_MIPS_MB", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_KEPT_MIPS_MB", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DSTORAGE_MEMCACHE_MB", category: SettingCategory::HardwarePolicy, default_value: "512", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", category: SettingCategory::HardwarePolicy, default_value: "256", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_POSITIONS_MB", category: SettingCategory::HardwarePolicy, default_value: "512", affects_shader_cache: false },
@@ -776,6 +1002,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METALFX_FG_HITCH_SKIP", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_UI_SPLIT", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_SCENE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FG_PACING", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DSTORAGE_MEMCACHE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DSTORAGE_BATCH", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HANDLE_FIX", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -846,6 +1073,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_TARGET_EVICT", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_LIVE_BUDGET", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_HELD_POLL", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_NO_HANG_WATCHDOG", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_REWRITE_TRAPS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NATIVE_CLEAR_LOOPS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NATIVE_SSE4A", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -877,7 +1105,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_EVICT_MAX_PER_PASS", category: SettingCategory::EngineBaseline, default_value: "128", affects_shader_cache: false },
     SettingSpec { key: "HAYT_RES_REMOVE_LAZY", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_SUBMIT_QOS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_METAL_RECORD_QOS", category: SettingCategory::EngineBaseline, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_RECORD_QOS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_PIN_TABLES", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_PUMP_WRAP_CACHE", category: SettingCategory::EngineBaseline, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_THREAD_PRIORITY_CAP", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_XMEM_WS_TITLE_ONLY", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -931,6 +1160,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_NO_DEPTH_WRITE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_CONSERVATIVE_GRID", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_CONSERVATIVE_GRID_LAYERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "8", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_NULL_GUARD", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_NOFENCE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: true },
     SettingSpec { key: "HAYT_HAIR_BLUR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_LOOKUP_ARCHIVES", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_STATS", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -946,6 +1177,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_BENCH_DIR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_BENCHMARK_SUBMIT_URL", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PYTHON", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_MODS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_MODS_DIR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SHADERS_DIR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DATA_DIR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -966,7 +1198,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METALFX_FG_SETTLE_UNSPLIT", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_LINK_SCALER", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_PASS_CAPTURE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_METAL_CANONICAL_SPANS", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_CANONICAL_SPANS", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WATCH_QUIET", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_DISPLAY_SYNC", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_MEMLOG", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -986,11 +1218,19 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_BUDGET_GB", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_HITCH_MS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_NO_CACHE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_MESH_PULL", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_METAL_MESH_PULL_MORE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_METAL_PULL_LEAN", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_METAL_MESH_PULL_AHEAD", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_PULL_ONE_ENC", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_MESH_PULL_AB", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_MESH_PULL_MB", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TEX_MIP_DROP", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_INIT_PROBE_RAYS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_PREWARM", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_PREWARM", category: SettingCategory::UserIntent, default_value: "auto", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PREWARM_WINDOW", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PREWARM_FORCE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_PREWARM_JOBS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PREBUILD_COMPUTE_ONLY", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_LLVM_MINGW", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_CONFIG", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -1012,6 +1252,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_SHADER_REPLACE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SHADER_REPLACE_DIR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_AIR_DIRECT", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_METAL_RECT_VERTEX", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: true },
     SettingSpec { key: "HAYT_AIR_WHY", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_AIR_BOUNDS_FOR", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_MAKEUP_FIX", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
@@ -1093,6 +1334,17 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_DISCORD_CLIENT_ID", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DISCORD_RPC", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_FRAME_BUDGET", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FRAME_BUDGET_TARGET_FPS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FRAME_BUDGET_MIN_PCT", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FRAME_BUDGET_MAX_PCT", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_GRAPHICS_BUDGET_MS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_COMPUTE_BUDGET_MS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_RENDER_SCALE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_RENDER_SIZE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_VIEWED_SCAN", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WATCH_TAKE_MANY", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WATCH_BATCHES", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_MTL4_INDIRECT_COMPACT", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_FRAME_DIR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_LIGHTING_3WAY_SYNC", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_LIGHTING_BOOST", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -1135,6 +1387,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_LIGHTING_OPT", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: true },
     SettingSpec { key: "HAYT_METAL_RT_ASK_PERCENT", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_CLAMP_PLAIN", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_RT_INDEX_BATCH", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_OVERLAP", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_POOL_REST", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_REBUILD_EVERY", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -1142,9 +1395,9 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_RT_SANITIZE_FLOAT3", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_TRACE_EMPTY", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_VIEW_SPAN", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_MTL4_RT_LANE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_SERIAL_NO_BARRIER", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NOP_CLWB", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_NO_HANG_WATCHDOG", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PARACHUTE_GUARD", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PATCH_WIDE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_POKE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -1159,7 +1412,14 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_TRACKPAD_BEHAVIOR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_TRACKPAD_PRESSURE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WATCH", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WORKAROUNDS_FILE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_NO_WORKAROUNDS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
 ];
+
+/// Look up a registered configuration specification by key.
+pub fn registry_spec(key: &str) -> Option<&'static SettingSpec> {
+    REGISTRY.iter().find(|s| s.key == key)
+}
 
 /// One resolved setting value with category and provenance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1177,6 +1437,9 @@ pub struct ResolveInput {
     pub profile_name: Option<String>,
     pub profile_file: Option<ProfileFile>,
     pub settings_ini: BTreeMap<String, String>,
+    /// Persistent saved workarounds (`key -> (value, added_version)`).
+    pub workarounds: BTreeMap<String, (String, String)>,
+    pub safe_mode: SafeMode,
     pub explicit_env: BTreeMap<String, String>,
     pub allow_unknown: BTreeSet<String>,
 }
@@ -1186,13 +1449,488 @@ pub struct ResolveInput {
 pub struct ResolvedConfig {
     pub profile_name: String,
     pub host: HostCaps,
+    pub safe_mode: SafeMode,
     pub entries: BTreeMap<String, ResolvedEntry>,
     pub diagnostics: Vec<Diagnostic>,
     pub intent_hash: String,
     pub effective_hash: String,
 }
 
+/// Qualitative unified-memory fit classification against the effective Metal working set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FitStatus {
+    Comfortable,
+    Tight,
+    Risky,
+    Exceeds,
+}
+
+impl FitStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Comfortable => "comfortable",
+            Self::Tight => "tight",
+            Self::Risky => "risky",
+            Self::Exceeds => "exceeds",
+        }
+    }
+}
+
+/// One additive or saving line item in [`MemoryEstimate`].
+/// `low_mb <= high_mb`; negative values represent memory saved or reclaimed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryBreakdownItem {
+    pub id: String,
+    pub label: String,
+    pub low_mb: i32,
+    pub high_mb: i32,
+}
+
+/// Estimated unified-memory footprint range for a resolved launch configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryEstimate {
+    pub low_mb: u32,
+    pub high_mb: u32,
+    pub overflow_mb: u32,
+    pub working_set_mb: u32,
+    pub effective_budget_mb: u32,
+    pub host_ram_mb: u32,
+    pub status: FitStatus,
+    pub headline: String,
+    pub advice: String,
+    pub breakdown: Vec<MemoryBreakdownItem>,
+}
+
+fn estimated_working_set_mb(ram_gb: u32) -> u32 {
+    match ram_gb {
+        0..=16 => ram_gb.saturating_mul(683),
+        17..=24 => ram_gb.saturating_mul(760),
+        25..=48 => ram_gb.saturating_mul(770),
+        _ => ram_gb.saturating_mul(829),
+    }
+}
+
+fn parse_output_dims(raw: &str, is_series_x: bool) -> (u64, u64) {
+    let trimmed = raw.trim();
+    if let Some((w, h)) = trimmed.split_once(['x', 'X'])
+        && let (Ok(wv), Ok(hv)) = (w.trim().parse::<u64>(), h.trim().parse::<u64>())
+        && wv > 0
+        && hv > 0
+    {
+        return (wv, hv);
+    }
+    if is_series_x {
+        (2560, 1440)
+    } else {
+        (1920, 1080)
+    }
+}
+
+fn parse_output_pixels(raw: &str, is_series_x: bool) -> u64 {
+    let (w, h) = parse_output_dims(raw, is_series_x);
+    w.saturating_mul(h)
+}
+
+fn parse_title_set_map(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for part in raw.split(',') {
+        if let Some((k, v)) = part.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if !key.is_empty() && !val.is_empty() {
+                map.insert(key.to_owned(), val.to_owned());
+            }
+        }
+    }
+    map
+}
+
 impl ResolvedConfig {
+    /// Estimate the unified-memory working-set range and hardware fit verdict for this config.
+    pub fn memory_estimate(&self) -> MemoryEstimate {
+        let is_series_x = self.get("HAYT_CONSOLE").trim().eq_ignore_ascii_case("series-x");
+        let (out_w, out_h) = parse_output_dims(self.get("HAYT_OUTPUT"), is_series_x);
+        let pixels = out_w.saturating_mul(out_h);
+        let px_720p: u64 = 1280 * 720;
+        let px_1080p: u64 = 1920 * 1080;
+        let px_1440p: u64 = 2560 * 1440;
+
+        let working_set_mb = self
+            .host
+            .working_set_mb
+            .filter(|&mb| mb > 0)
+            .unwrap_or_else(|| estimated_working_set_mb(self.host.ram_gb));
+        let mut effective_budget_mb = working_set_mb;
+        for cap_key in ["HAYT_METAL_BUDGET_GB", "HAYT_METAL_GOVERNOR_GB"] {
+            let cap_gb = self.get_u64(cap_key, 0);
+            if cap_gb > 0 {
+                let cap_mb = (cap_gb.min(u32::MAX as u64 / 1024) as u32).saturating_mul(1024);
+                effective_budget_mb = effective_budget_mb.min(cap_mb);
+            }
+        }
+        let host_ram_mb = self.host.ram_gb.saturating_mul(1024);
+
+        let mut breakdown = Vec::new();
+        let mut push_item = |id: &str, label: &str, low: i32, high: i32| {
+            let (lo, hi) = if low <= high { (low, high) } else { (high, low) };
+            breakdown.push(MemoryBreakdownItem {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                low_mb: lo,
+                high_mb: hi,
+            });
+        };
+
+        // 1. Base console profile footprint (calibrated against real 16 GB, 24 GB, and 64 GB telemetry)
+        if is_series_x {
+            push_item("base_profile", "Series X base footprint", 11100, 12400);
+        } else {
+            push_item("base_profile", "Series S base footprint", 6600, 7600);
+        }
+
+        // 2. Series S render-target & page pool fitting (including >720p unfitted pool jump)
+        let series_s_fit = self.get("HAYT_SERIES_S_POOLS").trim().eq_ignore_ascii_case("fit");
+        if !is_series_x {
+            if series_s_fit {
+                if out_h <= 720 && pixels <= px_720p {
+                    push_item("series_s_pools", "Series S pool fitting", -700, -450);
+                } else if pixels <= px_1080p {
+                    push_item("series_s_pools", "Series S pool fitting", -500, -300);
+                } else {
+                    push_item("series_s_pool_jump", "Series S >1080p pool expansion", 500, 800);
+                }
+            } else if out_h > 720 {
+                push_item("series_s_pool_jump", "Unfitted >720p Series S pools", 1000, 1350);
+            }
+        }
+
+        // 3. Render targets, upscaler scale, and HDR buffers
+        let (mut rt_low, mut rt_high) = if pixels <= px_720p {
+            (450, 600)
+        } else if pixels <= px_1080p {
+            (850, 1050)
+        } else if pixels <= px_1440p {
+            (1450, 1800)
+        } else {
+            (2600, 3200)
+        };
+        let up_mode = self.get("HAYT_UPSCALER_MODE").trim().to_ascii_lowercase();
+        let pct_val = up_mode.strip_suffix('%').and_then(|s| s.parse::<u32>().ok());
+        if up_mode == "quality" || pct_val.is_some_and(|p| p >= 65) {
+            rt_low += 250;
+            rt_high += 350;
+        } else if up_mode == "performance" || pct_val.is_some_and(|p| p <= 54) {
+            rt_low -= 180;
+            rt_high -= 100;
+        }
+        if self.get_bool("HAYT_HDR") {
+            if pixels <= px_1440p {
+                rt_low += 120;
+                rt_high += 200;
+            } else {
+                rt_low += 250;
+                rt_high += 380;
+            }
+        }
+        push_item("render_targets", "Render targets & HDR", rt_low, rt_high);
+
+        // 4. Frame generation and optional FSR 4 runtime buffers
+        let mut fg_low = 0i32;
+        let mut fg_high = 0i32;
+        let fg_on = self.get_bool("HAYT_METALFX_FG");
+        let fg_is_redstone = self
+            .get("HAYT_METALFX_FG")
+            .trim()
+            .eq_ignore_ascii_case("redstone");
+        let ane_mode = if fg_on && fg_is_redstone {
+            self.get("HAYT_REDSTONE_NEURAL").trim()
+        } else {
+            "0"
+        };
+        if fg_on {
+            if pixels <= px_1080p {
+                fg_low += 300;
+                fg_high += 450;
+            } else if pixels <= px_1440p {
+                fg_low += 450;
+                fg_high += 650;
+            } else {
+                fg_low += 700;
+                fg_high += 1000;
+            }
+            // Out-of-process ANE worker marks host GPU fallback weights dormant while adding ~23 MB worker RSS.
+            if ane_mode == "3" {
+                fg_low = (fg_low - 150).max(120);
+                fg_high = (fg_high - 200).max(200);
+            }
+        }
+        let fsr4_active = self.get_bool("HAYT_FSR4")
+            || (self.get("HAYT_UPSCALER").trim().eq_ignore_ascii_case("fsr4")
+                && self.host.fsr4_installed);
+        if fsr4_active {
+            let fsr4_mode = self.get("HAYT_FSR4_MODE").trim().to_ascii_lowercase();
+            if fsr4_mode.starts_with("full") {
+                fg_low += 280;
+                fg_high += 420;
+            } else {
+                fg_low += 180;
+                fg_high += 300;
+            }
+        }
+        if fg_low > 0 || fg_high > 0 {
+            let label = match (fg_on, fsr4_active) {
+                (true, true) => {
+                    if fg_is_redstone {
+                        match ane_mode {
+                            "3" => "AMD Redstone FG (ANE worker) & FSR 4",
+                            "1" | "2" => "AMD Redstone FG (ANE) & FSR 4",
+                            _ => "AMD Redstone FG & FSR 4",
+                        }
+                    } else {
+                        "Frame Generation & FSR 4"
+                    }
+                }
+                (true, false) => {
+                    if fg_is_redstone {
+                        match ane_mode {
+                            "3" => "AMD Redstone FG (ANE worker)",
+                            "1" | "2" => "AMD Redstone FG (ANE)",
+                            _ => "AMD Redstone Frame Generation",
+                        }
+                    } else {
+                        "MetalFX Frame Generation"
+                    }
+                }
+                (false, true) => "FSR 4 upscaler",
+                (false, false) => "Upscaler & Frame Generation",
+            };
+            push_item("upscaler_fg", label, fg_low, fg_high);
+        }
+
+        // 5. Ray tracing & BVH structures
+        let rays_raw = self.get("HAYT_RAYS").trim().to_ascii_lowercase();
+        let rays_on = matches!(rays_raw.as_str(), "1" | "hw" | "hybrid" | "compute");
+        let full_refl_on = self.get_bool("HAYT_FULL_REFLECTIONS");
+        if rays_on {
+            let default_rt_pos = if self.host.ram_gb <= 18 { 256 } else { 512 };
+            let rt_pos = self.get_u64("HAYT_METAL_RT_POSITIONS_MB", default_rt_pos) as i32;
+            let mut rt_lo = rt_pos + 900;
+            let mut rt_hi = rt_pos + 1250;
+            if full_refl_on {
+                if pixels > px_1440p {
+                    rt_lo += 550;
+                    rt_hi += 800;
+                } else {
+                    rt_lo += 350;
+                    rt_hi += 550;
+                }
+            }
+            push_item("ray_tracing", "Ray tracing & BVH", rt_lo, rt_hi);
+        }
+
+        // 6. Pro graphics preset or raised title quality tiers
+        let pro_look = self.get_bool("HAYT_PRO_LOOK");
+        if pro_look {
+            push_item("quality_tiers", "Pro graphics preset", 700, 1100);
+        } else {
+            let fields = parse_title_set_map(self.get("HAYT_TITLE_SET"));
+            let high_quality = fields.get("reflection_quality").is_some_and(|v| v == "2")
+                || fields
+                    .get("global_illumination_quality")
+                    .is_some_and(|v| v == "2")
+                || fields
+                    .get("rt_directional_shadows")
+                    .is_some_and(|v| v == "2")
+                || fields
+                    .get("water_reflection_res_x")
+                    .is_some_and(|v| v == "1024");
+            if high_quality {
+                push_item("quality_tiers", "High title quality", 300, 500);
+            }
+        }
+
+        // 7. World density delta relative to defaults (0.5, 0.5, 0.7)
+        let crowd = self.get("HAYT_CROWD_DENSITY").trim().parse::<f64>().unwrap_or(0.5);
+        let traffic = self.get("HAYT_TRAFFIC_DENSITY").trim().parse::<f64>().unwrap_or(0.5);
+        let draw = self.get("HAYT_DRAW_SCALE").trim().parse::<f64>().unwrap_or(0.7);
+        let d_crowd = crowd - 0.5;
+        let d_traffic = traffic - 0.5;
+        let d_draw = draw - 0.7;
+        let dens_a = (d_crowd * 260.0 + d_traffic * 260.0 + d_draw * 450.0).round() as i32;
+        let dens_b = (d_crowd * 420.0 + d_traffic * 420.0 + d_draw * 700.0).round() as i32;
+        if dens_a != 0 || dens_b != 0 {
+            push_item("world_density", "World density delta", dens_a, dens_b);
+        }
+
+        // 8. DirectStorage & zlib streaming caches (steady-state fraction of cap)
+        let ds_bc_cap = if self.get("HAYT_DSTORAGE_MEMCACHE") != "0" {
+            self.get_u64("HAYT_DSTORAGE_MEMCACHE_MB", 1024)
+        } else {
+            0
+        };
+        let ds_zlib_cap = if self.get("HAYT_DSTORAGE_MEMCACHE_ZLIB") != "0" {
+            self.get_u64("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", 256)
+        } else {
+            0
+        };
+        let ds_cap = ds_bc_cap + ds_zlib_cap;
+        let ds_lo = ((ds_cap * 35) / 100) as i32;
+        let ds_hi = ((ds_cap * 65) / 100) as i32;
+        if ds_lo > 0 || ds_hi > 0 {
+            push_item("streaming_caches", "DirectStorage & zlib caches", ds_lo, ds_hi);
+        }
+
+        // 8b. Kept mip cache (matches crates/hayt-gpu/src/mips.rs::resolve_kept_cap)
+        let kept_cap_mb = if let Ok(explicit) = self.get("HAYT_KEPT_MIPS_MB").trim().parse::<u64>()
+            && !self.get("HAYT_KEPT_MIPS_MB").trim().is_empty()
+        {
+            explicit
+        } else {
+            let policy = self.get_u64("HAYT_METAL_KEPT_MIPS_MB", 0);
+            if policy > 0 {
+                policy
+            } else {
+                ((working_set_mb as u64) / 24).clamp(128, 512)
+            }
+        };
+        let capped_mips = kept_cap_mb.min(8192);
+        if capped_mips > 0 {
+            let km_lo = ((capped_mips * 20) / 100) as i32;
+            let km_hi = ((capped_mips * 35) / 100) as i32;
+            if km_lo > 0 || km_hi > 0 {
+                push_item("kept_mip_cache", "Kept mip cache", km_lo, km_hi);
+            }
+        }
+
+        // 9. Texture mip-drop savings
+        let mip_drop = self.get_u64("HAYT_METAL_TEX_MIP_DROP", 0);
+        if (1..=3).contains(&mip_drop) {
+            let (mlo, mhi) = match (is_series_x, mip_drop) {
+                (true, 1) => (-1600, -1100),
+                (true, 2) => (-2500, -1800),
+                (true, _) => (-3100, -2300),
+                (false, 1) => (-1050, -700),
+                (false, 2) => (-1650, -1150),
+                (false, _) => (-2050, -1450),
+            };
+            push_item("texture_mip_drop", "Texture mip drop", mlo, mhi);
+        }
+
+        // 10. Memory reclaim & reduction policies
+        let mut rec_lo = 0i32;
+        let mut rec_hi = 0i32;
+        let idle_secs = self.get_u64("HAYT_IDLE_TEXTURE_MEMORY", 0);
+        if (1..=30).contains(&idle_secs) {
+            rec_lo += -650;
+            rec_hi += -300;
+        } else if (31..=90).contains(&idle_secs) {
+            rec_lo += -550;
+            rec_hi += -200;
+        } else if idle_secs > 90 {
+            rec_lo += -350;
+            rec_hi += -100;
+        }
+        let governor_on = self.get_bool("HAYT_METAL_GOVERNOR");
+        if governor_on {
+            rec_lo += -250;
+            rec_hi += -150;
+        }
+        if self.get_bool("HAYT_DIRECT_TEXTURES") {
+            rec_lo += -50;
+            rec_hi += -35;
+        }
+        if self.get_bool("HAYT_FIRST_LEVEL") {
+            rec_lo += -350;
+            rec_hi += -150;
+        }
+        if self.get_bool("HAYT_LEAN_SHADERS") {
+            rec_lo += -350;
+            rec_hi += -200;
+        }
+        if self.get_bool("HAYT_SPILL_SHADERS") {
+            rec_lo += -150;
+            rec_hi += -80;
+        }
+        if rec_lo != 0 || rec_hi != 0 {
+            push_item("reclaim_policies", "Reclaim & memory policies", rec_lo, rec_hi);
+        }
+
+        let sum_low: i32 = breakdown.iter().map(|b| b.low_mb).sum();
+        let sum_high: i32 = breakdown.iter().map(|b| b.high_mb).sum();
+        let low_mb = sum_low.max(2048) as u32;
+        let high_mb = sum_high.max(low_mb as i32) as u32;
+
+        let tight_threshold = effective_budget_mb.saturating_mul(82) / 100;
+        let risky_floor = effective_budget_mb.saturating_mul(92) / 100;
+        let exceeds_ceiling = effective_budget_mb.saturating_mul(115) / 100;
+        let overflow_mb = high_mb.saturating_sub(effective_budget_mb);
+        let status = if low_mb > effective_budget_mb || high_mb > exceeds_ceiling {
+            FitStatus::Exceeds
+        } else if high_mb > effective_budget_mb || low_mb >= risky_floor {
+            FitStatus::Risky
+        } else if high_mb >= tight_threshold {
+            FitStatus::Tight
+        } else {
+            FitStatus::Comfortable
+        };
+
+        let ram_gb = self.host.ram_gb;
+        let headline = match status {
+            FitStatus::Comfortable => format!("Your mix fits your {ram_gb} GB Mac"),
+            FitStatus::Tight => format!("Tight fit for your {ram_gb} GB Mac"),
+            FitStatus::Risky => format!("Over limit at peak on {ram_gb} GB — may stutter or crash"),
+            FitStatus::Exceeds => format!("Exceeds memory limit on {ram_gb} GB — likely to crash"),
+        };
+
+        let advice = if status == FitStatus::Comfortable {
+            String::new()
+        } else {
+            let mut tips = Vec::new();
+            if is_series_x {
+                tips.push("try Series S");
+            } else if !series_s_fit && out_h > 720 {
+                tips.push("set Series S pools to Fit output size");
+            }
+            if mip_drop == 0 {
+                tips.push("set Texture mip drop to 1");
+            }
+            if pixels > px_1080p && tips.len() < 3 {
+                tips.push("lower output resolution");
+            }
+            if rays_on && tips.len() < 3 {
+                tips.push("switch Lighting to No rays");
+            }
+            if pro_look && tips.len() < 3 {
+                tips.push("turn off Pro graphics");
+            }
+            if !governor_on && tips.len() < 3 {
+                tips.push("turn on Release unused textures");
+            }
+            let pin_tables_on = self.get("HAYT_PIN_TABLES").trim() != "0";
+            if pin_tables_on && tips.len() < 3 {
+                tips.push("set HAYT_PIN_TABLES=0 to free ~32 MB wired RAM");
+            }
+            if tips.is_empty() {
+                "Close background GPU apps before launching.".to_owned()
+            } else {
+                format!("To add headroom: {}.", tips.join(", "))
+            }
+        };
+
+        MemoryEstimate {
+            low_mb,
+            high_mb,
+            overflow_mb,
+            working_set_mb,
+            effective_budget_mb,
+            host_ram_mb,
+            status,
+            headline,
+            advice,
+            breakdown,
+        }
+    }
+
     pub fn get(&self, key: &str) -> &str {
         self.entries.get(key).map(|e| e.value.as_str()).unwrap_or("")
     }
@@ -1257,8 +1995,57 @@ impl ResolvedConfig {
         u64::from_le_bytes(bytes.as_bytes()[..8].try_into().expect("blake3 >= 8 bytes"))
     }
 
+    /// Deterministic 8-hex-char fingerprint of settings that affect offline
+    /// shader/Metal prewarming (used by `Hayt.app` to avoid duplicating the
+    /// shader-key env list in Swift). Excludes resolution, FG, and crowd/draw knobs.
+    pub fn shader_hash(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(b"hayt-prewarm-key-v1\0");
+        h.update(self.host.runtime.as_str().as_bytes());
+        h.update(&[0]);
+        h.update(&self.host.gpu_family.to_le_bytes());
+        let mut keys: Vec<&str> = REGISTRY
+            .iter()
+            .filter(|spec| spec.affects_shader_cache)
+            .map(|spec| spec.key)
+            .collect();
+        keys.extend_from_slice(&[
+            "HAYT_CONSOLE",
+            "HAYT_RAYS",
+            "HAYT_RAY_QUERIES",
+            "HAYT_METAL_RT",
+            "HAYT_METAL_RT_POSITIONS_MB",
+            "HAYT_METAL_MTL4_COMPILER",
+            "HAYT_METAL_IR_FLAGS",
+            "HAYT_METAL_BOUNDS",
+            "HAYT_METAL_NATIVE_SAMPLES",
+            "HAYT_METAL_REQ_TPG",
+            "HAYT_AGX_FAST_VALU",
+            "HAYT_SHADER_REPLACE",
+            "HAYT_SHADER_REPLACE_DIR",
+            "HAYT_TITLE_PROFILE",
+            "HAYT_CACHE_DIR",
+            "HAYT_METAL_NO_CACHE",
+            "HAYT_PREWARM_FORCE",
+        ]);
+        keys.sort_unstable();
+        keys.dedup();
+        for key in keys {
+            h.update(key.as_bytes());
+            h.update(b"=");
+            h.update(self.get(key).as_bytes());
+            h.update(b"\n");
+        }
+        h.finalize().to_hex()[..8].to_owned()
+    }
+
     /// Compact, privacy-safe one-line startup manifest logged on every launch.
     pub fn manifest_line(&self) -> String {
+        let upscaler_label = if self.get_bool("HAYT_FSR4") {
+            "fsr4"
+        } else {
+            self.get("HAYT_UPSCALER")
+        };
         format!(
             "hayt-run: profile={} intent={} effective={} | console={} out={} up={}/{} rays={} fg={} hdr={} | host={} | overrides={} fallbacks={} warnings={}",
             self.profile_name,
@@ -1266,10 +2053,30 @@ impl ResolvedConfig {
             self.effective_hash,
             self.get("HAYT_CONSOLE"),
             self.get("HAYT_OUTPUT"),
-            self.get("HAYT_UPSCALER"),
+            upscaler_label,
             self.get("HAYT_UPSCALER_MODE"),
             self.get("HAYT_RAYS"),
-            if self.get_bool("HAYT_METALFX_FG") { "1" } else { "0" },
+            if self
+                .get("HAYT_METALFX_FG")
+                .trim()
+                .eq_ignore_ascii_case("redstone")
+            {
+                let base = match self.get("HAYT_FG_MULTIPLIER").trim() {
+                    "3" => "redstone/3x",
+                    "4" => "redstone/4x",
+                    _ => "redstone",
+                };
+                match self.get("HAYT_REDSTONE_NEURAL").trim() {
+                    "1" => format!("{base}/ane"),
+                    "2" => format!("{base}/ane-force"),
+                    "3" => format!("{base}/ane-worker"),
+                    _ => base.to_owned(),
+                }
+            } else if self.get_bool("HAYT_METALFX_FG") {
+                "1".to_owned()
+            } else {
+                "0".to_owned()
+            },
             if self.get_bool("HAYT_HDR") { "1" } else { "0" },
             self.host.summary(),
             self.override_count(),
@@ -1312,6 +2119,27 @@ impl ResolvedConfig {
                 out.push_str(&format!("  [{}] {}: {}\n", d.severity.as_str(), d.key, d.message));
             }
         }
+        let mem = self.memory_estimate();
+        out.push_str("\n[memory]\n");
+        out.push_str(&format!(
+            "  estimate={:.1}-{:.1} GiB / {:.1} GiB budget ({})  # {}\n",
+            mem.low_mb as f64 / 1024.0,
+            mem.high_mb as f64 / 1024.0,
+            mem.effective_budget_mb as f64 / 1024.0,
+            mem.status.as_str(),
+            mem.headline,
+        ));
+        if !mem.advice.is_empty() {
+            out.push_str(&format!("  advice={}\n", mem.advice));
+        }
+        if explain {
+            for item in &mem.breakdown {
+                out.push_str(&format!(
+                    "  {}={:+}..{:+} MiB  # {}\n",
+                    item.id, item.low_mb, item.high_mb, item.label
+                ));
+            }
+        }
         out
     }
 
@@ -1339,7 +2167,9 @@ impl ResolvedConfig {
         out.push_str(&format!("gpu_family = {}\n", self.host.gpu_family));
         out.push_str(&format!("ram_gb = {}\n", self.host.ram_gb));
         out.push_str(&format!("macos_major = {}\n", self.host.macos_major));
-        out.push_str(&format!("runtime = {:?}\n\n", self.host.runtime.as_str()));
+        out.push_str(&format!("runtime = {:?}\n", self.host.runtime.as_str()));
+        out.push_str(&format!("chip_tier = {:?}\n", self.host.chip_tier.as_str()));
+        out.push_str(&format!("fanless = {}\n\n", self.host.fanless));
         out.push_str("[env]\n");
         for (k, e) in &self.entries {
             if !e.value.is_empty() {
@@ -1355,15 +2185,19 @@ impl ResolvedConfig {
         out.push_str(&format!("  \"profile\": {},\n", json_str(&self.profile_name)));
         out.push_str(&format!("  \"intent_hash\": {},\n", json_str(&self.intent_hash)));
         out.push_str(&format!("  \"effective_hash\": {},\n", json_str(&self.effective_hash)));
+        out.push_str(&format!("  \"shader_hash\": {},\n", json_str(&self.shader_hash())));
         out.push_str(&format!("  \"manifest\": {},\n", json_str(&self.manifest_line())));
+        out.push_str(&format!("  \"safe_mode\": {},\n", json_str(self.safe_mode.as_str())));
         out.push_str(&format!(
-            "  \"host\": {{\"gpu_family\": {}, \"ram_gb\": {}, \"macos_major\": {}, \"runtime\": {}, \"fsr4_installed\": {}, \"fanless\": {}}},\n",
+            "  \"host\": {{\"gpu_family\": {}, \"ram_gb\": {}, \"macos_major\": {}, \"runtime\": {}, \"fsr4_installed\": {}, \"redstone_installed\": {}, \"fanless\": {}, \"chip_tier\": {}}},\n",
             self.host.gpu_family,
             self.host.ram_gb,
             self.host.macos_major,
             json_str(self.host.runtime.as_str()),
             self.host.fsr4_installed,
+            self.host.redstone_installed,
             self.host.fanless,
+            json_str(self.host.chip_tier.as_str()),
         ));
         out.push_str("  \"env\": {\n");
         let non_empty: Vec<(&String, &ResolvedEntry)> = self
@@ -1412,12 +2246,37 @@ impl ResolvedConfig {
                 json_str(&d.message),
             ));
         }
-        out.push_str("]\n}\n");
+        let mem = self.memory_estimate();
+        out.push_str("],\n");
+        out.push_str("  \"memory_estimate\": {\n");
+        out.push_str(&format!("    \"low_mb\": {},\n", mem.low_mb));
+        out.push_str(&format!("    \"high_mb\": {},\n", mem.high_mb));
+        out.push_str(&format!("    \"overflow_mb\": {},\n", mem.overflow_mb));
+        out.push_str(&format!("    \"working_set_mb\": {},\n", mem.working_set_mb));
+        out.push_str(&format!("    \"effective_budget_mb\": {},\n", mem.effective_budget_mb));
+        out.push_str(&format!("    \"host_ram_mb\": {},\n", mem.host_ram_mb));
+        out.push_str(&format!("    \"status\": {},\n", json_str(mem.status.as_str())));
+        out.push_str(&format!("    \"headline\": {},\n", json_str(&mem.headline)));
+        out.push_str(&format!("    \"advice\": {},\n", json_str(&mem.advice)));
+        out.push_str("    \"breakdown\": [");
+        for (idx, item) in mem.breakdown.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&format!(
+                "{{\"id\": {}, \"label\": {}, \"low_mb\": {}, \"high_mb\": {}}}",
+                json_str(&item.id),
+                json_str(&item.label),
+                item.low_mb,
+                item.high_mb,
+            ));
+        }
+        out.push_str("]\n  }\n}\n");
         out
     }
 }
 
-fn json_str(s: &str) -> String {
+pub(crate) fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -1501,6 +2360,18 @@ pub fn parse_allow_unknown(raw: &str) -> BTreeSet<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// `HardwarePolicy` math selector for AMD Redstone frame generation:
+/// Apple 10+ (M5+) -> 1 (`m5`), Apple 9 (M3/M4) -> 2 (`simd`), Apple 7/8 (M1/M2) -> 3 (`simd32`).
+pub fn redstone_math_for_host(gpu_family: u32) -> u64 {
+    if gpu_family >= 10 {
+        1
+    } else if gpu_family == 9 {
+        2
+    } else {
+        3
+    }
 }
 
 /// Resolve a complete run configuration following the strict linear precedence order.
@@ -1622,6 +2493,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METALFX_FG_SPACING", "1", ValueSource::HardwarePolicy("apple10-fg"));
         set(&mut entries, "HAYT_METAL_PRESENT_FILTER", "metalfx", ValueSource::HardwarePolicy("apple10-present"));
         set(&mut entries, "HAYT_METALFX_FG_SETTLE", "1", ValueSource::HardwarePolicy("apple10-settle"));
+        set(&mut entries, "HAYT_METALFX_FG_FLOW_DIV", "4", ValueSource::HardwarePolicy("apple10-settle"));
         set(&mut entries, "HAYT_MTL4_CLAMP_BARRIER", "1", ValueSource::HardwarePolicy("apple10-clamp-barrier"));
         set(&mut entries, "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "3", ValueSource::HardwarePolicy("apple10-direct-indirect"));
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple10-native-lod-bias"));
@@ -1629,16 +2501,18 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_WIRE_OVERLAY", "1", ValueSource::HardwarePolicy("apple10-wires"));
     }
 
-    if h.ram_gb <= 16 {
+    if h.ram_gb <= 18 {
         set(&mut entries, "HAYT_METAL_GOVERNOR", "1", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_METAL_BUF_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "32", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "320", ValueSource::HardwarePolicy("ram-16gb"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "256", ValueSource::HardwarePolicy("ram-16gb"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "128", ValueSource::HardwarePolicy("ram-16gb"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE", "0", ValueSource::HardwarePolicy("ram-16gb"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB", "0", ValueSource::HardwarePolicy("ram-16gb"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "0", ValueSource::HardwarePolicy("ram-16gb"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "0", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "256", ValueSource::HardwarePolicy("ram-16gb"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "30", ValueSource::HardwarePolicy("ram-16gb-idle"));
-        if h.gpu_family >= 10 {
+        if h.gpu_family >= 10 && h.ram_gb <= 18 {
             set(
                 &mut entries,
                 "HAYT_DIRECT_TEXTURES",
@@ -1658,20 +2532,147 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "4096", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "1024", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-48gb+"));
-        set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "60", ValueSource::HardwarePolicy("ram-36gb+-idle"));
-    } else if h.ram_gb >= 36 {
-        set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-36gb+"));
-        set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "2048", ValueSource::HardwarePolicy("ram-36gb+"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "1024", ValueSource::HardwarePolicy("ram-36gb+"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "512", ValueSource::HardwarePolicy("ram-36gb+"));
-        set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-36gb+"));
-        set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "60", ValueSource::HardwarePolicy("ram-36gb+-idle"));
+        set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "60", ValueSource::HardwarePolicy("ram-32gb+-idle"));
+    } else if h.ram_gb >= 32 {
+        set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-32gb+"));
+        set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "2048", ValueSource::HardwarePolicy("ram-32gb+"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "1024", ValueSource::HardwarePolicy("ram-32gb+"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "512", ValueSource::HardwarePolicy("ram-32gb+"));
+        set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-32gb+"));
+        set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "60", ValueSource::HardwarePolicy("ram-32gb+-idle"));
     } else {
-        set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "1024", ValueSource::HardwarePolicy("ram-24gb+"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "1024", ValueSource::HardwarePolicy("ram-24gb+"));
+        set(&mut entries, "HAYT_METAL_GOVERNOR", "1", ValueSource::HardwarePolicy("ram-24gb"));
+        set(&mut entries, "HAYT_METAL_BUF_HEAP_MB", "128", ValueSource::HardwarePolicy("ram-24gb"));
+        set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "512", ValueSource::HardwarePolicy("ram-24gb+"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "512", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "256", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "30", ValueSource::HardwarePolicy("ram-24gb-idle"));
+        set(&mut entries, "HAYT_LEAN_SHADERS", "1", ValueSource::HardwarePolicy("ram-24gb-lean-shaders"));
+        set(&mut entries, "HAYT_SPILL_SHADERS", "1", ValueSource::HardwarePolicy("ram-24gb-lean-shaders"));
+        if h.gpu_family >= 10 {
+            set(
+                &mut entries,
+                "HAYT_DIRECT_TEXTURES",
+                "1",
+                ValueSource::HardwarePolicy("apple10-24gb-direct-textures"),
+            );
+        }
+    }
+
+    // Hardware-adaptive workload sizing for the `default` profile.
+    // Runs before Layer 3 (Profile), Layer 4 (SettingsIni), and Layer 5 (ExplicitEnv) so explicit
+    // profiles (`16gb-safe`, `series-s-1080p-rt`, etc.) and caller overrides remain untouched.
+    let is_default_profile = input
+        .profile_file
+        .as_ref()
+        .is_some_and(|p| p.name == "default")
+        || (input.profile_file.is_none() && input.profile_name.as_deref() == Some("default"));
+    if is_default_profile {
+        let apply_series_x_rt_polish = |entries: &mut BTreeMap<String, ResolvedEntry>, rule: &'static str| {
+            let src = ValueSource::HardwarePolicy(rule);
+            set(entries, "HAYT_SHADER_CLEAN_PASSES", "991", src.clone());
+            set(entries, "HAYT_METALFX_CALM", "0.8", src.clone());
+            set(entries, "HAYT_METALFX_CALM_EDGES", "1", src.clone());
+            set(entries, "HAYT_METALFX_RIM", "1", src.clone());
+            set(entries, "HAYT_METALFX_SOFT_LIGHT", "1", src.clone());
+            set(entries, "HAYT_MTL4_FG_ASYNC_Q", "1", src);
+        };
+
+        if h.gpu_family <= 8 {
+            let (out, rule) = if h.fanless {
+                ("1280x720", "default-apple7-8-fanless")
+            } else {
+                ("1920x1080", "default-apple7-8")
+            };
+            set(&mut entries, "HAYT_CONSOLE", "series-s", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_OUTPUT", out, ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_VIRTUAL_4K_UI", "0", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_RAYS", "0", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_CROWD_DENSITY", "0.3", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_TRAFFIC_DENSITY", "0.3", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_DRAW_SCALE", "0.5", ValueSource::HardwarePolicy(rule));
+            if h.fanless {
+                set(&mut entries, "HAYT_UPSCALER_MODE", "performance", ValueSource::HardwarePolicy(rule));
+                set(&mut entries, "HAYT_FRAME_RATE", "20", ValueSource::HardwarePolicy(rule));
+            }
+        } else if h.ram_gb <= 18 {
+            let (out, crowd, traffic, draw, rule) = if h.fanless {
+                ("1280x720", "0.3", "0.3", "0.5", "default-16gb-fanless")
+            } else {
+                ("1920x1080", "0.4", "0.4", "0.6", "default-16gb-active")
+            };
+            set(&mut entries, "HAYT_CONSOLE", "series-s", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_OUTPUT", out, ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_VIRTUAL_4K_UI", "0", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_RAYS", "0", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_CROWD_DENSITY", crowd, ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_TRAFFIC_DENSITY", traffic, ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_DRAW_SCALE", draw, ValueSource::HardwarePolicy(rule));
+            if h.fanless {
+                set(&mut entries, "HAYT_UPSCALER_MODE", "performance", ValueSource::HardwarePolicy(rule));
+                set(&mut entries, "HAYT_FRAME_RATE", "20", ValueSource::HardwarePolicy(rule));
+                set(&mut entries, "HAYT_REDSTONE_NEURAL", "3", ValueSource::HardwarePolicy(rule));
+            }
+        } else if h.fanless {
+            let (rays, crowd, traffic, draw, rule) = if h.gpu_family >= 10 {
+                ("1", "0.5", "0.5", "0.7", "default-apple10-fanless-rt")
+            } else {
+                ("0", "0.4", "0.4", "0.6", "default-apple9-fanless")
+            };
+            set(&mut entries, "HAYT_CONSOLE", "series-s", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_OUTPUT", "1280x720", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_VIRTUAL_4K_UI", "0", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_RAYS", rays, ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_CROWD_DENSITY", crowd, ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_TRAFFIC_DENSITY", traffic, ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_DRAW_SCALE", draw, ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_UPSCALER_MODE", "performance", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_FRAME_RATE", "20", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_REDSTONE_NEURAL", "3", ValueSource::HardwarePolicy(rule));
+        } else if (matches!(h.chip_tier, ChipTier::Max | ChipTier::Ultra) && h.ram_gb >= 32)
+            || (h.chip_tier == ChipTier::Pro && h.gpu_family >= 10 && h.ram_gb >= 36)
+            || (h.chip_tier == ChipTier::Unknown && h.ram_gb >= 36)
+        {
+            let rule = "default-seriesx-1440p-rt";
+            set(&mut entries, "HAYT_CONSOLE", "series-x", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_OUTPUT", "2560x1440", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_VIRTUAL_4K_UI", "1", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_RAYS", "1", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_CROWD_DENSITY", "1.0", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_TRAFFIC_DENSITY", "1.0", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_DRAW_SCALE", "1.0", ValueSource::HardwarePolicy(rule));
+            apply_series_x_rt_polish(&mut entries, rule);
+        } else if (h.chip_tier == ChipTier::Pro && h.gpu_family >= 10 && h.ram_gb >= 24)
+            || (matches!(h.chip_tier, ChipTier::Max | ChipTier::Ultra) && h.ram_gb >= 24)
+        {
+            let rule = if h.chip_tier == ChipTier::Pro {
+                "default-apple10-pro-24gb-seriesx"
+            } else {
+                "default-max-24gb-seriesx"
+            };
+            set(&mut entries, "HAYT_CONSOLE", "series-x", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_OUTPUT", "1920x1080", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_VIRTUAL_4K_UI", "1", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_RAYS", "1", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_CROWD_DENSITY", "0.5", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_TRAFFIC_DENSITY", "0.5", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_DRAW_SCALE", "0.7", ValueSource::HardwarePolicy(rule));
+            apply_series_x_rt_polish(&mut entries, rule);
+        } else {
+            let rule = match h.chip_tier {
+                ChipTier::Base => "default-base-24gb-rt",
+                ChipTier::Pro => "default-apple9-pro-rt",
+                _ => "default-24gb-rt",
+            };
+            set(&mut entries, "HAYT_CONSOLE", "series-s", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_OUTPUT", "1920x1080", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_VIRTUAL_4K_UI", "0", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_RAYS", "1", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_CROWD_DENSITY", "0.5", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_TRAFFIC_DENSITY", "0.5", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_DRAW_SCALE", "0.7", ValueSource::HardwarePolicy(rule));
+        }
     }
 
     // Joined buffer reads are left off for the 16 GB safe profile, as a precaution.
@@ -1714,6 +2715,9 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         if let Some(v) = i.frame_generation {
             set(&mut entries, "HAYT_METALFX_FG", if v { "1" } else { "0" }, src.clone());
         }
+        if let Some(v) = &i.fg_ane {
+            set(&mut entries, "HAYT_REDSTONE_NEURAL", v, src.clone());
+        }
         if let Some(v) = i.hdr {
             set(&mut entries, "HAYT_HDR", if v { "1" } else { "0" }, src.clone());
         }
@@ -1732,6 +2736,9 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         if let Some(v) = i.frame_rate {
             set(&mut entries, "HAYT_FRAME_RATE", &v.to_string(), src.clone());
         }
+        if let Some(v) = i.fps_cap {
+            set(&mut entries, "HAYT_FPS_CAP", &v.to_string(), src.clone());
+        }
         if let Some(v) = &i.keymap {
             set(&mut entries, "HAYT_KEYMAP", v, src.clone());
         }
@@ -1743,6 +2750,18 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         }
         if let Some(v) = i.full_reflections {
             set(&mut entries, "HAYT_FULL_REFLECTIONS", if v { "1" } else { "0" }, src.clone());
+        }
+        if let Some(v) = &i.frame_budget {
+            set(&mut entries, "HAYT_FRAME_BUDGET", v, src.clone());
+        }
+        if let Some(v) = i.frame_budget_target_fps {
+            set(&mut entries, "HAYT_FRAME_BUDGET_TARGET_FPS", &v.to_string(), src.clone());
+        }
+        if let Some(v) = i.frame_budget_min_pct {
+            set(&mut entries, "HAYT_FRAME_BUDGET_MIN_PCT", &v.to_string(), src.clone());
+        }
+        if let Some(v) = i.frame_budget_max_pct {
+            set(&mut entries, "HAYT_FRAME_BUDGET_MAX_PCT", &v.to_string(), src.clone());
         }
         if !pf.title_set.is_empty() {
             let joined = pf
@@ -1758,7 +2777,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         }
     }
 
-    // 4. SettingsIni (F10 menu overrides Profile/Defaults, yields to ExplicitEnv)
+    // 4. SettingsIni (F10 menu overrides Profile/Defaults, yields to Workarounds & ExplicitEnv)
     for (k, v) in &input.settings_ini {
         match k.as_str() {
             "frame_generation" => set(&mut entries, "HAYT_METALFX_FG", v, ValueSource::SettingsIni),
@@ -1770,12 +2789,47 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         }
     }
 
+    // 4.5. Persistent user workarounds (shared between CLI and Launcher; yield to SafeMode & ExplicitEnv)
+    let known_keys: BTreeSet<&str> = REGISTRY.iter().map(|s| s.key).collect();
+    for (k, (v, added_ver)) in &input.workarounds {
+        if known_keys.contains(k.as_str()) || input.allow_unknown.contains(k) {
+            set(&mut entries, k, v, ValueSource::Workaround(added_ver.clone()));
+        }
+    }
+
+    // 4.75. Safe Mode escalation (reverts soaking/risky defaults while keeping user intent;
+    // explicit `--set` / env overrides on the same command line still win, and Layer 6 coded
+    // OS/hardware safety fallbacks still run last).
+    if matches!(input.safe_mode, SafeMode::Fast | SafeMode::Full) {
+        for (k, v) in [
+            ("HAYT_METAL_CANONICAL_SPANS", "0"),
+            ("HAYT_METAL_LAZY_RESIDENCY", "0"),
+            ("HAYT_METALFX_FG_SPACING", "0"),
+            ("HAYT_METALFX_FG", "0"),
+            ("HAYT_MTL4_PASS_MERGE", "0"),
+            ("HAYT_MTL4_COMPUTE_LOOKAHEAD", "0"),
+        ] {
+            set(&mut entries, k, v, ValueSource::Fallback("safe-mode"));
+        }
+    }
+    if input.safe_mode == SafeMode::Full {
+        for (k, v) in [
+            ("HAYT_METAL4_CMD", "0"),
+            ("HAYT_METAL_BOUNDS", "1"),
+            ("HAYT_METAL_IR_YIELD", "1"),
+            ("HAYT_NATIVE_ATOMICS", "0"),
+            ("HAYT_NATIVE_F16", "0"),
+            ("HAYT_AGX_FAST_VALU", "0"),
+        ] {
+            set(&mut entries, k, v, ValueSource::Fallback("safe-mode-full"));
+        }
+    }
+
     // 5. ExplicitEnv (with unknown-key typo detection and --allow-var escape hatch)
     let mut allow_unknown = input.allow_unknown.clone();
     if let Some(raw) = input.explicit_env.get("HAYT_ALLOW_UNKNOWN") {
         allow_unknown.extend(parse_allow_unknown(raw));
     }
-    let known_keys: BTreeSet<&str> = REGISTRY.iter().map(|s| s.key).collect();
 
     for (k, v) in &input.explicit_env {
         if !known_keys.contains(k.as_str()) {
@@ -1829,10 +2883,67 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         );
     }
 
-    // Derive Series S pool fitting when console resolves to series-s (unless explicitly or profile-set)
+    // Derive Series S output clamp & pool fitting when console resolves to series-s
+    // (for example, overriding HAYT_CONSOLE=series-s on a high-RAM Mac using the default profile).
     let is_series_s = entries
         .get("HAYT_CONSOLE")
         .is_some_and(|e| e.value.trim().eq_ignore_ascii_case("series-s"));
+    if is_series_s {
+        let output_from_hw = entries
+            .get("HAYT_OUTPUT")
+            .is_some_and(|e| matches!(e.source, ValueSource::HardwarePolicy(_)));
+        if output_from_hw {
+            let px = parse_output_pixels(
+                entries.get("HAYT_OUTPUT").map(|e| e.value.as_str()).unwrap_or(""),
+                false,
+            );
+            if px > 1920 * 1080 {
+                let fit_out = if h.fanless && h.ram_gb <= 18 { "1280x720" } else { "1920x1080" };
+                set(
+                    &mut entries,
+                    "HAYT_OUTPUT",
+                    fit_out,
+                    ValueSource::HardwarePolicy("series-s-output-fit"),
+                );
+            }
+        }
+        if entries.get("HAYT_VIRTUAL_4K_UI").is_some_and(|e| {
+            matches!(e.source, ValueSource::HardwarePolicy(_)) && e.value.trim() == "1"
+        }) {
+            set(
+                &mut entries,
+                "HAYT_VIRTUAL_4K_UI",
+                "0",
+                ValueSource::HardwarePolicy("series-s-output-fit"),
+            );
+        }
+    }
+    // Series X lays out its HUD and pause map for 3840x2160; enable Virtual-4K UI
+    // automatically at non-4K outputs unless a profile, workaround, or explicit env
+    // chose otherwise (and disable it when output is 3840x2160 or unset/native 4K).
+    let is_series_x = entries
+        .get("HAYT_CONSOLE")
+        .is_some_and(|e| e.value.trim().eq_ignore_ascii_case("series-x"));
+    if is_series_x
+        && entries.get("HAYT_VIRTUAL_4K_UI").is_none_or(|e| {
+            matches!(e.source, ValueSource::CompiledDefault | ValueSource::HardwarePolicy(_))
+        })
+    {
+        let out_val = entries.get("HAYT_OUTPUT").map(|e| e.value.trim()).unwrap_or("");
+        let want = if !out_val.is_empty() && !out_val.eq_ignore_ascii_case("3840x2160") {
+            "1"
+        } else {
+            "0"
+        };
+        if entries.get("HAYT_VIRTUAL_4K_UI").map(|e| e.value.trim()) != Some(want) {
+            set(
+                &mut entries,
+                "HAYT_VIRTUAL_4K_UI",
+                want,
+                ValueSource::HardwarePolicy("series-x-virtual-4k-ui"),
+            );
+        }
+    }
     if is_series_s
         && not_explicit(&entries, "HAYT_SERIES_S_POOLS")
         && entries.get("HAYT_SERIES_S_POOLS").is_none_or(|e| {
@@ -1870,6 +2981,26 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                 ValueSource::HardwarePolicy("upscaler-own"),
             );
         }
+    }
+
+    // Default to FSR 4 v5.3 Lite on Apple 9+ (M3/M4/M5) when v5.3 is installed and
+    // temporal upscaling is selected (M1/M2 keep MetalFX temporal default unless opted in).
+    let fidelityfx_temporal = entries
+        .get("HAYT_FIDELITYFX_METALFX")
+        .is_some_and(|e| e.value.trim().eq_ignore_ascii_case("temporal"));
+    let fsr4_unset = entries.get("HAYT_FSR4").is_none_or(|e| {
+        matches!(
+            e.source,
+            ValueSource::CompiledDefault | ValueSource::HardwarePolicy(_)
+        )
+    });
+    if h.gpu_family >= 9 && h.fsr4_installed && fidelityfx_temporal && fsr4_unset {
+        set(
+            &mut entries,
+            "HAYT_FSR4",
+            "1",
+            ValueSource::HardwarePolicy("apple9+-fsr4-default"),
+        );
     }
 
     // Derive keymap -> one-pad merge
@@ -1963,10 +3094,10 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             for (key, val) in [
                 ("HAYT_METAL_RT", "0"),
                 ("HAYT_AMBIENT", "estimate"),
-                ("HAYT_AMBIENT_FLOOR", "0.22"),
+                ("HAYT_AMBIENT_FLOOR", "0.3"),
                 ("HAYT_AMBIENT_SETTLE", "800,12"),
                 ("HAYT_AMBIENT_REFLECT_FLOOR", "0.15"),
-                ("HAYT_AMBIENT_SKY", "0.36,0.01,0.4"),
+                ("HAYT_AMBIENT_SKY", "0.36,0.05,0.4"),
                 ("HAYT_ALPHA_LIGHT", "0"),
                 ("HAYT_RAY_SKIP", "activate,shadow"),
                 ("HAYT_METAL_AMBIENT_RECIP", "1"),
@@ -1974,6 +3105,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                 ("HAYT_METAL_AMBIENT_LARGE_GROUPS", "1"),
                 ("HAYT_METAL_AMBIENT_DEPTH_CACHE", "1"),
                 ("HAYT_METAL_AMBIENT_UNROLL", "1"),
+                ("HAYT_METAL_INIT_PROBE_RAYS", "1"),
             ] {
                 if not_explicit(&entries, key) {
                     set(&mut entries, key, val, ValueSource::HardwarePolicy("rays-standin"));
@@ -2011,6 +3143,73 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         );
     }
 
+    // Default to AMD Redstone on Apple 9+ (M3/M4/M5) when installed and FG is enabled by
+    // default or profile (falls back to MetalFX at runtime on unsupported sizes; M1/M2 keep MetalFX).
+    if h.gpu_family >= 9
+        && h.redstone_installed
+        && entries.get("HAYT_METALFX_FG").is_some_and(|e| {
+            e.value.trim() == "1"
+                && matches!(
+                    e.source,
+                    ValueSource::CompiledDefault
+                        | ValueSource::HardwarePolicy(_)
+                        | ValueSource::Profile(_)
+                )
+        })
+    {
+        set(
+            &mut entries,
+            "HAYT_METALFX_FG",
+            "redstone",
+            ValueSource::HardwarePolicy("apple9+-redstone-default"),
+        );
+    }
+
+    // Apple 7-8 (M1/M2) lack dedicated hardware mesh shaders: keep wire overlay
+    // (9x mesh-shader redraws + 2 full-res targets) off for profile defaults unless
+    // the user explicitly opted in via SettingsIni or ExplicitEnv.
+    if h.gpu_family <= 8
+        && entries.get("HAYT_WIRE_OVERLAY").is_some_and(|e| {
+            e.value.trim() == "1"
+                && matches!(
+                    e.source,
+                    ValueSource::CompiledDefault
+                        | ValueSource::HardwarePolicy(_)
+                        | ValueSource::Profile(_)
+                )
+        })
+    {
+        set(
+            &mut entries,
+            "HAYT_WIRE_OVERLAY",
+            "0",
+            ValueSource::HardwarePolicy("apple7-8-no-wire-overlay"),
+        );
+    }
+
+    // Apple 7-8 (M1/M2) under `16gb-safe`: drop the finest mip level on plain sampled
+    // 2D textures >= 1024 px (`HAYT_METAL_MIP_COPY_WHOLE=1` keeps copied textures whole).
+    // Respects explicit user overrides (`HAYT_METAL_TEX_MIP_DROP=0`) and leaves `default`
+    // and Apple 9+ profiles untouched.
+    if profile_name == "16gb-safe"
+        && h.gpu_family <= 8
+        && entries.get("HAYT_METAL_TEX_MIP_DROP").is_none_or(|e| {
+            matches!(
+                e.source,
+                ValueSource::CompiledDefault
+                    | ValueSource::HardwarePolicy(_)
+                    | ValueSource::Profile(_)
+            )
+        })
+    {
+        set(
+            &mut entries,
+            "HAYT_METAL_TEX_MIP_DROP",
+            "1",
+            ValueSource::HardwarePolicy("apple7-8-16gb-safe-mip-drop"),
+        );
+    }
+
     // 6. Coded Safety Fallbacks (never silent!)
     // macOS 26 startup divide-by-zero crash (#484): force HAYT_METAL_MTL4_COMPILER=0
     if h.macos_major == 26
@@ -2045,6 +3244,311 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         }
     }
 
+    // Normalize HAYT_FG_PACING (even pacing for Redstone FG).
+    if let Some(raw_pacing) = entries.get("HAYT_FG_PACING").map(|e| e.value.trim().to_ascii_lowercase()) {
+        let norm = match raw_pacing.as_str() {
+            "0" | "off" | "false" | "old" => "0",
+            "1" | "on" | "true" | "auto" | "" => "1",
+            _ => "1",
+        };
+        if norm != entries["HAYT_FG_PACING"].value {
+            let src = entries["HAYT_FG_PACING"].source.clone();
+            set(&mut entries, "HAYT_FG_PACING", norm, src);
+        }
+    }
+
+    // Normalize HAYT_FG_MULTIPLIER (2, 3, or 4) and clamp to 2 when Redstone is not active.
+    if let Some(raw_mult) = entries.get("HAYT_FG_MULTIPLIER").map(|e| e.value.clone()) {
+        let trimmed = raw_mult.trim();
+        let stripped = trimmed.strip_suffix(['x', 'X']).unwrap_or(trimmed);
+        let src = entries["HAYT_FG_MULTIPLIER"].source.clone();
+        let norm = match stripped {
+            "2" | "" => "2",
+            "3" => "3",
+            "4" => "4",
+            _ => {
+                set(
+                    &mut entries,
+                    "HAYT_FG_MULTIPLIER",
+                    "2",
+                    ValueSource::Fallback("invalid-fg-multiplier"),
+                );
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    key: "HAYT_FG_MULTIPLIER".to_owned(),
+                    message: format!(
+                        "invalid HAYT_FG_MULTIPLIER '{trimmed}' (expected 2, 3, or 4); fell back to 2"
+                    ),
+                });
+                "2"
+            }
+        };
+        if matches!(norm, "2" | "3" | "4") && norm != raw_mult && !matches!(entries["HAYT_FG_MULTIPLIER"].source, ValueSource::Fallback(_)) {
+            set(&mut entries, "HAYT_FG_MULTIPLIER", norm, src);
+        }
+    }
+    let fg_is_redstone = entries
+        .get("HAYT_METALFX_FG")
+        .is_some_and(|e| e.value.trim().eq_ignore_ascii_case("redstone"));
+    if !fg_is_redstone
+        && entries
+            .get("HAYT_FG_MULTIPLIER")
+            .is_some_and(|e| matches!(e.value.trim(), "3" | "4"))
+    {
+        let prev = entries["HAYT_FG_MULTIPLIER"].value.clone();
+        set(
+            &mut entries,
+            "HAYT_FG_MULTIPLIER",
+            "2",
+            ValueSource::Fallback("fg-multiplier-requires-redstone"),
+        );
+        diagnostics.push(Diagnostic {
+            severity: DiagnosticSeverity::Warning,
+            key: "HAYT_FG_MULTIPLIER".to_owned(),
+            message: format!(
+                "HAYT_FG_MULTIPLIER={prev} requires AMD Redstone FG; clamped to 2"
+            ),
+        });
+    }
+
+    // Normalize HAYT_FPS_CAP (player-facing target FPS cap) and coordinate frame generation automatically
+    // so users never have to compute native-vs-generated frame-rate math by hand.
+    // `uncapped` lifts the title's own 30 FPS default limit up to 240 FPS while keeping physics/driving speed
+    // normal; `0` / `off` / `default` leaves the title's own limit (or a hardware policy limit) untouched.
+    let mut normalized_fps_cap: u32 = 0;
+    let mut uncapped_fps = false;
+    if let Some(raw_cap) = entries.get("HAYT_FPS_CAP").map(|e| e.value.clone()) {
+        let trimmed = raw_cap.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let src = entries["HAYT_FPS_CAP"].source.clone();
+        if matches!(lower.as_str(), "" | "0" | "off" | "none" | "false" | "default") {
+            if raw_cap != "0" {
+                set(&mut entries, "HAYT_FPS_CAP", "0", src);
+            }
+        } else if lower == "uncapped" {
+            uncapped_fps = true;
+            if raw_cap != "uncapped" {
+                set(&mut entries, "HAYT_FPS_CAP", "uncapped", src);
+            }
+        } else if let Ok(v) = trimmed.parse::<u32>()
+            && (10..=240).contains(&v)
+        {
+            normalized_fps_cap = v;
+            let norm = v.to_string();
+            if norm != raw_cap {
+                set(&mut entries, "HAYT_FPS_CAP", &norm, src);
+            }
+        } else {
+            set(
+                &mut entries,
+                "HAYT_FPS_CAP",
+                "0",
+                ValueSource::Fallback("invalid-fps-cap"),
+            );
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                key: "HAYT_FPS_CAP".to_owned(),
+                message: format!(
+                    "invalid HAYT_FPS_CAP '{trimmed}' (expected 10..=240, uncapped, or 0/off); fell back to 0"
+                ),
+            });
+        }
+    }
+
+    if uncapped_fps {
+        let explicit_frame_rate = entries.get("HAYT_FRAME_RATE").is_some_and(|e| {
+            matches!(e.source, ValueSource::ExplicitEnv)
+                && !e.value.trim().is_empty()
+                && e.value.trim() != "0"
+        });
+        if explicit_frame_rate {
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                key: "HAYT_FPS_CAP".to_owned(),
+                message: "explicit HAYT_FRAME_RATE takes precedence over HAYT_FPS_CAP".to_owned(),
+            });
+        } else {
+            set(
+                &mut entries,
+                "HAYT_FRAME_RATE",
+                "240",
+                ValueSource::HardwarePolicy("fps-cap-uncapped"),
+            );
+        }
+    } else if normalized_fps_cap > 0 {
+        let explicit_frame_rate = entries.get("HAYT_FRAME_RATE").is_some_and(|e| {
+            matches!(e.source, ValueSource::ExplicitEnv)
+                && !e.value.trim().is_empty()
+                && e.value.trim() != "0"
+        });
+        if explicit_frame_rate {
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                key: "HAYT_FPS_CAP".to_owned(),
+                message: "explicit HAYT_FRAME_RATE takes precedence over HAYT_FPS_CAP".to_owned(),
+            });
+        } else {
+            let fg_val = entries
+                .get("HAYT_METALFX_FG")
+                .map(|e| e.value.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "0".to_owned());
+            let fg_active = !fg_val.is_empty()
+                && fg_val != "0"
+                && fg_val != "off"
+                && fg_val != "false";
+            let fg_is_redstone_now = fg_val == "redstone";
+            let req_mult: u32 = if !fg_active {
+                1
+            } else if fg_is_redstone_now {
+                entries
+                    .get("HAYT_FG_MULTIPLIER")
+                    .and_then(|e| e.value.trim().parse::<u32>().ok())
+                    .filter(|m| matches!(m, 2..=4))
+                    .unwrap_or(2)
+            } else {
+                2
+            };
+            let eff_mult = (1..=req_mult)
+                .rev()
+                .find(|m| normalized_fps_cap / *m >= 30)
+                .unwrap_or(1);
+            let native_fps = (normalized_fps_cap + eff_mult / 2) / eff_mult;
+            if fg_active && eff_mult == 1 {
+                set(
+                    &mut entries,
+                    "HAYT_METALFX_FG",
+                    "0",
+                    ValueSource::HardwarePolicy("fps-cap-native-below-60"),
+                );
+                if entries
+                    .get("HAYT_FG_MULTIPLIER")
+                    .is_some_and(|e| matches!(e.value.trim(), "3" | "4"))
+                {
+                    set(
+                        &mut entries,
+                        "HAYT_FG_MULTIPLIER",
+                        "2",
+                        ValueSource::HardwarePolicy("fps-cap-native-below-60"),
+                    );
+                }
+                if entries
+                    .get("HAYT_REDSTONE_NEURAL")
+                    .is_some_and(|e| !e.value.trim().is_empty() && e.value.trim() != "0")
+                {
+                    set(
+                        &mut entries,
+                        "HAYT_REDSTONE_NEURAL",
+                        "0",
+                        ValueSource::HardwarePolicy("fps-cap-native-below-60"),
+                    );
+                }
+                set(
+                    &mut entries,
+                    "HAYT_FRAME_RATE",
+                    &normalized_fps_cap.to_string(),
+                    ValueSource::HardwarePolicy("fps-cap-native"),
+                );
+            } else if fg_active && eff_mult >= 2 {
+                if eff_mult < req_mult {
+                    set(
+                        &mut entries,
+                        "HAYT_FG_MULTIPLIER",
+                        &eff_mult.to_string(),
+                        ValueSource::HardwarePolicy("fps-cap-fg-multiplier"),
+                    );
+                }
+                set(
+                    &mut entries,
+                    "HAYT_FRAME_RATE",
+                    &native_fps.to_string(),
+                    ValueSource::HardwarePolicy("fps-cap-fg-paced"),
+                );
+            } else {
+                set(
+                    &mut entries,
+                    "HAYT_FRAME_RATE",
+                    &normalized_fps_cap.to_string(),
+                    ValueSource::HardwarePolicy("fps-cap-native"),
+                );
+            }
+        }
+    }
+
+    let fg_is_redstone = entries
+        .get("HAYT_METALFX_FG")
+        .is_some_and(|e| e.value.trim().eq_ignore_ascii_case("redstone"));
+
+    // Normalize HAYT_REDSTONE_NEURAL (0=off, 1=on, 2=force, 3=worker) and clamp to 0 when Redstone is not active.
+    if let Some(raw_ane) = entries.get("HAYT_REDSTONE_NEURAL").map(|e| e.value.clone()) {
+        let trimmed = raw_ane.trim();
+        let src = entries["HAYT_REDSTONE_NEURAL"].source.clone();
+        let norm = match trimmed.to_ascii_lowercase().as_str() {
+            "" | "0" | "off" | "false" => "0",
+            "1" | "on" | "true" => "1",
+            "2" | "force" => "2",
+            "3" | "worker" => "3",
+            _ => {
+                set(
+                    &mut entries,
+                    "HAYT_REDSTONE_NEURAL",
+                    "0",
+                    ValueSource::Fallback("invalid-fg-ane"),
+                );
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    key: "HAYT_REDSTONE_NEURAL".to_owned(),
+                    message: format!(
+                        "invalid HAYT_REDSTONE_NEURAL '{trimmed}' (expected off, on, force, or worker); fell back to 0"
+                    ),
+                });
+                "0"
+            }
+        };
+        if norm != raw_ane && !matches!(entries["HAYT_REDSTONE_NEURAL"].source, ValueSource::Fallback(_)) {
+            set(&mut entries, "HAYT_REDSTONE_NEURAL", norm, src);
+        }
+    }
+    // Profile/policy-level ANE offload is only enabled on Apple 9+ when Redstone FG
+    // is active; explicit user overrides still go through normal validation below.
+    if (!fg_is_redstone || h.gpu_family <= 8)
+        && entries.get("HAYT_REDSTONE_NEURAL").is_some_and(|e| {
+            e.value.trim() != "0"
+                && matches!(
+                    e.source,
+                    ValueSource::CompiledDefault
+                        | ValueSource::HardwarePolicy(_)
+                        | ValueSource::Profile(_)
+                )
+        })
+    {
+        set(
+            &mut entries,
+            "HAYT_REDSTONE_NEURAL",
+            "0",
+            ValueSource::HardwarePolicy("fg-ane-requires-redstone-apple9"),
+        );
+    }
+    if !fg_is_redstone
+        && entries
+            .get("HAYT_REDSTONE_NEURAL")
+            .is_some_and(|e| e.value.trim() != "0")
+    {
+        let prev = entries["HAYT_REDSTONE_NEURAL"].value.clone();
+        set(
+            &mut entries,
+            "HAYT_REDSTONE_NEURAL",
+            "0",
+            ValueSource::Fallback("fg-ane-requires-redstone"),
+        );
+        diagnostics.push(Diagnostic {
+            severity: DiagnosticSeverity::Warning,
+            key: "HAYT_REDSTONE_NEURAL".to_owned(),
+            message: format!(
+                "HAYT_REDSTONE_NEURAL={prev} requires AMD Redstone FG; clamped to 0"
+            ),
+        });
+    }
+
     // FSR 4 requested when not installed -> fall back to MetalFX temporal
     let fsr4_requested = entries
         .get("HAYT_UPSCALER")
@@ -2052,23 +3556,28 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         || entries
             .get("HAYT_FSR4")
             .is_some_and(|e| !e.value.trim().is_empty() && e.value.trim() != "0");
-    if fsr4_requested && !h.fsr4_installed {
+    if fsr4_requested && (!h.fsr4_installed || (entries.get("HAYT_UPSCALER").is_some_and(|e| matches!(e.source, ValueSource::Profile(_))) && h.gpu_family <= 8)) {
+        let (reason, msg) = if !h.fsr4_installed {
+            ("fsr4-not-installed", "FSR 4 is not installed on this Mac; fell back to MetalFX temporal")
+        } else {
+            ("fsr4-apple7-8-fallback", "FSR 4 is slower than MetalFX temporal on Apple 7-8; fell back to MetalFX temporal")
+        };
         set(
             &mut entries,
             "HAYT_UPSCALER",
             "metalfx",
-            ValueSource::Fallback("fsr4-not-installed"),
+            ValueSource::Fallback(reason),
         );
         set(
             &mut entries,
             "HAYT_FSR4",
             "0",
-            ValueSource::Fallback("fsr4-not-installed"),
+            ValueSource::Fallback(reason),
         );
         diagnostics.push(Diagnostic {
             severity: DiagnosticSeverity::Warning,
             key: "HAYT_UPSCALER".to_owned(),
-            message: "FSR 4 is not installed on this Mac; fell back to MetalFX temporal".to_owned(),
+            message: msg.to_owned(),
         });
     }
 
@@ -2113,6 +3622,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
     ResolvedConfig {
         profile_name,
         host: input.host.clone(),
+        safe_mode: input.safe_mode,
         entries,
         diagnostics,
         intent_hash,
@@ -2190,6 +3700,7 @@ pub fn resolve_from_process(repo_root: Option<&Path>) -> ResolvedConfig {
         settings_ini: BTreeMap::new(),
         explicit_env,
         allow_unknown: BTreeSet::new(),
+        ..Default::default()
     })
 }
 
@@ -2200,7 +3711,7 @@ mod tests {
     #[test]
     fn exhaustive_host_caps_safety_matrix() {
         for gpu_family in [7u32, 8, 9, 10, 11] {
-            for ram_gb in [16u32, 24, 36, 64] {
+            for ram_gb in [16u32, 24, 32, 36, 64] {
                 for macos_major in [15u32, 26, 27] {
                     for runtime in [
                         WineRuntime::Arm64CrossArch,
@@ -2214,8 +3725,11 @@ mod tests {
                                 macos_major,
                                 runtime,
                                 fsr4_installed: false,
+                                redstone_installed: false,
                                 form_factor: FormFactor::Unknown,
                                 fanless: false,
+                                chip_tier: ChipTier::Unknown,
+                                working_set_mb: None,
                             },
                             ..Default::default()
                         });
@@ -2251,6 +3765,7 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_NATIVE_ATOMICS"), "1");
                             assert_eq!(resolved.get("HAYT_FSR4_KERNELS"), "hayt");
                             assert_eq!(resolved.get("HAYT_METALFX_FG_SETTLE"), "1");
+                            assert_eq!(resolved.get("HAYT_METALFX_FG_SPACING"), "auto");
                             assert_eq!(resolved.get("HAYT_METALFX_FG_FLOW_DIV"), "4");
                             assert_eq!(resolved.get("HAYT_MTL4_CLAMP_BARRIER"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_DIRECT_INDIRECT_COMPUTE"), "3");
@@ -2273,31 +3788,45 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METALFX_FG_SPACING"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_PRESENT_FILTER"), "metalfx");
                         }
-                        // Invariant 6: 16 GB Macs always get governor & conservative heap caps
-                        if ram_gb <= 16 {
+                        // Invariant 6: <=24 GB Macs get governor + lean/spilled shaders; <=16 GB also gets tight heap caps
+                        if ram_gb <= 24 {
                             assert_eq!(resolved.get("HAYT_METAL_GOVERNOR"), "1");
-                            assert_eq!(resolved.get("HAYT_METAL_BUF_HEAP_MB"), "64");
-                            assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "320");
                             assert_eq!(resolved.get("HAYT_LEAN_SHADERS"), "1");
                             assert_eq!(resolved.get("HAYT_SPILL_SHADERS"), "1");
                         } else {
                             assert_eq!(resolved.get("HAYT_LEAN_SHADERS"), "0");
                             assert_eq!(resolved.get("HAYT_SPILL_SHADERS"), "0");
                         }
+                        if ram_gb <= 16 {
+                            assert_eq!(resolved.get("HAYT_METAL_BUF_HEAP_MB"), "64");
+                            assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "320");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE"), "0");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB"), "0");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "0");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "0");
+                        }
                         assert_eq!(resolved.get("HAYT_METAL_LAZY_STEP_MB"), "4");
-                        // Invariant 7: 36+ GB Macs get 64 MiB texture heaps; kept-mip ceiling scales by RAM tier
+                        // Invariant 7: 32+ GB Macs get 64 MiB texture heaps; kept-mip ceiling scales by RAM tier
                         if ram_gb >= 48 {
                             assert_eq!(resolved.get("HAYT_METAL_TEX_HEAP_MB"), "64");
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "4096");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE"), "1");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB"), "1");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "4096");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "1024");
-                        } else if ram_gb >= 36 {
+                        } else if ram_gb >= 32 {
                             assert_eq!(resolved.get("HAYT_METAL_TEX_HEAP_MB"), "64");
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "2048");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE"), "1");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB"), "1");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "1024");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "512");
                         } else if ram_gb > 16 {
-                            assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "1024");
+                            assert_eq!(resolved.get("HAYT_METAL_BUF_HEAP_MB"), "128");
+                            assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "512");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE"), "1");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB"), "1");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "512");
                         }
                         // Invariant 8: RAY_EMPTY_PROGRAMS is never enabled by default
                         assert_eq!(resolved.get("HAYT_RAY_EMPTY_PROGRAMS"), "");
@@ -2323,7 +3852,8 @@ mod tests {
                             resolved.get("HAYT_THREAD_PRIORITY_CAP"),
                             if runtime == WineRuntime::Arm64Mast { "0" } else { "1" }
                         );
-                        assert_eq!(resolved.get("HAYT_METAL_RECORD_QOS"), "0");
+                        assert_eq!(resolved.get("HAYT_METAL_RECORD_QOS"), "1");
+                        assert_eq!(resolved.get("HAYT_PIN_TABLES"), "1");
                         assert_eq!(
                             resolved.get("HAYT_METAL_PUMP_WRAP_CACHE"),
                             if runtime == WineRuntime::Arm64Mast { "1" } else { "0" }
@@ -2359,10 +3889,10 @@ mod tests {
                             if ram_gb <= 24 { "30" } else { "60" }
                         );
                         assert_eq!(resolved.get("HAYT_SERIES_S_POOLS"), "fit");
-                        // Invariant 14b: Direct textures default on for Apple 10+ <=16 GB only
+                        // Invariant 14b: Direct textures default on for Apple 10+ <=24 GB
                         assert_eq!(
                             resolved.get("HAYT_DIRECT_TEXTURES"),
-                            if gpu_family >= 10 && ram_gb <= 16 { "1" } else { "0" }
+                            if gpu_family >= 10 && ram_gb <= 24 { "1" } else { "0" }
                         );
                         // Invariant 15: Opt-in experiments stay off by default
                         for key in [
@@ -2388,8 +3918,11 @@ mod tests {
             macos_major: 27,
             runtime: WineRuntime::Arm64Mast,
             fsr4_installed: false,
+            redstone_installed: false,
             form_factor: FormFactor::Unknown,
             fanless: false,
+            chip_tier: ChipTier::Unknown,
+            working_set_mb: None,
         };
         // Series X leaves HAYT_SERIES_S_POOLS empty and uses 60s idle reclaim on 64 GB
         let mut sx_env = BTreeMap::new();
@@ -2417,7 +3950,7 @@ mod tests {
         assert_eq!(ov.get("HAYT_IDLE_TEXTURE_MEMORY"), "0");
         assert_eq!(ov.get("HAYT_METAL_LAZY_STEP_MB"), "8");
 
-        // Direct textures default on for Apple 10 <=16 GB only, and respect explicit override
+        // Direct textures default on for Apple 10 <=24 GB, and respect explicit override
         let a10_16 = resolve(&ResolveInput {
             host: HostCaps { gpu_family: 10, ram_gb: 16, ..host.clone() },
             ..Default::default()
@@ -2427,6 +3960,27 @@ mod tests {
             a10_16.entries["HAYT_DIRECT_TEXTURES"].source,
             ValueSource::HardwarePolicy("apple10-16gb-direct-textures")
         );
+
+        let a10_24 = resolve(&ResolveInput {
+            host: HostCaps { gpu_family: 10, ram_gb: 24, ..host.clone() },
+            ..Default::default()
+        });
+        assert_eq!(a10_24.get("HAYT_DIRECT_TEXTURES"), "1");
+        assert_eq!(
+            a10_24.entries["HAYT_DIRECT_TEXTURES"].source,
+            ValueSource::HardwarePolicy("apple10-24gb-direct-textures")
+        );
+        assert_eq!(a10_24.get("HAYT_METAL_GOVERNOR"), "1");
+        assert_eq!(a10_24.get("HAYT_LEAN_SHADERS"), "1");
+        assert_eq!(a10_24.get("HAYT_SPILL_SHADERS"), "1");
+
+        let a9_24 = resolve(&ResolveInput {
+            host: HostCaps { gpu_family: 9, ram_gb: 24, ..host.clone() },
+            ..Default::default()
+        });
+        assert_eq!(a9_24.get("HAYT_DIRECT_TEXTURES"), "0");
+        assert_eq!(a9_24.get("HAYT_METAL_GOVERNOR"), "1");
+        assert_eq!(a9_24.get("HAYT_LEAN_SHADERS"), "1");
 
         let mut dt_off = BTreeMap::new();
         dt_off.insert("HAYT_DIRECT_TEXTURES".to_owned(), "0".to_owned());
@@ -2452,8 +4006,11 @@ mod tests {
             macos_major: 27,
             runtime: WineRuntime::Arm64CrossArch,
             fsr4_installed: true,
+            redstone_installed: true,
             form_factor: FormFactor::Laptop,
             fanless: false,
+            chip_tier: ChipTier::Unknown,
+            working_set_mb: None,
         };
         let parsed = HostCaps::parse_override(&host.to_spec(), &HostCaps::default()).unwrap();
         assert_eq!(parsed, host);
@@ -2488,7 +4045,8 @@ mod tests {
             resolved.entries["HAYT_THREAD_PRIORITY_CAP"].source,
             ValueSource::HardwarePolicy("mast-thread-priority")
         );
-        assert_eq!(resolved.get("HAYT_METAL_RECORD_QOS"), "0");
+        assert_eq!(resolved.get("HAYT_METAL_RECORD_QOS"), "1");
+        assert_eq!(resolved.get("HAYT_PIN_TABLES"), "1");
         assert_eq!(resolved.get("HAYT_METAL_PUMP_WRAP_CACHE"), "1");
         assert_eq!(
             resolved.entries["HAYT_METAL_PUMP_WRAP_CACHE"].source,
@@ -2496,7 +4054,8 @@ mod tests {
         );
         let mut explicit_env = BTreeMap::new();
         explicit_env.insert("HAYT_THREAD_PRIORITY_CAP".to_owned(), "1".to_owned());
-        explicit_env.insert("HAYT_METAL_RECORD_QOS".to_owned(), "1".to_owned());
+        explicit_env.insert("HAYT_METAL_RECORD_QOS".to_owned(), "0".to_owned());
+        explicit_env.insert("HAYT_PIN_TABLES".to_owned(), "0".to_owned());
         explicit_env.insert("HAYT_METAL_PUMP_WRAP_CACHE".to_owned(), "0".to_owned());
         let overridden = resolve(&ResolveInput {
             host,
@@ -2508,15 +4067,63 @@ mod tests {
             overridden.entries["HAYT_THREAD_PRIORITY_CAP"].source,
             ValueSource::ExplicitEnv
         );
-        assert_eq!(overridden.get("HAYT_METAL_RECORD_QOS"), "1");
+        assert_eq!(overridden.get("HAYT_METAL_RECORD_QOS"), "0");
         assert_eq!(
             overridden.entries["HAYT_METAL_RECORD_QOS"].source,
+            ValueSource::ExplicitEnv
+        );
+        assert_eq!(overridden.get("HAYT_PIN_TABLES"), "0");
+        assert_eq!(
+            overridden.entries["HAYT_PIN_TABLES"].source,
             ValueSource::ExplicitEnv
         );
         assert_eq!(overridden.get("HAYT_METAL_PUMP_WRAP_CACHE"), "0");
         assert_eq!(
             overridden.entries["HAYT_METAL_PUMP_WRAP_CACHE"].source,
             ValueSource::ExplicitEnv
+        );
+    }
+
+    #[test]
+    fn memory_estimate_mentions_unpin_tables_when_tight_or_risky() {
+        let host = HostCaps {
+            gpu_family: 10,
+            chip_tier: ChipTier::Base,
+            fanless: true,
+            ram_gb: 16,
+            macos_major: 27,
+            runtime: WineRuntime::Arm64Mast,
+            fsr4_installed: true,
+            ..Default::default()
+        };
+        let mut env_on = BTreeMap::new();
+        env_on.insert("HAYT_CONSOLE".to_owned(), "series-x".to_owned());
+        env_on.insert("HAYT_OUTPUT".to_owned(), "2560x1440".to_owned());
+        env_on.insert("HAYT_METAL_TEX_MIP_DROP".to_owned(), "1".to_owned());
+        let est_on = resolve(&ResolveInput {
+            host: host.clone(),
+            explicit_env: env_on.clone(),
+            ..Default::default()
+        })
+        .memory_estimate();
+        assert_ne!(est_on.status, FitStatus::Comfortable);
+        assert!(
+            est_on.advice.contains("HAYT_PIN_TABLES=0"),
+            "expected unpin tip in advice, got: {}",
+            est_on.advice
+        );
+
+        env_on.insert("HAYT_PIN_TABLES".to_owned(), "0".to_owned());
+        let est_off = resolve(&ResolveInput {
+            host,
+            explicit_env: env_on,
+            ..Default::default()
+        })
+        .memory_estimate();
+        assert!(
+            !est_off.advice.contains("HAYT_PIN_TABLES=0"),
+            "expected no unpin tip when already disabled, got: {}",
+            est_off.advice
         );
     }
 
@@ -2596,6 +4203,25 @@ mod tests {
         });
         assert!(!r2.has_conflicts());
         assert_eq!(r2.get("HAYT_MY_PR_EXPERIMENT"), "1");
+    }
+
+    #[test]
+    fn rect_vertex_leaves_default_env_and_shader_bitmask_unchanged() {
+        let base = resolve(&ResolveInput::default());
+        assert!(
+            !base.env_map().contains_key("HAYT_METAL_RECT_VERTEX"),
+            "unset HAYT_METAL_RECT_VERTEX must not leak into default env_map"
+        );
+        let empty = resolve(&ResolveInput {
+            explicit_env: BTreeMap::from([("HAYT_METAL_RECT_VERTEX".to_owned(), String::new())]),
+            ..Default::default()
+        });
+        assert_eq!(base.shader_option_bitmask(), empty.shader_option_bitmask());
+        let on = resolve(&ResolveInput {
+            explicit_env: BTreeMap::from([("HAYT_METAL_RECT_VERTEX".to_owned(), "1".to_owned())]),
+            ..Default::default()
+        });
+        assert_ne!(base.shader_option_bitmask(), on.shader_option_bitmask());
     }
 
     #[test]
@@ -2821,8 +4447,11 @@ mod tests {
                 macos_major: 27,
                 runtime: WineRuntime::Arm64Mast,
                 fsr4_installed: false,
+                redstone_installed: false,
                 form_factor: FormFactor::Laptop,
                 fanless: true,
+                chip_tier: ChipTier::Base,
+                working_set_mb: None,
             },
             profile_file: Some(safe_profile.clone()),
             ..Default::default()
@@ -2838,8 +4467,11 @@ mod tests {
                 macos_major: 27,
                 runtime: WineRuntime::Arm64Mast,
                 fsr4_installed: false,
+                redstone_installed: false,
                 form_factor: FormFactor::Desktop,
                 fanless: false,
+                chip_tier: ChipTier::Base,
+                working_set_mb: None,
             },
             profile_file: Some(safe_profile.clone()),
             ..Default::default()
@@ -3117,6 +4749,51 @@ mod tests {
     }
 
     #[test]
+    fn hayt_mods_is_registered_and_does_not_affect_shader_cache() {
+        let base = resolve(&ResolveInput::default());
+        for value in ["1", "on", "true", "0"] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_MODS".to_owned(), value.to_owned());
+            let resolved = resolve(&ResolveInput {
+                explicit_env: env,
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_MODS"), value);
+            assert_eq!(resolved.warning_count(), 0);
+            assert!(!resolved.has_conflicts());
+            assert_eq!(resolved.shader_option_bitmask(), base.shader_option_bitmask());
+            assert_eq!(resolved.shader_hash(), base.shader_hash());
+        }
+    }
+
+    #[test]
+    fn rays_off_ambient_defaults_match_gpu_standin() {
+        let base = resolve(&ResolveInput::default());
+        for gpu_family in [7u32, 8, 9, 10] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_RAYS".to_owned(), "0".to_owned());
+            let resolved = resolve(&ResolveInput {
+                host: HostCaps { gpu_family, ..HostCaps::default() },
+                explicit_env: env,
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_AMBIENT_FLOOR"), "0.3", "apple{gpu_family}");
+            assert_eq!(resolved.get("HAYT_AMBIENT_SKY"), "0.36,0.05,0.4", "apple{gpu_family}");
+            assert!(!resolved.has_conflicts(), "unexpected diagnostics: {:?}", resolved.diagnostics);
+        }
+        let mut custom = BTreeMap::new();
+        custom.insert("HAYT_RAYS".to_owned(), "0".to_owned());
+        custom.insert("HAYT_AMBIENT_FLOOR".to_owned(), "0.22".to_owned());
+        let overridden = resolve(&ResolveInput {
+            explicit_env: custom,
+            ..Default::default()
+        });
+        assert_eq!(overridden.get("HAYT_AMBIENT_FLOOR"), "0.22");
+        assert_eq!(overridden.get("HAYT_AMBIENT_SKY"), "0.36,0.05,0.4");
+        assert_eq!(overridden.shader_option_bitmask(), base.shader_option_bitmask());
+    }
+
+    #[test]
     fn alias_lazy_is_registered_and_does_not_affect_shader_cache() {
         let base = resolve(&ResolveInput::default());
         assert_eq!(base.get("HAYT_METAL_ALIAS_LAZY"), "0");
@@ -3146,5 +4823,1608 @@ mod tests {
         assert_eq!(off.warning_count(), 0);
         assert!(!off.has_conflicts());
         assert_eq!(off.shader_option_bitmask(), base.shader_option_bitmask());
+    }
+
+    #[test]
+    fn redstone_math_follows_gpu_family() {
+        assert_eq!(redstone_math_for_host(7), 3);
+        assert_eq!(redstone_math_for_host(8), 3);
+        assert_eq!(redstone_math_for_host(9), 2);
+        assert_eq!(redstone_math_for_host(10), 1);
+        assert_eq!(redstone_math_for_host(11), 1);
+    }
+
+    #[test]
+    fn redstone_defaults_on_apple9_plus_when_installed_and_keeps_metalfx_on_apple7_8() {
+        let profile_fg_on = ProfileFile {
+            name: "test-fg-on".to_owned(),
+            description: String::new(),
+            intent: UserIntentProfile {
+                frame_generation: Some(true),
+                ..Default::default()
+            },
+            title_set: BTreeMap::new(),
+            experimental_overrides: BTreeMap::new(),
+        };
+        let profile_fg_off = ProfileFile {
+            name: "test-fg-off".to_owned(),
+            description: String::new(),
+            intent: UserIntentProfile {
+                frame_generation: Some(false),
+                ..Default::default()
+            },
+            title_set: BTreeMap::new(),
+            experimental_overrides: BTreeMap::new(),
+        };
+
+        for family in [9, 10] {
+            let resolved = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family: family,
+                    redstone_installed: true,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(profile_fg_on.clone()),
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_METALFX_FG"), "redstone", "apple{family}");
+        }
+        for family in [7, 8] {
+            let resolved = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family: family,
+                    redstone_installed: true,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(profile_fg_on.clone()),
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_METALFX_FG"), "1", "apple{family}");
+        }
+        let not_installed = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                redstone_installed: false,
+                ..HostCaps::default()
+            },
+            profile_file: Some(profile_fg_on.clone()),
+            ..Default::default()
+        });
+        assert_eq!(not_installed.get("HAYT_METALFX_FG"), "1");
+
+        let fg_off = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                redstone_installed: true,
+                ..HostCaps::default()
+            },
+            profile_file: Some(profile_fg_off),
+            ..Default::default()
+        });
+        assert_eq!(fg_off.get("HAYT_METALFX_FG"), "0");
+
+        let mut explicit_mfx = BTreeMap::new();
+        explicit_mfx.insert("HAYT_METALFX_FG".to_owned(), "1".to_owned());
+        let forced_mfx = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                redstone_installed: true,
+                ..HostCaps::default()
+            },
+            profile_file: Some(profile_fg_on.clone()),
+            explicit_env: explicit_mfx,
+            ..Default::default()
+        });
+        assert_eq!(forced_mfx.get("HAYT_METALFX_FG"), "1");
+
+        let pre26 = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                macos_major: 15,
+                redstone_installed: true,
+                ..HostCaps::default()
+            },
+            profile_file: Some(profile_fg_on),
+            ..Default::default()
+        });
+        assert_eq!(pre26.get("HAYT_METALFX_FG"), "0");
+    }
+
+    #[test]
+    fn fsr4_v53_marker_rejects_legacy_v47_tree() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let v47 = tmp.path().join("fsr4-native-macos-v4.7");
+        std::fs::create_dir_all(v47.join("build/fsr412_native_1080")).unwrap();
+        std::fs::create_dir_all(v47.join("src/fsr41x/shaders")).unwrap();
+        assert!(!is_fsr4_v53_dir(&v47));
+
+        let v53 = tmp.path().join("fsr4-native-macos-v5.3");
+        std::fs::create_dir_all(v53.join("build/fsr412_native_1080")).unwrap();
+        std::fs::create_dir_all(v53.join("src/fsr41x/shaders")).unwrap();
+        std::fs::write(v53.join("src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal"), b"").unwrap();
+        assert!(is_fsr4_v53_dir(&v53));
+    }
+
+    #[test]
+    fn fsr4_defaults_on_apple9_plus_when_installed_and_keeps_metalfx_on_apple7_8() {
+        for family in [9, 10] {
+            let resolved = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family: family,
+                    fsr4_installed: true,
+                    ..HostCaps::default()
+                },
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_FSR4"), "1", "apple{family}");
+            assert_eq!(resolved.get("HAYT_FSR4_MODE"), "lite", "apple{family}");
+        }
+        for family in [7, 8] {
+            let resolved = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family: family,
+                    fsr4_installed: true,
+                    ..HostCaps::default()
+                },
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_FSR4"), "0", "apple{family}");
+        }
+        let mut opt_out = BTreeMap::new();
+        opt_out.insert("HAYT_FSR4".to_owned(), "0".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                fsr4_installed: true,
+                ..HostCaps::default()
+            },
+            explicit_env: opt_out,
+            ..Default::default()
+        });
+        assert_eq!(resolved.get("HAYT_FSR4"), "0");
+
+        let mut spatial = BTreeMap::new();
+        spatial.insert("HAYT_FIDELITYFX_METALFX".to_owned(), "spatial".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                fsr4_installed: true,
+                ..HostCaps::default()
+            },
+            explicit_env: spatial,
+            ..Default::default()
+        });
+        assert_eq!(resolved.get("HAYT_FSR4"), "0");
+
+        let mut opt_in = BTreeMap::new();
+        opt_in.insert("HAYT_FSR4".to_owned(), "1".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 8,
+                fsr4_installed: true,
+                ..HostCaps::default()
+            },
+            explicit_env: opt_in,
+            ..Default::default()
+        });
+        assert_eq!(resolved.get("HAYT_FSR4"), "1");
+    }
+
+    fn test_profile(
+        name: &str,
+        console: &str,
+        output: &str,
+        lighting: &str,
+        fg: bool,
+        pro_look: bool,
+    ) -> ProfileFile {
+        ProfileFile {
+            name: name.to_owned(),
+            intent: UserIntentProfile {
+                console: Some(console.to_owned()),
+                output: Some(output.to_owned()),
+                lighting: Some(lighting.to_owned()),
+                frame_generation: Some(fg),
+                pro_look: Some(pro_look),
+                upscaler: Some("metalfx".to_owned()),
+                upscaler_mode: Some("balanced".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn memory_estimate_fit_tiers_and_monotonicity() {
+        let host16 = HostCaps {
+            gpu_family: 10,
+            ram_gb: 16,
+            macos_major: 27,
+            runtime: WineRuntime::Arm64Mast,
+            fsr4_installed: false,
+            redstone_installed: false,
+            form_factor: FormFactor::Laptop,
+            fanless: false,
+            chip_tier: ChipTier::Base,
+            working_set_mb: None,
+        };
+        let host24 = HostCaps { ram_gb: 24, ..host16.clone() };
+        let host64 = HostCaps { gpu_family: 9, ram_gb: 64, ..host16.clone() };
+
+        let safe16 = resolve(&ResolveInput {
+            host: host16.clone(),
+            profile_file: Some(test_profile("16gb-safe", "series-s", "1920x1080", "0", true, false)),
+            ..Default::default()
+        });
+        let m_safe16 = safe16.memory_estimate();
+        assert_eq!(m_safe16.status, FitStatus::Comfortable, "{m_safe16:?}");
+        assert!(m_safe16.advice.is_empty());
+
+        let rt16 = resolve(&ResolveInput {
+            host: host16.clone(),
+            profile_file: Some(test_profile("series-s-1080p-rt", "series-s", "1920x1080", "1", true, false)),
+            ..Default::default()
+        });
+        let m_rt16 = rt16.memory_estimate();
+        assert_eq!(m_rt16.status, FitStatus::Tight, "{m_rt16:?}");
+        assert!(!m_rt16.advice.is_empty());
+        assert!(m_rt16.high_mb > m_safe16.high_mb);
+
+        let sx16 = resolve(&ResolveInput {
+            host: host16.clone(),
+            profile_file: Some(test_profile("seriesx-1440p-rt", "series-x", "2560x1440", "1", true, false)),
+            ..Default::default()
+        });
+        let m_sx16 = sx16.memory_estimate();
+        assert_eq!(m_sx16.status, FitStatus::Exceeds, "{m_sx16:?}");
+        assert!(m_sx16.overflow_mb > 0);
+        assert!(m_sx16.headline.contains("likely to crash"));
+        assert!(m_sx16.advice.contains("Series S"));
+
+        // Unfitted >720p Series S (e.g. 1280x800 with HAYT_SERIES_S_POOLS=0) models the +1.3 GiB pool jump.
+        let mut unfitted_env = BTreeMap::new();
+        unfitted_env.insert("HAYT_SERIES_S_POOLS".to_owned(), "0".to_owned());
+        let s800_unfit = resolve(&ResolveInput {
+            host: host16.clone(),
+            profile_file: Some(test_profile("s800", "series-s", "1280x800", "0", false, false)),
+            explicit_env: unfitted_env,
+            ..Default::default()
+        });
+        let s720_fit = resolve(&ResolveInput {
+            host: host16.clone(),
+            profile_file: Some(test_profile("s720", "series-s", "1280x720", "0", false, false)),
+            ..Default::default()
+        });
+        let m_unfit = s800_unfit.memory_estimate();
+        let m_fit = s720_fit.memory_estimate();
+        assert!(m_unfit.breakdown.iter().any(|b| b.id == "series_s_pool_jump" && b.high_mb >= 1000));
+        assert!(m_unfit.high_mb > m_fit.high_mb + 1200);
+
+        let sx24 = resolve(&ResolveInput {
+            host: host24.clone(),
+            profile_file: Some(test_profile("seriesx-1440p-rt", "series-x", "2560x1440", "1", true, false)),
+            ..Default::default()
+        });
+        assert_eq!(sx24.memory_estimate().status, FitStatus::Tight);
+
+        let pro4k24 = resolve(&ResolveInput {
+            host: host24,
+            profile_file: Some(test_profile("seriesx-4k-pro-rt", "series-x", "3840x2160", "1", true, true)),
+            ..Default::default()
+        });
+        let m_pro4k24 = pro4k24.memory_estimate();
+        assert!(matches!(m_pro4k24.status, FitStatus::Risky | FitStatus::Exceeds), "{m_pro4k24:?}");
+        assert!(m_pro4k24.overflow_mb > 0);
+
+        let pro4k64 = resolve(&ResolveInput {
+            host: host64,
+            profile_file: Some(test_profile("seriesx-4k-pro-rt", "series-x", "3840x2160", "1", true, true)),
+            ..Default::default()
+        });
+        let m_pro4k64 = pro4k64.memory_estimate();
+        assert_eq!(m_pro4k64.status, FitStatus::Comfortable);
+        assert!(m_pro4k64.low_mb <= m_pro4k64.high_mb);
+
+        // Savings lower the estimate monotonically.
+        let mut mip_env = BTreeMap::new();
+        mip_env.insert("HAYT_METAL_TEX_MIP_DROP".to_owned(), "2".to_owned());
+        let sx16_mip = resolve(&ResolveInput {
+            host: host16.clone(),
+            profile_file: Some(test_profile("seriesx-1440p-rt", "series-x", "2560x1440", "1", true, false)),
+            explicit_env: mip_env,
+            ..Default::default()
+        });
+        assert!(sx16_mip.memory_estimate().high_mb < m_sx16.high_mb);
+
+        // Kept mip cache (PR #67) scales monotonically across RAM tiers and respects HAYT_KEPT_MIPS_MB=0.
+        let kept_hi = |m: &MemoryEstimate| {
+            m.breakdown.iter().find(|b| b.id == "kept_mip_cache").map(|b| b.high_mb)
+        };
+        let safe16_kept = kept_hi(&m_safe16).expect("kept_mip_cache present on 16 GB");
+        let sx24_kept = kept_hi(&sx24.memory_estimate()).expect("kept_mip_cache present on 24 GB");
+        let pro4k64_kept = kept_hi(&m_pro4k64).expect("kept_mip_cache present on 64 GB");
+        assert!(safe16_kept < sx24_kept && sx24_kept < pro4k64_kept);
+
+        let mut no_kept_env = BTreeMap::new();
+        no_kept_env.insert("HAYT_KEPT_MIPS_MB".to_owned(), "0".to_owned());
+        let sx16_no_kept = resolve(&ResolveInput {
+            host: host16.clone(),
+            profile_file: Some(test_profile("seriesx-1440p-rt", "series-x", "2560x1440", "1", true, false)),
+            explicit_env: no_kept_env,
+            ..Default::default()
+        });
+        assert!(kept_hi(&sx16_no_kept.memory_estimate()).is_none());
+        assert!(sx16_no_kept.memory_estimate().high_mb < m_sx16.high_mb);
+
+        // Disabling lean/spilled shaders (PR #61) increases estimated footprint on 16 GB.
+        let mut no_lean_env = BTreeMap::new();
+        no_lean_env.insert("HAYT_LEAN_SHADERS".to_owned(), "0".to_owned());
+        no_lean_env.insert("HAYT_SPILL_SHADERS".to_owned(), "0".to_owned());
+        let sx16_no_lean = resolve(&ResolveInput {
+            host: host16,
+            profile_file: Some(test_profile("seriesx-1440p-rt", "series-x", "2560x1440", "1", true, false)),
+            explicit_env: no_lean_env,
+            ..Default::default()
+        });
+        assert!(sx16_no_lean.memory_estimate().high_mb > m_sx16.high_mb);
+
+        // Working set override and HAYT_METAL_BUDGET_GB clamp effective_budget_mb.
+        let parsed = HostCaps::parse_override("gpu=apple9,ram=36,macos=27,working_set=28000", &HostCaps::default()).unwrap();
+        assert_eq!(parsed.working_set_mb, Some(28000));
+        assert_eq!(HostCaps::parse_override(&parsed.to_spec(), &HostCaps::default()).unwrap(), parsed);
+        let mut cap_env = BTreeMap::new();
+        cap_env.insert("HAYT_METAL_BUDGET_GB".to_owned(), "12".to_owned());
+        let capped = resolve(&ResolveInput {
+            host: parsed,
+            explicit_env: cap_env,
+            ..Default::default()
+        });
+        let m_capped = capped.memory_estimate();
+        assert_eq!(m_capped.working_set_mb, 28000);
+        assert_eq!(m_capped.effective_budget_mb, 12 * 1024);
+
+        // JSON format includes memory_estimate and breakdown.
+        let json = pro4k64.format_json();
+        assert!(json.contains("\"memory_estimate\": {"));
+        assert!(json.contains("\"status\": \"comfortable\""));
+        assert!(json.contains("\"breakdown\": ["));
+        let text = pro4k64.format_text(true);
+        assert!(text.contains("[memory]"));
+        assert!(text.contains("base_profile="));
+    }
+
+    #[test]
+    fn chip_tier_classification_and_override_roundtrip() {
+        assert_eq!(classify_chip_tier("Apple M1"), ChipTier::Base);
+        assert_eq!(classify_chip_tier("Apple M2 Pro"), ChipTier::Pro);
+        assert_eq!(classify_chip_tier("Apple M3 Ultra"), ChipTier::Ultra);
+        assert_eq!(classify_chip_tier("Apple M4 Max"), ChipTier::Max);
+        assert_eq!(classify_chip_tier("Apple M5 Pro"), ChipTier::Pro);
+        assert_eq!(classify_chip_tier("Apple M5"), ChipTier::Base);
+        assert_eq!(classify_chip_tier("Intel(R) Core(TM) i9-9980HK CPU"), ChipTier::Unknown);
+        assert_eq!(classify_chip_tier(""), ChipTier::Unknown);
+
+        let parsed = HostCaps::parse_override(
+            "gpu=apple10,ram=24,macos=27,runtime=mast,tier=pro,fanless=0",
+            &HostCaps::default(),
+        )
+        .unwrap();
+        assert_eq!(parsed.chip_tier, ChipTier::Pro);
+        assert!(parsed.to_spec().contains("tier=pro"));
+        assert_eq!(
+            HostCaps::parse_override(&parsed.to_spec(), &HostCaps::default()).unwrap(),
+            parsed
+        );
+    }
+
+    #[test]
+    fn default_profile_adapts_to_gpu_tier_ram_and_cooling() {
+        let default_pf: ProfileFile = toml::from_str(include_str!("../../../profiles/default.toml"))
+            .expect("profiles/default.toml must parse cleanly");
+
+        let run_for = |gpu_family: u32, ram_gb: u32, chip_tier: ChipTier, fanless: bool| {
+            resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    fsr4_installed: false,
+                    redstone_installed: false,
+                    form_factor: if fanless { FormFactor::Laptop } else { FormFactor::Desktop },
+                    fanless,
+                    chip_tier,
+                    working_set_mb: None,
+                },
+                profile_file: Some(default_pf.clone()),
+                ..Default::default()
+            })
+        };
+
+        // Apple 7-8 (M1/M2): always Series S, stand-in lighting, 720p fanless / 1080p active.
+        let m1_air = run_for(7, 16, ChipTier::Base, true);
+        assert_eq!(m1_air.get("HAYT_CONSOLE"), "series-s");
+        assert_eq!(m1_air.get("HAYT_OUTPUT"), "1280x720");
+        assert_eq!(m1_air.get("HAYT_RAYS"), "0");
+        assert_eq!(m1_air.get("HAYT_CROWD_DENSITY"), "0.3");
+        assert_eq!(m1_air.get("HAYT_TRAFFIC_DENSITY"), "0.3");
+        assert_eq!(m1_air.get("HAYT_DRAW_SCALE"), "0.5");
+        assert_eq!(m1_air.get("HAYT_UPSCALER_MODE"), "performance");
+        assert_eq!(m1_air.get("HAYT_FRAME_RATE"), "20");
+        assert_eq!(m1_air.get("HAYT_REDSTONE_NEURAL"), "0");
+        assert!(m1_air.diagnostics.is_empty(), "{:?}", m1_air.diagnostics);
+
+        let m2_max = run_for(8, 32, ChipTier::Max, false);
+        assert_eq!(m2_max.get("HAYT_CONSOLE"), "series-s");
+        assert_eq!(m2_max.get("HAYT_OUTPUT"), "1920x1080");
+        assert_eq!(m2_max.get("HAYT_RAYS"), "0");
+        assert_eq!(m2_max.get("HAYT_CROWD_DENSITY"), "0.3");
+        assert_eq!(m2_max.get("HAYT_TRAFFIC_DENSITY"), "0.3");
+        assert_eq!(m2_max.get("HAYT_DRAW_SCALE"), "0.5");
+        assert_eq!(m2_max.get("HAYT_UPSCALER_MODE"), "balanced");
+        assert_eq!(m2_max.get("HAYT_FRAME_RATE"), "0");
+
+        // <= 18 GB Apple 9-10: Series S, stand-in lighting, 720p fanless / 1080p active.
+        let m5_air_16 = run_for(10, 16, ChipTier::Base, true);
+        assert_eq!(m5_air_16.get("HAYT_CONSOLE"), "series-s");
+        assert_eq!(m5_air_16.get("HAYT_OUTPUT"), "1280x720");
+        assert_eq!(m5_air_16.get("HAYT_RAYS"), "0");
+        assert_eq!(m5_air_16.get("HAYT_CROWD_DENSITY"), "0.3");
+        assert_eq!(m5_air_16.get("HAYT_TRAFFIC_DENSITY"), "0.3");
+        assert_eq!(m5_air_16.get("HAYT_DRAW_SCALE"), "0.5");
+        assert_eq!(m5_air_16.get("HAYT_UPSCALER_MODE"), "performance");
+        assert_eq!(m5_air_16.get("HAYT_FRAME_RATE"), "20");
+        assert_eq!(m5_air_16.get("HAYT_REDSTONE_NEURAL"), "0");
+        assert!(m5_air_16.diagnostics.is_empty(), "{:?}", m5_air_16.diagnostics);
+
+        let m4_mini_16 = run_for(9, 16, ChipTier::Base, false);
+        assert_eq!(m4_mini_16.get("HAYT_CONSOLE"), "series-s");
+        assert_eq!(m4_mini_16.get("HAYT_OUTPUT"), "1920x1080");
+        assert_eq!(m4_mini_16.get("HAYT_RAYS"), "0");
+        assert_eq!(m4_mini_16.get("HAYT_CROWD_DENSITY"), "0.4");
+        assert_eq!(m4_mini_16.get("HAYT_TRAFFIC_DENSITY"), "0.4");
+        assert_eq!(m4_mini_16.get("HAYT_DRAW_SCALE"), "0.6");
+        assert_eq!(m4_mini_16.get("HAYT_UPSCALER_MODE"), "balanced");
+        assert_eq!(m4_mini_16.get("HAYT_FRAME_RATE"), "0");
+
+        // 18 GB Apple 9 Pro shares conservative <= 18 GB caps (without Apple-10 direct textures).
+        let m3_pro_18 = run_for(9, 18, ChipTier::Pro, false);
+        assert_eq!(m3_pro_18.get("HAYT_CONSOLE"), "series-s");
+        assert_eq!(m3_pro_18.get("HAYT_OUTPUT"), "1920x1080");
+        assert_eq!(m3_pro_18.get("HAYT_RAYS"), "0");
+        assert_eq!(m3_pro_18.get("HAYT_CROWD_DENSITY"), "0.4");
+        assert_eq!(m3_pro_18.get("HAYT_TRAFFIC_DENSITY"), "0.4");
+        assert_eq!(m3_pro_18.get("HAYT_DRAW_SCALE"), "0.6");
+        assert_eq!(m3_pro_18.get("HAYT_UPSCALER_MODE"), "balanced");
+        assert_eq!(m3_pro_18.get("HAYT_FRAME_RATE"), "0");
+        assert_eq!(m3_pro_18.get("HAYT_METAL_GOVERNOR"), "1");
+        assert_eq!(m3_pro_18.get("HAYT_METAL_KEPT_MIPS_MB"), "320");
+        assert_eq!(m3_pro_18.get("HAYT_LEAN_SHADERS"), "1");
+        assert_eq!(m3_pro_18.get("HAYT_SPILL_SHADERS"), "1");
+        assert_eq!(m3_pro_18.get("HAYT_DIRECT_TEXTURES"), "0");
+
+        // Fanless >= 24 GB Air: 720p Series S (stand-in on Apple 9, HW RT on Apple 10+),
+        // sharing the fanless thermal-steady 50% scale + 20 FPS native cap.
+        let m4_air_24 = run_for(9, 24, ChipTier::Base, true);
+        assert_eq!(m4_air_24.get("HAYT_CONSOLE"), "series-s");
+        assert_eq!(m4_air_24.get("HAYT_OUTPUT"), "1280x720");
+        assert_eq!(m4_air_24.get("HAYT_RAYS"), "0");
+        assert_eq!(m4_air_24.get("HAYT_CROWD_DENSITY"), "0.4");
+        assert_eq!(m4_air_24.get("HAYT_TRAFFIC_DENSITY"), "0.4");
+        assert_eq!(m4_air_24.get("HAYT_DRAW_SCALE"), "0.6");
+        assert_eq!(m4_air_24.get("HAYT_UPSCALER_MODE"), "performance");
+        assert_eq!(m4_air_24.get("HAYT_FRAME_RATE"), "20");
+        assert!(m4_air_24.diagnostics.is_empty(), "{:?}", m4_air_24.diagnostics);
+
+        let m5_air_24 = run_for(10, 24, ChipTier::Base, true);
+        assert_eq!(m5_air_24.get("HAYT_CONSOLE"), "series-s");
+        assert_eq!(m5_air_24.get("HAYT_OUTPUT"), "1280x720");
+        assert_eq!(m5_air_24.get("HAYT_RAYS"), "1");
+        assert_eq!(m5_air_24.get("HAYT_CROWD_DENSITY"), "0.5");
+        assert_eq!(m5_air_24.get("HAYT_TRAFFIC_DENSITY"), "0.5");
+        assert_eq!(m5_air_24.get("HAYT_DRAW_SCALE"), "0.7");
+        assert_eq!(m5_air_24.get("HAYT_UPSCALER_MODE"), "performance");
+        assert_eq!(m5_air_24.get("HAYT_FRAME_RATE"), "20");
+        assert!(m5_air_24.diagnostics.is_empty(), "{:?}", m5_air_24.diagnostics);
+
+        let m5_air_32 = run_for(10, 32, ChipTier::Base, true);
+        assert_eq!(m5_air_32.get("HAYT_CONSOLE"), "series-s");
+        assert_eq!(m5_air_32.get("HAYT_OUTPUT"), "1280x720");
+        assert_eq!(m5_air_32.get("HAYT_RAYS"), "1");
+        assert_eq!(m5_air_32.get("HAYT_UPSCALER_MODE"), "performance");
+        assert_eq!(m5_air_32.get("HAYT_FRAME_RATE"), "20");
+        assert!(m5_air_32.diagnostics.is_empty(), "{:?}", m5_air_32.diagnostics);
+
+        // Active Base >= 24 GB & Apple 9 Pro >= 24 GB: Series S 1080p HW RT.
+        let m5_base_24 = run_for(10, 24, ChipTier::Base, false);
+        assert_eq!(m5_base_24.get("HAYT_CONSOLE"), "series-s");
+        assert_eq!(m5_base_24.get("HAYT_OUTPUT"), "1920x1080");
+        assert_eq!(m5_base_24.get("HAYT_RAYS"), "1");
+        assert_eq!(m5_base_24.get("HAYT_CROWD_DENSITY"), "0.5");
+        assert_eq!(m5_base_24.get("HAYT_TRAFFIC_DENSITY"), "0.5");
+        assert_eq!(m5_base_24.get("HAYT_DRAW_SCALE"), "0.7");
+        assert_eq!(m5_base_24.get("HAYT_UPSCALER_MODE"), "balanced");
+        assert_eq!(m5_base_24.get("HAYT_FRAME_RATE"), "0");
+
+        let m4_pro_24 = run_for(9, 24, ChipTier::Pro, false);
+        assert_eq!(m4_pro_24.get("HAYT_CONSOLE"), "series-s");
+        assert_eq!(m4_pro_24.get("HAYT_OUTPUT"), "1920x1080");
+        assert_eq!(m4_pro_24.get("HAYT_RAYS"), "1");
+        assert_eq!(m4_pro_24.get("HAYT_CROWD_DENSITY"), "0.5");
+        assert_eq!(m4_pro_24.get("HAYT_TRAFFIC_DENSITY"), "0.5");
+        assert_eq!(m4_pro_24.get("HAYT_DRAW_SCALE"), "0.7");
+        assert_eq!(m4_pro_24.get("HAYT_UPSCALER_MODE"), "balanced");
+        assert_eq!(m4_pro_24.get("HAYT_FRAME_RATE"), "0");
+
+        // Apple 10+ Pro 24 GB: Series X 1080p HW RT (calibrated against 24 GB telemetry: tight but in-budget).
+        let m5_pro_24 = run_for(10, 24, ChipTier::Pro, false);
+        assert_eq!(m5_pro_24.get("HAYT_CONSOLE"), "series-x");
+        assert_eq!(m5_pro_24.get("HAYT_OUTPUT"), "1920x1080");
+        assert_eq!(m5_pro_24.get("HAYT_VIRTUAL_4K_UI"), "1");
+        assert_eq!(m5_pro_24.get("HAYT_RAYS"), "1");
+        assert_eq!(m5_pro_24.get("HAYT_CROWD_DENSITY"), "0.5");
+        assert_eq!(m5_pro_24.get("HAYT_TRAFFIC_DENSITY"), "0.5");
+        assert_eq!(m5_pro_24.get("HAYT_DRAW_SCALE"), "0.7");
+        assert_eq!(m5_pro_24.get("HAYT_UPSCALER_MODE"), "balanced");
+        assert_eq!(m5_pro_24.get("HAYT_FRAME_RATE"), "0");
+        assert_eq!(m5_pro_24.get("HAYT_SHADER_CLEAN_PASSES"), "991");
+        assert_eq!(m5_pro_24.get("HAYT_METAL_BUF_HEAP_MB"), "128");
+        assert_eq!(m5_pro_24.get("HAYT_METAL_KEPT_MIPS_MB"), "512");
+        assert_eq!(m5_pro_24.get("HAYT_DSTORAGE_MEMCACHE_MB"), "512");
+        let m5_pro_24_mem = m5_pro_24.memory_estimate();
+        assert_eq!(m5_pro_24_mem.status, FitStatus::Tight, "{m5_pro_24_mem:?}");
+        assert_eq!(m5_pro_24_mem.overflow_mb, 0);
+
+        // Apple 10+ Pro >= 36 GB & Apple 9+ Max/Ultra >= 32 GB: Series X 1440p + Virtual 4K UI + HW RT.
+        let m5_pro_48 = run_for(10, 48, ChipTier::Pro, false);
+        assert_eq!(m5_pro_48.get("HAYT_CONSOLE"), "series-x");
+        assert_eq!(m5_pro_48.get("HAYT_OUTPUT"), "2560x1440");
+        assert_eq!(m5_pro_48.get("HAYT_VIRTUAL_4K_UI"), "1");
+        assert_eq!(m5_pro_48.get("HAYT_RAYS"), "1");
+        assert_eq!(m5_pro_48.get("HAYT_CROWD_DENSITY"), "1.0");
+        assert_eq!(m5_pro_48.get("HAYT_TRAFFIC_DENSITY"), "1.0");
+        assert_eq!(m5_pro_48.get("HAYT_DRAW_SCALE"), "1.0");
+        assert_eq!(m5_pro_48.get("HAYT_UPSCALER_MODE"), "balanced");
+        assert_eq!(m5_pro_48.get("HAYT_FRAME_RATE"), "0");
+
+        let m4_max_64 = run_for(9, 64, ChipTier::Max, false);
+        assert_eq!(m4_max_64.get("HAYT_CONSOLE"), "series-x");
+        assert_eq!(m4_max_64.get("HAYT_OUTPUT"), "2560x1440");
+        assert_eq!(m4_max_64.get("HAYT_VIRTUAL_4K_UI"), "1");
+        assert_eq!(m4_max_64.get("HAYT_RAYS"), "1");
+        assert_eq!(m4_max_64.get("HAYT_CROWD_DENSITY"), "1.0");
+        assert_eq!(m4_max_64.get("HAYT_TRAFFIC_DENSITY"), "1.0");
+        assert_eq!(m4_max_64.get("HAYT_DRAW_SCALE"), "1.0");
+        assert_eq!(m4_max_64.get("HAYT_SHADER_CLEAN_PASSES"), "991");
+        assert_eq!(m4_max_64.memory_estimate().status, FitStatus::Comfortable);
+
+        // Default on 64 GB M4 Max shares the exact shader_option_bitmask of seriesx-1440p-rt.
+        let mut sx_overrides = BTreeMap::new();
+        sx_overrides.insert("HAYT_SHADER_CLEAN_PASSES".to_owned(), "991".to_owned());
+        sx_overrides.insert("HAYT_METALFX_CALM".to_owned(), "0.8".to_owned());
+        sx_overrides.insert("HAYT_METALFX_CALM_EDGES".to_owned(), "1".to_owned());
+        sx_overrides.insert("HAYT_METALFX_RIM".to_owned(), "1".to_owned());
+        sx_overrides.insert("HAYT_METALFX_SOFT_LIGHT".to_owned(), "1".to_owned());
+        sx_overrides.insert("HAYT_WIRE_OVERLAY".to_owned(), "1".to_owned());
+        sx_overrides.insert("HAYT_WIRE_OVERLAY_ONCE".to_owned(), "1".to_owned());
+        sx_overrides.insert("HAYT_WIRE_OVERLAY_SPREAD".to_owned(), "1".to_owned());
+        sx_overrides.insert("HAYT_MTL4_FG_ASYNC_Q".to_owned(), "1".to_owned());
+        let sx1440_pf = ProfileFile {
+            name: "seriesx-1440p-rt".to_owned(),
+            intent: UserIntentProfile {
+                console: Some("series-x".to_owned()),
+                output: Some("2560x1440".to_owned()),
+                virtual_4k_ui: Some(true),
+                upscaler: Some("metalfx".to_owned()),
+                upscaler_mode: Some("balanced".to_owned()),
+                frame_generation: Some(true),
+                lighting: Some("1".to_owned()),
+                ..Default::default()
+            },
+            experimental_overrides: sx_overrides,
+            ..Default::default()
+        };
+        let sx1440 = resolve(&ResolveInput {
+            host: m4_max_64.host.clone(),
+            profile_file: Some(sx1440_pf),
+            ..Default::default()
+        });
+        assert_eq!(m4_max_64.shader_option_bitmask(), sx1440.shader_option_bitmask());
+
+        // Overriding HAYT_CONSOLE=series-s on 64 GB M4 Max default clamps 1440p/V4KUI down to 1080p.
+        let mut s_env = BTreeMap::new();
+        s_env.insert("HAYT_CONSOLE".to_owned(), "series-s".to_owned());
+        let downgraded = resolve(&ResolveInput {
+            host: m4_max_64.host,
+            profile_file: Some(default_pf),
+            explicit_env: s_env,
+            ..Default::default()
+        });
+        assert_eq!(downgraded.get("HAYT_CONSOLE"), "series-s");
+        assert_eq!(downgraded.get("HAYT_OUTPUT"), "1920x1080");
+        assert_eq!(downgraded.get("HAYT_VIRTUAL_4K_UI"), "0");
+        assert_eq!(downgraded.get("HAYT_SERIES_S_POOLS"), "fit");
+    }
+
+    #[test]
+    fn series_x_non_4k_auto_enables_virtual_4k_ui_and_respects_overrides() {
+        let default_pf = ProfileFile {
+            name: "default".to_owned(),
+            ..Default::default()
+        };
+        let a9_max_24 = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                ram_gb: 24,
+                chip_tier: ChipTier::Max,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                fanless: false,
+                ..HostCaps::default()
+            },
+            profile_file: Some(default_pf.clone()),
+            ..Default::default()
+        });
+        assert_eq!(a9_max_24.get("HAYT_CONSOLE"), "series-x");
+        assert_eq!(a9_max_24.get("HAYT_OUTPUT"), "1920x1080");
+        assert_eq!(a9_max_24.get("HAYT_VIRTUAL_4K_UI"), "1");
+
+        // Custom Series X non-4K profile omitting virtual_4k_ui auto-enables it.
+        let custom_pf = ProfileFile {
+            name: "custom-sx-1080p".to_owned(),
+            intent: UserIntentProfile {
+                console: Some("series-x".to_owned()),
+                output: Some("1920x1080".to_owned()),
+                virtual_4k_ui: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let custom_resolved = resolve(&ResolveInput {
+            host: a9_max_24.host.clone(),
+            profile_file: Some(custom_pf),
+            ..Default::default()
+        });
+        assert_eq!(custom_resolved.get("HAYT_VIRTUAL_4K_UI"), "1");
+
+        // Explicit profile virtual_4k_ui = false keeps it off.
+        let custom_off_pf = ProfileFile {
+            name: "custom-sx-1080p-off".to_owned(),
+            intent: UserIntentProfile {
+                console: Some("series-x".to_owned()),
+                output: Some("1920x1080".to_owned()),
+                virtual_4k_ui: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let custom_off = resolve(&ResolveInput {
+            host: a9_max_24.host.clone(),
+            profile_file: Some(custom_off_pf),
+            ..Default::default()
+        });
+        assert_eq!(custom_off.get("HAYT_VIRTUAL_4K_UI"), "0");
+
+        // Explicit env HAYT_VIRTUAL_4K_UI=0 keeps it off.
+        let mut off_env = BTreeMap::new();
+        off_env.insert("HAYT_VIRTUAL_4K_UI".to_owned(), "0".to_owned());
+        let env_off = resolve(&ResolveInput {
+            host: a9_max_24.host.clone(),
+            profile_file: Some(default_pf.clone()),
+            explicit_env: off_env,
+            ..Default::default()
+        });
+        assert_eq!(env_off.get("HAYT_VIRTUAL_4K_UI"), "0");
+
+        // Default on 64 GB M4 Max overridden to 3840x2160 turns Virtual-4K UI off.
+        let mut out_4k_env = BTreeMap::new();
+        out_4k_env.insert("HAYT_OUTPUT".to_owned(), "3840x2160".to_owned());
+        let out_4k = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                ram_gb: 64,
+                chip_tier: ChipTier::Max,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                fanless: false,
+                ..HostCaps::default()
+            },
+            profile_file: Some(default_pf),
+            explicit_env: out_4k_env,
+            ..Default::default()
+        });
+        assert_eq!(out_4k.get("HAYT_CONSOLE"), "series-x");
+        assert_eq!(out_4k.get("HAYT_OUTPUT"), "3840x2160");
+        assert_eq!(out_4k.get("HAYT_VIRTUAL_4K_UI"), "0");
+    }
+
+    #[test]
+    fn prewarm_defaults_to_auto_and_shader_hash_ignores_output_resolution() {
+        let base = resolve(&ResolveInput::default());
+        assert_eq!(base.get("HAYT_PREWARM"), "auto");
+
+        let with_res = |out: &str| {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_OUTPUT".to_owned(), out.to_owned());
+            resolve(&ResolveInput {
+                explicit_env: env,
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            with_res("1920x1080").shader_hash(),
+            with_res("2304x1440").shader_hash(),
+        );
+        assert_eq!(
+            with_res("2304x1440").shader_hash(),
+            with_res("2560x1440").shader_hash(),
+        );
+
+        let mut rays_env = BTreeMap::new();
+        rays_env.insert("HAYT_RAYS".to_owned(), "1".to_owned());
+        let with_rays = resolve(&ResolveInput {
+            explicit_env: rays_env,
+            ..Default::default()
+        });
+        assert_ne!(base.shader_hash(), with_rays.shader_hash());
+
+        let mut pro_env = BTreeMap::new();
+        pro_env.insert("HAYT_PRO_LOOK".to_owned(), "1".to_owned());
+        let with_pro = resolve(&ResolveInput {
+            explicit_env: pro_env,
+            ..Default::default()
+        });
+        assert_ne!(base.shader_hash(), with_pro.shader_hash());
+        assert!(base.format_json().contains("\"shader_hash\": "));
+    }
+
+    #[test]
+    fn redstone_fg_labels_memory_breakdown_and_manifest_line() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env.insert("HAYT_FSR4".to_owned(), "0".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                ram_gb: 64,
+                macos_major: 27,
+                redstone_installed: true,
+                ..HostCaps::default()
+            },
+            explicit_env: env,
+            ..Default::default()
+        });
+        assert!(
+            resolved.manifest_line().contains(" fg=redstone "),
+            "expected fg=redstone in manifest: {}",
+            resolved.manifest_line()
+        );
+        let mem = resolved.memory_estimate();
+        assert!(
+            mem.breakdown
+                .iter()
+                .any(|item| item.id == "upscaler_fg" && item.label == "AMD Redstone Frame Generation"),
+            "expected Redstone memory label: {:?}",
+            mem.breakdown
+        );
+    }
+
+    #[test]
+    fn no_hang_watchdog_defaults_on_and_allows_opt_out() {
+        let base = resolve(&ResolveInput::default());
+        assert_eq!(base.get("HAYT_NO_HANG_WATCHDOG"), "1");
+        assert_eq!(
+            base.entries["HAYT_NO_HANG_WATCHDOG"].source,
+            ValueSource::CompiledDefault
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_NO_HANG_WATCHDOG".to_owned(), "0".to_owned());
+        let overridden = resolve(&ResolveInput {
+            explicit_env: env,
+            ..Default::default()
+        });
+        assert_eq!(overridden.get("HAYT_NO_HANG_WATCHDOG"), "0");
+    }
+
+    #[test]
+    fn fg_multiplier_and_pacing_normalize_and_clamp() {
+        let host = HostCaps {
+            gpu_family: 9,
+            ram_gb: 64,
+            macos_major: 27,
+            redstone_installed: true,
+            ..HostCaps::default()
+        };
+        for (raw, want, want_manifest) in [
+            ("2", "2", " fg=redstone "),
+            ("2x", "2", " fg=redstone "),
+            ("3", "3", " fg=redstone/3x "),
+            ("3X", "3", " fg=redstone/3x "),
+            ("4", "4", " fg=redstone/4x "),
+            ("4x", "4", " fg=redstone/4x "),
+        ] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+            env.insert("HAYT_FG_MULTIPLIER".to_owned(), raw.to_owned());
+            let r = resolve(&ResolveInput { host: host.clone(), explicit_env: env, ..Default::default() });
+            assert_eq!(r.get("HAYT_FG_MULTIPLIER"), want, "raw={raw:?}");
+            assert!(r.manifest_line().contains(want_manifest), "{}", r.manifest_line());
+        }
+
+        // Invalid value warns and falls back to 2.
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        bad_env.insert("HAYT_FG_MULTIPLIER".to_owned(), "5x".to_owned());
+        let bad = resolve(&ResolveInput { host: host.clone(), explicit_env: bad_env, ..Default::default() });
+        assert_eq!(bad.get("HAYT_FG_MULTIPLIER"), "2");
+        assert!(matches!(bad.entries["HAYT_FG_MULTIPLIER"].source, ValueSource::Fallback(_)));
+
+        // Non-Redstone FG clamps 3/4 back to 2.
+        let mut mfx_env = BTreeMap::new();
+        mfx_env.insert("HAYT_METALFX_FG".to_owned(), "1".to_owned());
+        mfx_env.insert("HAYT_FG_MULTIPLIER".to_owned(), "4".to_owned());
+        let mfx = resolve(&ResolveInput { host: host.clone(), explicit_env: mfx_env, ..Default::default() });
+        assert_eq!(mfx.get("HAYT_FG_MULTIPLIER"), "2");
+        assert!(matches!(mfx.entries["HAYT_FG_MULTIPLIER"].source, ValueSource::Fallback(_)));
+
+        // Pacing normalization.
+        for (raw, want) in [("0", "0"), ("off", "0"), ("old", "0"), ("1", "1"), ("on", "1"), ("auto", "1")] {
+            let mut p_env = BTreeMap::new();
+            p_env.insert("HAYT_FG_PACING".to_owned(), raw.to_owned());
+            let p = resolve(&ResolveInput { host: host.clone(), explicit_env: p_env, ..Default::default() });
+            assert_eq!(p.get("HAYT_FG_PACING"), want, "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn safe_16gb_profile_uses_conservative_density_and_hw_wire_policy() {
+        let profile: ProfileFile = toml::from_str(include_str!("../../../profiles/16gb-safe.toml"))
+            .expect("profiles/16gb-safe.toml must parse cleanly");
+
+        let a7 = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 7,
+                ram_gb: 16,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                ..HostCaps::default()
+            },
+            profile_file: Some(profile.clone()),
+            ..Default::default()
+        });
+        assert_eq!(a7.get("HAYT_CONSOLE"), "series-s");
+        assert_eq!(a7.get("HAYT_RAYS"), "0");
+        assert_eq!(a7.get("HAYT_CROWD_DENSITY"), "0.3");
+        assert_eq!(a7.get("HAYT_TRAFFIC_DENSITY"), "0.3");
+        assert_eq!(a7.get("HAYT_DRAW_SCALE"), "0.5");
+        assert_eq!(a7.get("HAYT_WIRE_OVERLAY"), "0");
+
+        let a10 = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 10,
+                ram_gb: 16,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                ..HostCaps::default()
+            },
+            profile_file: Some(profile),
+            ..Default::default()
+        });
+        assert_eq!(a10.get("HAYT_CROWD_DENSITY"), "0.3");
+        assert_eq!(a10.get("HAYT_TRAFFIC_DENSITY"), "0.3");
+        assert_eq!(a10.get("HAYT_DRAW_SCALE"), "0.5");
+        assert_eq!(a10.get("HAYT_WIRE_OVERLAY"), "1");
+    }
+
+    #[test]
+    fn redstone_neural_normalizes_clamps_and_formats_manifest() {
+        let host = HostCaps {
+            gpu_family: 9,
+            ram_gb: 64,
+            macos_major: 27,
+            redstone_installed: true,
+            ..HostCaps::default()
+        };
+        for (raw, mult, want, want_manifest) in [
+            ("off", "2", "0", " fg=redstone "),
+            ("0", "3", "0", " fg=redstone/3x "),
+            ("on", "2", "1", " fg=redstone/ane "),
+            ("1", "3", "1", " fg=redstone/3x/ane "),
+            ("force", "4", "2", " fg=redstone/4x/ane-force "),
+            ("worker", "3", "3", " fg=redstone/3x/ane-worker "),
+            ("3", "2", "3", " fg=redstone/ane-worker "),
+        ] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+            env.insert("HAYT_FG_MULTIPLIER".to_owned(), mult.to_owned());
+            env.insert("HAYT_REDSTONE_NEURAL".to_owned(), raw.to_owned());
+            let r = resolve(&ResolveInput { host: host.clone(), explicit_env: env, ..Default::default() });
+            assert_eq!(r.get("HAYT_REDSTONE_NEURAL"), want, "raw={raw:?}");
+            assert!(r.manifest_line().contains(want_manifest), "{}", r.manifest_line());
+        }
+
+        // Invalid value warns and falls back to 0.
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        bad_env.insert("HAYT_REDSTONE_NEURAL".to_owned(), "bogus".to_owned());
+        let bad = resolve(&ResolveInput { host: host.clone(), explicit_env: bad_env, ..Default::default() });
+        assert_eq!(bad.get("HAYT_REDSTONE_NEURAL"), "0");
+        assert!(matches!(bad.entries["HAYT_REDSTONE_NEURAL"].source, ValueSource::Fallback(_)));
+
+        // Non-Redstone FG clamps ANE back to 0.
+        let mut mfx_env = BTreeMap::new();
+        mfx_env.insert("HAYT_METALFX_FG".to_owned(), "1".to_owned());
+        mfx_env.insert("HAYT_REDSTONE_NEURAL".to_owned(), "worker".to_owned());
+        let mfx = resolve(&ResolveInput { host: host.clone(), explicit_env: mfx_env, ..Default::default() });
+        assert_eq!(mfx.get("HAYT_REDSTONE_NEURAL"), "0");
+        assert!(matches!(mfx.entries["HAYT_REDSTONE_NEURAL"].source, ValueSource::Fallback(_)));
+    }
+
+    #[test]
+    fn apple7_8_clamps_profile_wire_overlay_off_but_respects_explicit_env() {
+        let default_pf: ProfileFile = toml::from_str(include_str!("../../../profiles/default.toml"))
+            .expect("profiles/default.toml must parse cleanly");
+        let sx_pf: ProfileFile = toml::from_str(include_str!("../../../profiles/seriesx-1440p-rt.toml"))
+            .expect("profiles/seriesx-1440p-rt.toml must parse cleanly");
+
+        for gpu_family in [7u32, 8] {
+            for pf in [&default_pf, &sx_pf] {
+                let r = resolve(&ResolveInput {
+                    host: HostCaps {
+                        gpu_family,
+                        ram_gb: 16,
+                        macos_major: 27,
+                        runtime: WineRuntime::Arm64Mast,
+                        ..HostCaps::default()
+                    },
+                    profile_file: Some(pf.clone()),
+                    ..Default::default()
+                });
+                assert_eq!(
+                    r.get("HAYT_WIRE_OVERLAY"),
+                    "0",
+                    "apple{gpu_family} {} should clamp profile wire overlay off",
+                    pf.name
+                );
+            }
+        }
+
+        // Explicit user opt-in on Apple 7 must still be respected.
+        let mut opt_in = BTreeMap::new();
+        opt_in.insert("HAYT_WIRE_OVERLAY".to_owned(), "1".to_owned());
+        let a7_explicit = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 7,
+                ram_gb: 16,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                ..HostCaps::default()
+            },
+            profile_file: Some(default_pf.clone()),
+            explicit_env: opt_in,
+            ..Default::default()
+        });
+        assert_eq!(a7_explicit.get("HAYT_WIRE_OVERLAY"), "1");
+
+        // Apple 10+ gets HAYT_METALFX_FG_FLOW_DIV=4 matching Apple 9.
+        let m5_def = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 10,
+                ram_gb: 16,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                ..HostCaps::default()
+            },
+            profile_file: Some(default_pf.clone()),
+            ..Default::default()
+        });
+        assert_eq!(m5_def.get("HAYT_METALFX_FG_FLOW_DIV"), "4");
+
+        // Apple 7-8 `16gb-safe` enables HAYT_METAL_TEX_MIP_DROP=1 by default, leaving `default`,
+        // Apple 9+, and explicit `HAYT_METAL_TEX_MIP_DROP=0` overrides untouched.
+        let safe16_pf: ProfileFile = toml::from_str(include_str!("../../../profiles/16gb-safe.toml"))
+            .expect("profiles/16gb-safe.toml must parse cleanly");
+        for gpu_family in [7u32, 8] {
+            let safe = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb: 16,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(safe16_pf.clone()),
+                ..Default::default()
+            });
+            assert_eq!(safe.get("HAYT_METAL_TEX_MIP_DROP"), "1");
+
+            let def = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb: 16,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(default_pf.clone()),
+                ..Default::default()
+            });
+            assert_eq!(def.get("HAYT_METAL_TEX_MIP_DROP"), "");
+        }
+        let mut mip_off = BTreeMap::new();
+        mip_off.insert("HAYT_METAL_TEX_MIP_DROP".to_owned(), "0".to_owned());
+        let safe_override = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 7,
+                ram_gb: 16,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                ..HostCaps::default()
+            },
+            profile_file: Some(safe16_pf.clone()),
+            explicit_env: mip_off,
+            ..Default::default()
+        });
+        assert_eq!(safe_override.get("HAYT_METAL_TEX_MIP_DROP"), "0");
+        for gpu_family in [9u32, 10] {
+            let safe_modern = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb: 16,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(safe16_pf.clone()),
+                ..Default::default()
+            });
+            assert_eq!(safe_modern.get("HAYT_METAL_TEX_MIP_DROP"), "");
+        }
+
+        // Apple 9-10 keep profile wire overlay enabled unchanged.
+        for gpu_family in [9u32, 10] {
+            for pf in [&default_pf, &sx_pf] {
+                let r = resolve(&ResolveInput {
+                    host: HostCaps {
+                        gpu_family,
+                        ram_gb: 64,
+                        macos_major: 27,
+                        runtime: WineRuntime::Arm64Mast,
+                        ..HostCaps::default()
+                    },
+                    profile_file: Some(pf.clone()),
+                    ..Default::default()
+                });
+                assert_eq!(
+                    r.get("HAYT_WIRE_OVERLAY"),
+                    "1",
+                    "apple{gpu_family} {} should keep profile wire overlay on",
+                    pf.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn safe_16gb_profile_enables_ane_worker_on_apple9_plus_redstone_and_adjusts_memory_estimate() {
+        let safe_pf: ProfileFile = toml::from_str(include_str!("../../../profiles/16gb-safe.toml"))
+            .expect("profiles/16gb-safe.toml must parse cleanly");
+
+        // Apple 9 and 10 with Redstone installed resolve to ANE worker ("3") with zero warnings.
+        for gpu_family in [9u32, 10] {
+            let r = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb: 16,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    redstone_installed: true,
+                    fanless: gpu_family == 10,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(safe_pf.clone()),
+                ..Default::default()
+            });
+            assert_eq!(r.get("HAYT_METALFX_FG"), "redstone");
+            assert_eq!(r.get("HAYT_REDSTONE_NEURAL"), "3");
+            assert!(r.manifest_line().contains(" fg=redstone/ane-worker "));
+            assert!(!r.has_conflicts(), "unexpected diagnostics: {:?}", r.diagnostics);
+
+            let mem_ane = r.memory_estimate();
+            assert!(
+                mem_ane
+                    .breakdown
+                    .iter()
+                    .any(|b| b.id == "upscaler_fg" && b.label.contains("ANE worker")),
+                "expected ANE worker label in breakdown: {:?}",
+                mem_ane.breakdown
+            );
+
+            // Explicit override back to GPU ("0") must be respected and increase estimated high_mb.
+            let mut env_off = BTreeMap::new();
+            env_off.insert("HAYT_REDSTONE_NEURAL".to_owned(), "0".to_owned());
+            let r_gpu = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb: 16,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    redstone_installed: true,
+                    fanless: gpu_family == 10,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(safe_pf.clone()),
+                explicit_env: env_off,
+                ..Default::default()
+            });
+            assert_eq!(r_gpu.get("HAYT_REDSTONE_NEURAL"), "0");
+            assert!(mem_ane.high_mb < r_gpu.memory_estimate().high_mb);
+        }
+
+        // Apple 7-8 (even if Redstone installed) and Apple 10 without Redstone clamp silently to "0".
+        for (gpu_family, redstone_installed) in [(7u32, true), (8, true), (10, false)] {
+            let r = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb: 16,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    redstone_installed,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(safe_pf.clone()),
+                ..Default::default()
+            });
+            assert_eq!(r.get("HAYT_REDSTONE_NEURAL"), "0");
+            assert!(!r.has_conflicts(), "unexpected diagnostics: {:?}", r.diagnostics);
+        }
+    }
+
+    #[test]
+    fn fps_cap_coordinates_frame_generation_and_respects_explicit_frame_rate() {
+        let host = HostCaps {
+            gpu_family: 9,
+            ram_gb: 64,
+            macos_major: 27,
+            redstone_installed: true,
+            ..HostCaps::default()
+        };
+
+        // Below 60 FPS pauses FG, resets multiplier to 2, clears ANE worker, and sets native limit directly.
+        let mut env40 = BTreeMap::new();
+        env40.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env40.insert("HAYT_FG_MULTIPLIER".to_owned(), "3".to_owned());
+        env40.insert("HAYT_REDSTONE_NEURAL".to_owned(), "worker".to_owned());
+        env40.insert("HAYT_FPS_CAP".to_owned(), "40".to_owned());
+        let r40 = resolve(&ResolveInput { host: host.clone(), explicit_env: env40, ..Default::default() });
+        assert_eq!(r40.get("HAYT_FPS_CAP"), "40");
+        assert_eq!(r40.get("HAYT_FRAME_RATE"), "40");
+        assert_eq!(r40.get("HAYT_METALFX_FG"), "0");
+        assert_eq!(r40.get("HAYT_FG_MULTIPLIER"), "2");
+        assert_eq!(r40.get("HAYT_REDSTONE_NEURAL"), "0");
+        assert!(!r40.has_conflicts(), "unexpected diagnostics: {:?}", r40.diagnostics);
+
+        // 60 FPS with 4x requested keeps Redstone at 2x and native 30 FPS.
+        let mut env60 = BTreeMap::new();
+        env60.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env60.insert("HAYT_FG_MULTIPLIER".to_owned(), "4".to_owned());
+        env60.insert("HAYT_FPS_CAP".to_owned(), "60".to_owned());
+        let r60 = resolve(&ResolveInput { host: host.clone(), explicit_env: env60, ..Default::default() });
+        assert_eq!(r60.get("HAYT_METALFX_FG"), "redstone");
+        assert_eq!(r60.get("HAYT_FG_MULTIPLIER"), "2");
+        assert_eq!(r60.get("HAYT_FRAME_RATE"), "30");
+
+        // 80 FPS with 2x paces native 40 FPS.
+        let mut env80 = BTreeMap::new();
+        env80.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env80.insert("HAYT_FPS_CAP".to_owned(), "80".to_owned());
+        let r80 = resolve(&ResolveInput { host: host.clone(), explicit_env: env80, ..Default::default() });
+        assert_eq!(r80.get("HAYT_FRAME_RATE"), "40");
+        assert_eq!(r80.get("HAYT_FG_MULTIPLIER"), "2");
+
+        // 90 FPS with 4x clamps to 3x @ 30 native; with 2x paces 45 native.
+        let mut env90_4 = BTreeMap::new();
+        env90_4.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env90_4.insert("HAYT_FG_MULTIPLIER".to_owned(), "4".to_owned());
+        env90_4.insert("HAYT_FPS_CAP".to_owned(), "90".to_owned());
+        let r90_4 = resolve(&ResolveInput { host: host.clone(), explicit_env: env90_4, ..Default::default() });
+        assert_eq!(r90_4.get("HAYT_FG_MULTIPLIER"), "3");
+        assert_eq!(r90_4.get("HAYT_FRAME_RATE"), "30");
+
+        let mut env90_2 = BTreeMap::new();
+        env90_2.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env90_2.insert("HAYT_FG_MULTIPLIER".to_owned(), "2".to_owned());
+        env90_2.insert("HAYT_FPS_CAP".to_owned(), "90".to_owned());
+        let r90_2 = resolve(&ResolveInput { host: host.clone(), explicit_env: env90_2, ..Default::default() });
+        assert_eq!(r90_2.get("HAYT_FG_MULTIPLIER"), "2");
+        assert_eq!(r90_2.get("HAYT_FRAME_RATE"), "45");
+
+        // 120 FPS keeps 2x/3x/4x at 60/40/30 native.
+        for (mult, want_native) in [("2", "60"), ("3", "40"), ("4", "30")] {
+            let mut env120 = BTreeMap::new();
+            env120.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+            env120.insert("HAYT_FG_MULTIPLIER".to_owned(), mult.to_owned());
+            env120.insert("HAYT_FPS_CAP".to_owned(), "120".to_owned());
+            let r120 = resolve(&ResolveInput { host: host.clone(), explicit_env: env120, ..Default::default() });
+            assert_eq!(r120.get("HAYT_FG_MULTIPLIER"), mult);
+            assert_eq!(r120.get("HAYT_FRAME_RATE"), want_native);
+        }
+
+        // 60 FPS with FG explicitly off stays native 60.
+        let mut env_nofg = BTreeMap::new();
+        env_nofg.insert("HAYT_METALFX_FG".to_owned(), "0".to_owned());
+        env_nofg.insert("HAYT_FPS_CAP".to_owned(), "60".to_owned());
+        let r_nofg = resolve(&ResolveInput { host: host.clone(), explicit_env: env_nofg, ..Default::default() });
+        assert_eq!(r_nofg.get("HAYT_METALFX_FG"), "0");
+        assert_eq!(r_nofg.get("HAYT_FRAME_RATE"), "60");
+
+        // Explicit HAYT_FRAME_RATE takes precedence over HAYT_FPS_CAP.
+        let mut env_explicit = BTreeMap::new();
+        env_explicit.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env_explicit.insert("HAYT_FPS_CAP".to_owned(), "60".to_owned());
+        env_explicit.insert("HAYT_FRAME_RATE".to_owned(), "45".to_owned());
+        let r_exp = resolve(&ResolveInput { host: host.clone(), explicit_env: env_explicit, ..Default::default() });
+        assert_eq!(r_exp.get("HAYT_FRAME_RATE"), "45");
+        assert_eq!(r_exp.get("HAYT_METALFX_FG"), "redstone");
+
+        // Invalid HAYT_FPS_CAP falls back to 0 with warning.
+        for bad_val in ["5", "abc"] {
+            let mut env_bad = BTreeMap::new();
+            env_bad.insert("HAYT_FPS_CAP".to_owned(), bad_val.to_owned());
+            let r_bad = resolve(&ResolveInput { host: host.clone(), explicit_env: env_bad, ..Default::default() });
+            assert_eq!(r_bad.get("HAYT_FPS_CAP"), "0", "bad_val={bad_val:?}");
+            assert!(matches!(r_bad.entries["HAYT_FPS_CAP"].source, ValueSource::Fallback(_)));
+        }
+
+        // `uncapped` lifts the title's own 30 FPS limit to 240 while preserving FG settings.
+        let mut env_uncap = BTreeMap::new();
+        env_uncap.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env_uncap.insert("HAYT_FG_MULTIPLIER".to_owned(), "3".to_owned());
+        env_uncap.insert("HAYT_REDSTONE_NEURAL".to_owned(), "worker".to_owned());
+        env_uncap.insert("HAYT_FPS_CAP".to_owned(), "uncapped".to_owned());
+        let r_uncap = resolve(&ResolveInput { host: host.clone(), explicit_env: env_uncap, ..Default::default() });
+        assert_eq!(r_uncap.get("HAYT_FPS_CAP"), "uncapped");
+        assert_eq!(r_uncap.get("HAYT_FRAME_RATE"), "240");
+        assert_eq!(r_uncap.get("HAYT_METALFX_FG"), "redstone");
+        assert_eq!(r_uncap.get("HAYT_FG_MULTIPLIER"), "3");
+        assert_eq!(r_uncap.get("HAYT_REDSTONE_NEURAL"), "3");
+
+        // `off`, `default`, and `0` keep the title's own limit (HAYT_FRAME_RATE=0).
+        for keep_val in ["off", "default", "0"] {
+            let mut env_keep = BTreeMap::new();
+            env_keep.insert("HAYT_FPS_CAP".to_owned(), keep_val.to_owned());
+            let r_keep = resolve(&ResolveInput { host: host.clone(), explicit_env: env_keep, ..Default::default() });
+            assert_eq!(r_keep.get("HAYT_FPS_CAP"), "0", "keep_val={keep_val:?}");
+            assert_eq!(r_keep.get("HAYT_FRAME_RATE"), "0", "keep_val={keep_val:?}");
+        }
+
+        // Explicit HAYT_FRAME_RATE takes precedence over HAYT_FPS_CAP=uncapped.
+        let mut env_uncap_exp = BTreeMap::new();
+        env_uncap_exp.insert("HAYT_FPS_CAP".to_owned(), "uncapped".to_owned());
+        env_uncap_exp.insert("HAYT_FRAME_RATE".to_owned(), "60".to_owned());
+        let r_uncap_exp = resolve(&ResolveInput { host: host.clone(), explicit_env: env_uncap_exp, ..Default::default() });
+        assert_eq!(r_uncap_exp.get("HAYT_FRAME_RATE"), "60");
+        assert!(r_uncap_exp.diagnostics.iter().any(|d| d.key == "HAYT_FPS_CAP"));
+
+        // `uncapped` overrides a fanless Air's HardwarePolicy HAYT_FRAME_RATE=20.
+        let air_host = HostCaps {
+            gpu_family: 10,
+            ram_gb: 16,
+            macos_major: 27,
+            fanless: true,
+            chip_tier: ChipTier::Base,
+            ..HostCaps::default()
+        };
+        let mut air_uncap = BTreeMap::new();
+        air_uncap.insert("HAYT_FPS_CAP".to_owned(), "uncapped".to_owned());
+        let r_air = resolve(&ResolveInput { host: air_host, explicit_env: air_uncap, ..Default::default() });
+        assert_eq!(r_air.get("HAYT_FRAME_RATE"), "240");
+    }
+
+    #[test]
+    fn parse_loader_sdk_major_handles_macho_headers() {
+        let legacy = "\
+Load command 10
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 12.0
+      sdk 12.3
+Load command 11
+";
+        assert_eq!(parse_loader_sdk_major(legacy), Some(12));
+
+        let modern = "\
+Load command 11
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 27.2
+      sdk 27.2
+Load command 12
+";
+        assert_eq!(parse_loader_sdk_major(modern), Some(27));
+
+        let old_cmd = "\
+Load command 9
+      cmd LC_VERSION_MIN_MACOSX
+  cmdsize 16
+  version 12.0
+      sdk 12.0
+Load command 10
+";
+        assert_eq!(parse_loader_sdk_major(old_cmd), Some(12));
+        assert_eq!(parse_loader_sdk_major(""), None);
+        assert_eq!(parse_loader_sdk_major("is not an object file\n"), None);
+    }
+
+    #[test]
+    fn no_rt_auto_enables_probe_ray_init_unless_overridden() {
+        let host = HostCaps {
+            gpu_family: 9,
+            ram_gb: 64,
+            macos_major: 27,
+            ..HostCaps::default()
+        };
+
+        let mut no_rt = BTreeMap::new();
+        no_rt.insert("HAYT_RAYS".to_owned(), "0".to_owned());
+        let r_nort = resolve(&ResolveInput { host: host.clone(), explicit_env: no_rt, ..Default::default() });
+        assert_eq!(r_nort.get("HAYT_METAL_INIT_PROBE_RAYS"), "1");
+
+        let mut no_rt_off = BTreeMap::new();
+        no_rt_off.insert("HAYT_RAYS".to_owned(), "0".to_owned());
+        no_rt_off.insert("HAYT_METAL_INIT_PROBE_RAYS".to_owned(), "0".to_owned());
+        let r_off = resolve(&ResolveInput { host: host.clone(), explicit_env: no_rt_off, ..Default::default() });
+        assert_eq!(r_off.get("HAYT_METAL_INIT_PROBE_RAYS"), "0");
+
+        let mut rt_on = BTreeMap::new();
+        rt_on.insert("HAYT_RAYS".to_owned(), "1".to_owned());
+        let r_rt = resolve(&ResolveInput { host, explicit_env: rt_on, ..Default::default() });
+        assert_eq!(r_rt.get("HAYT_METAL_INIT_PROBE_RAYS"), "");
+    }
+
+    #[test]
+    fn fanless_default_profile_thermal_steady_and_overrides() {
+        let pf: ProfileFile = toml::from_str(include_str!("../../../profiles/default.toml"))
+            .expect("profiles/default.toml must parse cleanly");
+        assert_eq!(pf.name, "default");
+
+        let m5_air_host = HostCaps {
+            gpu_family: 10,
+            ram_gb: 16,
+            macos_major: 27,
+            runtime: WineRuntime::Arm64Mast,
+            fsr4_installed: true,
+            redstone_installed: true,
+            fanless: true,
+            chip_tier: ChipTier::Base,
+            ..HostCaps::default()
+        };
+
+        let m5_air = resolve(&ResolveInput {
+            host: m5_air_host.clone(),
+            profile_file: Some(pf.clone()),
+            ..Default::default()
+        });
+        assert_eq!(m5_air.get("HAYT_CONSOLE"), "series-s");
+        assert_eq!(m5_air.get("HAYT_OUTPUT"), "1280x720");
+        assert_eq!(m5_air.get("HAYT_FSR4"), "1");
+        assert_eq!(m5_air.get("HAYT_UPSCALER_MODE"), "performance");
+        assert_eq!(m5_air.get("HAYT_FRAME_RATE"), "20");
+        assert_eq!(m5_air.get("HAYT_FRAME_BUDGET"), "");
+        assert_eq!(m5_air.get("HAYT_REDSTONE_NEURAL"), "3");
+        assert_eq!(m5_air.get("HAYT_METALFX_FG"), "redstone");
+        assert!(
+            m5_air.manifest_line().contains(" up=fsr4/performance "),
+            "unexpected manifest: {}",
+            m5_air.manifest_line()
+        );
+        assert!(m5_air.diagnostics.is_empty(), "unexpected diagnostics: {:?}", m5_air.diagnostics);
+
+        // 24 GB and 32 GB M5 Air keep HW RT + higher world density while sharing fanless thermal-steady defaults.
+        for ram_gb in [24u32, 32] {
+            let mut host = m5_air_host.clone();
+            host.ram_gb = ram_gb;
+            let r = resolve(&ResolveInput {
+                host,
+                profile_file: Some(pf.clone()),
+                ..Default::default()
+            });
+            assert_eq!(r.get("HAYT_RAYS"), "1", "ram={ram_gb}");
+            assert_eq!(r.get("HAYT_UPSCALER_MODE"), "performance", "ram={ram_gb}");
+            assert_eq!(r.get("HAYT_FRAME_RATE"), "20", "ram={ram_gb}");
+            assert_eq!(r.get("HAYT_METALFX_FG"), "redstone", "ram={ram_gb}");
+            assert_eq!(r.get("HAYT_REDSTONE_NEURAL"), "3", "ram={ram_gb}");
+            assert!(r.diagnostics.is_empty(), "ram={ram_gb} diagnostics: {:?}", r.diagnostics);
+        }
+
+        // Explicit HAYT_FPS_CAP=60 cleanly overrides HardwarePolicy HAYT_FRAME_RATE=20 to 30 native (60 displayed).
+        let mut cap60_env = BTreeMap::new();
+        cap60_env.insert("HAYT_FPS_CAP".to_owned(), "60".to_owned());
+        let cap60 = resolve(&ResolveInput {
+            host: m5_air_host.clone(),
+            profile_file: Some(pf.clone()),
+            explicit_env: cap60_env,
+            ..Default::default()
+        });
+        assert_eq!(cap60.get("HAYT_FRAME_RATE"), "30");
+        assert_eq!(cap60.get("HAYT_METALFX_FG"), "redstone");
+        assert!(cap60.diagnostics.is_empty(), "unexpected diagnostics: {:?}", cap60.diagnostics);
+
+        // Explicit render quality & uncapped frame-rate overrides still win.
+        let mut custom_env = BTreeMap::new();
+        custom_env.insert("HAYT_UPSCALER_MODE".to_owned(), "balanced".to_owned());
+        custom_env.insert("HAYT_FRAME_RATE".to_owned(), "0".to_owned());
+        let custom = resolve(&ResolveInput {
+            host: m5_air_host,
+            profile_file: Some(pf.clone()),
+            explicit_env: custom_env,
+            ..Default::default()
+        });
+        assert_eq!(custom.get("HAYT_UPSCALER_MODE"), "balanced");
+        assert_eq!(custom.get("HAYT_FRAME_RATE"), "0");
+
+        // Apple 7 Air without FSR 4 / Redstone gets 50% + 20 FPS + MetalFX FG + ANE off cleanly.
+        let m1_air = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 7,
+                ram_gb: 16,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                fsr4_installed: false,
+                redstone_installed: false,
+                fanless: true,
+                chip_tier: ChipTier::Base,
+                ..HostCaps::default()
+            },
+            profile_file: Some(pf),
+            ..Default::default()
+        });
+        assert_eq!(m1_air.get("HAYT_UPSCALER"), "metalfx");
+        assert_eq!(m1_air.get("HAYT_UPSCALER_MODE"), "performance");
+        assert_eq!(m1_air.get("HAYT_FRAME_RATE"), "20");
+        assert_eq!(m1_air.get("HAYT_FSR4"), "0");
+        assert_eq!(m1_air.get("HAYT_REDSTONE_NEURAL"), "0");
+        assert!(
+            m1_air.manifest_line().contains(" up=metalfx/performance "),
+            "unexpected manifest: {}",
+            m1_air.manifest_line()
+        );
+        assert!(m1_air.diagnostics.is_empty(), "unexpected diagnostics: {:?}", m1_air.diagnostics);
+    }
+
+    #[test]
+    fn metal_bounds_graphics_only_and_null_guard_resolve_cleanly() {
+        let m1_host = HostCaps {
+            gpu_family: 7,
+            ram_gb: 16,
+            macos_major: 27,
+            runtime: WineRuntime::Arm64Mast,
+            ..HostCaps::default()
+        };
+        let base_m1 = resolve(&ResolveInput {
+            host: m1_host.clone(),
+            ..Default::default()
+        });
+        assert_eq!(base_m1.get("HAYT_METAL_BOUNDS"), "1");
+        assert_eq!(base_m1.get("HAYT_METAL_NULL_GUARD"), "");
+        assert!(!base_m1.env_map().contains_key("HAYT_METAL_NULL_GUARD"));
+
+        for mode in ["nobounds_compute", "graphics"] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_METAL_BOUNDS".to_owned(), mode.to_owned());
+            env.insert("HAYT_METAL_NULL_GUARD".to_owned(), "1".to_owned());
+            let resolved = resolve(&ResolveInput {
+                host: m1_host.clone(),
+                explicit_env: env,
+                ..Default::default()
+            });
+            assert_eq!(resolved.get("HAYT_METAL_BOUNDS"), mode);
+            assert_eq!(resolved.get("HAYT_METAL_NULL_GUARD"), "1");
+            assert_eq!(resolved.warning_count(), 0, "unexpected warning for mode {mode}");
+            assert!(!resolved.has_conflicts());
+            assert_ne!(resolved.shader_option_bitmask(), base_m1.shader_option_bitmask());
+        }
+
+        // Setting HAYT_METAL_NULL_GUARD alone does not invalidate shader caches.
+        let base = resolve(&ResolveInput::default());
+        let mut ng_env = BTreeMap::new();
+        ng_env.insert("HAYT_METAL_NULL_GUARD".to_owned(), "1".to_owned());
+        let with_ng = resolve(&ResolveInput {
+            explicit_env: ng_env,
+            ..Default::default()
+        });
+        assert_eq!(with_ng.get("HAYT_METAL_NULL_GUARD"), "1");
+        assert_eq!(with_ng.warning_count(), 0);
+        assert_eq!(with_ng.shader_option_bitmask(), base.shader_option_bitmask());
+
+        // Explicitly disabling all bounds checks on Apple 7/8 still warns.
+        let mut off_env = BTreeMap::new();
+        off_env.insert("HAYT_METAL_BOUNDS".to_owned(), "0".to_owned());
+        let off_m1 = resolve(&ResolveInput {
+            host: m1_host,
+            explicit_env: off_env,
+            ..Default::default()
+        });
+        assert!(off_m1.warning_count() > 0);
+    }
+
+    #[test]
+    fn nofence_defaults_unset_and_keys_shader_cache() {
+        let base = resolve(&ResolveInput::default());
+        assert_eq!(base.get("HAYT_NOFENCE"), "");
+        assert!(!base.env_map().contains_key("HAYT_NOFENCE"));
+
+        let mut env1 = BTreeMap::new();
+        env1.insert("HAYT_NOFENCE".to_owned(), "1".to_owned());
+        let r1 = resolve(&ResolveInput {
+            explicit_env: env1,
+            ..Default::default()
+        });
+        assert_eq!(r1.get("HAYT_NOFENCE"), "1");
+        assert_eq!(r1.warning_count(), 0);
+        assert!(!r1.has_conflicts());
+        assert_ne!(r1.shader_option_bitmask(), base.shader_option_bitmask());
+
+        let mut env_all = BTreeMap::new();
+        env_all.insert("HAYT_NOFENCE".to_owned(), "all".to_owned());
+        let r_all = resolve(&ResolveInput {
+            explicit_env: env_all,
+            ..Default::default()
+        });
+        assert_eq!(r_all.get("HAYT_NOFENCE"), "all");
+        assert_eq!(r_all.warning_count(), 0);
+        assert!(!r_all.has_conflicts());
+        assert_ne!(r_all.shader_option_bitmask(), r1.shader_option_bitmask());
+    }
+
+    #[test]
+    fn mesh_pull_switches_are_registered_and_key_cache_correctly() {
+        let default_env = resolve(&ResolveInput::default()).env_map();
+        for (key, cache) in [
+            ("HAYT_METAL_MESH_PULL", true),
+            ("HAYT_METAL_MESH_PULL_MORE", true),
+            ("HAYT_METAL_PULL_LEAN", true),
+            ("HAYT_METAL_MESH_PULL_AHEAD", false),
+            ("HAYT_METAL_PULL_ONE_ENC", false),
+            ("HAYT_METAL_MESH_PULL_AB", false),
+            ("HAYT_METAL_MESH_PULL_MB", false),
+        ] {
+            let spec = REGISTRY
+                .iter()
+                .find(|s| s.key == key)
+                .unwrap_or_else(|| panic!("{key} must be registered in REGISTRY"));
+            assert_eq!(spec.affects_shader_cache, cache, "{key} cache flag");
+            assert!(
+                !default_env.contains_key(key),
+                "{key} must be omitted from default env_map so baseline runs stay untouched"
+            );
+        }
+        for gpu_family in [7u32, 9] {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_METAL_MESH_PULL".to_owned(), "all".to_owned());
+            env.insert("HAYT_METAL_MESH_PULL_MORE".to_owned(), "clip,linked".to_owned());
+            env.insert("HAYT_METAL_PULL_LEAN".to_owned(), "reads".to_owned());
+            env.insert("HAYT_METAL_PULL_ONE_ENC".to_owned(), "1".to_owned());
+            env.insert("HAYT_METAL_MESH_PULL_AB".to_owned(), "20".to_owned());
+            env.insert("HAYT_METAL_MESH_PULL_MB".to_owned(), "384".to_owned());
+            let r = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb: 16,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    ..HostCaps::default()
+                },
+                explicit_env: env,
+                ..Default::default()
+            });
+            assert_eq!(r.get("HAYT_METAL_MESH_PULL"), "all");
+            assert_eq!(r.get("HAYT_METAL_MESH_PULL_MORE"), "clip,linked");
+            assert_eq!(r.get("HAYT_METAL_PULL_LEAN"), "reads");
+            assert!(!r.has_conflicts(), "unexpected diagnostics: {:?}", r.diagnostics);
+        }
     }
 }
