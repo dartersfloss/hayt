@@ -286,8 +286,9 @@ static void run_fps_cap_scenario(double least, double fine, double native_fps, d
 
 int main(void)
 {
-    // 60 Hz fixed: 30 fps (2x), 40 fps (no multi-frame pileup).
+    // 60 Hz fixed: 30 fps (2x), 35 fps (2x row-of-one fractional-t), 40 fps (no multi-frame pileup).
     run_scenario(1.0 / 60.0, 1.0 / 60.0, 30.0, 1, 0, 0);
+    run_scenario(1.0 / 60.0, 1.0 / 60.0, 35.0, 1, 0, 0);
     run_scenario(1.0 / 60.0, 1.0 / 60.0, 40.0, 2, 0, 0);
 
     // 120 Hz fixed and ProMotion (fine = 1/240) across 28..42 fps.
