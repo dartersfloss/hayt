@@ -1090,12 +1090,11 @@ struct QuickPerformanceBar: View {
     var onMoreGraphics: () -> Void
 
     @ViewBuilder
-    private func controls(
+    private func primaryControls(
         showFG: Bool,
         fgPaused: Bool,
         fgChoices: [DropdownChoice],
-        capChoices: [DropdownChoice],
-        skipChoices: [DropdownChoice]
+        capChoices: [DropdownChoice]
     ) -> some View {
         if showFG {
             HStack(spacing: 6) {
@@ -1139,17 +1138,20 @@ struct QuickPerformanceBar: View {
             FixedWidthPopUpButton(
                 items: capChoices,
                 selection: s.settings.values["HAYT_FPS_CAP"],
-                width: 98,
+                width: 108,
                 separatorAfterFirst: true,
                 accessibilityLabel: "Frame-rate limit"
             ) { selection in
                 s.settings.values["HAYT_FPS_CAP"] = selection
             }
-            .frame(width: 98)
+            .frame(width: 108)
             .disabled(s.running)
-            .help("Caps your frame rate for steadier pacing. Hayt coordinates frame generation automatically.")
+            .help("Caps your frame rate for steadier pacing. Game default keeps 30 FPS native; Uncapped unlocks up to 240 FPS.")
         }
+    }
 
+    @ViewBuilder
+    private func launchControls(skipChoices: [DropdownChoice]) -> some View {
         HStack(spacing: 6) {
             Text("Skip movies")
                 .font(.caption.weight(.semibold))
@@ -1168,6 +1170,19 @@ struct QuickPerformanceBar: View {
             .disabled(s.running)
             .help("Skips startup intro videos (or all Bink2 movies) to reach the menu faster.")
         }
+
+        let autoStartOn = Binding<Bool>(
+            get: { !(s.settings.values["HAYT_KEYS"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty },
+            set: { s.settings.values["HAYT_KEYS"] = $0 ? "menu:Enter" : nil }
+        )
+        Toggle("Auto-load", isOn: autoStartOn)
+            .toggleStyle(.checkbox)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(s.running)
+            .help("Automatically presses Enter on startup and menu screens to load straight into your save, then turns off once in game (HAYT_KEYS=menu:Enter).")
     }
 
     var body: some View {
@@ -1184,15 +1199,18 @@ struct QuickPerformanceBar: View {
                (env["HAYT_FPS_CAP"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || env["HAYT_FPS_CAP"] == "0",
                let native = Int((env["HAYT_FRAME_RATE"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines)),
                native > 0 {
+                if native >= 240 { return "Auto (Uncapped)" }
                 let rawFg = (env["HAYT_METALFX_FG"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let fgOn = !rawFg.isEmpty && rawFg != "0" && rawFg != "off" && rawFg != "false"
                 let mult = fgOn ? (rawFg == "redstone" ? (Int(env["HAYT_FG_MULTIPLIER"] ?? "2") ?? 2) : 2) : 1
                 return "Auto (\(native * mult) FPS)"
             }
-            return "Uncapped"
+            return "Game default"
         }()
         let capChoices: [DropdownChoice] = [DropdownChoice(nil, capDefaultLabel)]
-            + (allOptions.first(where: { $0.id == "HAYT_FPS_CAP" })?.choices ?? []).map { DropdownChoice($0.0, $0.1) }
+            + (allOptions.first(where: { $0.id == "HAYT_FPS_CAP" })?.choices ?? []).map {
+                DropdownChoice($0.0, $0.0 == "uncapped" ? "Uncapped" : $0.1)
+            }
         let skipChoices: [DropdownChoice] = [
             DropdownChoice(nil, "Off"),
             DropdownChoice("intro", "Intro movies"),
@@ -1205,29 +1223,29 @@ struct QuickPerformanceBar: View {
 
         let row = ViewThatFits(in: .horizontal) {
             HStack(spacing: 10) {
-                controls(
+                primaryControls(
                     showFG: showFG,
                     fgPaused: fgPaused,
                     fgChoices: fgChoices,
-                    capChoices: capChoices,
-                    skipChoices: skipChoices
+                    capChoices: capChoices
                 )
+                launchControls(skipChoices: skipChoices)
                 Spacer(minLength: 6)
                 moreLink
             }
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
-                    controls(
+                    primaryControls(
                         showFG: showFG,
                         fgPaused: fgPaused,
                         fgChoices: fgChoices,
-                        capChoices: capChoices,
-                        skipChoices: skipChoices
+                        capChoices: capChoices
                     )
                     Spacer(minLength: 0)
                 }
-                HStack {
-                    Spacer()
+                HStack(spacing: 10) {
+                    launchControls(skipChoices: skipChoices)
+                    Spacer(minLength: 6)
                     moreLink
                 }
             }
@@ -1417,7 +1435,10 @@ struct OptionRow: View {
             if hdrBlocked { return "No HDR display detected on this Mac." }
             if hudScaleBlocked { return "Turn on Frame rate and pipeline progress above to adjust overlay size." }
             if fullReflectionsBlocked { return "Requires Hardware or Compute rays." }
-            if fgPausedByCap { return "Paused while Frame-rate limit is below 60 FPS (choose 60 FPS or Uncapped to re-enable)." }
+            if fgPausedByCap { return "Paused while Frame-rate limit is below 60 FPS (choose 60 FPS, Uncapped, or Game default to re-enable)." }
+            if opt.id == "HAYT_FPS_CAP" && s.settings.fpsCapUncapped {
+                return "Unlocks the title’s native frame-rate limit up to 240 FPS while keeping physics and driving at normal speed."
+            }
             if opt.id == "HAYT_FPS_CAP", let cap = s.settings.fpsCapValue {
                 if cap < 60 {
                     return "Locked at \(cap) FPS — frame generation pauses automatically below 60 FPS for lower latency and steady pacing."
@@ -1447,7 +1468,7 @@ struct OptionRow: View {
             }
             if opt.id == "RAYS" { return s.settings.lightingHint }
             if opt.id == upscaler.id { return s.settings.upscalerHint(fsrInstalled: s.fsrInstalled) }
-            if opt.id == wineRuntime.id { return s.settings.runtimeHint(arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch, mastInstalled: s.mastInstalled) }
+            if opt.id == wineRuntime.id { return s.settings.runtimeHint(arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch, mastInstalled: s.mastInstalled, legacyLoader: s.arm64LegacyLoader) }
             return opt.hint
         }()
         let hint = dynamicSliderSuffix.map { baseHint.isEmpty ? $0 : "\(baseHint) \($0)" } ?? baseHint
@@ -1767,14 +1788,14 @@ struct OptionRow: View {
         for (value, label) in choices {
             let itemLabel: String
             if opt.id == wineRuntime.id {
-                itemLabel = s.settings.runtimeLabel(value, label, arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch, mastInstalled: mastOk)
+                itemLabel = s.settings.runtimeLabel(value, label, arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch, mastInstalled: mastOk, legacyLoader: s.arm64LegacyLoader)
             } else if opt.id == "HAYT_METALFX_FG" && value == "redstone" && !s.redstoneInstalled {
                 itemLabel = label + " (not installed)"
             } else {
                 itemLabel = s.settings.upscalerLabel(value, label, fsrInstalled: fsr, reducedGrid: grid)
             }
             let runtimeDisabled = opt.id == wineRuntime.id && (
-                (value == "arm64-crossarch" && (!s.arm64Installed || !s.arm64CrossArch))
+                (value == "arm64-crossarch" && (!s.arm64Installed || !s.arm64CrossArch || s.arm64LegacyLoader))
                 || (value == "arm64-fex" && !s.arm64Installed)
                 || (value == "arm64-mast" && !mastOk))
             let redstoneDisabled = opt.id == "HAYT_METALFX_FG" && value == "redstone" && !s.redstoneInstalled
@@ -1849,6 +1870,7 @@ struct OptionRow: View {
             if (rawCap.isEmpty || rawCap == "0"),
                let native = Int((cfg.env["HAYT_FRAME_RATE"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines)),
                native > 0 {
+                if native >= 240 { return "Auto (Uncapped · 240)" }
                 let rawFg = (cfg.env["HAYT_METALFX_FG"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let fgOn = !rawFg.isEmpty && rawFg != "0" && rawFg != "off" && rawFg != "false"
                 if fgOn {
@@ -1908,7 +1930,7 @@ struct StickyLaunchBar: View {
             if s.settings.exe.isEmpty { return "Choose your game" }
             if memBlocked { return "Exceeds memory limit" }
             switch s.prewarmState {
-            case .coldPending(let secs): return "Shader prep starts in \(secs)s"
+            case .coldPending(let secs): return "Starter shaders prepare in \(secs)s"
             case .warming(let p):
                 let stepInfo = p?.stepInfo(mode: s.prewarmMode, hasEarlyPipelines: s.prewarmHasEarlyPipelines)
                     ?? ((s.prewarmMode == "pipelines" || (s.prewarmMode == "auto" && s.prewarmHasEarlyPipelines)) ? (1, 2) : nil)
@@ -1923,7 +1945,13 @@ struct StickyLaunchBar: View {
                     ? "Launching after prep · \(stepTag)\(stageText)"
                     : "\(stepTag)\(stageText)"
             case .failed: return "Shader prep failed"
-            case .checking, .warm, .idle: return "Ready to play"
+            case .checking, .warm, .idle:
+                if let cfg = s.effectiveConfig, !cfg.preflightNotes.isEmpty {
+                    return cfg.hasPreflightConflict
+                        ? "Ready to play · settings issue"
+                        : "Ready to play · settings adjusted"
+                }
+                return "Ready to play"
             }
         }()
         let subtitleLabel: String = {
@@ -1935,6 +1963,19 @@ struct StickyLaunchBar: View {
             }
             if s.needsSetup {
                 return "Complete one-time setup to configure and launch"
+            }
+            if !s.running && !s.settings.exe.isEmpty {
+                switch s.prewarmState {
+                case .coldPending:
+                    return "Starting soon so launch is smooth — new areas or effects may still stutter once on first visit."
+                case .warming(let prog):
+                    let detail = prog?.detailLine ?? "Scanning shader pack…"
+                    return "\(detail) · new areas may stutter once, then stay smooth"
+                case .failed(let msg):
+                    return msg
+                case .checking, .warm, .idle:
+                    break
+                }
             }
             return s.settings.recipeSummary(effective: s.effectiveConfig, fsrInstalled: s.fsrInstalled, redstoneInstalled: s.redstoneInstalled)
         }()
@@ -1976,6 +2017,7 @@ struct StickyLaunchBar: View {
                 HStack(spacing: 8) {
                     Text(statusLabel)
                         .font(.subheadline.weight(.semibold))
+                        .monospacedDigit()
                         .foregroundStyle(.white.opacity(0.95))
                     if s.running && !s.settingUp && s.launchPhase.isPreparing {
                         if let badge = s.launchPhase.badgeText {
@@ -2017,6 +2059,32 @@ struct StickyLaunchBar: View {
                 }
             }
             Spacer()
+            if !s.running && !s.settingUp && !s.needsSetup && !s.settings.exe.isEmpty && !updateBlocked && !memBlocked {
+                switch s.prewarmState {
+                case .coldPending:
+                    Button("Prepare now") {
+                        s.startBackgroundPrewarm(fullSpeed: true)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                case .warming:
+                    if !s.launchAfterPrewarm {
+                        Button("Cancel") {
+                            s.cancelBackgroundPrewarm(resetToIdle: true)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                case .failed:
+                    Button("Retry") {
+                        s.startBackgroundPrewarm(fullSpeed: true)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                case .checking, .warm, .idle:
+                    EmptyView()
+                }
+            }
             HStack(spacing: 0) {
                 Button(action: onPrimaryAction) {
                     HStack(spacing: 7) {

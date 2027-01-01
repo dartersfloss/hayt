@@ -92,10 +92,10 @@ open Hayt.app
   - Register every user-facing `HAYT_*` variable in `crates/hayt-core/src/run_config.rs` (never scatter ad-hoc `getenv()` defaults in shell scripts).
   - Put Apple GPU / RAM / macOS / runtime rules in `HardwarePolicy` (`crates/hayt-core/src/run_config.rs`).
   - Put bridge-visible config fields in `BridgeConfig` (`crates/hayt-metal-proto/src/config.rs` ↔ `bridge/metal/bridge-config.h`, ABI 43) and verify with `sh tools/tests/bridge-abi-parity.sh`.
-- **Hardware-gated opt-in experiments & tester discovery:** When adding an opt-in flag or path targeting a specific Apple GPU family (or RAM/macOS tier) that is not yet proven across all hardware lines, surface it on the **Play** screen in `Hayt.app` as a dismissible invite banner following the standard flow:
-  - Hardware-gate the invite strictly to the target family/tier so users on unaffected or already-confirmed configurations are never spammed.
-  - Provide a 1-click **Enable & Pre-warm** action (applying tested companion flags and a separate `warm_stamp()` so baseline caches stay untouched), an active-test banner with **Benchmark (FG Off)** and **Turn Off**, session-log telemetry scraping in `BenchmarkReport`, and a 1-click sanitized text-only **Post Result on GitHub** issue button.
-  - Add launcher unit tests (`tools/tests/Launcher.swift`, `tools/tests/BenchmarkReportTests.swift`) verifying the invite predicate only shows for the target hardware family, stays hidden once enabled or dismissed, and leaks zero env vars or report lines when off.
+- **Hardware-gated opt-in tests & tester discovery:** When adding an opt-in flag or path targeting a specific Apple GPU family (or RAM/macOS tier) that is not yet proven across all hardware lines, add it to the unified **Speed Boost Tests** card (`ExperimentID` / `ExperimentCatalog` in `apps/launcher/Launch.swift`) following the standard flow:
+  - Hardware-gate eligibility strictly to the target family/tier so users on unaffected or already-confirmed configurations are never spammed, and never leak env vars or report lines when off.
+  - Use flat non-button `TestMetaTag` labels (`Shader refresh` / `Instant`), native segmented/switch controls, 1-click **Try all recommended** and **Turn All Off** actions, `BenchmarkReport` telemetry/tag reporting with a sanitized text-only **Report Test Results ↗** GitHub issue link, and family-aware rollback in `crates/hayt-core/src/diagnose.rs` (Rule 3c).
+  - Add launcher (`tools/tests/Launcher.swift`), report (`tools/tests/BenchmarkReportTests.swift`), and `diagnose.rs` unit tests verifying the gating matrix, zero leak when off, and accurate rollback detection.
 - **Build commands:**
   - Host CLI: `cargo build --release -p hayt-cli`
   - Guest runtime (ARM64EC for ARM64 Wine / `x86_64` for Mast): `cargo build --release -p hayt --target arm64ec-pc-windows-msvc` or `--target x86_64-pc-windows-gnullvm`

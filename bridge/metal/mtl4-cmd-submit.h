@@ -22,6 +22,7 @@
 #define M4_ALL_RENDER (MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh)
 
 #include "barrier-chains.h"
+#include "mtl4-pass-metadata.h"
 
 static void mtl4_dispatch_clamp_batch(
     id<MTL4ComputeCommandEncoder> ce4, id<MTL4ArgumentTable> at_c,
@@ -419,6 +420,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const int clamp_barrier = mtl4_clamp_barrier_on();
         const int gt_level = gt_env_level();
         const int gt_split = (gt_level >= 2);
+        const int do_tile_survey = tile_survey();
+        const int do_tile_kinds = tile_kinds_on();
+        const int count_tiles = do_tile_survey || do_tile_kinds;
         const int lane_use = rl_mode();
         rl_reset_for_gen(atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed));
         u64 lane_q[RL_PARTS][2], lane_back = 0;
@@ -461,7 +465,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         // Pre-scan stream for TLAB, indirect scratch, mesh-pull, rect expansion, and RT scratch budgets.
         u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0;
         u64 pargs = 0, dmesh = 0;
-        int has_indirect_draws = 0;
+        int has_indirect_draws = 0, scan_drained = 0, just_drained = 0; // the next indirect dispatch is the first behind a K_DRAIN
         u64 rect_expands = 0, rect_scratch_bytes = 0;
         u64 rt_scratch_bytes = 0, rt_scratch_one = 0;
         for (u64 i = 0; i < a->words;) {
@@ -483,10 +487,13 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 tlab_bytes += (l - 1) * sizeof(u64);
             } else if (k == K_INDIRECT && l == 17) {
                 indirect++;
-                u64 bytes = clamp_bytes(w + i + 1, direct_ind_c);
+                u64 bytes = clamp_bytes(w + i + 1, direct_ind_c, scan_drained);
+                if (takes_drain(w + i + 1)) scan_drained = 0;
                 scratch_bytes += bytes;
                 if (w[i + 1] == 2) tlab_bytes += (w[i + 13] + 15) & ~15ull;
                 else has_indirect_draws = 1;
+            } else if (k == K_DRAIN) {
+                scan_drained = 1;
             } else if (k == K_EXPAND_RECTS_INDIRECT && l >= 9) {
                 rect_expands++;
                 u64 stride = w[i + 4] & 0xffffffffu, max_r = w[i + 5];
@@ -1510,7 +1517,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (o[0] == 2) {
                     if ((header >> 32) & 1) { M4_LANE_JOIN(); if (!ok) break; }
                     M4_GT_OWN(o[8]);
-                    int direct = direct_dispatch(o, direct_ind_c);
+                    const int drained = just_drained;
+                    just_drained = 0;
+                    int direct = direct_behind(o, direct_ind_c, drained);
                     u64 ind_addr = 0;
                     if (direct) {
                         __unsafe_unretained id<MTLBuffer> ind_buf = OBJ(o[1]);
@@ -1572,7 +1581,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             u64 sh = w[si], sl = (sh >> 16) & 0xffff, skind = sh & 0xffff;
                             if (sl == 0) break;
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
-                                int sdirect = direct_dispatch(w + si + 1, direct_ind_c);
+                                int sdirect = direct_behind(w + si + 1, direct_ind_c, drained && si == at);
                                 if (!clamped_at[sk] && w[si + 5] && w[si + 2] && !sdirect) {
                                     n_jobs++;
                                     if (crossed_bar) crossed_merged++;
@@ -1595,7 +1604,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 if (sl == 0) break;
                                 if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                     const u64 *co = w + si + 1;
-                                    int sdirect = direct_dispatch(co, direct_ind_c);
+                                    int sdirect = direct_behind(co, direct_ind_c, drained && si == at);
                                     if (!clamped_at[sk] && co[4] && co[1] && !sdirect) {
                                         u64 out_off = scratch_used;
                                         scratch_used += (co[4] * 20 + 15) & ~15ull;
@@ -2345,18 +2354,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                 }
                 M4_END_CE4();
-                BOOL will_split = mtl4_pass_has_inpass_split(w, at + len, a->words) ? YES : NO;
-                // Find Pass 1's end (and indirect count) for pass-merge and DontCare lookahead.
-                u64 pass1_after_end = a->words;
-                u64 scan_ind = indirect_seen;
-                for (u64 pi = at + len; pi < a->words;) {
-                    u64 ph = w[pi], pk = ph & 0xffffull, pl = (ph >> 16) & 0xffffull;
-                    if (!pl || pl > a->words - pi) break;
-                    if (pk == K_END_PASS) { pass1_after_end = pi + pl; break; }
-                    if (pk == K_PASS) { pass1_after_end = pi; break; }
-                    if (pk == K_INDIRECT && pl == 17) scan_ind++;
-                    pi += pl;
-                }
+                const struct m4_pass_metadata facts = m4_collect_pass_metadata(
+                    w, at + len, a->words, indirect_seen, count_tiles);
+                BOOL will_split = (facts.barrier && mtl4_pass_has_inpass_split(w, at + len, a->words)) ? YES : NO;
+                // Pass 1's end (and indirect count) for pass-merge and DontCare lookahead.
+                u64 pass1_after_end = facts.after;
+                u64 scan_ind = facts.next_indirect;
                 u64 chain_extra = 0, last_after_end = pass1_after_end;
                 const u64 *last_pass_o = o;
                 if (pass_merge && !gt_split && !will_split && pass1_pull_slot < 0 && pass1_after_end < a->words) {
@@ -2392,13 +2395,14 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             if (fg_pass_will_overwrite(o2, &ow2) && ow2) break;
                         }
                         // Reject merging o2 if it contains any rect expansion or unclamped/compute indirect.
-                        int body_ok = 1;
+                        int body_ok = 1, o2_barrier = 0;
                         u64 o2_after = a->words, o2_ind = scan_ind;
                         for (u64 pi = tmp_pos + nl; pi < a->words;) {
                             u64 ph = w[pi], pk = ph & 0xffffull, pl = (ph >> 16) & 0xffffull;
                             if (!pl || pl > a->words - pi) { body_ok = 0; break; }
                             if (pk == K_END_PASS) { o2_after = pi + pl; break; }
                             if (pk == K_PASS) { o2_after = pi; break; }
+                            if (pk == K_BARRIER) o2_barrier = 1;
                             if (pk == K_EXPAND_RECTS_INDIRECT || pk == K_PULL_ARGS) { body_ok = 0; break; }
                             if (pk == K_INDIRECT && pl == 17) {
                                 if (w[pi + 1] == 2 || !clamped_at || !clamped_at[o2_ind]) { body_ok = 0; break; }
@@ -2407,7 +2411,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             pi += pl;
                         }
                         if (!body_ok) break;
-                        if (mtl4_pass_has_inpass_split(w, tmp_pos + nl, a->words)) break;
+                        if (o2_barrier && mtl4_pass_has_inpass_split(w, tmp_pos + nl, a->words)) break;
                         chain_extra++;
                         last_pass_o = o2;
                         last_after_end = o2_after;
@@ -2419,9 +2423,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     ? mtl4_lookahead_pass_store(last_pass_o, w, last_after_end, a->words)
                     : 0;
                 MTL4RenderPassDescriptor *rpd4 = mtl4_make_render_pass_desc(o, NO, will_split, last_pass_o, dc_mask, profile_cpu);
-                const uint32_t survey = tile_survey() ? tile_kind(o, w, at + len, a->words) : 0;
-                tile_set(rpd4, survey ? survey & 3 : tile_kinds_side(o, w, at + len, a->words));
-                if (occ_pass_has_queries(w, at + len, a->words)) {
+                const uint32_t survey = do_tile_survey ? tile_kind_from_draws(o, facts.table_draws, 1) : 0;
+                const uint32_t side = survey ? (survey & 3)
+                    : (do_tile_kinds ? m4_cached_tile_side(o, facts.table_draws) : 0);
+                tile_set(rpd4, side);
+                if (facts.queries) {
                     occ_attach_scratch(&occ, rpd4, &cb_retain);
                 }
                 merged_passes_remaining = chain_extra;
@@ -4568,6 +4574,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (len != 2) { ok = 0; break; }
                 M4_LANE_JOIN();
                 if (!ok) break;
+                just_drained = 1;
                 M4_FLUSH_MID_CB(o[0] != 0);
                 if (!ok) break;
                 if (!o[0] && drain_gpu_shared_enabled() && drain_shared_ev) {
