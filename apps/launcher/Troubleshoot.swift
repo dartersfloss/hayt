@@ -43,9 +43,7 @@ struct ActiveWorkaroundsBanner: View {
                             Button("Remove") {
                                 s.removeWorkaround(key: w.key)
                             }
-                            .buttonStyle(.borderless)
-                            .font(.caption)
-                            .foregroundStyle(coralAlert)
+                            .buttonStyle(LauncherLink(.destructive))
                         }
                     }
                     if !s.running && !s.settings.exe.isEmpty {
@@ -106,9 +104,7 @@ struct PostExitTriageCard: View {
                     )
                     Spacer()
                     Button("Dismiss") { s.dismissDiagnosis() }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .buttonStyle(LauncherLink(.subtle))
                 }
                 Text(report.headline)
                     .font(.callout.weight(.medium))
@@ -234,9 +230,7 @@ struct PostExitSnapCard: View {
                     }
                     Spacer()
                     Button("Dismiss") { s.dismissDiagnosis() }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .buttonStyle(LauncherLink(.subtle))
                 }
                 Text("Saved locally on your Mac only. Inspect the captured frames in the Troubleshooter or reveal the folder in Finder.")
                     .font(.caption)
@@ -504,7 +498,11 @@ struct TroubleshootPage: View {
                                 }
 
                                 if hasTechnicalDetails {
-                                    DisclosureGroup("Technical details", isExpanded: $showDiagnosisTechnicalDetails) {
+                                    LauncherDisclosureButton(
+                                        title: "Technical details",
+                                        isExpanded: $showDiagnosisTechnicalDetails
+                                    )
+                                    if showDiagnosisTechnicalDetails {
                                         VStack(alignment: .leading, spacing: 6) {
                                             if hasTechnicalMetrics {
                                                 let stutters = r.log_summary.stutter_windows ?? 0
@@ -552,10 +550,11 @@ struct TroubleshootPage: View {
                                                 }
                                             }
                                         }
-                                        .padding(.top, 4)
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 8))
+                                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.08), lineWidth: 1))
                                     }
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
                                 }
                             }
                         }
@@ -825,7 +824,7 @@ struct TroubleshootPage: View {
         if cand.changed_since_last_good || (cand.safe_mode == "off" && (index < 2 || selectedSymptom != nil)) {
             return ("TRY NEXT", Color.orange)
         }
-        return ("BROADER TEST", Color(red: 0.96, green: 0.82, blue: 0.28))
+        return ("BROADER TEST", amberWarn)
     }
 
     private func launchCandidate(_ cand: TroubleshootCandidateDTO, confirmed: Bool) {

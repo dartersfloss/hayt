@@ -85,6 +85,9 @@ struct Launcher: View {
     @ViewState private var copied = false
     @ViewState private var copiedReport = false
     @ViewState private var showReportPreview = false
+    @ViewState private var copiedPastSessionID: String? = nil
+    @ViewState private var expandedPastSessionID: String? = nil
+    @ViewState private var showAllPastSessions = false
     @ViewState private var showExperimentReportSheet = false
     @ViewState private var confirmInlineSetup = false
     @ViewState private var confirmPlayMastUpgrade = false
@@ -97,7 +100,6 @@ struct Launcher: View {
     @ViewState private var pendingGraphicsDisplayScroll = false
     @ViewState private var highlightDisplayOptions = false
     @ViewState private var hoveredPage: Page? = nil
-    @ViewState private var hoveredCommunity: String? = nil
     static let radicleRID = "rad:zGeax8ekE8HBitQ4gYkBPx6ihY3P"
     static let radicleURL = URL(string: "https://radicle.network/nodes/radicle.blackprism.org/rad%3AzGeax8ekE8HBitQ4gYkBPx6ihY3P")!
     static let fluxerURL = URL(string: "https://fluxer.gg/C15r386e")!
@@ -125,8 +127,10 @@ struct Launcher: View {
                             }
                             Spacer()
                             if release.mirror == nil {
-                                Link("Release notes",
-                                     destination: URL(string: "https://github.com/dartersfloss/hayt/releases/latest")!)
+                                LauncherExternalLink(
+                                    title: "Release notes",
+                                    destination: URL(string: "https://github.com/dartersfloss/hayt/releases/latest")!
+                                )
                             }
                             Button("Later") { updater.dismissBanner() }
                             Button("Update & Restart") { updater.install() }
@@ -287,7 +291,7 @@ struct Launcher: View {
                             Text("Base shaders ready")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.white.opacity(0.95))
-                            Text("Visiting a new area or seeing a new effect for the first time may cause some stutters while it saves, then be smooth in future runs. No need to reset your shader cache for first-run hitches.")
+                            Text("Visiting a new area or seeing a new effect for the first time may cause some stutters while it saves, then be smoother in future runs. No need to reset your shader cache for first-run hitches.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -411,6 +415,20 @@ struct Launcher: View {
         }
         .background(obsidian).ignoresSafeArea()
         .disabled(updater.installing)
+        .sheet(isPresented: $showExperimentReportSheet) {
+            if let report = s.readyBenchmarkReport {
+                ExperimentReportSheet(
+                    report: report,
+                    matchedBaseline: s.matchedBaseline
+                ) { url, feedback in
+                    s.markCurrentExperimentReported(feedback: feedback)
+                    NSWorkspace.shared.open(url)
+                    showExperimentReportSheet = false
+                } onCancel: {
+                    showExperimentReportSheet = false
+                }
+            }
+        }
     }
 
     var sidebar: some View {
@@ -436,13 +454,13 @@ struct Launcher: View {
 
             navLabel("COMMUNITY").padding(.top, 10)
             VStack(spacing: 2) {
-                sidebarLink(title: "Fluxer", destination: Self.fluxerURL, help: "Join the Hayt community on Fluxer") {
+                SidebarLink(title: "Fluxer", destination: Self.fluxerURL, help: "Join the Hayt community on Fluxer") {
                     FluxerMark(size: 16)
                 }
-                sidebarLink(title: "GitHub Issues", destination: URL(string: "https://github.com/dartersfloss/hayt/issues")!, help: "Report a bug or request a feature on GitHub") {
+                SidebarLink(title: "GitHub Issues", destination: URL(string: "https://github.com/dartersfloss/hayt/issues")!, help: "Report a bug or request a feature on GitHub") {
                     GitHubMark(size: 16)
                 }
-                sidebarLink(title: "Radicle Mirror", destination: Self.radicleURL, help: "Browse decentralized mirror on Radicle (\(Self.radicleRID))") {
+                SidebarLink(title: "Radicle Mirror", destination: Self.radicleURL, help: "Browse decentralized mirror on Radicle (\(Self.radicleRID))") {
                     RadicleMark(size: 16)
                 }
             }
@@ -475,10 +493,11 @@ struct Launcher: View {
                     }
                 }
                 Spacer()
-                Link(destination: URL(string: "https://github.com/dartersfloss/hayt")!) {
-                    Image(systemName: "arrow.up.right.square").font(.callout).foregroundStyle(.white.opacity(0.65))
-                }
-                .help("View source on GitHub")
+                LauncherIconLink(
+                    systemImage: "arrow.up.right.square",
+                    destination: URL(string: "https://github.com/dartersfloss/hayt")!,
+                    help: "View source on GitHub"
+                )
             }
             .padding(10)
             .background(basaltRaised, in: RoundedRectangle(cornerRadius: 10))
@@ -500,41 +519,6 @@ struct Launcher: View {
             .foregroundStyle(.white.opacity(0.36))
             .padding(.horizontal, 12)
             .padding(.bottom, 2)
-    }
-
-    func sidebarLink<Icon: View>(
-        title: String,
-        destination: URL,
-        help: String,
-        @ViewBuilder icon: () -> Icon
-    ) -> some View {
-        let hovered = hoveredCommunity == title
-        return Link(destination: destination) {
-            HStack(spacing: 10) {
-                icon()
-                    .frame(width: 18)
-                Text(title)
-                    .font(.callout)
-                    .foregroundStyle(.white.opacity(hovered ? 0.96 : 0.78))
-                Spacer()
-                Image(systemName: "arrow.up.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white.opacity(hovered ? 0.76 : 0.34))
-                    .offset(x: hovered ? 1.5 : 0, y: hovered ? -1.5 : 0)
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 28)
-            .contentShape(Rectangle())
-            .background(hovered ? Color.white.opacity(0.065) : .clear, in: RoundedRectangle(cornerRadius: 9))
-            .animation(.easeInOut(duration: 0.14), value: hovered)
-        }
-        .buttonStyle(.plain)
-        .onHover { inside in
-            withAnimation(.easeInOut(duration: 0.14)) {
-                hoveredCommunity = inside ? title : (hoveredCommunity == title ? nil : hoveredCommunity)
-            }
-        }
-        .help(help)
     }
 
     private func navigate(to target: Page) {
@@ -633,6 +617,7 @@ struct Launcher: View {
                 hoveredPage = inside ? item : (hoveredPage == item ? nil : hoveredPage)
             }
         }
+        .pointerStyle(.link)
     }
 
     var header: some View {
@@ -674,8 +659,7 @@ struct Launcher: View {
                 .overlay(Capsule().stroke(.white.opacity(0.08), lineWidth: 1))
                 if page != .troubleshoot && page != .session && page != .presets && page != .play {
                     Button("Reset all") { reset = true }
-                        .buttonStyle(.link)
-                        .font(.caption)
+                        .buttonStyle(LauncherLink(.accent))
                 }
             }
             if let cfg = s.effectiveConfig {
@@ -897,34 +881,20 @@ struct Launcher: View {
                     .overlay(Capsule().stroke(ibad.opacity(0.35), lineWidth: 1))
             }
             Spacer()
-            Link(destination: Self.fluxerURL) {
-                HStack(spacing: 5) {
-                    FluxerMark(size: 11)
-                    Text("FLUXER ↗")
-                }
-                .font(.system(size: 10, weight: .bold))
-                .tracking(1.1)
-                .foregroundStyle(.white.opacity(0.84))
-                .padding(.horizontal, 9).padding(.vertical, 3)
-                .background(obsidian.opacity(0.65), in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 1))
+            HeroLinkPill(
+                title: "FLUXER ↗",
+                destination: Self.fluxerURL,
+                help: "Join the Hayt community on Fluxer"
+            ) {
+                FluxerMark(size: 11)
             }
-            .buttonStyle(.plain)
-            .help("Join the Hayt community on Fluxer")
-            Link(destination: Self.radicleURL) {
-                HStack(spacing: 5) {
-                    RadicleMark(size: 11)
-                    Text("RADICLE ↗")
-                }
-                .font(.system(size: 10, weight: .bold))
-                .tracking(1.1)
-                .foregroundStyle(.white.opacity(0.84))
-                .padding(.horizontal, 9).padding(.vertical, 3)
-                .background(obsidian.opacity(0.65), in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 1))
+            HeroLinkPill(
+                title: "RADICLE ↗",
+                destination: Self.radicleURL,
+                help: "Browse Hayt mirror on Radicle (\(Self.radicleRID))"
+            ) {
+                RadicleMark(size: 11)
             }
-            .buttonStyle(.plain)
-            .help("Browse Hayt mirror on Radicle (\(Self.radicleRID))")
         }
     }
 
@@ -1009,19 +979,8 @@ struct Launcher: View {
                                 triggerPrimaryAction()
                             } label: {
                                 Label(labelTitle, systemImage: labelIcon)
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(gated ? .white.opacity(0.86) : obsidian)
-                                    .padding(.horizontal, 18)
-                                    .padding(.vertical, 10)
-                                    .background(
-                                        gated
-                                            ? LinearGradient(colors: [Color.white.opacity(0.14), Color.white.opacity(0.08)], startPoint: .top, endPoint: .bottom)
-                                            : LinearGradient(colors: [spiceGlow, spice], startPoint: .top, endPoint: .bottom),
-                                        in: Capsule()
-                                    )
-                                    .overlay(Capsule().stroke(gated ? Color.white.opacity(0.16) : Color.white.opacity(0.22), lineWidth: 1))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(HeroPlayButton(gated: gated))
                             .help(helpText)
                         }
                         if !s.running && !updateBlocked && !s.settings.exe.isEmpty {
@@ -1253,18 +1212,171 @@ struct Launcher: View {
                     .animation(.easeInOut(duration: 0.18), value: confirmPlayRedstone)
                 }
 
-                if s.showsExperimentCard {
+                if s.showsExperimentCard || s.showsHelpImproveResultsInCard {
                     let eligible = s.eligibleExperiments
                     let activeList = s.settings.activeExperiments(from: eligible)
                     Panel {
+                        if s.showsHelpImproveResultsInCard, let report = s.readyBenchmarkReport {
+                            let cta = s.postSessionCTAState
+                            let comp = s.matchedBaseline.flatMap { report.compare(against: $0) }
+                            VStack(alignment: .leading, spacing: 10) {
+                                // Row 1: Unified card header + status chips + Back to tests
+                                HStack(spacing: 8) {
+                                    Label("Help Improve Hayt · Results", systemImage: "flask")
+                                        .font(.headline)
+                                        .foregroundStyle(spiceGlow)
+                                    Spacer()
+                                    TelemetryChip(
+                                        text: report.frameGenMode.isEnabled ? "FG ON" : "FG OFF",
+                                        tint: report.frameGenMode.isEnabled ? spiceGlow : ibad
+                                    )
+                                    TelemetryChip(
+                                        text: report.warmCache ? "WARM" : "COLD",
+                                        icon: report.warmCache ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                                        tint: report.warmCache ? ibad : spiceGlow
+                                    )
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            s.dismissBenchmarkBanner()
+                                        }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "chevron.left")
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                            Text("Back to tests")
+                                        }
+                                    }
+                                    .buttonStyle(LauncherLink(.utility))
+                                }
+                                // Row 2: Clean typographic stats strip + optional single delta badge
+                                HStack(spacing: 8) {
+                                    Text(postSessionStatsLine(report))
+                                        .font(.callout.monospacedDigit().weight(.medium))
+                                        .foregroundStyle(.white.opacity(0.92))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    if report.gpuErrorsMax > 0 {
+                                        Text("· \(report.gpuErrorsMax) GPU err")
+                                            .font(.callout.monospacedDigit().weight(.semibold))
+                                            .foregroundStyle(.red)
+                                    }
+                                    if let comp {
+                                        TelemetryChip(
+                                            text: comp.compactBannerSummary,
+                                            icon: "chart.line.uptrend.xyaxis",
+                                            tint: comp.isNetImprovement ? ibad : ((comp.fpsDeltaPct >= 0 || comp.gpuMsDelta <= 0) ? .secondary : spiceGlow)
+                                        )
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                Text("Tests: \(postSessionExperimentList(report))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Text(postSessionGuidanceCopy(report: report, cta: cta))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                // Action bar: uniform CompactPrimary / CompactSecondary sizing
+                                HStack(spacing: 10) {
+                                    postSessionActionButtons(report: report, cta: cta)
+                                    Spacer(minLength: 6)
+                                    HStack(spacing: 6) {
+                                        Button {
+                                            NSPasteboard.general.clearContents()
+                                            NSPasteboard.general.setString(report.markdown, forType: .string)
+                                            copiedReport = true
+                                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedReport = false }
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: copiedReport ? "checkmark" : "doc.on.doc")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                Text(copiedReport ? "Copied" : "Copy")
+                                            }
+                                        }
+                                        .buttonStyle(LauncherLink(.utility))
+                                        Button {
+                                            saveReportText(report.markdown)
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "square.and.arrow.down")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                Text("Save .txt…")
+                                            }
+                                        }
+                                        .buttonStyle(LauncherLink(.utility))
+                                        Button {
+                                            navigate(to: .session)
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Text("Details")
+                                                Image(systemName: "chevron.right")
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                            }
+                                        }
+                                        .buttonStyle(LauncherLink(.utility))
+                                    }
+                                }
+                                // Optional in-card "if things go sideways" recovery guidance
+                                if let advice = s.currentExperimentRecoveryAdvice {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "exclamationmark.triangle.fill")
+                                                .foregroundStyle(spiceGlow)
+                                                .font(.caption.weight(.semibold))
+                                            Text("Try this next: \(advice.headline)")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.white.opacity(0.92))
+                                        }
+                                        Text(advice.detail)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        HStack(spacing: 8) {
+                                            recoveryActionButton(advice.primaryAction, primary: true)
+                                            if let sec = advice.secondaryAction {
+                                                recoveryActionButton(sec, primary: false)
+                                            }
+                                        }
+                                    }
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(spice.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(spice.opacity(0.28), lineWidth: 1))
+                                }
+                            }
+                        } else {
                         VStack(alignment: .leading, spacing: 10) {
+                            if s.showsEarlyExperimentCrashRecovery {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(spiceGlow)
+                                        .font(.caption.weight(.semibold))
+                                    Text("Last run stopped early with tests active.")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white.opacity(0.92))
+                                    Spacer()
+                                    Button("Turn All Off") {
+                                        s.disableAllExperiments()
+                                    }
+                                    .buttonStyle(CompactSecondary())
+                                    Button("Troubleshoot") {
+                                        navigate(to: .troubleshoot)
+                                    }
+                                    .buttonStyle(CompactSecondary())
+                                }
+                                .padding(10)
+                                .background(spice.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(spice.opacity(0.28), lineWidth: 1))
+                            }
                             HStack(spacing: 8) {
                                 Label(
-                                    s.isApple7Or8 ? "Speed Boost Tests (M1 / M2)" : ((s.effectiveConfig?.host.gpu_family == 9) ? "Speed Boost Tests (M3 / M4)" : "Speed Boost Tests"),
+                                    s.isApple7Or8 ? "Help Improve Hayt (M1 / M2)" : ((s.effectiveConfig?.host.gpu_family == 9) ? "Help Improve Hayt (M3 / M4)" : "Help Improve Hayt"),
                                     systemImage: "flask"
                                 )
                                 .font(.headline)
-                                .foregroundStyle(activeList.isEmpty ? spiceGlow : ibad)
+                                .foregroundStyle(spiceGlow)
                                 if !activeList.isEmpty {
                                     TelemetryChip(
                                         text: "\(activeList.count) active",
@@ -1286,9 +1398,7 @@ struct Launcher: View {
                                     Button("Not now") {
                                         s.dismissExperimentCard()
                                     }
-                                    .buttonStyle(.borderless)
-                                    .foregroundStyle(.secondary)
-                                    .font(.caption)
+                                    .buttonStyle(LauncherLink(.subtle))
                                 }
                             }
                             Text("Help improve Hayt by running these tests on your Mac. Afterward, submit your log to GitHub — tests that prove fast and stable can become defaults for everyone. Pick everything you want to try before pressing Play; options marked “Shader refresh” share one setup pass.")
@@ -1385,160 +1495,110 @@ struct Launcher: View {
                                 }
                             }
                         }
+                        }
                     }
+                    .animation(.easeInOut(duration: 0.2), value: s.showsHelpImproveResultsInCard)
                 }
 
-                if s.showsMetalWatchPostSessionBanner, let report = s.readyBenchmarkReport {
+                if s.showsStandaloneMetalWatchBanner, let report = s.readyBenchmarkReport {
+                    let cta = s.postSessionCTAState
+                    let comp = s.matchedBaseline.flatMap { report.compare(against: $0) }
                     Panel {
                         VStack(alignment: .leading, spacing: 10) {
+                            // Row 1: Header + 2 short status chips + Dismiss
                             HStack(spacing: 8) {
                                 Label(
-                                    report.frameGenMode.isEnabled ? "Session ready for MetalWatch" : "Benchmark ready for MetalWatch",
-                                    systemImage: report.frameGenMode.isEnabled ? "speedometer" : "stopwatch"
+                                    report.hasActiveExperiments
+                                        ? "Help Improve Hayt results ready"
+                                        : (report.frameGenMode.isEnabled ? "Session ready for MetalWatch" : "Benchmark ready for MetalWatch"),
+                                    systemImage: report.hasActiveExperiments ? "flask" : (report.frameGenMode.isEnabled ? "speedometer" : "stopwatch")
                                 )
                                 .font(.headline)
                                 .foregroundStyle(spiceGlow)
                                 Spacer()
                                 TelemetryChip(
-                                    text: report.frameGenMode.shortBadge,
+                                    text: report.frameGenMode.isEnabled ? "FG ON" : "FG OFF",
                                     tint: report.frameGenMode.isEnabled ? spiceGlow : ibad
                                 )
                                 TelemetryChip(
-                                    text: report.warmCache ? "WARM CACHE" : "COLD CACHE",
+                                    text: report.warmCache ? "WARM" : "COLD",
                                     icon: report.warmCache ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
                                     tint: report.warmCache ? ibad : spiceGlow
                                 )
                                 Button("Dismiss") { s.dismissBenchmarkBanner() }
-                                    .buttonStyle(.borderless)
-                                    .foregroundStyle(.secondary)
-                                    .font(.caption)
+                                    .buttonStyle(LauncherLink(.subtle))
                             }
+                            // Row 2: Clean typographic stats strip + optional single delta badge
                             HStack(spacing: 8) {
-                                TelemetryChip(
-                                    text: String(format: "%.2f med / %.2f avg native FPS", report.fpsMedian, report.fpsMean),
-                                    tint: ibad
-                                )
-                                TelemetryChip(text: BenchmarkReport.formatDuration(report.sessionDurationSeconds), icon: "clock")
-                                if report.telemetry.peakProcessTreeBytes > 0 {
-                                    let gb = Double(report.telemetry.peakProcessTreeBytes) / 1_073_741_824.0
-                                    TelemetryChip(text: String(format: "Peak RAM %.2f GB", gb), icon: "memorychip")
+                                Text(postSessionStatsLine(report))
+                                    .font(.callout.monospacedDigit().weight(.medium))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                if report.gpuErrorsMax > 0 {
+                                    Text("· \(report.gpuErrorsMax) GPU err")
+                                        .font(.callout.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(.red)
                                 }
-                                TelemetryChip(
-                                    text: "Thermal \(TelemetrySnapshot.thermalLabel(report.telemetry.peakThermalLevel))",
-                                    icon: "thermometer.medium"
-                                )
-                                TelemetryChip(
-                                    text: "GPU errors: \(report.gpuErrorsMax)",
-                                    tint: report.gpuErrorsMax == 0 ? ibad : .red
-                                )
-                            }
-                            if report.hasActiveExperiments {
-                                if let base = s.matchedBaseline, let comp = report.compare(against: base) {
+                                if let comp {
                                     TelemetryChip(
                                         text: comp.compactBannerSummary,
                                         icon: "chart.line.uptrend.xyaxis",
-                                        tint: (comp.fpsDeltaPct >= 0 || comp.gpuMsDelta <= 0) ? ibad : spiceGlow
+                                        tint: comp.isNetImprovement ? ibad : ((comp.fpsDeltaPct >= 0 || comp.gpuMsDelta <= 0) ? .secondary : spiceGlow)
                                     )
                                 }
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 8) {
-                                        if let mp = report.meshPull {
-                                            TelemetryChip(text: mp.compactBadge, icon: "cpu", tint: ibad)
-                                        }
-                                        if let rv = report.rectVertex {
-                                            TelemetryChip(text: rv.compactBadge, tint: ibad)
-                                        }
-                                        if report.noBoundsComputeActive {
-                                            TelemetryChip(text: "Bounds: Gfx only", tint: ibad)
-                                        }
-                                        if let nf = report.noFenceShaders {
-                                            TelemetryChip(text: nf > 0 ? "NoFence (\(nf))" : "NoFence", tint: ibad)
-                                        }
-                                        if let rt = report.rtLaneMode {
-                                            TelemetryChip(text: rt == "2" ? "RT Lane (wide)" : "RT Lane", tint: ibad)
-                                        }
-                                        ForEach(report.activeExperimentTags.filter {
-                                            !$0.hasPrefix("mesh-pull")
-                                                && $0 != "rect-vertex"
-                                                && $0 != "bounds-gfx"
-                                                && $0 != "nofence"
-                                                && $0 != "rt-lane"
-                                        }, id: \.self) { tag in
-                                            TelemetryChip(text: tag, tint: ibad)
-                                        }
-                                    }
-                                }
+                                Spacer(minLength: 0)
                             }
-                            Text(
-                                report.frameGenMode.isEnabled
-                                    ? "Frame Generation was on — your rendered-only native FPS is pre-filled under MetalWatch’s FG-ON option (text only, zero game files). Want a pure FG-Off score? Use Benchmark (FG Off) above."
-                                    : "Text-only native FPS report (zero game files or screenshots) — opens MetalWatch on GitHub pre-filled for this Mac."
-                            )
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            HStack(spacing: 10) {
-                                if report.hasActiveExperiments {
-                                    Button {
-                                        showExperimentReportSheet = true
-                                    } label: {
-                                        Label("Report Test Results ↗", systemImage: "ladybug")
-                                    }
-                                    .buttonStyle(Primary())
-                                    .sheet(isPresented: $showExperimentReportSheet) {
-                                        ExperimentReportSheet(
-                                            report: report,
-                                            matchedBaseline: s.matchedBaseline
-                                        ) { url in
-                                            NSWorkspace.shared.open(url)
-                                            showExperimentReportSheet = false
-                                        } onCancel: {
-                                            showExperimentReportSheet = false
-                                        }
-                                    }
-                                    if s.matchedBaseline == nil && report.warmCache {
-                                        Button {
-                                            s.startBaselineComparison()
-                                        } label: {
-                                            Label("Compare vs Baseline (Off)", systemImage: "arrow.left.arrow.right")
-                                        }
-                                        .buttonStyle(SecondaryCapsule())
-                                        .help("Runs one session with experiments temporarily off while keeping your toggles intact, then pairs the delta.")
-                                    }
-                                    if let url = report.submitURL() {
-                                        Button {
-                                            s.markMetalWatchSubmitted(for: report)
-                                            NSWorkspace.shared.open(url)
-                                        } label: {
-                                            Label("Submit to MetalWatch ↗", systemImage: "arrow.up.right.square")
-                                        }
-                                        .buttonStyle(SecondaryCapsule())
-                                    }
-                                } else if let url = report.submitURL() {
-                                    Button {
-                                        s.markMetalWatchSubmitted(for: report)
-                                        NSWorkspace.shared.open(url)
-                                    } label: {
-                                        Label("Submit to MetalWatch ↗", systemImage: "arrow.up.right.square")
-                                    }
-                                    .buttonStyle(Primary())
-                                }
-                                Button(copiedReport ? "Copied" : "Copy Report") {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(report.markdown, forType: .string)
-                                    copiedReport = true
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedReport = false }
-                                }
-                                .buttonStyle(SecondaryCapsule())
-                                Button("Save .txt…") {
-                                    saveReportText(report.markdown)
-                                }
-                                .buttonStyle(SecondaryCapsule())
-                                Spacer()
-                                Button("Full details") { navigate(to: .session) }
-                                    .buttonStyle(.borderless)
-                                    .foregroundStyle(.secondary)
+                            if report.hasActiveExperiments {
+                                Text("Tests: \(postSessionExperimentList(report))")
                                     .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            Text(postSessionGuidanceCopy(report: report, cta: cta))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            // Action bar: uniform CompactPrimary / CompactSecondary sizing
+                            HStack(spacing: 10) {
+                                postSessionActionButtons(report: report, cta: cta)
+                                Spacer(minLength: 6)
+                                HStack(spacing: 6) {
+                                    Button {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(report.markdown, forType: .string)
+                                        copiedReport = true
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedReport = false }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: copiedReport ? "checkmark" : "doc.on.doc")
+                                                .font(.system(size: 10, weight: .semibold))
+                                            Text(copiedReport ? "Copied" : "Copy")
+                                        }
+                                    }
+                                    .buttonStyle(LauncherLink(.utility))
+                                    Button {
+                                        saveReportText(report.markdown)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "square.and.arrow.down")
+                                                .font(.system(size: 10, weight: .semibold))
+                                            Text("Save .txt…")
+                                        }
+                                    }
+                                    .buttonStyle(LauncherLink(.utility))
+                                    Button {
+                                        navigate(to: .session)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text("Details")
+                                            Image(systemName: "chevron.right")
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                        }
+                                    }
+                                    .buttonStyle(LauncherLink(.utility))
+                                }
                             }
                         }
                     }
@@ -1546,53 +1606,100 @@ struct Launcher: View {
 
                 if let cfg = s.effectiveConfig {
                     let fixPlan = s.preflightFixPlan
-                    let notes = cfg.preflightNotes(fixableKeys: Set(fixPlan.keys))
-                    if !notes.isEmpty {
+                    let notes = cfg.preflightNotes(fixableKeys: Set(fixPlan.keys), shellKeys: Set(fixPlan.shellKeys))
+                    let signature = notes.map(\.id).sorted().joined(separator: "|")
+                    if !notes.isEmpty && s.dismissedPreflightSignature != signature {
+                        let isFixable = !fixPlan.isEmpty
+                        let isExternalConflict = fixPlan.isEmpty && cfg.hasPreflightConflict
+                        let needsFSRInstall = notes.contains { $0.id == "rule:fsr4-not-installed" }
+                        let hasTechDetails = !cfg.technicalPreflightLines.isEmpty || !fixPlan.allKeys.isEmpty
                         let notesTitle = cfg.hasPreflightConflict
                             ? "Settings issue detected"
-                            : (!fixPlan.isEmpty ? "Settings adjusted for your Mac" : "Adjusted automatically for your Mac")
+                            : (isFixable ? "Settings adjusted for your Mac" : "Adjusted automatically for your Mac")
+                        let notesIcon = (isFixable || isExternalConflict) ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
+                        let notesTint: Color = (isFixable || isExternalConflict) ? spiceGlow : ibad
                         Panel {
-                            VStack(alignment: .leading, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 10) {
                                 HStack(spacing: 8) {
-                                    Label(notesTitle, systemImage: "exclamationmark.triangle.fill")
-                                        .font(.headline).foregroundStyle(spiceGlow)
+                                    Label(notesTitle, systemImage: notesIcon)
+                                        .font(.headline).foregroundStyle(notesTint)
                                     Spacer()
-                                    if !fixPlan.isEmpty {
+                                    if isExternalConflict {
+                                        Button("Dismiss") {
+                                            s.dismissPreflightNotes(signature: signature)
+                                        }
+                                        .buttonStyle(LauncherLink(.subtle))
+                                    }
+                                }
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ForEach(notes) { note in
+                                        Text("• \(note.text)")
+                                            .font(.callout)
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                HStack(spacing: 10) {
+                                    if isFixable {
                                         Button("Fix settings") {
                                             s.fixPreflightSettings()
                                         }
-                                        .buttonStyle(.borderedProminent)
-                                        .controlSize(.small)
-                                        .help("Reset \(fixPlan.keys.joined(separator: ", ")) to safe defaults")
-                                    }
-                                }
-                                ForEach(notes) { note in
-                                    Text("• \(note.text)")
-                                        .font(.callout)
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                if !fixPlan.isEmpty {
-                                    let n = fixPlan.keys.count
-                                    Text("Resets \(n) conflicting \(n == 1 ? "setting" : "settings") to safe defaults.")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                if !cfg.technicalPreflightLines.isEmpty {
-                                    DisclosureGroup("Technical details", isExpanded: $showPreflightTechnicalDetails) {
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            ForEach(Array(cfg.technicalPreflightLines.enumerated()), id: \.offset) { _, line in
-                                                Text(line)
-                                                    .font(.system(.caption, design: .monospaced))
-                                                    .foregroundStyle(.secondary)
-                                                    .textSelection(.enabled)
-                                                    .fixedSize(horizontal: false, vertical: true)
-                                            }
+                                        .buttonStyle(CompactPrimary(accent: .spice))
+                                        .help("Clear \(fixPlan.allKeys.joined(separator: ", "))")
+                                    } else if isExternalConflict {
+                                        Button("Reset to Auto") {
+                                            s.resetPreflightToAuto()
                                         }
-                                        .padding(.top, 4)
+                                        .buttonStyle(CompactPrimary(accent: .spice))
+                                        .help("Switch back to Auto and clear custom overrides and title profile")
+                                    } else {
+                                        if needsFSRInstall {
+                                            Button("Install FSR 4") {
+                                                navigate(to: .system)
+                                            }
+                                            .buttonStyle(CompactPrimary(accent: .spice))
+                                        }
+                                        Button("Got it") {
+                                            s.dismissPreflightNotes(signature: signature)
+                                        }
+                                        .buttonStyle(LauncherLink(.utility))
                                     }
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    Spacer(minLength: 8)
+                                    if hasTechDetails {
+                                        LauncherDisclosureButton(
+                                            title: "Technical details",
+                                            isExpanded: $showPreflightTechnicalDetails
+                                        )
+                                    }
+                                }
+                                if showPreflightTechnicalDetails && hasTechDetails {
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        ForEach(Array(cfg.technicalPreflightLines.enumerated()), id: \.offset) { _, line in
+                                            Text(line)
+                                                .font(.system(.caption, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .textSelection(.enabled)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
+                                        if !fixPlan.keys.isEmpty {
+                                            Text("Saved settings to reset: \(fixPlan.keys.joined(separator: ", "))")
+                                                .font(.system(.caption, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .textSelection(.enabled)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
+                                        if !fixPlan.shellKeys.isEmpty {
+                                            Text("Shell variables cleared for this session: \(fixPlan.shellKeys.joined(separator: ", ")). To stop them from returning on future launches, unset them in your shell profile (for example ~/.zshrc).")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .textSelection(.enabled)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
+                                    }
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 8))
+                                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.08), lineWidth: 1))
                                 }
                             }
                         }
@@ -1622,9 +1729,7 @@ struct Launcher: View {
                                     .foregroundStyle(spiceGlow)
                                 Spacer()
                                 Button("Dismiss") { s.dismissMetalWatchCallout() }
-                                    .buttonStyle(.borderless)
-                                    .foregroundStyle(.secondary)
-                                    .font(.caption)
+                                    .buttonStyle(LauncherLink(.subtle))
                             }
                             Text("Play normally (at least ~30s in-world) or run a pure FG-Off benchmark — Hayt captures rendered-only native FPS, peak RAM, and thermals so you can submit a text-only report to MetalWatch in 2 clicks.")
                                 .font(.callout)
@@ -1648,6 +1753,14 @@ struct Launcher: View {
                                     Label("Open MetalWatch ↗", systemImage: "arrow.up.right.square")
                                 }
                                 .buttonStyle(SecondaryCapsule())
+                                if s.unsubmittedPastSessionCount > 0 {
+                                    Button {
+                                        navigate(to: .session)
+                                    } label: {
+                                        Label("Submit Past Session (\(s.unsubmittedPastSessionCount))", systemImage: "clock.arrow.circlepath")
+                                    }
+                                    .buttonStyle(SecondaryCapsule())
+                                }
                             }
                         }
                     }
@@ -1658,9 +1771,7 @@ struct Launcher: View {
                         .foregroundStyle(.secondary)
                     if s.settings.keepLog {
                         Button("Diagnostic logs on") { navigate(to: .troubleshoot) }
-                            .buttonStyle(.link)
-                            .font(.caption)
-                            .foregroundStyle(spiceGlow)
+                            .buttonStyle(LauncherLink(.accent))
                     }
                     Spacer()
                     if s.settings.values["HAYT_SETTINGS_MENU"] != "0" {
@@ -1731,7 +1842,7 @@ struct Launcher: View {
                     HStack {
                         Text(notice).font(.callout)
                         Spacer()
-                        Button("OK") { s.savesNotice = nil }.buttonStyle(.link)
+                        Button("OK") { s.savesNotice = nil }.buttonStyle(LauncherLink(.accent))
                     }
                     .padding(10)
                     .background(spice.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
@@ -1748,8 +1859,8 @@ struct Launcher: View {
 
 struct StorageCleanupPanel: View {
     @ObservedObject var s: Session
-    @State private var confirmCleanBuild = false
-    @State private var confirmRemoveWine = false
+    @ViewState private var confirmCleanBuild = false
+    @ViewState private var confirmRemoveWine = false
 
     var body: some View {
         Panel {
@@ -1835,7 +1946,7 @@ struct StorageCleanupPanel: View {
                 HStack {
                     Text(notice).font(.callout)
                     Spacer()
-                    Button("OK") { s.storageNotice = nil }.buttonStyle(.link)
+                    Button("OK") { s.storageNotice = nil }.buttonStyle(LauncherLink(.accent))
                 }
                 .padding(10)
                 .background(spice.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
@@ -1868,6 +1979,284 @@ struct StorageCleanupPanel: View {
         } catch {
             s.error = "Could not save benchmark report.\n\n" + error.localizedDescription
         }
+    }
+
+    private func postSessionStatsLine(_ report: BenchmarkReport) -> String {
+        var parts = [
+            String(format: "%.2f med FPS (%.2f avg)", report.fpsMedian, report.fpsMean),
+            BenchmarkReport.formatDuration(report.sessionDurationSeconds),
+        ]
+        if report.telemetry.peakProcessTreeBytes > 0 {
+            let gb = Double(report.telemetry.peakProcessTreeBytes) / 1_073_741_824.0
+            parts.append(String(format: "%.1f GB RAM", gb))
+        }
+        if report.telemetry.sampleCount > 0 {
+            parts.append(TelemetrySnapshot.thermalLabel(report.telemetry.peakThermalLevel))
+        }
+        if report.gpuErrorsMax == 0 {
+            parts.append("0 GPU err")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func postSessionExperimentList(_ report: BenchmarkReport) -> String {
+        var items: [String] = []
+        if let mp = report.meshPull { items.append(mp.compactBadge) }
+        if let rv = report.rectVertex { items.append(rv.compactBadge) }
+        if report.noBoundsComputeActive { items.append("Bounds: Gfx only") }
+        if let nf = report.noFenceShaders { items.append(nf > 0 ? "NoFence (\(nf))" : "NoFence") }
+        if let rt = report.rtLaneMode { items.append(rt == "2" ? "RT Lane (wide)" : "RT Lane") }
+        for tag in report.activeExperimentTags {
+            if tag.hasPrefix("mesh-pull") || tag == "rect-vertex" || tag == "bounds-gfx" || tag == "nofence" || tag == "rt-lane" {
+                continue
+            }
+            items.append(tag)
+        }
+        return items.joined(separator: ", ")
+    }
+
+    @ViewBuilder
+    private func recoveryActionButton(_ action: ExperimentRecoveryAdvice.Action, primary: Bool) -> some View {
+        let handler: () -> Void = {
+            switch action {
+            case .stepDownMeshPull(let step):
+                s.selectMeshPullStepOrOff(step)
+                withAnimation(.easeInOut(duration: 0.2)) { s.dismissBenchmarkBanner() }
+            case .turnAllOff:
+                s.disableAllExperiments()
+                withAnimation(.easeInOut(duration: 0.2)) { s.dismissBenchmarkBanner() }
+            case .openTroubleshoot:
+                navigate(to: .troubleshoot)
+            }
+        }
+        if primary {
+            Button(action.buttonTitle, action: handler)
+                .buttonStyle(CompactPrimary(accent: .spice))
+        } else {
+            Button(action.buttonTitle, action: handler)
+                .buttonStyle(CompactSecondary())
+        }
+    }
+
+    private func postSessionGuidanceCopy(report: BenchmarkReport, cta: PostSessionCTAState?) -> String {
+        if report.hasActiveExperiments {
+            if cta?.isNetImprovement == true {
+                return "Step 1: share your text-only test results on Hayt GitHub. This run beat your baseline, so Step 2 lets you submit the gain to MetalWatch too."
+            }
+            return "Step 1: share your text-only test results on Hayt GitHub so winning tests can become defaults (zero game files or screenshots)."
+        }
+        if cta?.isNetImprovement == true {
+            return "This run improved on your previous baseline. Submit your text-only native FPS report to MetalWatch (zero game files or screenshots)."
+        }
+        if report.frameGenMode.isEnabled {
+            return "Frame Generation was on; rendered-only native FPS is pre-filled under MetalWatch’s FG-ON option (text only, zero game files). Use Benchmark (FG Off) for a pure FG-Off score."
+        }
+        return "Text-only native FPS report (zero game files or screenshots). Opens MetalWatch on GitHub pre-filled for this Mac."
+    }
+
+    @ViewBuilder
+    private func postSessionActionButtons(report: BenchmarkReport, cta: PostSessionCTAState?) -> some View {
+        if let cta, cta.showExperimentStep {
+            if cta.experimentReported {
+                Button {
+                    showExperimentReportSheet = true
+                } label: {
+                    Label(cta.experimentButtonTitle, systemImage: "checkmark.circle.fill")
+                }
+                .buttonStyle(CompactSecondary())
+            } else {
+                Button {
+                    showExperimentReportSheet = true
+                } label: {
+                    Label(cta.experimentButtonTitle, systemImage: "ladybug")
+                }
+                .buttonStyle(CompactPrimary(accent: .spice))
+                .pulsingCTA(cta.pulseExperimentButton, tint: .white)
+            }
+            if s.matchedBaseline == nil && report.warmCache {
+                Button {
+                    s.startBaselineComparison()
+                } label: {
+                    Label("Compare vs Baseline", systemImage: "arrow.left.arrow.right")
+                }
+                .buttonStyle(CompactSecondary())
+                .help("Runs one session with experiments temporarily off while keeping your toggles intact, then pairs the delta.")
+            }
+            if let url = report.submitURL() {
+                if cta.pulseMetalWatchButton {
+                    Button {
+                        s.markMetalWatchSubmitted(for: report)
+                        NSWorkspace.shared.open(url)
+                    } label: {
+                        Label(cta.metalWatchButtonTitle, systemImage: "arrow.up.right.square")
+                    }
+                    .buttonStyle(CompactPrimary(accent: .ibad))
+                    .pulsingCTA(true, tint: ibad)
+                } else {
+                    Button {
+                        s.markMetalWatchSubmitted(for: report)
+                        NSWorkspace.shared.open(url)
+                    } label: {
+                        Label(cta.metalWatchButtonTitle, systemImage: cta.metalWatchSubmitted ? "checkmark.circle.fill" : "arrow.up.right.square")
+                    }
+                    .buttonStyle(CompactSecondary())
+                }
+            }
+        } else if let url = report.submitURL() {
+            if cta?.metalWatchSubmitted == true {
+                Button {
+                    s.markMetalWatchSubmitted(for: report)
+                    NSWorkspace.shared.open(url)
+                } label: {
+                    Label(cta?.metalWatchButtonTitle ?? "Submitted to MetalWatch", systemImage: "checkmark.circle.fill")
+                }
+                .buttonStyle(CompactSecondary())
+            } else if cta?.pulseMetalWatchButton == true {
+                Button {
+                    s.markMetalWatchSubmitted(for: report)
+                    NSWorkspace.shared.open(url)
+                } label: {
+                    Label(cta?.metalWatchButtonTitle ?? "Submit to MetalWatch ↗", systemImage: "arrow.up.right.square")
+                }
+                .buttonStyle(CompactPrimary(accent: .ibad))
+                .pulsingCTA(true, tint: ibad)
+            } else {
+                Button {
+                    s.markMetalWatchSubmitted(for: report)
+                    NSWorkspace.shared.open(url)
+                } label: {
+                    Label(cta?.metalWatchButtonTitle ?? "Submit to MetalWatch ↗", systemImage: "arrow.up.right.square")
+                }
+                .buttonStyle(CompactPrimary(accent: .spice))
+            }
+        }
+    }
+
+    private func pastSessionDateText(_ date: Date) -> String {
+        let fmt = DateFormatter()
+        fmt.dateStyle = .medium
+        fmt.timeStyle = .short
+        return fmt.string(from: date)
+    }
+
+    @ViewBuilder
+    private func pastSessionRow(_ record: PastSessionRecord) -> some View {
+        let report = record.report
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(pastSessionDateText(record.recordedAt))
+                    .font(.caption.weight(.semibold))
+                TelemetryChip(text: BenchmarkReport.formatDuration(report.sessionDurationSeconds), icon: "clock")
+                TelemetryChip(text: record.source.badgeLabel)
+                TelemetryChip(
+                    text: report.warmCache ? "WARM" : "COLD",
+                    tint: report.warmCache ? ibad : spiceGlow
+                )
+                TelemetryChip(
+                    text: report.frameGenMode.shortBadge,
+                    tint: report.frameGenMode.isEnabled ? spiceGlow : ibad
+                )
+                if record.submittedToMetalWatch {
+                    TelemetryChip(text: "Submitted", icon: "checkmark.circle.fill", tint: ibad)
+                }
+                Spacer()
+                Button {
+                    s.removePastSession(record)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(LauncherLink(.subtle))
+                .help("Remove from this list (does not delete log files)")
+            }
+            HStack(spacing: 8) {
+                Text(String(format: "%.2f med / %.2f avg FPS", report.fpsMedian, report.fpsMean))
+                    .font(.callout.monospacedDigit().weight(.semibold))
+                if !report.visualsLine.isEmpty {
+                    Text("· \(report.visualsLine)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                if report.telemetry.peakProcessTreeBytes > 0 {
+                    let gb = Double(report.telemetry.peakProcessTreeBytes) / 1_073_741_824.0
+                    Text(String(format: "· %.2f GB RAM", gb))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Text("· \(report.gpuErrorsMax) GPU err")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(report.gpuErrorsMax == 0 ? Color.secondary : Color.red)
+            }
+            HStack(spacing: 10) {
+                if let url = report.submitURL() {
+                    if record.submittedToMetalWatch {
+                        Button {
+                            s.markPastSessionSubmitted(record)
+                            NSWorkspace.shared.open(url)
+                        } label: {
+                            Label("Submitted ↗", systemImage: "checkmark.circle.fill")
+                        }
+                        .buttonStyle(CompactSecondary())
+                    } else {
+                        Button {
+                            s.markPastSessionSubmitted(record)
+                            NSWorkspace.shared.open(url)
+                        } label: {
+                            Label("Submit to MetalWatch ↗", systemImage: "arrow.up.right.square")
+                        }
+                        .buttonStyle(CompactPrimary(accent: .spice))
+                    }
+                }
+                if report.hasActiveExperiments, let expURL = report.experimentIssueURL() {
+                    Button {
+                        NSWorkspace.shared.open(expURL)
+                    } label: {
+                        Label("Report to Hayt ↗", systemImage: "flask")
+                    }
+                    .buttonStyle(CompactSecondary())
+                }
+                Spacer(minLength: 6)
+                HStack(spacing: 6) {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(report.markdown, forType: .string)
+                        copiedPastSessionID = record.id
+                        let rid = record.id
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                            if copiedPastSessionID == rid { copiedPastSessionID = nil }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: copiedPastSessionID == record.id ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(copiedPastSessionID == record.id ? "Copied" : "Copy")
+                        }
+                    }
+                    .buttonStyle(LauncherLink(.utility))
+                    LauncherDisclosureButton(
+                        title: "Preview",
+                        isExpanded: Binding(
+                            get: { expandedPastSessionID == record.id },
+                            set: { expandedPastSessionID = $0 ? record.id : nil }
+                        ),
+                        collapsedTitle: "Preview",
+                        expandedTitle: "Hide preview"
+                    )
+                }
+            }
+            if expandedPastSessionID == record.id {
+                Text(report.markdown)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 6))
+            }
+        }
+        .padding(10)
+        .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
     }
 
     var session: some View {
@@ -1914,70 +2303,87 @@ struct StorageCleanupPanel: View {
             if !s.running, !s.settingUp, let result = s.benchmarkReport {
                 switch result {
                 case .ready(let report):
+                    let cta = s.postSessionCTAState
+                    let comp = s.matchedBaseline.flatMap { report.compare(against: $0) }
                     Panel {
                         HStack(spacing: 8) {
                             Label(
-                                report.frameGenMode.isEnabled
-                                    ? "Session Report (Text Only · Rendered-Only Native FPS)"
-                                    : "Benchmark Report (Text Only · FG Off)",
-                                systemImage: report.frameGenMode.isEnabled ? "speedometer" : "stopwatch"
+                                report.hasActiveExperiments
+                                    ? "Help Improve Hayt results ready"
+                                    : (report.frameGenMode.isEnabled
+                                        ? "Session Report (Text Only · Rendered-Only Native FPS)"
+                                        : "Benchmark Report (Text Only · FG Off)"),
+                                systemImage: report.hasActiveExperiments ? "flask" : (report.frameGenMode.isEnabled ? "speedometer" : "stopwatch")
                             )
                             .font(.headline)
                             .foregroundStyle(spiceGlow)
                             Spacer()
                             TelemetryChip(
-                                text: report.frameGenMode.shortBadge,
+                                text: report.frameGenMode.isEnabled ? "FG ON" : "FG OFF",
                                 tint: report.frameGenMode.isEnabled ? spiceGlow : ibad
                             )
                             TelemetryChip(
-                                text: report.warmCache ? "WARM CACHE" : "COLD CACHE",
+                                text: report.warmCache ? "WARM" : "COLD",
                                 icon: report.warmCache ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
                                 tint: report.warmCache ? ibad : spiceGlow
                             )
                         }
                         HStack(spacing: 8) {
-                            TelemetryChip(text: String(format: "%.2f med / %.2f avg FPS", report.fpsMedian, report.fpsMean), tint: ibad)
-                            TelemetryChip(text: String(format: "p10 %.1f / min %.1f", report.fpsP10, report.fpsMin))
-                            TelemetryChip(text: String(format: "%.1f frame / %.1f GPU / %.1f gap ms", report.frameMsMedian, report.gpuMsMedian, report.cpuGapMsMedian))
-                        }
-                        HStack(spacing: 8) {
-                            TelemetryChip(text: BenchmarkReport.formatDuration(report.sessionDurationSeconds), icon: "clock")
-                            if report.telemetry.peakProcessTreeBytes > 0 {
-                                let gb = Double(report.telemetry.peakProcessTreeBytes) / 1_073_741_824.0
-                                TelemetryChip(text: String(format: "Peak RAM %.2f GB", gb), icon: "memorychip")
+                            Text(postSessionStatsLine(report))
+                                .font(.callout.monospacedDigit().weight(.medium))
+                                .foregroundStyle(.white.opacity(0.92))
+                            if report.gpuErrorsMax > 0 {
+                                Text("· \(report.gpuErrorsMax) GPU err")
+                                    .font(.callout.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(.red)
                             }
-                            TelemetryChip(text: "Thermal \(report.telemetry.peakThermalLevel) (\(TelemetrySnapshot.thermalLabel(report.telemetry.peakThermalLevel)))", icon: "thermometer.medium")
-                            TelemetryChip(text: "GPU errors: \(report.gpuErrorsMax)", tint: report.gpuErrorsMax == 0 ? ibad : .red)
+                            if let comp {
+                                TelemetryChip(
+                                    text: comp.compactBannerSummary,
+                                    icon: "chart.line.uptrend.xyaxis",
+                                    tint: comp.isNetImprovement ? ibad : ((comp.fpsDeltaPct >= 0 || comp.gpuMsDelta <= 0) ? .secondary : spiceGlow)
+                                )
+                            }
+                            Spacer(minLength: 0)
                         }
-                        Text(report.hardware.oneLine)
+                        Text(String(format: "p10 %.1f / min %.1f FPS · %.1f frame / %.1f GPU / %.1f gap ms · %@", report.fpsP10, report.fpsMin, report.frameMsMedian, report.gpuMsMedian, report.cpuGapMsMedian, report.hardware.oneLine))
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
+                        if report.hasActiveExperiments {
+                            Text("Tests: \(postSessionExperimentList(report))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         HStack(spacing: 10) {
-                            if let url = report.submitURL() {
-                                Button {
-                                    s.markMetalWatchSubmitted(for: report)
-                                    NSWorkspace.shared.open(url)
-                                } label: {
-                                    Label("Submit to MetalWatch ↗", systemImage: "arrow.up.right.square")
-                                }.buttonStyle(.borderedProminent)
-                            }
-                            Button(copiedReport ? "Copied" : "Copy Text Report") {
+                            postSessionActionButtons(report: report, cta: cta)
+                            Spacer(minLength: 6)
+                            Button(copiedReport ? "Copied" : "Copy") {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(report.markdown, forType: .string)
                                 copiedReport = true
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedReport = false }
-                            }.buttonStyle(.bordered)
+                            }
+                            .buttonStyle(CompactSecondary())
                             Button("Save .txt…") {
                                 saveReportText(report.markdown)
-                            }.buttonStyle(.bordered)
+                            }
+                            .buttonStyle(CompactSecondary())
                         }
-                        DisclosureGroup("Preview text report", isExpanded: $showReportPreview) {
+                        LauncherDisclosureButton(
+                            title: "Preview text report",
+                            isExpanded: $showReportPreview,
+                            collapsedTitle: "Preview text report",
+                            expandedTitle: "Hide text report"
+                        )
+                        if showReportPreview {
                             Text(report.markdown)
                                 .font(.system(.caption, design: .monospaced))
                                 .textSelection(.enabled)
+                                .padding(10)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.top, 6)
+                                .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.08), lineWidth: 1))
                         }
                     }
                 case .insufficientData(let count):
@@ -1988,6 +2394,62 @@ struct StorageCleanupPanel: View {
                         Text("Captured \(count) gameplay 5s window\(count == 1 ? "" : "s"). Play in-world for at least ~30 seconds (normal play or Benchmark FG Off) to generate a text-only MetalWatch report.")
                             .font(.callout)
                             .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Panel {
+                HStack(spacing: 8) {
+                    Label("Past Sessions & Reports", systemImage: "clock.arrow.circlepath")
+                        .font(.headline)
+                        .foregroundStyle(spiceGlow)
+                    Spacer()
+                    Button {
+                        s.importPastLog()
+                    } label: {
+                        Label("Import Log…", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(LauncherLink(.utility))
+                    Button {
+                        s.refreshPastSessions()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(LauncherLink(.utility))
+                    .disabled(s.pastSessionsScanning)
+                    .help("Rescan saved history, bench-logs/, and CLI last-session.log")
+                }
+                if let notice = s.pastSessionNotice, !notice.isEmpty {
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(ibad)
+                }
+                if s.pastSessions.isEmpty {
+                    Text("Completed sessions (30s+ in-world) are saved automatically here even when Keep session log is off. You can also import older .log files or hayt bench run folders.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    let recent = Array(s.pastSessions.prefix(5))
+                    let older = Array(s.pastSessions.dropFirst(5))
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(recent) { rec in
+                            pastSessionRow(rec)
+                        }
+                        if !older.isEmpty {
+                            LauncherDisclosureButton(
+                                title: "Older sessions",
+                                isExpanded: $showAllPastSessions,
+                                collapsedTitle: "Show \(older.count) older session\(older.count == 1 ? "" : "s")",
+                                expandedTitle: "Hide older sessions"
+                            )
+                            if showAllPastSessions {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    ForEach(older) { rec in
+                                        pastSessionRow(rec)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2221,7 +2683,69 @@ private struct MemoryCrashBanner: View {
     }
 }
 
-/// Flat, borderless metadata label for Speed Boost Test rows so tags never look like clickable capsule buttons.
+/// High-contrast two-layer beacon halo for sequential post-session calls to action; static ring when Reduce Motion is enabled.
+private struct PulsingCTAHalo: ViewModifier {
+    let active: Bool
+    let tint: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var glowOn = false
+    @ViewState private var ripple = false
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if active {
+                    ZStack {
+                        // Crisp high-contrast breathing rim + outer bloom
+                        Capsule()
+                            .stroke(tint.opacity(reduceMotion ? 0.90 : (glowOn ? 0.98 : 0.45)), lineWidth: 2)
+                            .padding(-1)
+                            .shadow(color: tint.opacity(reduceMotion ? 0.50 : (glowOn ? 0.85 : 0.25)), radius: glowOn && !reduceMotion ? 14 : 6)
+                        // Expanding radar ring (zero layout shift)
+                        if !reduceMotion {
+                            Capsule()
+                                .stroke(tint.opacity(ripple ? 0.0 : 0.85), lineWidth: ripple ? 1.0 : 2.2)
+                                .padding(ripple ? -8 : -1)
+                        }
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
+            .onAppear {
+                startIfNeeded()
+            }
+            .onChange(of: active) { _, nowActive in
+                if nowActive {
+                    startIfNeeded()
+                } else {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        glowOn = false
+                        ripple = false
+                    }
+                }
+            }
+    }
+
+    private func startIfNeeded() {
+        guard active, !reduceMotion else { return }
+        glowOn = false
+        ripple = false
+        withAnimation(.easeInOut(duration: 1.25).repeatForever(autoreverses: true)) {
+            glowOn = true
+        }
+        withAnimation(.easeOut(duration: 1.55).repeatForever(autoreverses: false)) {
+            ripple = true
+        }
+    }
+}
+
+private extension View {
+    func pulsingCTA(_ active: Bool, tint: Color = .white) -> some View {
+        modifier(PulsingCTAHalo(active: active, tint: tint))
+    }
+}
+
+/// Flat, borderless metadata label for Help Improve Hayt rows so tags never look like clickable capsule buttons.
 private struct TestMetaTag: View {
     let text: String
     let tint: Color
@@ -2237,10 +2761,51 @@ private struct TestMetaTag: View {
     }
 }
 
+private struct ReportRadioRow: View {
+    let label: String
+    let selected: Bool
+    let action: () -> Void
+    @ViewState private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(selected ? ibad : (hovered ? spiceGlow : .secondary))
+                Text(label)
+                    .foregroundStyle(selected || hovered ? .white : .white.opacity(0.88))
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                selected
+                    ? ibad.opacity(0.14)
+                    : (hovered ? Color.white.opacity(0.08) : Color.white.opacity(0.04)),
+                in: RoundedRectangle(cornerRadius: 8)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(
+                        selected
+                            ? ibad.opacity(0.36)
+                            : (hovered ? spice.opacity(0.32) : .clear),
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8))
+            .animation(.easeInOut(duration: 0.14), value: hovered)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .pointerStyle(.link)
+    }
+}
+
 private struct ExperimentReportSheet: View {
     let report: BenchmarkReport
     let matchedBaseline: BaselineSnapshot?
-    let onOpenURL: (URL) -> Void
+    let onOpenURL: (URL, ExperimentFeedback) -> Void
     let onCancel: () -> Void
 
     @ViewState private var visuals: ExperimentFeedback.VisualsRating? = nil
@@ -2258,7 +2823,7 @@ private struct ExperimentReportSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("Report Speed Boost Test Results", systemImage: "ladybug")
+                Label("Report Results to Hayt", systemImage: "ladybug")
                     .font(.headline)
                     .foregroundStyle(spiceGlow)
                 Spacer()
@@ -2294,24 +2859,12 @@ private struct ExperimentReportSheet: View {
                 Text("Visuals (required)")
                     .font(.subheadline.weight(.semibold))
                 ForEach(ExperimentFeedback.VisualsRating.allCases) { option in
-                    Button {
+                    ReportRadioRow(
+                        label: option.rawValue,
+                        selected: visuals == option
+                    ) {
                         visuals = option
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: visuals == option ? "largecircle.fill.circle" : "circle")
-                                .foregroundStyle(visuals == option ? ibad : .secondary)
-                            Text(option.rawValue)
-                                .foregroundStyle(.primary)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            (visuals == option ? ibad.opacity(0.14) : Color.white.opacity(0.04)),
-                            in: RoundedRectangle(cornerRadius: 8)
-                        )
                     }
-                    .buttonStyle(.plain)
                 }
             }
 
@@ -2319,24 +2872,12 @@ private struct ExperimentReportSheet: View {
                 Text("Stability (required)")
                     .font(.subheadline.weight(.semibold))
                 ForEach(ExperimentFeedback.StabilityRating.allCases) { option in
-                    Button {
+                    ReportRadioRow(
+                        label: option.rawValue,
+                        selected: stability == option
+                    ) {
                         stability = option
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: stability == option ? "largecircle.fill.circle" : "circle")
-                                .foregroundStyle(stability == option ? ibad : .secondary)
-                            Text(option.rawValue)
-                                .foregroundStyle(.primary)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            (stability == option ? ibad.opacity(0.14) : Color.white.opacity(0.04)),
-                            in: RoundedRectangle(cornerRadius: 8)
-                        )
                     }
-                    .buttonStyle(.plain)
                 }
             }
 
@@ -2354,7 +2895,7 @@ private struct ExperimentReportSheet: View {
                 Button {
                     let fb = ExperimentFeedback(visuals: visuals, stability: stability, notes: notes)
                     if let url = report.experimentIssueURL(baseline: matchedBaseline, feedback: fb) {
-                        onOpenURL(url)
+                        onOpenURL(url, fb)
                     }
                 } label: {
                     Label("Open Pre-filled Issue on GitHub ↗", systemImage: "arrow.up.right.square")

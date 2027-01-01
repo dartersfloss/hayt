@@ -61,12 +61,12 @@ struct CommunityPresets: View {
                             s.settings = previous
                             undoSettings = nil
                             store.message = "Previous launch options restored."
-                        }.buttonStyle(.link)
+                        }.buttonStyle(LauncherLink(.accent))
                     }
                     Button("OK") {
                         store.message = nil
                         undoSettings = nil
-                    }.buttonStyle(.link)
+                    }.buttonStyle(LauncherLink(.accent))
                 }.padding(12).background(spice.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
             }
             mine

@@ -112,10 +112,18 @@ private struct BindingEditor: View {
             Text(label(key))
             Spacer()
             if controller {
-                Picker(label(key), selection: selection) {
-                    ForEach(map.buttons, id: \.self) { Text(Self.symbols[$0] ?? $0).tag($0) }
-                    Text("Unbound").tag("NONE")
-                }.labelsHidden().frame(width: 175)
+                let buttonItems = map.buttons.map { DropdownChoice($0, Self.symbols[$0] ?? $0) }
+                    + [DropdownChoice("NONE", "Unbound")]
+                HaytDropdown(
+                    items: buttonItems,
+                    selection: model?.values[key] ?? "",
+                    width: 175,
+                    separatorAfterFirst: false,
+                    accessibilityLabel: label(key)
+                ) { newVal in
+                    if let newVal { model?.values[key] = newVal }
+                }
+                .frame(width: 175)
             } else {
                 if !map.valid(key) { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange) }
                 TextField("Keys", text: selection).textFieldStyle(.roundedBorder).frame(width: 175)

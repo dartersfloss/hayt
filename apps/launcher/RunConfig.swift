@@ -167,7 +167,7 @@ struct EffectiveConfig: Decodable, Equatable {
         preflightNotes(fixableKeys: [])
     }
 
-    func preflightNotes(fixableKeys: Set<String> = []) -> [PreflightNote] {
+    func preflightNotes(fixableKeys: Set<String> = [], shellKeys: Set<String> = []) -> [PreflightNote] {
         var notes: [PreflightNote] = []
         var seenGroups = Set<String>()
         var ruleByKey: [String: String] = [:]
@@ -190,24 +190,51 @@ struct EffectiveConfig: Decodable, Equatable {
             let isConflict = diag.severity.lowercased() == "conflict"
 
             if isConflict {
-                if let suggestion = Self.extractSuggestedKey(from: msg) {
-                    appendNote(
-                        id: "conflict:\(key)",
-                        text: "Ignored unrecognized custom switch “\(key)” (did you mean “\(suggestion)”?).",
-                        isConflict: true
-                    )
+                if shellKeys.contains(key) {
+                    if let suggestion = Self.extractSuggestedKey(from: msg) {
+                        appendNote(
+                            id: "conflict:\(key)",
+                            text: "An unrecognized startup option was ignored (did you mean “\(suggestion)”?). Click Fix settings to clear it for this session.",
+                            isConflict: true
+                        )
+                    } else {
+                        appendNote(
+                            id: "conflict:shell",
+                            text: "An unrecognized startup option was ignored. Click Fix settings to clear it for this session.",
+                            isConflict: true,
+                            group: "conflict:shell"
+                        )
+                    }
                 } else if fixableKeys.contains(key) {
-                    appendNote(
-                        id: "conflict:\(key)",
-                        text: "Ignored unrecognized custom switch “\(key)” — click Fix settings to remove it.",
-                        isConflict: true
-                    )
+                    if let suggestion = Self.extractSuggestedKey(from: msg) {
+                        appendNote(
+                            id: "conflict:\(key)",
+                            text: "An unrecognized custom option was ignored (did you mean “\(suggestion)”?). Click Fix settings to remove it.",
+                            isConflict: true
+                        )
+                    } else {
+                        appendNote(
+                            id: "conflict:saved",
+                            text: "An unrecognized custom option was ignored. Click Fix settings to remove it.",
+                            isConflict: true,
+                            group: "conflict:saved"
+                        )
+                    }
                 } else {
-                    appendNote(
-                        id: "conflict:\(key)",
-                        text: "Ignored unrecognized environment variable “\(key)” from your shell — unset it before opening Hayt.",
-                        isConflict: true
-                    )
+                    if let suggestion = Self.extractSuggestedKey(from: msg) {
+                        appendNote(
+                            id: "conflict:\(key)",
+                            text: "An unrecognized option from a config file was ignored (did you mean “\(suggestion)”?). Click Reset to Auto to restore safe defaults.",
+                            isConflict: true
+                        )
+                    } else {
+                        appendNote(
+                            id: "conflict:external",
+                            text: "An unrecognized option from a config file was ignored. Click Reset to Auto to restore safe defaults.",
+                            isConflict: true,
+                            group: "conflict:external"
+                        )
+                    }
                 }
                 continue
             }

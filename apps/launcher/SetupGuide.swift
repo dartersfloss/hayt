@@ -298,8 +298,7 @@ struct SetupProgressPanel: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Show full log") { showSession() }
-                    .buttonStyle(.link)
-                    .font(.caption)
+                    .buttonStyle(LauncherLink(.accent))
             }
         }
         .padding(.top, 2)
@@ -323,8 +322,7 @@ struct SetupCompleteBanner: View {
                         .buttonStyle(.borderedProminent)
                 }
                 Button("Dismiss") { s.setupJustCompleted = false }
-                    .buttonStyle(.link)
-                    .font(.caption)
+                    .buttonStyle(LauncherLink(.subtle))
             }
         }
     }
@@ -425,7 +423,7 @@ struct PlaySetupCard<Header: View>: View {
                     HStack(spacing: 10) {
                         Button("Choose Hayt folder…") { s.locateHaytFolder() }
                             .buttonStyle(.borderedProminent)
-                        Link("Get Hayt on GitHub ↗", destination: URL(string: "https://github.com/dartersfloss/hayt")!)
+                        LauncherExternalLink(title: "Get Hayt on GitHub ↗", destination: URL(string: "https://github.com/dartersfloss/hayt")!)
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
@@ -438,7 +436,7 @@ struct PlaySetupCard<Header: View>: View {
                             checkRow("Xcode Command Line Tools", core.tools)
                             if !core.tools { commandRow("xcode-select --install") }
                             checkRow("Homebrew", core.brew)
-                            if !core.brew { Link("Install Homebrew, then check again ↗", destination: URL(string: "https://brew.sh/")!) }
+                            if !core.brew { LauncherExternalLink(title: "Install Homebrew, then check again ↗", destination: URL(string: "https://brew.sh/")!) }
                             if let gb = core.freeGB {
                                 checkRow("\(gb) GB available on this disk (\(needGB) GB needed)", spaceOK)
                             }
@@ -723,7 +721,7 @@ struct SetupGuide: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack {
-                        Link("Download GPTK 4 from Apple ↗", destination: URL(string: "https://developer.apple.com/download/all/?q=game%20porting%20toolkit")!)
+                        LauncherExternalLink(title: "Download GPTK 4 from Apple ↗", destination: URL(string: "https://developer.apple.com/download/all/?q=game%20porting%20toolkit")!)
                         Button("Choose .dmg…") { s.choose("arm64dmg") }
                         if let activeGptk {
                             Text(activeGptk.lastPathComponent).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
@@ -743,7 +741,7 @@ struct SetupGuide: View {
                     row("Xcode Command Line Tools", core.tools)
                     if !core.tools { command("xcode-select --install") }
                     row("Homebrew", core.brew)
-                    if !core.brew { Link("Install Homebrew, then check again ↗", destination: URL(string: "https://brew.sh/")!) }
+                    if !core.brew { LauncherExternalLink(title: "Install Homebrew, then check again ↗", destination: URL(string: "https://brew.sh/")!) }
                     if let gb = core.freeGB { row("\(gb) GB available on this disk (20 GB needed)", space) }
                     Divider()
                     row("Shaders: Direct-AIR 2.7 (built-in, no Metal Shader Converter needed)", true)
@@ -790,7 +788,7 @@ struct SetupGuide: View {
                             Text("Optional: Apple Game Porting Toolkit 4.0 beta 4+ .dmg enables Apple CrossArchitecture.framework (faster than FEX). Without it, setup installs FEX-darwin and you can upgrade anytime.")
                                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             HStack {
-                                Link("Download GPTK 4 from Apple ↗", destination: URL(string: "https://developer.apple.com/download/all/?q=game%20porting%20toolkit")!)
+                                LauncherExternalLink(title: "Download GPTK 4 from Apple ↗", destination: URL(string: "https://developer.apple.com/download/all/?q=game%20porting%20toolkit")!)
                                 Button("Choose .dmg…") { s.choose("arm64dmg") }
                             }
                         }
@@ -1003,7 +1001,7 @@ struct SetupGuide: View {
                 HStack(spacing: 10) {
                     Button("Choose Hayt folder…") { s.locateHaytFolder() }
                         .buttonStyle(.borderedProminent)
-                    Link("Get Hayt on GitHub ↗", destination: URL(string: "https://github.com/dartersfloss/hayt")!)
+                    LauncherExternalLink(title: "Get Hayt on GitHub ↗", destination: URL(string: "https://github.com/dartersfloss/hayt")!)
                     Spacer()
                     checkAgainButton
                 }
@@ -1038,7 +1036,7 @@ struct SetupGuide: View {
                         row("Xcode Command Line Tools", core.tools)
                         if !core.tools { command("xcode-select --install") }
                         row("Homebrew", core.brew)
-                        if !core.brew { Link("Install Homebrew, then check again ↗", destination: URL(string: "https://brew.sh/")!) }
+                        if !core.brew { LauncherExternalLink(title: "Install Homebrew, then check again ↗", destination: URL(string: "https://brew.sh/")!) }
                         let alreadyBuilt = isMast ? s.mastReady : fm.isExecutableFile(atPath: root.appendingPathComponent("target/wine-arm64/bin/wine").path)
                         let space = (core.freeGB ?? needGB) >= needGB || alreadyBuilt
                         if let gb = core.freeGB { row("\(gb) GB available on this disk", space) }
