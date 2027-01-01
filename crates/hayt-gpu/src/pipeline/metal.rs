@@ -1463,6 +1463,16 @@ impl MetalPipeline {
         };
         #[cfg(not(feature = "diagnostics"))]
         let _ = (use_glass_frag, frag_used);
+        let structure_slots = hayt_shader::emit::queries::SLOT_STRUCTURE
+            ..hayt_shader::emit::queries::SLOT_STRUCTURE + hayt_shader::emit::queries::STRUCTURES;
+        let heap_ray_queries = stages.iter().any(|(s, _)| {
+            s.translated().is_some_and(|t| t.host.heap && t.host.uses_ray_queries())
+        });
+        let heap_only_rtas = heap_ray_queries
+            && !stages.iter().any(|(s, _)| {
+                s.translated()
+                    .is_some_and(|t| t.host.root_srvs.iter().any(|r| structure_slots.contains(r)))
+            });
         Some(count_made(kind, MetalPipeline {
             compute: false,
             mesh: is_mesh,
@@ -1488,8 +1498,8 @@ impl MetalPipeline {
             hair_share,
             overlay_src: std::sync::Mutex::new(overlay_src),
             overlay: Default::default(),
-            heap_ray_queries: false,
-            heap_only_rtas: false,
+            heap_ray_queries,
+            heap_only_rtas,
         }))
     }
 }
@@ -1676,6 +1686,11 @@ impl PullPipeline {
         };
         #[cfg(not(windows))]
         let compute_samplers = 0;
+        let structure_slots = hayt_shader::emit::queries::SLOT_STRUCTURE
+            ..hayt_shader::emit::queries::SLOT_STRUCTURE + hayt_shader::emit::queries::STRUCTURES;
+        let heap_ray_queries = cs_tr.host.heap && cs_tr.host.uses_ray_queries();
+        let heap_only_rtas = heap_ray_queries
+            && !cs_tr.host.root_srvs.iter().any(|r| structure_slots.contains(r));
         let compute = MetalPipeline {
             compute: true,
             mesh: false,
@@ -1701,8 +1716,8 @@ impl PullPipeline {
             hair_share: None,
             overlay_src: Default::default(),
             overlay: Default::default(),
-            heap_ray_queries: false,
-            heap_only_rtas: false,
+            heap_ray_queries,
+            heap_only_rtas,
         };
         let frag_dxil_cow = frag_shader.as_ref().and_then(|s| s.dxil());
         let frag_hair = match &frag_shader {
