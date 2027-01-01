@@ -1483,7 +1483,8 @@ struct Launcher: View {
                                 TelemetryChip(text: BenchmarkReport.formatDuration(report.sessionDurationSeconds), icon: "clock")
                                 if report.telemetry.peakProcessTreeBytes > 0 {
                                     let gb = Double(report.telemetry.peakProcessTreeBytes) / 1_073_741_824.0
-                                    TelemetryChip(text: String(format: "Peak RAM %.2f GB", gb), icon: "memorychip")
+                                    TelemetryChip(text: String(format: "Peak RAM (CPU+GPU) %.2f GB", gb), icon: "memorychip")
+                                        .help("Peak total Hayt process RAM (guest CPU memory + Metal GPU + runtime combined) — normally higher than the GPU-only memory estimate.")
                                 }
                                 TelemetryChip(
                                     text: "Thermal \(TelemetrySnapshot.thermalLabel(report.telemetry.peakThermalLevel))",
@@ -1949,7 +1950,8 @@ struct StorageCleanupPanel: View {
                         if let fps = live.latestFPS {
                             TelemetryChip(text: String(format: "%.1f FPS", fps), icon: "speedometer", tint: ibad)
                         }
-                        TelemetryChip(text: String(format: "Peak RAM %.2f GB", live.peakRAMGB), icon: "memorychip")
+                        TelemetryChip(text: String(format: "Process RAM %.2f GB", live.peakRAMGB), icon: "memorychip")
+                            .help("Peak total Hayt process RAM (guest CPU memory + Metal GPU + runtime combined) — normally higher than the GPU-only memory estimate.")
                         TelemetryChip(text: live.thermalLabel, icon: "thermometer.medium")
                         TelemetryChip(text: "GPU errors: \(live.gpuErrors)", tint: live.gpuErrors == 0 ? ibad : .red)
                         Spacer()
@@ -2011,7 +2013,8 @@ struct StorageCleanupPanel: View {
                             TelemetryChip(text: BenchmarkReport.formatDuration(report.sessionDurationSeconds), icon: "clock")
                             if report.telemetry.peakProcessTreeBytes > 0 {
                                 let gb = Double(report.telemetry.peakProcessTreeBytes) / 1_073_741_824.0
-                                TelemetryChip(text: String(format: "Peak RAM %.2f GB", gb), icon: "memorychip")
+                                TelemetryChip(text: String(format: "Peak RAM (CPU+GPU) %.2f GB", gb), icon: "memorychip")
+                                    .help("Peak total Hayt process RAM (guest CPU memory + Metal GPU + runtime combined) — normally higher than the GPU-only memory estimate.")
                             }
                             TelemetryChip(text: "Thermal \(report.telemetry.peakThermalLevel) (\(TelemetrySnapshot.thermalLabel(report.telemetry.peakThermalLevel)))", icon: "thermometer.medium")
                             TelemetryChip(text: "GPU errors: \(report.gpuErrorsMax)", tint: report.gpuErrorsMax == 0 ? ibad : .red)

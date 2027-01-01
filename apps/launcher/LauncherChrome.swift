@@ -406,7 +406,8 @@ struct MemoryFitCard: View {
                         }
                         Spacer()
                         if let lastPeakRAMGB, lastPeakRAMGB > 0 {
-                            TelemetryChip(text: String(format: "Last peak: %.1f GB", lastPeakRAMGB), icon: "memorychip")
+                            TelemetryChip(text: String(format: "Last peak (CPU+GPU): %.1f GB", lastPeakRAMGB), icon: "memorychip")
+                                .help("Peak total Hayt process RAM (guest CPU memory + Metal GPU + runtime) from your last session — normally higher than the GPU-only estimate above.")
                         }
                         if !compact {
                             TelemetryChip(text: "Apple \(config.host.gpu_family)", tint: ibad)
@@ -478,7 +479,7 @@ struct MemoryFitCard: View {
                                         .foregroundStyle(spiceGlow)
                                 }
                             }
-                            Text("Estimate covers GPU/title memory against your Mac’s GPU limit. Activity Monitor’s total Memory Used also includes macOS, host/runtime overhead, and other open apps.")
+                            Text("Estimate covers Metal GPU memory against your Mac’s GPU limit. Live Process RAM and Last peak (CPU+GPU) track total Hayt process memory (guest CPU RAM + Metal GPU + runtime), and Activity Monitor also includes macOS and other open apps.")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -629,7 +630,8 @@ struct HeaderMemoryBar: View {
                     }
                     Spacer(minLength: 4)
                     if let lastPeakRAMGB, lastPeakRAMGB > 0 {
-                        TelemetryChip(text: String(format: "Last peak: %.1f GB", lastPeakRAMGB), icon: "memorychip")
+                        TelemetryChip(text: String(format: "Last peak (CPU+GPU): %.1f GB", lastPeakRAMGB), icon: "memorychip")
+                            .help("Peak total Hayt process RAM (guest CPU memory + Metal GPU + runtime) from your last session — normally higher than the GPU-only estimate above.")
                     }
                 }
             }
