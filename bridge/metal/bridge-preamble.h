@@ -109,6 +109,7 @@ static id<MTLFence> fence;
 // HAYT_METALFX_FG: MetalFX frame interpolation is on and this Mac has it.
 static int mfx_fg_enabled;
 static int mfx_redstone_enabled;
+static int mfx_redstone_ok;
 // Immutable after device setup. Pipeline creation can run on worker threads.
 static BOOL fg_project_enabled;
 static BOOL fg_ui_split_enabled;
