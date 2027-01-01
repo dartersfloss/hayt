@@ -46,6 +46,13 @@ int main(int argc, char **argv) {
     assert(bars_hide_app_wide(1, 1, 0, 1) == 1);
     assert(bars_hide_app_wide(1, 2, 0, 1) == 0);
     assert(bars_hide_app_wide(1, 2, 0, 0) == 1);
+    assert(bars_raise_window_for_mast(1, 2, 0, 1, 0, 1) == 0);
+    assert(bars_raise_window_for_mast(1, 2, 0, 1, 1, 0) == 0);
+    assert(bars_raise_window_for_mast(1, 1, 0, 1, 1, 1) == 0);
+    assert(bars_raise_window_for_mast(1, 2, 0, 1, 1, 1) == 1);
+    assert(bars_raise_window_for_mast(1, 2, 0, 0, 1, 1) == 0);
+    assert(bars_raise_window_for_mast(1, 2, 1, 1, 1, 1) == 0);
+    assert(bars_raise_window_for_mast(0, 2, 0, 1, 1, 1) == 0);
 
     void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!lib) {
