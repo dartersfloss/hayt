@@ -3067,6 +3067,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 };
                 MTLSize groups = MTLSizeMake((NSUInteger)o[4], (NSUInteger)o[5], (NSUInteger)o[6]);
                 MTLSize threads = tgs[o[0]];
+                // Use 8x8 (two full 32-wide SIMDs) for the 160x90 ambient_gather pass to avoid
+                // half-SIMD 8x2 groups and improve L1 locality on `cells` and `depth`.
+                if (o[0] == 3 && o[4] == 20 && o[5] == 45 && o[6] == 1 && ap.maxTotalThreadsPerThreadgroup >= 64) {
+                    threads = MTLSizeMake(8, 8, 1);
+                    groups = MTLSizeMake(20, 12, 1);
+                }
                 if (use_depth && cached_raise_threads.width) {
                     threads = cached_raise_threads;
                     groups.width = (groups.width * 8 + threads.width - 1) / threads.width;
