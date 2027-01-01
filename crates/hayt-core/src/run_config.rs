@@ -295,7 +295,8 @@ impl HostCaps {
                 if detect_mast_usable(repo_root) {
                     WineRuntime::Arm64Mast
                 } else if let Some(wine_dir) = detect_arm64_wine_dir(repo_root)
-                    && !wine_has_crossarch(&wine_dir)
+                    && (!wine_has_crossarch(&wine_dir)
+                        || !wine_loader_supports_crossarch(&wine_dir))
                 {
                     WineRuntime::Arm64Fex
                 } else {
@@ -707,6 +708,65 @@ fn wine_has_crossarch(wine_dir: &Path) -> bool {
     wine_dir.join("lib/external/CrossArchitecture.framework").is_dir()
         && wine_dir.join("lib/wine/aarch64-unix/libcrossarchitecture.so").is_file()
         && wine_dir.join("lib/wine/aarch64-windows/libcrossarchitecture.dll").is_file()
+}
+
+/// Parses the major macOS SDK version from `otool -arch arm64 -l` output for a `wine.app` loader.
+/// Returns `None` if no `LC_BUILD_VERSION` or `LC_VERSION_MIN_MACOSX` `sdk` entry is found.
+pub fn parse_loader_sdk_major(otool_output: &str) -> Option<u32> {
+    let mut in_ver = false;
+    for line in otool_output.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else { continue };
+        let second = parts.next();
+        if first == "Load" && second == Some("command") {
+            in_ver = false;
+        } else if first == "cmd"
+            && matches!(second, Some("LC_BUILD_VERSION" | "LC_VERSION_MIN_MACOSX"))
+        {
+            in_ver = true;
+        } else if in_ver
+            && first == "sdk"
+            && let Some(ver) = second
+        {
+            let major_str = ver.split('.').next().unwrap_or(ver);
+            return major_str.parse::<u32>().ok().filter(|&m| m > 0);
+        }
+    }
+    None
+}
+
+/// Returns the major macOS SDK version that `<wine_dir>/lib/wine/aarch64-unix/wine.app` was linked
+/// against, or `None` when unavailable (e.g. non-macOS hosts or non-Mach-O test stubs).
+pub fn wine_loader_sdk_major(wine_dir: &Path) -> Option<u32> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = wine_dir;
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let bin = wine_dir.join("lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine");
+        if !bin.is_file() {
+            return None;
+        }
+        let out = std::process::Command::new("otool")
+            .args(["-arch", "arm64", "-l"])
+            .arg(&bin)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        parse_loader_sdk_major(&text)
+    }
+}
+
+/// Whether the installed ARM64 `wine.app` loader supports Apple `CrossArchitecture.framework`.
+/// Apple's `libcrossarchitecture.so` calls `os_set_custom_x18_abi_enabled` directly, which traps
+/// under loaders linked against a macOS SDK older than 13.0. Unknown/non-Mach-O loaders return `true`.
+pub fn wine_loader_supports_crossarch(wine_dir: &Path) -> bool {
+    wine_loader_sdk_major(wine_dir).is_none_or(|major| major >= 13)
 }
 
 fn is_fsr4_v53_dir(dir: &Path) -> bool {
@@ -2431,6 +2491,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METALFX_FG_SPACING", "1", ValueSource::HardwarePolicy("apple10-fg"));
         set(&mut entries, "HAYT_METAL_PRESENT_FILTER", "metalfx", ValueSource::HardwarePolicy("apple10-present"));
         set(&mut entries, "HAYT_METALFX_FG_SETTLE", "1", ValueSource::HardwarePolicy("apple10-settle"));
+        set(&mut entries, "HAYT_METALFX_FG_FLOW_DIV", "4", ValueSource::HardwarePolicy("apple10-settle"));
         set(&mut entries, "HAYT_MTL4_CLAMP_BARRIER", "1", ValueSource::HardwarePolicy("apple10-clamp-barrier"));
         set(&mut entries, "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "3", ValueSource::HardwarePolicy("apple10-direct-indirect"));
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple10-native-lod-bias"));
@@ -2589,7 +2650,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             };
             set(&mut entries, "HAYT_CONSOLE", "series-x", ValueSource::HardwarePolicy(rule));
             set(&mut entries, "HAYT_OUTPUT", "1920x1080", ValueSource::HardwarePolicy(rule));
-            set(&mut entries, "HAYT_VIRTUAL_4K_UI", "0", ValueSource::HardwarePolicy(rule));
+            set(&mut entries, "HAYT_VIRTUAL_4K_UI", "1", ValueSource::HardwarePolicy(rule));
             set(&mut entries, "HAYT_RAYS", "1", ValueSource::HardwarePolicy(rule));
             set(&mut entries, "HAYT_CROWD_DENSITY", "0.5", ValueSource::HardwarePolicy(rule));
             set(&mut entries, "HAYT_TRAFFIC_DENSITY", "0.5", ValueSource::HardwarePolicy(rule));
@@ -2843,6 +2904,32 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             );
         }
     }
+    // Series X lays out its HUD and pause map for 3840x2160; enable Virtual-4K UI
+    // automatically at non-4K outputs unless a profile, workaround, or explicit env
+    // chose otherwise (and disable it when output is 3840x2160 or unset/native 4K).
+    let is_series_x = entries
+        .get("HAYT_CONSOLE")
+        .is_some_and(|e| e.value.trim().eq_ignore_ascii_case("series-x"));
+    if is_series_x
+        && entries.get("HAYT_VIRTUAL_4K_UI").is_none_or(|e| {
+            matches!(e.source, ValueSource::CompiledDefault | ValueSource::HardwarePolicy(_))
+        })
+    {
+        let out_val = entries.get("HAYT_OUTPUT").map(|e| e.value.trim()).unwrap_or("");
+        let want = if !out_val.is_empty() && !out_val.eq_ignore_ascii_case("3840x2160") {
+            "1"
+        } else {
+            "0"
+        };
+        if entries.get("HAYT_VIRTUAL_4K_UI").map(|e| e.value.trim()) != Some(want) {
+            set(
+                &mut entries,
+                "HAYT_VIRTUAL_4K_UI",
+                want,
+                ValueSource::HardwarePolicy("series-x-virtual-4k-ui"),
+            );
+        }
+    }
     if is_series_s
         && not_explicit(&entries, "HAYT_SERIES_S_POOLS")
         && entries.get("HAYT_SERIES_S_POOLS").is_none_or(|e| {
@@ -3086,6 +3173,29 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         );
     }
 
+    // Apple 7-8 (M1/M2) under `16gb-safe`: drop the finest mip level on plain sampled
+    // 2D textures >= 1024 px (`HAYT_METAL_MIP_COPY_WHOLE=1` keeps copied textures whole).
+    // Respects explicit user overrides (`HAYT_METAL_TEX_MIP_DROP=0`) and leaves `default`
+    // and Apple 9+ profiles untouched.
+    if profile_name == "16gb-safe"
+        && h.gpu_family <= 8
+        && entries.get("HAYT_METAL_TEX_MIP_DROP").is_none_or(|e| {
+            matches!(
+                e.source,
+                ValueSource::CompiledDefault
+                    | ValueSource::HardwarePolicy(_)
+                    | ValueSource::Profile(_)
+            )
+        })
+    {
+        set(
+            &mut entries,
+            "HAYT_METAL_TEX_MIP_DROP",
+            "1",
+            ValueSource::HardwarePolicy("apple7-8-16gb-safe-mip-drop"),
+        );
+    }
+
     // 6. Coded Safety Fallbacks (never silent!)
     // macOS 26 startup divide-by-zero crash (#484): force HAYT_METAL_MTL4_COMPILER=0
     if h.macos_major == 26
@@ -3189,14 +3299,22 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
 
     // Normalize HAYT_FPS_CAP (player-facing target FPS cap) and coordinate frame generation automatically
     // so users never have to compute native-vs-generated frame-rate math by hand.
+    // `uncapped` lifts the title's own 30 FPS default limit up to 240 FPS while keeping physics/driving speed
+    // normal; `0` / `off` / `default` leaves the title's own limit (or a hardware policy limit) untouched.
     let mut normalized_fps_cap: u32 = 0;
+    let mut uncapped_fps = false;
     if let Some(raw_cap) = entries.get("HAYT_FPS_CAP").map(|e| e.value.clone()) {
         let trimmed = raw_cap.trim();
         let lower = trimmed.to_ascii_lowercase();
         let src = entries["HAYT_FPS_CAP"].source.clone();
-        if matches!(lower.as_str(), "" | "0" | "off" | "uncapped" | "none" | "false") {
+        if matches!(lower.as_str(), "" | "0" | "off" | "none" | "false" | "default") {
             if raw_cap != "0" {
                 set(&mut entries, "HAYT_FPS_CAP", "0", src);
+            }
+        } else if lower == "uncapped" {
+            uncapped_fps = true;
+            if raw_cap != "uncapped" {
+                set(&mut entries, "HAYT_FPS_CAP", "uncapped", src);
             }
         } else if let Ok(v) = trimmed.parse::<u32>()
             && (10..=240).contains(&v)
@@ -3217,13 +3335,33 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                 severity: DiagnosticSeverity::Warning,
                 key: "HAYT_FPS_CAP".to_owned(),
                 message: format!(
-                    "invalid HAYT_FPS_CAP '{trimmed}' (expected 10..=240 or 0/off); fell back to 0"
+                    "invalid HAYT_FPS_CAP '{trimmed}' (expected 10..=240, uncapped, or 0/off); fell back to 0"
                 ),
             });
         }
     }
 
-    if normalized_fps_cap > 0 {
+    if uncapped_fps {
+        let explicit_frame_rate = entries.get("HAYT_FRAME_RATE").is_some_and(|e| {
+            matches!(e.source, ValueSource::ExplicitEnv)
+                && !e.value.trim().is_empty()
+                && e.value.trim() != "0"
+        });
+        if explicit_frame_rate {
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                key: "HAYT_FPS_CAP".to_owned(),
+                message: "explicit HAYT_FRAME_RATE takes precedence over HAYT_FPS_CAP".to_owned(),
+            });
+        } else {
+            set(
+                &mut entries,
+                "HAYT_FRAME_RATE",
+                "240",
+                ValueSource::HardwarePolicy("fps-cap-uncapped"),
+            );
+        }
+    } else if normalized_fps_cap > 0 {
         let explicit_frame_rate = entries.get("HAYT_FRAME_RATE").is_some_and(|e| {
             matches!(e.source, ValueSource::ExplicitEnv)
                 && !e.value.trim().is_empty()
@@ -5208,7 +5346,7 @@ mod tests {
         let m5_pro_24 = run_for(10, 24, ChipTier::Pro, false);
         assert_eq!(m5_pro_24.get("HAYT_CONSOLE"), "series-x");
         assert_eq!(m5_pro_24.get("HAYT_OUTPUT"), "1920x1080");
-        assert_eq!(m5_pro_24.get("HAYT_VIRTUAL_4K_UI"), "0");
+        assert_eq!(m5_pro_24.get("HAYT_VIRTUAL_4K_UI"), "1");
         assert_eq!(m5_pro_24.get("HAYT_RAYS"), "1");
         assert_eq!(m5_pro_24.get("HAYT_CROWD_DENSITY"), "0.5");
         assert_eq!(m5_pro_24.get("HAYT_TRAFFIC_DENSITY"), "0.5");
@@ -5292,6 +5430,98 @@ mod tests {
         assert_eq!(downgraded.get("HAYT_OUTPUT"), "1920x1080");
         assert_eq!(downgraded.get("HAYT_VIRTUAL_4K_UI"), "0");
         assert_eq!(downgraded.get("HAYT_SERIES_S_POOLS"), "fit");
+    }
+
+    #[test]
+    fn series_x_non_4k_auto_enables_virtual_4k_ui_and_respects_overrides() {
+        let default_pf = ProfileFile {
+            name: "default".to_owned(),
+            ..Default::default()
+        };
+        let a9_max_24 = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                ram_gb: 24,
+                chip_tier: ChipTier::Max,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                fanless: false,
+                ..HostCaps::default()
+            },
+            profile_file: Some(default_pf.clone()),
+            ..Default::default()
+        });
+        assert_eq!(a9_max_24.get("HAYT_CONSOLE"), "series-x");
+        assert_eq!(a9_max_24.get("HAYT_OUTPUT"), "1920x1080");
+        assert_eq!(a9_max_24.get("HAYT_VIRTUAL_4K_UI"), "1");
+
+        // Custom Series X non-4K profile omitting virtual_4k_ui auto-enables it.
+        let custom_pf = ProfileFile {
+            name: "custom-sx-1080p".to_owned(),
+            intent: UserIntentProfile {
+                console: Some("series-x".to_owned()),
+                output: Some("1920x1080".to_owned()),
+                virtual_4k_ui: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let custom_resolved = resolve(&ResolveInput {
+            host: a9_max_24.host.clone(),
+            profile_file: Some(custom_pf),
+            ..Default::default()
+        });
+        assert_eq!(custom_resolved.get("HAYT_VIRTUAL_4K_UI"), "1");
+
+        // Explicit profile virtual_4k_ui = false keeps it off.
+        let custom_off_pf = ProfileFile {
+            name: "custom-sx-1080p-off".to_owned(),
+            intent: UserIntentProfile {
+                console: Some("series-x".to_owned()),
+                output: Some("1920x1080".to_owned()),
+                virtual_4k_ui: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let custom_off = resolve(&ResolveInput {
+            host: a9_max_24.host.clone(),
+            profile_file: Some(custom_off_pf),
+            ..Default::default()
+        });
+        assert_eq!(custom_off.get("HAYT_VIRTUAL_4K_UI"), "0");
+
+        // Explicit env HAYT_VIRTUAL_4K_UI=0 keeps it off.
+        let mut off_env = BTreeMap::new();
+        off_env.insert("HAYT_VIRTUAL_4K_UI".to_owned(), "0".to_owned());
+        let env_off = resolve(&ResolveInput {
+            host: a9_max_24.host.clone(),
+            profile_file: Some(default_pf.clone()),
+            explicit_env: off_env,
+            ..Default::default()
+        });
+        assert_eq!(env_off.get("HAYT_VIRTUAL_4K_UI"), "0");
+
+        // Default on 64 GB M4 Max overridden to 3840x2160 turns Virtual-4K UI off.
+        let mut out_4k_env = BTreeMap::new();
+        out_4k_env.insert("HAYT_OUTPUT".to_owned(), "3840x2160".to_owned());
+        let out_4k = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                ram_gb: 64,
+                chip_tier: ChipTier::Max,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                fanless: false,
+                ..HostCaps::default()
+            },
+            profile_file: Some(default_pf),
+            explicit_env: out_4k_env,
+            ..Default::default()
+        });
+        assert_eq!(out_4k.get("HAYT_CONSOLE"), "series-x");
+        assert_eq!(out_4k.get("HAYT_OUTPUT"), "3840x2160");
+        assert_eq!(out_4k.get("HAYT_VIRTUAL_4K_UI"), "0");
     }
 
     #[test]
@@ -5563,6 +5793,81 @@ mod tests {
         });
         assert_eq!(a7_explicit.get("HAYT_WIRE_OVERLAY"), "1");
 
+        // Apple 10+ gets HAYT_METALFX_FG_FLOW_DIV=4 matching Apple 9.
+        let m5_def = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 10,
+                ram_gb: 16,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                ..HostCaps::default()
+            },
+            profile_file: Some(default_pf.clone()),
+            ..Default::default()
+        });
+        assert_eq!(m5_def.get("HAYT_METALFX_FG_FLOW_DIV"), "4");
+
+        // Apple 7-8 `16gb-safe` enables HAYT_METAL_TEX_MIP_DROP=1 by default, leaving `default`,
+        // Apple 9+, and explicit `HAYT_METAL_TEX_MIP_DROP=0` overrides untouched.
+        let safe16_pf: ProfileFile = toml::from_str(include_str!("../../../profiles/16gb-safe.toml"))
+            .expect("profiles/16gb-safe.toml must parse cleanly");
+        for gpu_family in [7u32, 8] {
+            let safe = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb: 16,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(safe16_pf.clone()),
+                ..Default::default()
+            });
+            assert_eq!(safe.get("HAYT_METAL_TEX_MIP_DROP"), "1");
+
+            let def = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb: 16,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(default_pf.clone()),
+                ..Default::default()
+            });
+            assert_eq!(def.get("HAYT_METAL_TEX_MIP_DROP"), "");
+        }
+        let mut mip_off = BTreeMap::new();
+        mip_off.insert("HAYT_METAL_TEX_MIP_DROP".to_owned(), "0".to_owned());
+        let safe_override = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 7,
+                ram_gb: 16,
+                macos_major: 27,
+                runtime: WineRuntime::Arm64Mast,
+                ..HostCaps::default()
+            },
+            profile_file: Some(safe16_pf.clone()),
+            explicit_env: mip_off,
+            ..Default::default()
+        });
+        assert_eq!(safe_override.get("HAYT_METAL_TEX_MIP_DROP"), "0");
+        for gpu_family in [9u32, 10] {
+            let safe_modern = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb: 16,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    ..HostCaps::default()
+                },
+                profile_file: Some(safe16_pf.clone()),
+                ..Default::default()
+            });
+            assert_eq!(safe_modern.get("HAYT_METAL_TEX_MIP_DROP"), "");
+        }
+
         // Apple 9-10 keep profile wire overlay enabled unchanged.
         for gpu_family in [9u32, 10] {
             for pf in [&default_pf, &sx_pf] {
@@ -5757,6 +6062,87 @@ mod tests {
             assert_eq!(r_bad.get("HAYT_FPS_CAP"), "0", "bad_val={bad_val:?}");
             assert!(matches!(r_bad.entries["HAYT_FPS_CAP"].source, ValueSource::Fallback(_)));
         }
+
+        // `uncapped` lifts the title's own 30 FPS limit to 240 while preserving FG settings.
+        let mut env_uncap = BTreeMap::new();
+        env_uncap.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        env_uncap.insert("HAYT_FG_MULTIPLIER".to_owned(), "3".to_owned());
+        env_uncap.insert("HAYT_REDSTONE_NEURAL".to_owned(), "worker".to_owned());
+        env_uncap.insert("HAYT_FPS_CAP".to_owned(), "uncapped".to_owned());
+        let r_uncap = resolve(&ResolveInput { host: host.clone(), explicit_env: env_uncap, ..Default::default() });
+        assert_eq!(r_uncap.get("HAYT_FPS_CAP"), "uncapped");
+        assert_eq!(r_uncap.get("HAYT_FRAME_RATE"), "240");
+        assert_eq!(r_uncap.get("HAYT_METALFX_FG"), "redstone");
+        assert_eq!(r_uncap.get("HAYT_FG_MULTIPLIER"), "3");
+        assert_eq!(r_uncap.get("HAYT_REDSTONE_NEURAL"), "3");
+
+        // `off`, `default`, and `0` keep the title's own limit (HAYT_FRAME_RATE=0).
+        for keep_val in ["off", "default", "0"] {
+            let mut env_keep = BTreeMap::new();
+            env_keep.insert("HAYT_FPS_CAP".to_owned(), keep_val.to_owned());
+            let r_keep = resolve(&ResolveInput { host: host.clone(), explicit_env: env_keep, ..Default::default() });
+            assert_eq!(r_keep.get("HAYT_FPS_CAP"), "0", "keep_val={keep_val:?}");
+            assert_eq!(r_keep.get("HAYT_FRAME_RATE"), "0", "keep_val={keep_val:?}");
+        }
+
+        // Explicit HAYT_FRAME_RATE takes precedence over HAYT_FPS_CAP=uncapped.
+        let mut env_uncap_exp = BTreeMap::new();
+        env_uncap_exp.insert("HAYT_FPS_CAP".to_owned(), "uncapped".to_owned());
+        env_uncap_exp.insert("HAYT_FRAME_RATE".to_owned(), "60".to_owned());
+        let r_uncap_exp = resolve(&ResolveInput { host: host.clone(), explicit_env: env_uncap_exp, ..Default::default() });
+        assert_eq!(r_uncap_exp.get("HAYT_FRAME_RATE"), "60");
+        assert!(r_uncap_exp.diagnostics.iter().any(|d| d.key == "HAYT_FPS_CAP"));
+
+        // `uncapped` overrides a fanless Air's HardwarePolicy HAYT_FRAME_RATE=20.
+        let air_host = HostCaps {
+            gpu_family: 10,
+            ram_gb: 16,
+            macos_major: 27,
+            fanless: true,
+            chip_tier: ChipTier::Base,
+            ..HostCaps::default()
+        };
+        let mut air_uncap = BTreeMap::new();
+        air_uncap.insert("HAYT_FPS_CAP".to_owned(), "uncapped".to_owned());
+        let r_air = resolve(&ResolveInput { host: air_host, explicit_env: air_uncap, ..Default::default() });
+        assert_eq!(r_air.get("HAYT_FRAME_RATE"), "240");
+    }
+
+    #[test]
+    fn parse_loader_sdk_major_handles_macho_headers() {
+        let legacy = "\
+Load command 10
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 12.0
+      sdk 12.3
+Load command 11
+";
+        assert_eq!(parse_loader_sdk_major(legacy), Some(12));
+
+        let modern = "\
+Load command 11
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 27.2
+      sdk 27.2
+Load command 12
+";
+        assert_eq!(parse_loader_sdk_major(modern), Some(27));
+
+        let old_cmd = "\
+Load command 9
+      cmd LC_VERSION_MIN_MACOSX
+  cmdsize 16
+  version 12.0
+      sdk 12.0
+Load command 10
+";
+        assert_eq!(parse_loader_sdk_major(old_cmd), Some(12));
+        assert_eq!(parse_loader_sdk_major(""), None);
+        assert_eq!(parse_loader_sdk_major("is not an object file\n"), None);
     }
 
     #[test]

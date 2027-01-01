@@ -20,6 +20,7 @@ struct InstallState: Equatable, Sendable {
     let mastNeedsUpgrade: Bool
     let arm64Installed: Bool
     let arm64CrossArch: Bool
+    let arm64LegacyLoader: Bool
     let hasArm64MetalSo: Bool
     let fsrInstalled: Bool
     let fsrNeedsUpdate: Bool
@@ -43,6 +44,7 @@ struct InstallState: Equatable, Sendable {
         let mastNeedsUpgrade = mastInstalled && Settings.mastNeedsUpgrade(root: root)
         let arm64Installed = Settings.arm64Installed(root: root)
         let arm64CrossArch = Settings.arm64CrossArchInstalled(root: root)
+        let arm64LegacyLoader = Settings.arm64CrossArchBlockedByLegacyLoader(root: root)
         let hasArm64MetalSo = fm.fileExists(atPath: root.appendingPathComponent("target/metal-arm64/aarch64-unix/hayt_metal.so").path)
         let fsrInstalled = Settings.fsrInstalled(root: root)
         let fsrNeedsUpdate = fsrInstalled ? false : Settings.fsrNeedsUpdate(root: root)
@@ -51,7 +53,7 @@ struct InstallState: Equatable, Sendable {
         let inApplications = Settings.isLinkedInApplications(root: root)
         let preferredTranslator: String = {
             if mastExternalBridgesOK { return "mast" }
-            if arm64Installed { return arm64CrossArch ? "crossarch" : "fex" }
+            if arm64Installed { return (arm64CrossArch && !arm64LegacyLoader) ? "crossarch" : "fex" }
             return "mast"
         }()
         return InstallState(
@@ -64,6 +66,7 @@ struct InstallState: Equatable, Sendable {
             mastNeedsUpgrade: mastNeedsUpgrade,
             arm64Installed: arm64Installed,
             arm64CrossArch: arm64CrossArch,
+            arm64LegacyLoader: arm64LegacyLoader,
             hasArm64MetalSo: hasArm64MetalSo,
             fsrInstalled: fsrInstalled,
             fsrNeedsUpdate: fsrNeedsUpdate,
@@ -322,7 +325,10 @@ final class Session: ObservableObject {
     @Published var benchmarkModeActive = false
     @Published var liveBenchmark: LiveBenchmarkStatus?
     @Published var benchmarkReport: BenchmarkReportParseResult?
+    @Published var matchedBaseline: BaselineSnapshot?
     @Published var benchmarkReportDismissed = false
+    private var baselineComparisonActive = false
+    private var pendingExperimentReport: BenchmarkReport?
     @Published var lastDiagnosis: DiagnosisReportDTO?
     @Published var lastSessionExitCode: Int? = nil
     @Published var diagnosisDismissed = false
@@ -331,6 +337,10 @@ final class Session: ObservableObject {
     @Published var lastTroubleshootCandidate: TroubleshootCandidateDTO?
     @Published var lastSnapStatus: String?
     @Published var cacheResetNotice: String?
+    @Published var storageCleanup: StorageCleanupReport?
+    @Published var scanningStorage = false
+    @Published var cleaningStorage = false
+    @Published var storageNotice: String?
     @Published var launchPhase: LaunchPhase = .starting
     @Published var launchElapsedText = ""
     private var launchStartedAt: Date?
@@ -573,6 +583,49 @@ final class Session: ObservableObject {
         }
     }
 
+    func refreshStorageCleanup() {
+        guard !scanningStorage, !cleaningStorage else { return }
+        scanningStorage = true
+        let repoRoot = root
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let report = Settings.probeStorageCleanup(root: repoRoot)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.storageCleanup = report
+                self.scanningStorage = false
+            }
+        }
+    }
+
+    func cleanStorage(includeWineRuntime: Bool) {
+        guard !running, !cleaningStorage else { return }
+        cleaningStorage = true
+        storageNotice = nil
+        let repoRoot = root
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Settings.runStorageCleanup(root: repoRoot, includeWineRuntime: includeWineRuntime)
+            let updatedState = InstallState.probe(root: repoRoot)
+            let updatedReport = Settings.probeStorageCleanup(root: repoRoot) ?? result.report
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.cleaningStorage = false
+                self.installState = updatedState
+                self.storageCleanup = updatedReport
+                if result.ok {
+                    if includeWineRuntime && !updatedState.arm64Installed,
+                       let currentRuntime = self.settings.values[wineRuntime.id],
+                       currentRuntime == "arm64-fex" || currentRuntime == "arm64-crossarch" {
+                        self.settings.values[wineRuntime.id] = nil
+                    }
+                    self.storageNotice = result.message
+                    self.refreshEffectiveConfig(immediate: true)
+                } else {
+                    self.error = result.message
+                }
+            }
+        }
+    }
+
     var showsMetalWatchCallout: Bool {
         !needsSetup && !running && !settingUp && !settings.exe.isEmpty
             && !showsMetalWatchPostSessionBanner
@@ -734,6 +787,7 @@ final class Session: ObservableObject {
     var mastReady: Bool { installState.mastReady && !installState.mastNeedsUpgrade }
     var arm64Installed: Bool { installState.arm64Installed }
     var arm64CrossArch: Bool { installState.arm64CrossArch }
+    var arm64LegacyLoader: Bool { installState.arm64LegacyLoader }
 
     var needsSetup: Bool { checks.contains { !$0.1 } }
 
@@ -1140,6 +1194,30 @@ final class Session: ObservableObject {
         start(benchmarkMode: true)
     }
 
+    func startBaselineComparison() {
+        guard !running else { return }
+        if let issue = settings.problem(root: root) { error = issue; return }
+        if needsSetup { error = "Missing components. See System for setup instructions."; return }
+        if mastUpgradeBlocksPlay {
+            error = "Mast \(Settings.recommendedMastVersion) or newer is required. Upgrade Mast before playing."
+            return
+        }
+        if fsrUpdateBlocksPlay {
+            error = "FSR 4 v5.3 update required. Reinstall FSR 4 in System, or switch Graphics → Upscaler to MetalFX temporal."
+            return
+        }
+        if isMemoryHardBlocked {
+            error = "This configuration exceeds your Mac’s GPU memory limit. Switch to a lower-memory profile, or enable Allow launches over memory limit in Advanced."
+            return
+        }
+        pendingExperimentReport = readyBenchmarkReport.flatMap { $0.hasActiveExperiments ? $0 : nil }
+        baselineComparisonActive = true
+        run(settings.process(root: root, bypassExperiments: true),
+            setup: false,
+            benchmarkMode: false,
+            isGameplaySession: true)
+    }
+
     func startTroubleshoot(options: TroubleshootLaunchOptions, candidate: TroubleshootCandidateDTO? = nil) {
         guard !running else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
@@ -1273,6 +1351,7 @@ final class Session: ObservableObject {
             }
             if isGameplaySession {
                 benchmarkReport = nil
+                matchedBaseline = nil
                 benchmarkReportDismissed = false
                 lastDiagnosis = nil
                 lastSessionExitCode = nil
@@ -1282,6 +1361,7 @@ final class Session: ObservableObject {
                 snapArmed = false
             }
             let wasSnapArmed = isGameplaySession && snapArmed
+            let wasBaselineComparison = isGameplaySession && baselineComparisonActive
             liveBenchmark = nil
             benchmarkModeActive = benchmarkMode
             telemetrySampler = nil
@@ -1297,6 +1377,7 @@ final class Session: ObservableObject {
                     self.refresh()
                     let wasCancelled = self.launchCancelledByUser
                     self.launchCancelledByUser = false
+                    self.baselineComparisonActive = false
                     if !wasCancelled, isGameplaySession, let sampler = self.telemetrySampler, let logURL = self.log {
                         self.acknowledgeFirstRunShaderNote()
                         let finalSnapshot = sampler.finish(rootPid: nil)
@@ -1308,14 +1389,37 @@ final class Session: ObservableObject {
                         let fullLog = (try? String(contentsOf: logURL, encoding: .utf8)) ?? self.output
                         let detectedBuild = BuildMeta.detect(root: root)
                         self.buildMeta = detectedBuild
-                        self.benchmarkReport = BenchmarkReport.parse(
+                        let parsed = BenchmarkReport.parse(
                             logText: fullLog,
                             telemetry: finalSnapshot,
                             hardware: BenchmarkHardware.current(),
                             build: detectedBuild,
                             benchmarkModeLaunch: self.benchmarkModeActive,
-                            launchedExperiments: self.settings.activeExperimentTags
+                            launchedExperiments: wasBaselineComparison ? [] : self.settings.activeExperimentTags
                         )
+                        if case .ready(let report) = parsed {
+                            if !report.hasActiveExperiments {
+                                let saved = BaselineStore.record(report)
+                                if let expReport = self.pendingExperimentReport,
+                                   let snap = saved ?? BaselineStore.matching(for: expReport),
+                                   snap.matchKey == expReport.baselineMatchKey {
+                                    self.benchmarkReport = .ready(expReport)
+                                    self.matchedBaseline = snap
+                                } else {
+                                    self.benchmarkReport = parsed
+                                    self.matchedBaseline = nil
+                                }
+                                self.pendingExperimentReport = nil
+                            } else {
+                                self.benchmarkReport = parsed
+                                self.matchedBaseline = BaselineStore.matching(for: report)
+                                self.pendingExperimentReport = nil
+                            }
+                        } else {
+                            self.benchmarkReport = parsed
+                            self.matchedBaseline = nil
+                            self.pendingExperimentReport = nil
+                        }
                         self.benchmarkReportDismissed = false
                         let diagProfile = self.settings.selectedProfile
                         let diagOverrides = self.settings.launchEnvironment(fsrInstalled: self.fsrInstalled)

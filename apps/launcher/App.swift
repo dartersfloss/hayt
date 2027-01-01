@@ -85,6 +85,7 @@ struct Launcher: View {
     @ViewState private var copied = false
     @ViewState private var copiedReport = false
     @ViewState private var showReportPreview = false
+    @ViewState private var showExperimentReportSheet = false
     @ViewState private var confirmInlineSetup = false
     @ViewState private var confirmPlayMastUpgrade = false
     @ViewState private var confirmPlayFSR = false
@@ -1259,7 +1260,7 @@ struct Launcher: View {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 8) {
                                 Label(
-                                    s.isApple7Or8 ? "Speed Boost Tests (M1 / M2)" : "Speed Boost Tests",
+                                    s.isApple7Or8 ? "Speed Boost Tests (M1 / M2)" : ((s.effectiveConfig?.host.gpu_family == 9) ? "Speed Boost Tests (M3 / M4)" : "Speed Boost Tests"),
                                     systemImage: "flask"
                                 )
                                 .font(.headline)
@@ -1432,21 +1433,39 @@ struct Launcher: View {
                                 )
                             }
                             if report.hasActiveExperiments {
-                                HStack(spacing: 8) {
-                                    if let mp = report.meshPull {
-                                        TelemetryChip(text: mp.compactBadge, icon: "cpu", tint: ibad)
-                                    }
-                                    if let rv = report.rectVertex {
-                                        TelemetryChip(text: rv.compactBadge, tint: ibad)
-                                    }
-                                    if report.noBoundsComputeActive {
-                                        TelemetryChip(text: "Bounds: Gfx only", tint: ibad)
-                                    }
-                                    if let nf = report.noFenceShaders {
-                                        TelemetryChip(text: nf > 0 ? "NoFence (\(nf))" : "NoFence", tint: ibad)
-                                    }
-                                    if let rt = report.rtLaneMode {
-                                        TelemetryChip(text: rt == "2" ? "RT Lane (wide)" : "RT Lane", tint: ibad)
+                                if let base = s.matchedBaseline, let comp = report.compare(against: base) {
+                                    TelemetryChip(
+                                        text: comp.compactBannerSummary,
+                                        icon: "chart.line.uptrend.xyaxis",
+                                        tint: (comp.fpsDeltaPct >= 0 || comp.gpuMsDelta <= 0) ? ibad : spiceGlow
+                                    )
+                                }
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        if let mp = report.meshPull {
+                                            TelemetryChip(text: mp.compactBadge, icon: "cpu", tint: ibad)
+                                        }
+                                        if let rv = report.rectVertex {
+                                            TelemetryChip(text: rv.compactBadge, tint: ibad)
+                                        }
+                                        if report.noBoundsComputeActive {
+                                            TelemetryChip(text: "Bounds: Gfx only", tint: ibad)
+                                        }
+                                        if let nf = report.noFenceShaders {
+                                            TelemetryChip(text: nf > 0 ? "NoFence (\(nf))" : "NoFence", tint: ibad)
+                                        }
+                                        if let rt = report.rtLaneMode {
+                                            TelemetryChip(text: rt == "2" ? "RT Lane (wide)" : "RT Lane", tint: ibad)
+                                        }
+                                        ForEach(report.activeExperimentTags.filter {
+                                            !$0.hasPrefix("mesh-pull")
+                                                && $0 != "rect-vertex"
+                                                && $0 != "bounds-gfx"
+                                                && $0 != "nofence"
+                                                && $0 != "rt-lane"
+                                        }, id: \.self) { tag in
+                                            TelemetryChip(text: tag, tint: ibad)
+                                        }
                                     }
                                 }
                             }
@@ -1459,13 +1478,33 @@ struct Launcher: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                             HStack(spacing: 10) {
-                                if report.hasActiveExperiments, let expURL = report.experimentIssueURL() {
+                                if report.hasActiveExperiments {
                                     Button {
-                                        NSWorkspace.shared.open(expURL)
+                                        showExperimentReportSheet = true
                                     } label: {
                                         Label("Report Test Results ↗", systemImage: "ladybug")
                                     }
                                     .buttonStyle(Primary())
+                                    .sheet(isPresented: $showExperimentReportSheet) {
+                                        ExperimentReportSheet(
+                                            report: report,
+                                            matchedBaseline: s.matchedBaseline
+                                        ) { url in
+                                            NSWorkspace.shared.open(url)
+                                            showExperimentReportSheet = false
+                                        } onCancel: {
+                                            showExperimentReportSheet = false
+                                        }
+                                    }
+                                    if s.matchedBaseline == nil && report.warmCache {
+                                        Button {
+                                            s.startBaselineComparison()
+                                        } label: {
+                                            Label("Compare vs Baseline (Off)", systemImage: "arrow.left.arrow.right")
+                                        }
+                                        .buttonStyle(SecondaryCapsule())
+                                        .help("Runs one session with experiments temporarily off while keeping your toggles intact, then pairs the delta.")
+                                    }
                                     if let url = report.submitURL() {
                                         Button {
                                             s.markMetalWatchSubmitted(for: report)
@@ -1702,8 +1741,118 @@ struct Launcher: View {
                      : "HAYT_DATA_DIR, HAYT_SAVES_FOLDER=0 or data_dir in hayt.toml keeps saves elsewhere, so this folder is not used.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            heading("Storage & cleanup")
+            StorageCleanupPanel(s: s)
         }
     }
+
+struct StorageCleanupPanel: View {
+    @ObservedObject var s: Session
+    @State private var confirmCleanBuild = false
+    @State private var confirmRemoveWine = false
+
+    var body: some View {
+        Panel {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Build intermediates & optional runtimes").bold()
+                    if s.cleaningStorage {
+                        Text("Cleaning up files…").foregroundStyle(.secondary)
+                    } else if s.scanningStorage && s.storageCleanup == nil {
+                        Text("Scanning storage…").foregroundStyle(.secondary)
+                    } else if let report = s.storageCleanup {
+                        let wineBuildText = Settings.formatByteCount(report.wine_build_bytes)
+                        let cargoBuildText = Settings.formatByteCount(report.cargo_build_bytes)
+                        Text("Reclaimable build files: \(Settings.formatByteCount(report.build_bytes)) (Wine/FEX: \(wineBuildText) · Rust: \(cargoBuildText))")
+                            .foregroundStyle(.secondary)
+                        if s.mastReady && s.arm64Installed && report.wine_runtime_bytes > 0 {
+                            Text("Optional ARM64 Wine toolchain & runtime: \(Settings.formatByteCount(report.wine_runtime_bytes)) (safe to remove while using Mast)")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text("Scan to see reclaimable one-time build files.")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Button("Refresh") { s.refreshStorageCleanup() }
+                    .disabled(s.scanningStorage || s.cleaningStorage || s.running)
+            }
+
+            HStack(spacing: 10) {
+                Button("Clean up build files…") {
+                    confirmRemoveWine = false
+                    confirmCleanBuild = true
+                }
+                .disabled((s.storageCleanup?.build_bytes ?? 0) == 0 || s.running || s.cleaningStorage)
+
+                if s.mastReady && s.arm64Installed && (s.storageCleanup?.wine_runtime_bytes ?? 0) > 0 {
+                    Button("Remove optional ARM64 Wine…") {
+                        confirmCleanBuild = false
+                        confirmRemoveWine = true
+                    }
+                    .disabled(s.running || s.cleaningStorage)
+                }
+            }
+
+            if confirmCleanBuild, let report = s.storageCleanup {
+                InlineBanner(
+                    title: "Clean up \(Settings.formatByteCount(report.build_bytes)) of build files?",
+                    message: "Removes one-time Wine/FEX build directories, downloaded archives, and Rust compiler intermediates. Installed runtimes, Hayt binaries, saves, and shader caches are untouched.",
+                    icon: "trash",
+                    tint: spice
+                ) {
+                    Button("Clean up") {
+                        confirmCleanBuild = false
+                        s.cleanStorage(includeWineRuntime: false)
+                    }
+                    .buttonStyle(Primary())
+                    Button("Cancel") { confirmCleanBuild = false }
+                        .buttonStyle(SecondaryCapsule())
+                }
+            }
+
+            if confirmRemoveWine, let report = s.storageCleanup {
+                let total = report.build_bytes + report.wine_runtime_bytes
+                InlineBanner(
+                    title: "Remove optional ARM64 Wine (\(Settings.formatByteCount(total)))?",
+                    message: "Also removes target/wine-arm64, llvm-mingw, arm64ec-pc-windows-msvc, and the cached ARM64EC SDK/loader. Mast Framework stays active, and your saves and Wine prefixes stay untouched.",
+                    icon: "trash",
+                    tint: spice
+                ) {
+                    Button("Remove") {
+                        confirmRemoveWine = false
+                        s.cleanStorage(includeWineRuntime: true)
+                    }
+                    .buttonStyle(Primary())
+                    Button("Cancel") { confirmRemoveWine = false }
+                        .buttonStyle(SecondaryCapsule())
+                }
+            }
+
+            if let notice = s.storageNotice {
+                HStack {
+                    Text(notice).font(.callout)
+                    Spacer()
+                    Button("OK") { s.storageNotice = nil }.buttonStyle(.link)
+                }
+                .padding(10)
+                .background(spice.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            Text("Cleanup never touches your game files, Saves folder, shader caches, or Mast Framework.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .task {
+            if s.storageCleanup == nil {
+                s.refreshStorageCleanup()
+            }
+        }
+    }
+}
 
     func openFile(_ name: String) {
         NSWorkspace.shared.open(root.appendingPathComponent(name))
@@ -2085,5 +2234,136 @@ private struct TestMetaTag: View {
             .padding(.vertical, 2)
             .background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 4))
             .allowsHitTesting(false)
+    }
+}
+
+private struct ExperimentReportSheet: View {
+    let report: BenchmarkReport
+    let matchedBaseline: BaselineSnapshot?
+    let onOpenURL: (URL) -> Void
+    let onCancel: () -> Void
+
+    @ViewState private var visuals: ExperimentFeedback.VisualsRating? = nil
+    @ViewState private var stability: ExperimentFeedback.StabilityRating? = nil
+    @ViewState private var notes = ""
+
+    private var comparison: ExperimentComparison? {
+        matchedBaseline.flatMap { report.compare(against: $0) }
+    }
+
+    private var canSubmit: Bool {
+        visuals != nil && stability != nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("Report Speed Boost Test Results", systemImage: "ladybug")
+                    .font(.headline)
+                    .foregroundStyle(spiceGlow)
+                Spacer()
+                Text("Text only · zero game files")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !report.activeExperimentTags.isEmpty {
+                Text("Active: \(report.activeExperimentTags.joined(separator: ", "))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let comp = comparison {
+                TelemetryChip(
+                    text: comp.compactBannerSummary,
+                    icon: "chart.line.uptrend.xyaxis",
+                    tint: (comp.fpsDeltaPct >= 0 || comp.gpuMsDelta <= 0) ? ibad : spiceGlow
+                )
+            } else if !report.warmCache {
+                Text("Cold shader cache run — no baseline delta will be attached.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("No matching warm baseline on file yet. You can still submit this stability datapoint, or run “Compare vs Baseline (Off)” first.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Visuals (required)")
+                    .font(.subheadline.weight(.semibold))
+                ForEach(ExperimentFeedback.VisualsRating.allCases) { option in
+                    Button {
+                        visuals = option
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: visuals == option ? "largecircle.fill.circle" : "circle")
+                                .foregroundStyle(visuals == option ? ibad : .secondary)
+                            Text(option.rawValue)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            (visuals == option ? ibad.opacity(0.14) : Color.white.opacity(0.04)),
+                            in: RoundedRectangle(cornerRadius: 8)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Stability (required)")
+                    .font(.subheadline.weight(.semibold))
+                ForEach(ExperimentFeedback.StabilityRating.allCases) { option in
+                    Button {
+                        stability = option
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: stability == option ? "largecircle.fill.circle" : "circle")
+                                .foregroundStyle(stability == option ? ibad : .secondary)
+                            Text(option.rawValue)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            (stability == option ? ibad.opacity(0.14) : Color.white.opacity(0.04)),
+                            in: RoundedRectangle(cornerRadius: 8)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Notes (optional)")
+                    .font(.subheadline.weight(.semibold))
+                TextField("Scene, time of day, or anything unusual…", text: $notes)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            HStack {
+                Button("Cancel", action: onCancel)
+                    .buttonStyle(SecondaryCapsule())
+                Spacer()
+                Button {
+                    let fb = ExperimentFeedback(visuals: visuals, stability: stability, notes: notes)
+                    if let url = report.experimentIssueURL(baseline: matchedBaseline, feedback: fb) {
+                        onOpenURL(url)
+                    }
+                } label: {
+                    Label("Open Pre-filled Issue on GitHub ↗", systemImage: "arrow.up.right.square")
+                }
+                .buttonStyle(Primary())
+                .disabled(!canSubmit)
+            }
+        }
+        .padding(20)
+        .frame(width: 500)
     }
 }

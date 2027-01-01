@@ -136,7 +136,7 @@ struct PadPanel: View {
                 if settings.padValue("HAYT_HOST_PADS") == "0" {
                     Label("Return to Controls and turn on Game controllers.", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
-                } else if settings.padValue("HAYT_DUALSENSE") == "1" && settings.padValue("HAYT_DUALSENSE_FEEDBACK") == "0" {
+                } else if settings.padNativeInputEnabled() && settings.padValue("HAYT_DUALSENSE_FEEDBACK") == "0" {
                     Label("Turn on Native feedback under Advanced → Input and prompts.", systemImage: "info.circle")
                 }
                 if let problem = settings.padProblem {

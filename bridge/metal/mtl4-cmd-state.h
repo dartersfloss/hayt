@@ -1,3 +1,4 @@
+// Contains parts of HybridMac by bobaknabe, https://github.com/TheHandsomeShr3k/HybridMac
 // Metal 4 live command path runtime state, ring allocators, argument tables,
 // fault circuit breaker, disjoint blit hazard tracking, RT descriptors,
 // cross-queue interop helpers, and MTL4CounterHeap GPU timestamp pool.
@@ -404,7 +405,14 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
 
     u64 logged = atomic_fetch_add(&mtl4_fault_logged, 1);
     if (logged < 16) {
-        say_memory("a Metal 4 GPU error");
+        static _Atomic u64 mtl4_fault_mem_last_ns = 0;
+        u64 now_mem = now_ns();
+        u64 prev_mem = atomic_load_explicit(&mtl4_fault_mem_last_ns, memory_order_relaxed);
+        if ((prev_mem == 0 || now_mem - prev_mem >= 2000000000ull)
+            && atomic_compare_exchange_strong_explicit(
+                &mtl4_fault_mem_last_ns, &prev_mem, now_mem, memory_order_acq_rel, memory_order_relaxed)) {
+            say_memory("a Metal 4 GPU error");
+        }
         fprintf(stderr, "hayt_metal: mtl4 %s serial %llu failed: domain=%s code=%ld iogpu=%ld (%s)\n",
                 where ?: "?", serial, err.domain.UTF8String ?: "?", code, iogpu,
                 err.localizedDescription.UTF8String ?: "?");
@@ -883,6 +891,10 @@ static MTL4PrimitiveAccelerationStructureDescriptor *rt_bottom4(
             u64 vlen = g[11] ? g[11] : (vb.length - g[1]);
             if (g[1] + vlen > vb.length) vlen = vb.length - g[1];
             d.vertexBuffer = MTL4BufferRangeMake(vb.gpuAddress + g[1], vlen);
+        } else if (vb) {
+            // Built with no triangle, as its place lies behind the buffer's end. Metal asks for an address that is not 0 there
+            // too (MTL4AccelerationStructure.h).
+            d.vertexBuffer = MTL4BufferRangeMake(vb.gpuAddress, vb.length);
         }
         d.vertexStride = (NSUInteger)g[2];
         d.vertexFormat = (MTLAttributeFormat)g[3];
