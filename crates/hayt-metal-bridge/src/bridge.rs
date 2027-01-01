@@ -61,6 +61,21 @@ pub enum Call {
     Configure = 31,
     WindowDisplay = 32,
     PinMemory = 33,
+    /// Always-on anti-lag (entry 34).
+    AntiLag = 34,
+}
+
+/// `anti_lag`'s (index 34, [`crate::anti_lag::Told`]), all times in ns. `tick`: until the clock's tick, below 0 once it is
+/// over. `apart` 0: there is none.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct AntiLagArgs {
+    pub what: u64,
+    pub picture: u64,
+    pub ago: u64,
+    pub tick: i64,
+    pub apart: u64,
+    pub slack: u64,
 }
 
 /// Entry 26 (`archive_stats`): binary archive and Metal 4 / Metal 3 compiler summary.
@@ -604,6 +619,8 @@ pub struct SubmitArgs {
     pub ok: u64,
     pub serial: u64,
     pub bad: u64,
+    /// For how long it stood in line, in ns ([`crate::anti_lag`]).
+    pub waited: u64,
 }
 
 #[repr(C)]

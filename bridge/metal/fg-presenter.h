@@ -561,6 +561,12 @@ static BOOL fg_present_show_mtl4_at(HaytFGPresent *job, unsigned image, double h
                 [drawable addPresentedHandler:^(id<MTLDrawable> d) { cb_shown(d.presentedTime); }];
             }
             if (job->trace) pace_display(drawable, job->frame, is_made);
+            // Anti-lag counts the real picture and the first made one ahead of it.
+            if (image == FG_PRESENT_REAL || image == FG_PRESENT_MADE) {
+                const u64 al_frame = job->frame;
+                const int al_real = !is_made;
+                [drawable addPresentedHandler:^(id<MTLDrawable> d) { al_shown(al_frame, al_real, d.presentedTime); }];
+            }
             fg_present_commit_at(queue, cb, options, drawable, hold, present_at);
         }
         os_unfair_lock_unlock(&fg_present_lock);

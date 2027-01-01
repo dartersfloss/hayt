@@ -958,9 +958,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         if (_mid_gtr) memcpy(_mid_gtr, gt_rec, (size_t)_mid_gtn * sizeof(struct gt_rec)); \
     } \
     uint32_t _mid_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed); \
+    const u64 _al_mid = al_part(); \
     MTL4CommitOptions *_mopts = [MTL4CommitOptions new]; \
     u64 _mid_commit_ns = now_ns(); \
     [_mopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { \
+        al_part_over(_al_mid, fb.GPUStartTime, fb.GPUEndTime, !fb.error); \
         atomic_fetch_sub(&cb_inflight, 1); \
         mtl4_slow_note("mid", _mid_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime); \
         u64 _done_ns = now_ns(); \
@@ -4240,6 +4242,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 }
                             }];
                             atomic_fetch_add(&cb_inflight, 1);
+                            AL_PART_M3(mfx_cb);
                             commit_timed(mfx_cb);
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                             if (fp) {
@@ -4507,6 +4510,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 }
                             }];
                             atomic_fetch_add(&cb_inflight, 1);
+                            AL_PART_M3(mfx_cb);
                             commit_timed(mfx_cb);
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                             if (fp) {
@@ -4658,9 +4662,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         mtl4_flush_ind_audit(&ind_audit_bufs, &ind_audit_offs, &cb_post_done);
         NSMutableArray<id<MTLAllocation>> *sub4_defer_unres = defer_unresident_take();
         uint32_t cb_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
+        const u64 al_sub = al_part();
         MTL4CommitOptions *opts = [MTL4CommitOptions new];
         u64 end_commit_ns = now_ns();
         [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+            al_part_over(al_sub, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
             atomic_fetch_sub(&cb_inflight, 1);
             mtl4_slow_note("submit", end_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
             u64 done_ns = now_ns();

@@ -30,6 +30,7 @@ static inline id<MTLBuffer> hayt_rog_anchor_get(void)
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
+    al_takes(a->waited);
     if (mtl4_cmd_active()) return submit_mtl4(a);
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
@@ -273,6 +274,7 @@ static NTSTATUS submit(void *p)
                     atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9)); \
             }]; \
             atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns()); \
+            AL_PART_M3(_pre_cb); \
             commit_timed(_pre_cb); \
             commands = cd ? [queue commandBufferWithDescriptor:cd] : [queue commandBufferWithUnretainedReferences]; \
         } while (0)
@@ -1109,6 +1111,7 @@ static NTSTATUS submit(void *p)
                                 }
                             }];
                             atomic_fetch_add(&cb_inflight, 1);
+                            AL_PART_M3(mfx_cb);
                             commit_timed(mfx_cb);
                             // Copy / sharpen / RGB9E5-pack MetalFX output into the title's destination texture.
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
@@ -1328,6 +1331,7 @@ static NTSTATUS submit(void *p)
                                 }
                             }];
                             atomic_fetch_add(&cb_inflight, 1);
+                            AL_PART_M3(mfx_cb);
                             commit_timed(mfx_cb);
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                             if (fp) {
@@ -2725,6 +2729,7 @@ static NTSTATUS submit(void *p)
                             atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
                     }];
                     atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns());
+                    AL_PART_M3(_pre_cb);
                     commit_timed(_pre_cb);
                     commands = cd ? [queue commandBufferWithDescriptor:cd] : [queue commandBufferWithUnretainedReferences];
                     [commands encodeWaitForEvent:drain_shared_ev value:dseq];
@@ -2901,6 +2906,7 @@ static NTSTATUS submit(void *p)
             NSMutableArray *keep_occ = occ_retain;
             [commands addCompletedHandler:^(id<MTLCommandBuffer> _cb) { (void)_cb; (void)keep_occ; }];
         }
+        AL_PART_M3(commands);
         commit_timed(commands);
         pthread_mutex_unlock(&submit_lock);
         a->serial = serial;

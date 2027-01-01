@@ -1064,6 +1064,22 @@ uint32_t wm_dualsense_call(void *args)
         return 0;
     }
 #endif
+    if (a->op == 14) {
+        // Fresh read (anti-lag): read the controller now, not at the timer's last tick. tick() belongs to the
+        // main queue; usb_queue exists only once a controller's USB audio has been used. The request is left as
+        // it came, so the caller's ordinary call that follows still delivers its rumble and triggers.
+        if (NSThread.isMainThread) {
+            if (timer) tick();
+        } else {
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @autoreleasepool { if (timer) tick(); }
+                dispatch_semaphore_signal(done);
+            });
+            dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_MSEC));
+        }
+        return 0;
+    }
     if (a->op > 10) return 1;
     if (a->op == 8) {
         if (a->buttons != sizeof(PadAudio)) return 1;
