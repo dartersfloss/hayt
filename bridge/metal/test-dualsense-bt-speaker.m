@@ -100,7 +100,8 @@ int main(void)
     in[1] = 0x02; // mic report
     assert(!no_headphones_bt(in, sizeof(in)));
 
-    // 5. Game Mode rate gate & silence hangover gate.
+    // 5. Game Mode rate gate, silence hangover gate, 20 ms cadence, & burst wait.
+    assert(BT_INTERVAL_NS == 20000000ULL);
     assert(!bt_rate_ready(66.0, false));
     assert(bt_rate_ready(66.0, true));
     assert(bt_rate_ready(132.0, false));
@@ -110,6 +111,27 @@ int main(void)
     assert(bt_hangover_active(true, 2.0, &last_active));
     assert(bt_hangover_active(false, 3.0, &last_active));
     assert(!bt_hangover_active(false, 3.6, &last_active));
+
+    // All-zero game blocks must report inactive so hangover stops BT packets;
+    // non-zero game blocks must report active.
+    SpeakerQueue q2 = {0};
+    configure_speaker(&q2, 1, 5, 1);
+    float zeros[DS_FRAME] = {0};
+    speaker_push(&q2, DS_PAD_VOICE, zeros, 1, 20.0);
+    float out_sil[BT_OPUS_FRAME_SAMPLES];
+    assert(!speaker_pull_mono(&q2, out_sil, BT_OPUS_FRAME_SAMPLES, 20.005));
+
+    float tone[DS_FRAME];
+    for (unsigned i = 0; i < DS_FRAME; i++) tone[i] = 0.25f;
+    speaker_push(&q2, DS_PAD_VOICE, tone, 1, 20.01);
+    assert(speaker_pull_mono(&q2, out_sil, BT_OPUS_FRAME_SAMPLES, 20.015));
+
+    // Short burst prebuffer waits at most one tick (< 15 ms) when idle without cue.
+    assert(bt_wait_for_burst(false, false, 256, 10.000, 10.002));
+    assert(!bt_wait_for_burst(false, false, 960, 10.000, 10.002));
+    assert(!bt_wait_for_burst(false, false, 256, 10.000, 10.016));
+    assert(!bt_wait_for_burst(false, true, 256, 10.000, 10.002));
+    assert(!bt_wait_for_burst(true, false, 256, 10.000, 10.002));
 
     puts("test-dualsense-bt-speaker: ALL PASS");
     return 0;

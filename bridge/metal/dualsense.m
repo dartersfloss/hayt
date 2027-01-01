@@ -1094,11 +1094,10 @@ uint32_t wm_dualsense_call(void *args)
     }
     if (a->op == 11) {
         if (a->buttons != sizeof(PadAudio) || a->packet >= DS_SOURCES) return 1;
-        if (os_unfair_lock_trylock(&stream_lock)) {
-            if (!speaker_paused) speaker_push(&speaker, (unsigned)a->packet, ((PadAudio *)args)->left,
-                         a->connection, CACurrentMediaTime());
-            os_unfair_lock_unlock(&stream_lock);
-        }
+        os_unfair_lock_lock(&stream_lock);
+        if (!speaker_paused) speaker_push(&speaker, (unsigned)a->packet, ((PadAudio *)args)->left,
+                     a->connection, CACurrentMediaTime());
+        os_unfair_lock_unlock(&stream_lock);
         return 0;
     }
 #endif

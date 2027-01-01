@@ -187,6 +187,36 @@ mod tests {
             "chime RMS too low for {frame_bytes} B ({} kbps): {chime_rms}",
             frame_bytes * 8 / 10
         );
+
+        // Low-level chime round-trip (matches default speaker level 3: 0.36 * 0.075 = 0.027).
+        enc.reset();
+        let mut dec = OpusDecoder::new(48_000, 2).expect("decoder reset low");
+        let amp = 0.027f64;
+        let expected_rms = amp / std::f64::consts::SQRT_2;
+        let mut low_sq = 0.0f64;
+        let mut low_count = 0usize;
+        for f in 0..40 {
+            let hz = if f < 20 { 660.0 } else { 880.0 };
+            let mut mono = [0.0f32; FRAME_SAMPLES];
+            for (s, slot) in mono.iter_mut().enumerate() {
+                let t = ((f * FRAME_SAMPLES + s) as f64) / 48_000.0;
+                *slot = (amp * (std::f64::consts::TAU * hz * t).sin()) as f32;
+            }
+            assert_eq!(enc.encode_mono(&mono, &mut pkt), Some(frame_bytes));
+            let decoded = dec.decode(&pkt, FRAME_SAMPLES, &mut pcm_out).expect("decode low chime");
+            assert_eq!(decoded, FRAME_SAMPLES);
+            if f >= 4 {
+                for &sample in &pcm_out {
+                    low_sq += (sample as f64) * (sample as f64);
+                    low_count += 1;
+                }
+            }
+        }
+        let low_rms = (low_sq / low_count as f64).sqrt();
+        assert!(
+            (low_rms - expected_rms).abs() < expected_rms * 0.25,
+            "low-level chime RMS drifted for {frame_bytes} B: got {low_rms}, expected ~{expected_rms}"
+        );
     }
 
     #[test]

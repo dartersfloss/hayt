@@ -219,7 +219,7 @@ static bool speaker_pull_mono(SpeakerQueue *q, float *out_mono, unsigned frames,
         stats->peak = fmaxf(stats->peak, fabsf(output));
         stats->energy += output * output;
         stats->rendered++;
-        active = true;
+        if (cue || fabsf(output) > 1e-5f) active = true;
     }
     return active;
 }

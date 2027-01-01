@@ -3,7 +3,7 @@
 // Uses proven Game Mode sweet-spot framing (verified on macOS 27.2.1):
 //   - Default: report 0x32 (142 B), two 60-byte 48 kbps CBR CELT frames (~6.69 KB/s)
 //   - Optional: HAYT_DUALSENSE_BT_KBPS=64 -> report 0x33 (206 B), two 80-byte frames (~9.51 KB/s)
-//   - Paced at 2 * 512 / 48000 s (21.333 ms) with async IOHIDDeviceSetReportWithCallback
+//   - Paced at 2 * 480 / 48000 s (20.000 ms) with async IOHIDDeviceSetReportWithCallback
 //   - Silence hangover gate stops all BT audio packets after 1.5 s of silence
 //   - Game Mode input-rate gate (bt_in_hz >= 95 Hz, overridable via HAYT_DUALSENSE_BT_FORCE=1)
 //
@@ -56,7 +56,7 @@ enum {
     BT_BUF_LEN_HINT = 48,
     BT_POOL_SIZE = 8,
     BT_MAX_IN_FLIGHT = 4,
-    BT_INTERVAL_NS = 21333333ULL, // 2 * 512 / 48000 s
+    BT_INTERVAL_NS = 20000000ULL, // 2 * 480 / 48000 s (exact 20 ms Opus cadence)
 };
 
 static const uint32_t BT_CRC32_SEED_A2 = 0xEADA2D49u;
@@ -185,6 +185,12 @@ static inline bool bt_hangover_active(bool frame_active, double now, double *las
     return *last_active > 0.0 && (now - *last_active) <= BT_HANGOVER_SEC;
 }
 
+static inline bool bt_wait_for_burst(bool was_streaming, bool has_cue, unsigned max_count, double oldest_age, double now)
+{
+    return !was_streaming && !has_cue && max_count > 0 && max_count < (2u * BT_OPUS_FRAME_SAMPLES)
+        && oldest_age > 0.0 && now >= oldest_age && (now - oldest_age) < 0.015;
+}
+
 #ifndef WM_BT_SPEAKER_FIXTURE
 
 typedef struct {
@@ -224,7 +230,9 @@ static dispatch_queue_t bt_queue(void)
 {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        bt_hid_queue = dispatch_queue_create("hayt.dualsense.bt.speaker", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        bt_hid_queue = dispatch_queue_create("hayt.dualsense.bt.speaker", attr);
     });
     return bt_hid_queue;
 }
@@ -372,15 +380,32 @@ static void bt_stream_tick(void)
 
     float pcm0[BT_OPUS_FRAME_SAMPLES];
     float pcm1[BT_OPUS_FRAME_SAMPLES];
-    bool a0, a1;
+    bool a0 = false, a1 = false;
+    bool defer_burst = false;
     os_unfair_lock_lock(&stream_lock);
     uint64_t conn = bt_active_connection;
     unsigned lvl = bt_active_level;
     unsigned scn = bt_active_scanner;
     configure_speaker(&speaker, conn, lvl, scn);
-    a0 = speaker_pull_mono(&speaker, pcm0, BT_OPUS_FRAME_SAMPLES, now);
-    a1 = speaker_pull_mono(&speaker, pcm1, BT_OPUS_FRAME_SAMPLES, now + 0.010);
+    if (!bt_was_streaming && !speaker.cue_left) {
+        unsigned max_count = 0;
+        double oldest_age = 0.0;
+        for (unsigned i = 0; i < DS_SOURCES; i++) {
+            const SpeakerRing *ring = &speaker.sources[i];
+            if (ring->count > max_count) max_count = ring->count;
+            if (ring->count > 0) {
+                double age = ring->age[ring->head];
+                if (oldest_age == 0.0 || age < oldest_age) oldest_age = age;
+            }
+        }
+        defer_burst = bt_wait_for_burst(bt_was_streaming, false, max_count, oldest_age, now);
+    }
+    if (!defer_burst) {
+        a0 = speaker_pull_mono(&speaker, pcm0, BT_OPUS_FRAME_SAMPLES, now);
+        a1 = speaker_pull_mono(&speaker, pcm1, BT_OPUS_FRAME_SAMPLES, now);
+    }
     os_unfair_lock_unlock(&stream_lock);
+    if (defer_burst) return;
 
     bool active = a0 || a1;
     if (!bt_hangover_active(active, now, &bt_last_active)) {
@@ -477,7 +502,7 @@ static bool bt_speaker_open_locked(void)
     IOHIDDeviceActivate(pad);
 
     bt_stream_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, bt_hid_queue);
-    dispatch_source_set_timer(bt_stream_timer, DISPATCH_TIME_NOW, BT_INTERVAL_NS, NSEC_PER_MSEC);
+    dispatch_source_set_timer(bt_stream_timer, DISPATCH_TIME_NOW, BT_INTERVAL_NS, 500 * NSEC_PER_USEC);
     dispatch_source_set_event_handler(bt_stream_timer, ^{ @autoreleasepool { bt_stream_tick(); } });
     dispatch_resume(bt_stream_timer);
     if (trace) fprintf(stderr, "DualSense BT speaker opened report=0x%02X len=%zu frame=%uB force=%d\n",
@@ -554,12 +579,14 @@ static unsigned bt_speaker_update_locked(uint64_t connection, unsigned level, un
         if (bt_routed) bt_speaker_select_locked(false);
         return 6; // Waiting for native fullscreen (Game Mode) to raise BT rate above ~95 Hz
     }
-    os_unfair_lock_lock(&stream_lock);
-    bt_active_connection = connection;
-    bt_active_level = level;
-    bt_active_scanner = scanner;
-    configure_speaker(&speaker, connection, level, scanner);
-    os_unfair_lock_unlock(&stream_lock);
+    if (!bt_routed || bt_active_connection != connection || bt_active_level != level || bt_active_scanner != scanner) {
+        os_unfair_lock_lock(&stream_lock);
+        bt_active_connection = connection;
+        bt_active_level = level;
+        bt_active_scanner = scanner;
+        configure_speaker(&speaker, connection, level, scanner);
+        os_unfair_lock_unlock(&stream_lock);
+    }
     if (!bt_routed && !bt_speaker_select_locked(true)) {
         bt_speaker_close_locked();
         bt_retry_after = now + 2.0;
