@@ -371,6 +371,7 @@ enum hud_upscale_style {
 struct hud_state {
     char fps_str[16];
     char ms_str[16];
+    char real_fps_str[16];
     char cpu_str[16];
     char ram_str[16];
     char runtime_str[16];
@@ -485,6 +486,37 @@ static void hud_draw_line(CGContextRef ctx, CTLineRef line, CGFloat x, CGFloat y
     CTLineDraw(line, ctx);
 }
 
+// Formats Row 1's primary FPS, presented frame interval (ms), and optional muted
+// base-FPS sublabel when frame generation is active.
+static void hud_format_primary_metrics(
+    char *fps_out, size_t fps_sz,
+    char *ms_out, size_t ms_sz,
+    char *real_out, size_t real_sz,
+    double real_fps, double shown_fps)
+{
+    real_out[0] = '\0';
+    if (real_fps < 0.0) {
+        snprintf(fps_out, fps_sz, "--.-");
+        snprintf(ms_out, ms_sz, "--.-");
+        return;
+    }
+    double rf = real_fps > 999.9 ? 999.9 : real_fps;
+    if (shown_fps >= 0.0) {
+        double sf = shown_fps > 999.9 ? 999.9 : shown_fps;
+        double sms = sf > 0.01 ? (1000.0 / sf) : 999.9;
+        if (sms > 999.9) sms = 999.9;
+        double rf_cap = rf > 999.0 ? 999.0 : rf;
+        snprintf(fps_out, fps_sz, "%.1f", sf);
+        snprintf(ms_out, ms_sz, "%.1f", sms);
+        snprintf(real_out, real_sz, "(%.0f real)", rf_cap);
+    } else {
+        double rms = rf > 0.01 ? (1000.0 / rf) : 999.9;
+        if (rms > 999.9) rms = 999.9;
+        snprintf(fps_out, fps_sz, "%.1f", rf);
+        snprintf(ms_out, ms_sz, "%.1f", rms);
+    }
+}
+
 // Plain-language shader-caching row for the in-game FPS HUD.
 // Only appends a rough ETA on large batches (>= 50 queued) once a stable rate exists.
 static void hud_format_compiling_row(
@@ -562,6 +594,8 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     CTLineRef l_fps_u = hud_make_line("FPS", f_label, 1.0, 1.0, 1.0, 0.48, cs_srgb);
     CTLineRef l_ms = hud_make_line(st->ms_str, f_ms, 0.94, 0.96, 0.98, 0.96, cs_srgb);
     CTLineRef l_ms_u = hud_make_line("ms", f_label, 1.0, 1.0, 1.0, 0.48, cs_srgb);
+    CTLineRef l_real = (st->fg_active && st->real_fps_str[0])
+        ? hud_make_line(st->real_fps_str, f_pipe, 1.0, 1.0, 1.0, 0.56, cs_srgb) : NULL;
     const char *fg_idle_txt = "FG idle";
     CGFloat fi_tr = 0.55, fi_tg = 0.82, fi_tb = 0.96, fi_ta = 0.72;
     CGFloat fi_fr = 0.22, fi_fg = 0.78, fi_fb = 0.98, fi_fa = 0.12;
@@ -659,7 +693,8 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     CGFloat row1_left = w_fg_slot
                       + hud_line_width(l_fps) + 3.0 + hud_line_width(l_fps_u)
                       + 9.0 + 1.0 + 9.0
-                      + hud_line_width(l_ms) + 2.5 + hud_line_width(l_ms_u);
+                      + hud_line_width(l_ms) + 2.5 + hud_line_width(l_ms_u)
+                      + (l_real ? (7.0 + hud_line_width(l_real)) : 0.0);
     CGFloat row1_w = row1_left + 16.0 + w_hint;
 
     CGFloat row2_w = hud_line_width(l_cpu_k) + 3.5 + hud_line_width(l_cpu_v)
@@ -692,6 +727,7 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
         if (l_fps_u) CFRelease(l_fps_u);
         if (l_ms) CFRelease(l_ms);
         if (l_ms_u) CFRelease(l_ms_u);
+        if (l_real) CFRelease(l_real);
         if (l_fg_idle) CFRelease(l_fg_idle);
         if (l_f9) CFRelease(l_f9);
         if (l_hide) CFRelease(l_hide);
@@ -720,6 +756,7 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
         if (l_fps_u) CFRelease(l_fps_u);
         if (l_ms) CFRelease(l_ms);
         if (l_ms_u) CFRelease(l_ms_u);
+        if (l_real) CFRelease(l_real);
         if (l_fg_idle) CFRelease(l_fg_idle);
         if (l_f9) CFRelease(l_f9);
         if (l_hide) CFRelease(l_hide);
@@ -802,6 +839,10 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     x += hud_line_width(l_ms) + 2.5;
     hud_draw_line(ctx, l_ms_u, x, r1_base - 0.5, h_pt);
     x += hud_line_width(l_ms_u);
+    if (l_real) {
+        x += 7.0;
+        hud_draw_line(ctx, l_real, x, r1_base - 0.5, h_pt);
+    }
 
     // Right-aligned F9 Hide hint.
     CGFloat hx = w_pt - pad_x - w_hint;
@@ -936,6 +977,7 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     if (l_fps_u) CFRelease(l_fps_u);
     if (l_ms) CFRelease(l_ms);
     if (l_ms_u) CFRelease(l_ms_u);
+    if (l_real) CFRelease(l_real);
     if (l_fg_idle) CFRelease(l_fg_idle);
     if (l_f9) CFRelease(l_f9);
     if (l_hide) CFRelease(l_hide);
@@ -1143,7 +1185,7 @@ static id<MTLTexture> update_fps_hud(
 {
     static u64 ts[64];
     static int head = 0, count = 0;
-    static double disp_fps = -1.0, disp_ms = -1.0, disp_shown = -1.0;
+    static double disp_fps = -1.0, disp_shown = -1.0;
     static int disp_fg_kind = HUD_FG_NONE;
     static u64 last_update = 0;
     static double disp_cpu = -1.0, disp_ram_gb = -1.0;
@@ -1169,7 +1211,6 @@ static id<MTLTexture> update_fps_hud(
         if (n >= 2 && now > oldest) {
             double dt = (double)(now - oldest) * 1e-9;
             disp_fps = (double)(n - 1) / dt;
-            disp_ms = (disp_fps > 0.01) ? (1000.0 / disp_fps) : 999.9;
             int made = 0;
             u64 newest_fg_ts = 0;
             int newest_fg_kind = HUD_FG_NONE;
@@ -1260,28 +1301,25 @@ static id<MTLTexture> update_fps_hud(
     }
     hud_fill_upscaler(&st, now, present_scaled);
 
+    hud_format_primary_metrics(
+        st.fps_str, sizeof(st.fps_str),
+        st.ms_str, sizeof(st.ms_str),
+        st.real_fps_str, sizeof(st.real_fps_str),
+        disp_fps, disp_shown);
     if (disp_fps >= 0.0) {
-        double f = disp_fps > 999.9 ? 999.9 : disp_fps;
-        double m = disp_ms > 999.9 ? 999.9 : disp_ms;
         if (disp_shown >= 0.0) {
-            double g = disp_shown > 999.9 ? 999.9 : disp_shown;
             st.fg_active = 1;
             st.fg_kind = disp_fg_kind ? disp_fg_kind : (fg_armed_kind ? fg_armed_kind : HUD_FG_METALFX);
-            snprintf(st.fps_str, sizeof(st.fps_str), "%.1f", g);
         } else {
             st.fg_kind = fg_armed_kind;
             st.fg_building = (fg_armed_kind == HUD_FG_REDSTONE)
                 && atomic_load_explicit(&hud_fg_rs_building, memory_order_relaxed);
-            snprintf(st.fps_str, sizeof(st.fps_str), "%.1f", f);
         }
-        snprintf(st.ms_str, sizeof(st.ms_str), "%.1f", m);
         st.fps_tier = (disp_fps >= 28.0) ? 0 : (disp_fps >= 20.0 ? 1 : 2);
     } else {
         st.fg_kind = fg_armed_kind;
         st.fg_building = (fg_armed_kind == HUD_FG_REDSTONE)
             && atomic_load_explicit(&hud_fg_rs_building, memory_order_relaxed);
-        snprintf(st.fps_str, sizeof(st.fps_str), "--.-");
-        snprintf(st.ms_str, sizeof(st.ms_str), "--.-");
         st.fps_tier = 0;
     }
     if (disp_cpu >= 0.0) snprintf(st.cpu_str, sizeof(st.cpu_str), "%.0f%%", disp_cpu);

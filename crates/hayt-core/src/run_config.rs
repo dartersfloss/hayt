@@ -3085,7 +3085,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                 ("HAYT_AMBIENT_REFLECT_FLOOR", "0.15"),
                 ("HAYT_AMBIENT_SKY", "0.36,0.05,0.4"),
                 ("HAYT_ALPHA_LIGHT", "0"),
-                ("HAYT_RAY_SKIP", "activate,shadow"),
+                ("HAYT_RAY_SKIP", "resolve,activate,shadow,chain"),
                 ("HAYT_METAL_AMBIENT_RECIP", "1"),
                 ("HAYT_METAL_AMBIENT_SHADE", "1"),
                 ("HAYT_METAL_AMBIENT_LARGE_GROUPS", "1"),
@@ -4338,7 +4338,7 @@ mod tests {
         assert_eq!(off.get("HAYT_METAL_RT"), "0");
         assert_eq!(off.get("HAYT_AMBIENT"), "estimate");
         assert_eq!(off.get("HAYT_ALPHA_LIGHT"), "0");
-        assert_eq!(off.get("HAYT_RAY_SKIP"), "activate,shadow");
+        assert_eq!(off.get("HAYT_RAY_SKIP"), "resolve,activate,shadow,chain");
         assert_eq!(off.get("HAYT_METAL_AMBIENT_RECIP"), "1");
         assert_eq!(off.get("HAYT_METAL_RT_FREE"), "");
 
