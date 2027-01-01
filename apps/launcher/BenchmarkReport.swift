@@ -461,6 +461,94 @@ struct BenchmarkReport: Equatable {
 
     var hasActiveExperiments: Bool { !activeExperimentTags.isEmpty }
 
+    var peakRamGB: Double? {
+        telemetry.peakProcessTreeBytes > 0
+            ? Double(telemetry.peakProcessTreeBytes) / 1_073_741_824.0
+            : nil
+    }
+
+    var gpuFamilyTag: String {
+        guard let host = manifest?.host?.lowercased(),
+              let r = host.range(of: #"apple\d+"#, options: .regularExpression) else {
+            return "unknown"
+        }
+        return String(host[r])
+    }
+
+    var baselineMatchKey: String? {
+        guard let m = manifest,
+              let host = m.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !host.isEmpty,
+              let console = m.console?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !console.isEmpty,
+              let output = m.output?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !output.isEmpty else {
+            return nil
+        }
+        let upscaler = (m.upscaler ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rays = (m.rays ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fg = (m.fg ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hdr = (m.hdr ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "\(host)|\(console)|\(output)|\(upscaler)|rays=\(rays)|fg=\(fg)|hdr=\(hdr)"
+    }
+
+    var isEligibleBaseline: Bool {
+        !hasActiveExperiments && warmCache && gpuErrorsMax == 0 && measuredWindows >= 4 && baselineMatchKey != nil
+    }
+
+    func compare(against baseline: BaselineSnapshot, now: Date = Date()) -> ExperimentComparison? {
+        guard warmCache,
+              baseline.warmCache,
+              let key = baselineMatchKey,
+              key == baseline.matchKey else {
+            return nil
+        }
+        let fpsDelta = fpsMedian - baseline.fpsMedian
+        let fpsDeltaPct = baseline.fpsMedian > 0 ? (fpsDelta / baseline.fpsMedian) * 100.0 : 0
+        let gpuMsDelta = gpuMsMedian - baseline.gpuMsMedian
+        let gpuMsDeltaPct = baseline.gpuMsMedian > 0 ? (gpuMsDelta / baseline.gpuMsMedian) * 100.0 : 0
+        let p10Delta = fpsP10 - baseline.fpsP10
+        let peakRamDeltaGB: Double? = {
+            guard let cur = peakRamGB, let base = baseline.peakRamGB else { return nil }
+            return cur - base
+        }()
+        let wrappedDeltaMiB: Int? = {
+            guard let cur = peakWrappedMiB, let base = baseline.peakWrappedMiB else { return nil }
+            return cur - base
+        }()
+        let physicalDeltaMiB: Int? = {
+            guard let cur = peakPhysicalMiB, let base = baseline.peakPhysicalMiB else { return nil }
+            return cur - base
+        }()
+        let ageSeconds = max(0, now.timeIntervalSince(baseline.recordedAt))
+        let ageLabel: String
+        if ageSeconds < 3600 {
+            ageLabel = "<1h ago"
+        } else if ageSeconds < 86_400 {
+            ageLabel = "same day"
+        } else {
+            ageLabel = "\(Int(ageSeconds / 86_400))d ago"
+        }
+        return ExperimentComparison(
+            baseline: baseline,
+            fpsMedian: fpsMedian,
+            fpsP10: fpsP10,
+            gpuMsMedian: gpuMsMedian,
+            peakRamGB: peakRamGB,
+            peakWrappedMiB: peakWrappedMiB,
+            peakPhysicalMiB: peakPhysicalMiB,
+            gpuErrorsMax: gpuErrorsMax,
+            hitchesTotal: hitchesTotal,
+            fpsDelta: fpsDelta,
+            fpsDeltaPct: fpsDeltaPct,
+            gpuMsDelta: gpuMsDelta,
+            gpuMsDeltaPct: gpuMsDeltaPct,
+            p10Delta: p10Delta,
+            peakRamDeltaGB: peakRamDeltaGB,
+            wrappedDeltaMiB: wrappedDeltaMiB,
+            physicalDeltaMiB: physicalDeltaMiB,
+            fpsCappedNear30: (29.5...30.5).contains(baseline.fpsMedian) && (29.5...30.5).contains(fpsMedian),
+            baselineAgeLabel: ageLabel
+        )
+    }
+
     static func submissionKey(build: BuildMeta, profile: String) -> String {
         let ver = (build.gitShortSHA?.isEmpty == false) ? build.gitShortSHA! : build.appVersion
         let trimmed = profile.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1188,7 +1276,12 @@ struct BenchmarkReport: Equatable {
         return Self.sanitize(lines.joined(separator: "\n"))
     }
 
-    func experimentIssueURL(overrideBase: String? = nil) -> URL? {
+    func experimentIssueURL(
+        overrideBase: String? = nil,
+        baseline: BaselineSnapshot? = nil,
+        feedback: ExperimentFeedback? = nil,
+        now: Date = Date()
+    ) -> URL? {
         let baseRaw: String
         if let override = overrideBase?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
             guard override.hasPrefix("https://") else { return nil }
@@ -1203,31 +1296,55 @@ struct BenchmarkReport: Equatable {
         let chip = hardware.shortChip.isEmpty ? "Apple Silicon" : hardware.shortChip
         let resTag = manifest?.output ?? "native"
         let tags = activeExperimentTags.isEmpty ? ["baseline"] : activeExperimentTags
+        let comparison = baseline.flatMap { compare(against: $0, now: now) }
+        let titleMetric = comparison?.titleSummary ?? String(format: "%.2f med native FPS", fpsMedian)
         let title = String(
-            format: "[Experiment Test] %@ (%d GB) %@: %.2f med native FPS — %@",
+            format: "[Experiment Test] %@ (%d GB) %@: %@ — %@",
             chip,
             hardware.ramGB,
             resTag,
-            fpsMedian,
+            titleMetric,
             tags.joined(separator: ", ")
         )
         var labels = ["experiment", "benchmark"]
         if meshPull != nil { labels.append("mesh-pull") }
-        let body = Self.sanitize([
-            "- **Visuals** (any glitches, missing geometry, black patches, flicker, or Z-fighting?):",
-            "- **Stability** (any crashes, hangs, or stutters?):",
-            "- **Baseline comparison** (optional — turn experiments off, play the same spot ~30s, and paste Copy Report here):",
-            "- **Notes:**",
+        let sourceCard = "Hayt.app Speed Boost Tests (\(build.displayString))"
+        var reportBlocks: [String] = [
+            "<!-- hayt-experiment-card: \(gpuFamilyTag) -->",
+            "- **Submitted from:** \(sourceCard)",
             "",
-            "---",
-            "",
-            markdown,
-        ].joined(separator: "\n"))
-        components.queryItems = [
-            URLQueryItem(name: "title", value: title),
-            URLQueryItem(name: "labels", value: labels.joined(separator: ",")),
-            URLQueryItem(name: "body", value: body),
         ]
+        if let comparison {
+            reportBlocks.append(comparison.markdownTable)
+            reportBlocks.append("")
+        } else if !warmCache {
+            reportBlocks.append("> **Baseline:** Not compared (this run used a cold shader cache).")
+            reportBlocks.append("")
+        } else {
+            reportBlocks.append("> **Baseline:** No matching warm baseline on file yet for this host/profile/output.")
+            reportBlocks.append("")
+        }
+        reportBlocks.append(markdown)
+        let reportBody = Self.sanitize(reportBlocks.joined(separator: "\n"))
+
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "template", value: "experiment-test.yml"),
+            URLQueryItem(name: "labels", value: labels.joined(separator: ",")),
+            URLQueryItem(name: "title", value: title),
+            URLQueryItem(name: "source_card", value: sourceCard),
+        ]
+        if let visuals = feedback?.visuals {
+            items.append(URLQueryItem(name: "visuals", value: visuals.rawValue))
+        }
+        if let stability = feedback?.stability {
+            items.append(URLQueryItem(name: "stability", value: stability.rawValue))
+        }
+        if let rawNote = feedback?.notes.trimmingCharacters(in: .whitespacesAndNewlines), !rawNote.isEmpty {
+            let cleanNote = String(Self.sanitize(rawNote).prefix(800))
+            items.append(URLQueryItem(name: "notes", value: cleanNote))
+        }
+        items.append(URLQueryItem(name: "report", value: reportBody))
+        components.queryItems = items
         if let encoded = components.percentEncodedQuery {
             components.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
         }
@@ -1325,4 +1442,216 @@ struct BenchmarkReport: Equatable {
         }
         return components.url
     }
+}
+
+// MARK: - Baseline Persistence & Experiment Comparison
+
+struct BaselineSnapshot: Codable, Equatable {
+    var matchKey: String
+    var recordedAt: Date
+    var appVersion: String
+    var gitShortSHA: String?
+    var profile: String
+    var warmCache: Bool
+    var measuredWindows: Int
+    var sessionDurationSeconds: Double
+    var fpsMedian: Double
+    var fpsMean: Double
+    var fpsP10: Double
+    var gpuMsMedian: Double
+    var worstMsMax: Double
+    var peakRamGB: Double?
+    var peakWrappedMiB: Int?
+    var peakPhysicalMiB: Int?
+    var swapDeltaMiB: Double
+    var gpuErrorsMax: Int
+    var hitchesTotal: Int
+    var manifestRaw: String?
+
+    init?(report: BenchmarkReport, recordedAt: Date = Date()) {
+        guard report.isEligibleBaseline, let key = report.baselineMatchKey else { return nil }
+        self.matchKey = key
+        self.recordedAt = recordedAt
+        self.appVersion = report.build.appVersion
+        self.gitShortSHA = report.build.gitShortSHA
+        self.profile = report.manifest?.profile ?? "default"
+        self.warmCache = report.warmCache
+        self.measuredWindows = report.measuredWindows
+        self.sessionDurationSeconds = report.sessionDurationSeconds
+        self.fpsMedian = report.fpsMedian
+        self.fpsMean = report.fpsMean
+        self.fpsP10 = report.fpsP10
+        self.gpuMsMedian = report.gpuMsMedian
+        self.worstMsMax = report.worstMsMax
+        self.peakRamGB = report.peakRamGB
+        self.peakWrappedMiB = report.peakWrappedMiB
+        self.peakPhysicalMiB = report.peakPhysicalMiB
+        self.swapDeltaMiB = Double(report.telemetry.swapDeltaBytes) / 1_048_576.0
+        self.gpuErrorsMax = report.gpuErrorsMax
+        self.hitchesTotal = report.hitchesTotal
+        self.manifestRaw = report.manifest.map { BenchmarkReport.sanitize($0.rawLine) }
+    }
+}
+
+enum BaselineStore {
+    static let maxEntries = 32
+
+    static let defaultFileURL: URL = URL(fileURLWithPath: NSHomeDirectory())
+        .appendingPathComponent("Library/Application Support/Hayt/baselines.json")
+
+    static func load(from url: URL = defaultFileURL) -> [String: BaselineSnapshot] {
+        guard let data = try? Data(contentsOf: url) else { return [:] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return (try? decoder.decode([String: BaselineSnapshot].self, from: data)) ?? [:]
+    }
+
+    @discardableResult
+    static func record(
+        _ report: BenchmarkReport,
+        at url: URL = defaultFileURL,
+        now: Date = Date()
+    ) -> BaselineSnapshot? {
+        guard let snap = BaselineSnapshot(report: report, recordedAt: now) else { return nil }
+        var map = load(from: url)
+        map[snap.matchKey] = snap
+        if map.count > maxEntries {
+            let kept = map.values.sorted { $0.recordedAt > $1.recordedAt }.prefix(maxEntries)
+            map = Dictionary(uniqueKeysWithValues: kept.map { ($0.matchKey, $0) })
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(map) {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
+        }
+        return snap
+    }
+
+    static func matching(for report: BenchmarkReport, at url: URL = defaultFileURL) -> BaselineSnapshot? {
+        guard report.warmCache, let key = report.baselineMatchKey else { return nil }
+        guard let snap = load(from: url)[key], snap.warmCache else { return nil }
+        return snap
+    }
+}
+
+struct ExperimentComparison: Equatable {
+    var baseline: BaselineSnapshot
+    var fpsMedian: Double
+    var fpsP10: Double
+    var gpuMsMedian: Double
+    var peakRamGB: Double?
+    var peakWrappedMiB: Int?
+    var peakPhysicalMiB: Int?
+    var gpuErrorsMax: Int
+    var hitchesTotal: Int
+    var fpsDelta: Double
+    var fpsDeltaPct: Double
+    var gpuMsDelta: Double
+    var gpuMsDeltaPct: Double
+    var p10Delta: Double
+    var peakRamDeltaGB: Double?
+    var wrappedDeltaMiB: Int?
+    var physicalDeltaMiB: Int?
+    var fpsCappedNear30: Bool
+    var baselineAgeLabel: String
+
+    var titleSummary: String {
+        let ramSuffix: String = {
+            guard let d = peakRamDeltaGB, abs(d) >= 0.05 else { return "" }
+            return String(format: ", %+.2f GB RAM", d)
+        }()
+        if fpsCappedNear30 {
+            return String(format: "%.2f med FPS (30-cap; %+.1f ms GPU%@)", fpsMedian, gpuMsDelta, ramSuffix)
+        }
+        return String(
+            format: "%.2f → %.2f med FPS (%+.1f%%, %+.1f ms GPU%@)",
+            baseline.fpsMedian, fpsMedian, fpsDeltaPct, gpuMsDelta, ramSuffix
+        )
+    }
+
+    var compactBannerSummary: String {
+        var parts: [String] = []
+        if fpsCappedNear30 {
+            parts.append("30 fps cap")
+            parts.append(String(format: "%+.1f ms GPU (%+.1f%%)", gpuMsDelta, gpuMsDeltaPct))
+        } else {
+            parts.append(String(format: "%+.1f%% FPS", fpsDeltaPct))
+            parts.append(String(format: "%+.1f ms GPU", gpuMsDelta))
+        }
+        if let d = peakRamDeltaGB, abs(d) >= 0.05 {
+            parts.append(String(format: "%+.2f GB RAM", d))
+        }
+        return "\(parts.joined(separator: " · ")) vs warm baseline (\(baselineAgeLabel))"
+    }
+
+    var markdownTable: String {
+        var lines: [String] = [
+            "### Baseline vs Experiments (Matched Warm Cache)",
+            "",
+            "Matched warm baseline (`\(baseline.profile)`, \(baseline.measuredWindows) windows, recorded \(baselineAgeLabel)):",
+        ]
+        if fpsCappedNear30 {
+            lines.append("_Note: Both runs are near the 30 fps cap — compare GPU time (ms) and RAM for headroom._")
+        }
+        lines.append("")
+        lines.append("| Metric | Baseline (Off) | Experiments (On) | Delta |")
+        lines.append("| --- | ---: | ---: | ---: |")
+        lines.append(String(
+            format: "| Native FPS (median) | %.2f | %.2f | %+.2f (%+.1f%%) |",
+            baseline.fpsMedian, fpsMedian, fpsDelta, fpsDeltaPct
+        ))
+        lines.append(String(
+            format: "| Native FPS (p10) | %.2f | %.2f | %+.2f |",
+            baseline.fpsP10, fpsP10, p10Delta
+        ))
+        lines.append(String(
+            format: "| GPU time (median) | %.1f ms | %.1f ms | %+.1f ms (%+.1f%%) |",
+            baseline.gpuMsMedian, gpuMsMedian, gpuMsDelta, gpuMsDeltaPct
+        ))
+        if let bRam = baseline.peakRamGB, let eRam = peakRamGB, let dRam = peakRamDeltaGB {
+            lines.append(String(
+                format: "| Peak RAM | %.2f GB | %.2f GB | %+.2f GB |",
+                bRam, eRam, dRam
+            ))
+        }
+        if let bw = baseline.peakWrappedMiB, let bp = baseline.peakPhysicalMiB,
+           let ew = peakWrappedMiB, let ep = peakPhysicalMiB,
+           let dw = wrappedDeltaMiB, let dp = physicalDeltaMiB {
+            lines.append(String(
+                format: "| Peak GPU (wrapped / physical) | %d / %d MiB | %d / %d MiB | %+d / %+d MiB |",
+                bw, bp, ew, ep, dw, dp
+            ))
+        }
+        lines.append(String(
+            format: "| GPU errors / hitches | %d / %d | %d / %d | %+d / %+d |",
+            baseline.gpuErrorsMax, baseline.hitchesTotal,
+            gpuErrorsMax, hitchesTotal,
+            gpuErrorsMax - baseline.gpuErrorsMax, hitchesTotal - baseline.hitchesTotal
+        ))
+        return lines.joined(separator: "\n")
+    }
+}
+
+struct ExperimentFeedback: Equatable {
+    enum VisualsRating: String, CaseIterable, Identifiable {
+        case clean = "Clean — no visual glitches"
+        case minorGlitches = "Minor glitches (flicker, pop-in, or small artifacts)"
+        case broken = "Broken — major artifacts or missing geometry"
+
+        var id: String { rawValue }
+    }
+
+    enum StabilityRating: String, CaseIterable, Identifiable {
+        case smooth = "Crash-free & smooth"
+        case stutters = "Crash-free with stutters or hitches"
+        case crashed = "Crashed, hung, or GPU reset"
+
+        var id: String { rawValue }
+    }
+
+    var visuals: VisualsRating? = nil
+    var stability: StabilityRating? = nil
+    var notes: String = ""
 }

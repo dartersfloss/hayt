@@ -1921,8 +1921,13 @@ struct Settings: Codable {
         prepareRecent: Bool = false,
         prewarmMode: String? = nil,
         benchmarkMode: Bool = false,
-        troubleshoot: TroubleshootLaunchOptions? = nil
+        troubleshoot: TroubleshootLaunchOptions? = nil,
+        bypassExperiments: Bool = false
     ) -> Process {
+        var effective = self
+        if bypassExperiments && prewarmMode == nil && !prepareRecent && troubleshoot == nil {
+            effective.disableAllExperiments()
+        }
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = RunConfigBridge.cliBinary(root: root) ?? root.appendingPathComponent("target/release/hayt")
@@ -1933,11 +1938,11 @@ struct Settings: Codable {
         } else if let ts = troubleshoot {
             p.arguments = troubleshootCLIArguments(for: ts)
         } else {
-            p.arguments = Array(arguments.dropFirst())
+            p.arguments = Array(effective.arguments.dropFirst())
         }
         var base = Self.baseEnvironment
         for key in ignoredOverrides { base.removeValue(forKey: key) }
-        let launchEnv = launchEnvironment(fsrInstalled: Self.fsrInstalled(root: root))
+        let launchEnv = effective.launchEnvironment(fsrInstalled: Self.fsrInstalled(root: root))
         var launch = base.merging(launchEnv) { _, new in new }
         if benchmarkMode && prewarmMode == nil && !prepareRecent {
             launch["HAYT_METALFX_FG"] = "0"

@@ -538,11 +538,99 @@ struct BenchmarkReportTests {
         }
         let expItems = URLComponents(url: expURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
         func eq(_ name: String) -> String? { expItems.first(where: { $0.name == name })?.value }
+        precondition(eq("template") == "experiment-test.yml", "expected experiment-test.yml template")
         precondition(eq("title")?.contains("[Experiment Test]") == true)
         precondition(eq("title")?.contains("nofence") == true)
         precondition(eq("labels") == "experiment,benchmark")
-        precondition(eq("body")?.contains("Active Experiments:") == true)
-        precondition(eq("body")?.contains("/Users/") == false, "user path leaked in experiment issue body")
+        precondition(eq("source_card")?.contains("Hayt.app Speed Boost Tests") == true)
+        precondition(eq("report")?.contains("<!-- hayt-experiment-card: apple9 -->") == true)
+        precondition(eq("report")?.contains("Active Experiments:") == true)
+        precondition(eq("report")?.contains("/Users/") == false, "user path leaked in experiment issue body")
+
+        // 15. Matching baseline store, deltas, 30-cap detection, mismatch rejection, and feedback prefill
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("hayt-baseline-test-\(UUID().uuidString)")
+        let storeURL = tmpDir.appendingPathComponent("baselines.json")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let baseLog = [
+            "hayt-run: profile=default intent=11111111 effective=22222222 | console=series-x out=2560x1440 up=fsr4/58% rays=1 fg=0 hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+            "hayt_metal: shader cache /Users/tester/cache (compiler=metal4, 40 shards read)",
+            summaryLine(sec: 10, fps: 34.0, frameMs: 29.4, gpuMs: 28.0),
+            summaryLine(sec: 15, fps: 35.0, frameMs: 28.6, gpuMs: 27.0),
+            summaryLine(sec: 20, fps: 35.0, frameMs: 28.6, gpuMs: 27.0),
+            summaryLine(sec: 25, fps: 36.0, frameMs: 27.8, gpuMs: 26.0),
+        ].joined(separator: "\n")
+        let baseTel = TelemetrySnapshot(
+            startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            endedAt: Date(timeIntervalSince1970: 1_700_000_060),
+            peakProcessTreeBytes: 15 * 1_073_741_824,
+            initialSwapBytes: 0,
+            peakSwapBytes: 0,
+            peakThermalLevel: 0,
+            powerSource: "AC power",
+            sampleCount: 10
+        )
+        let baseParsed = BenchmarkReport.parse(
+            logText: baseLog,
+            telemetry: baseTel,
+            hardware: m1Hardware,
+            build: sampleBuild(),
+            benchmarkModeLaunch: false,
+            launchedExperiments: []
+        )
+        guard case .ready(let baseReport) = baseParsed else { fatalError("expected ready baseline report") }
+        precondition(baseReport.isEligibleBaseline)
+        precondition(!multiReport.isEligibleBaseline, "experiment report must never be saved as a baseline")
+        precondition(BaselineStore.record(multiReport, at: storeURL) == nil)
+        let recorded = BaselineStore.record(baseReport, at: storeURL, now: Date(timeIntervalSince1970: 1_700_001_000))
+        precondition(recorded != nil)
+
+        let matched = BaselineStore.matching(for: multiReport, at: storeURL)
+        precondition(matched == recorded)
+        guard let comp = multiReport.compare(against: matched!, now: Date(timeIntervalSince1970: 1_700_002_000)) else {
+            fatalError("expected matched experiment comparison")
+        }
+        precondition(comp.fpsDelta > 3.0 && comp.gpuMsDelta < -1.0 && !comp.fpsCappedNear30)
+        precondition(comp.markdownTable.contains("### Baseline vs Experiments (Matched Warm Cache)"))
+        precondition(comp.baselineAgeLabel == "<1h ago")
+
+        // Cold run or mismatched output must NOT compare.
+        var coldExp = multiReport
+        coldExp.warmCache = false
+        precondition(coldExp.compare(against: matched!) == nil)
+        var diffOut = multiReport
+        diffOut.manifest?.output = "1920x1080"
+        precondition(diffOut.compare(against: matched!) == nil)
+
+        // 30-fps cap mode reports GPU ms headroom.
+        var capBase = matched!
+        capBase.fpsMedian = 30.0
+        capBase.gpuMsMedian = 30.0
+        var capExp = multiReport
+        capExp.fpsMedian = 30.0
+        capExp.gpuMsMedian = 25.0
+        let capComp = capExp.compare(against: capBase)!
+        precondition(capComp.fpsCappedNear30)
+        precondition(capComp.titleSummary.contains("30-cap"))
+        precondition(capComp.compactBannerSummary.contains("30 fps cap"))
+
+        // Feedback + baseline prefill & sanitization + '+' encoding.
+        let fb = ExperimentFeedback(
+            visuals: .clean,
+            stability: .smooth,
+            notes: "Tested downtown at /Users/alice/secret with title.exe"
+        )
+        guard let fbURL = multiReport.experimentIssueURL(baseline: matched, feedback: fb, now: Date(timeIntervalSince1970: 1_700_002_000)) else {
+            fatalError("expected valid feedback issue URL")
+        }
+        precondition(fbURL.query?.contains("%2B") == true, "expected literal '+' escaped as %2B")
+        let fbItems = URLComponents(url: fbURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func fbq(_ name: String) -> String? { fbItems.first(where: { $0.name == name })?.value }
+        precondition(fbq("visuals") == ExperimentFeedback.VisualsRating.clean.rawValue)
+        precondition(fbq("stability") == ExperimentFeedback.StabilityRating.smooth.rawValue)
+        precondition(fbq("notes")?.contains("/Users/") == false && fbq("notes")?.contains("title.exe") == false)
+        precondition(fbq("report")?.contains("### Baseline vs Experiments (Matched Warm Cache)") == true)
+        precondition(fbq("title")?.contains("→") == true)
 
         print("BenchmarkReport tests passed")
     }
