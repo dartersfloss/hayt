@@ -206,14 +206,14 @@ impl BridgeConfig {
             Some(_) => FG_SPACING_ON,
             None => FG_SPACING_AUTO,
         };
-        let fg_multiplier = match get("HAYT_FG_MULTIPLIER")
-            .map(str::trim)
-            .map(|s| s.strip_suffix(['x', 'X']).unwrap_or(s))
-            .and_then(|s| s.parse::<u64>().ok())
-        {
-            Some(3) => 3,
-            Some(4) => 4,
-            _ => 2,
+        let fg_multiplier = match get("HAYT_FG_MULTIPLIER").map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("auto") => 5,
+            Some(s) => match s.strip_suffix(['x', 'X']).unwrap_or(s).parse::<u64>().ok() {
+                Some(3) => 3,
+                Some(4) => 4,
+                _ => 2,
+            },
+            None => 2,
         };
         let fg_pacing = match get("HAYT_FG_PACING").map(str::trim) {
             Some(v)
@@ -301,11 +301,12 @@ impl BridgeConfig {
             | ((math & REDSTONE_MATH_MASK) << REDSTONE_MATH_SHIFT);
     }
 
-    /// Returns the packed frame generation multiplier (`2`, `3`, or `4`).
+    /// Returns the packed frame generation multiplier (`2`, `3`, `4`, or `5` for `auto`).
     pub fn fg_multiplier(&self) -> u64 {
         match (self.reserved[0] >> FG_MULTIPLIER_SHIFT) & FG_MULTIPLIER_MASK {
             3 => 3,
             4 => 4,
+            5 => 5,
             _ => 2,
         }
     }
@@ -468,7 +469,7 @@ mod tests {
     fn bridge_config_fg_multiplier_and_pacing_survive_set_redstone_math() {
         let mut env = BTreeMap::new();
         env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
-        for (raw, expected) in [("2", 2), ("2x", 2), ("3", 3), ("3X", 3), ("4", 4), ("4x", 4), ("9", 2), ("bad", 2)] {
+        for (raw, expected) in [("2", 2), ("2x", 2), ("3", 3), ("3X", 3), ("4", 4), ("4x", 4), ("auto", 5), ("AUTO", 5), ("9", 2), ("bad", 2)] {
             env.insert("HAYT_FG_MULTIPLIER".to_owned(), raw.to_owned());
             let mut cfg = BridgeConfig::from_env_map(&env);
             cfg.set_redstone_math(REDSTONE_MATH_SIMD);

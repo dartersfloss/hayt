@@ -268,7 +268,7 @@ struct EffectiveConfig: Decodable, Equatable {
             {
                 appendNote(
                     id: "rule:fg-multiplier-requires-redstone",
-                    text: "Set Frame Generation back to 2× (3× and 4× require AMD Redstone).",
+                    text: "Set Frame Generation back to 2× (Auto, 3×, and 4× require AMD Redstone).",
                     group: "fg-multiplier-requires-redstone"
                 )
             } else if rule == "invalid-fg-multiplier"
@@ -364,7 +364,7 @@ struct EffectiveConfig: Decodable, Equatable {
             case "fg-multiplier-requires-redstone":
                 appendNote(
                     id: "rule:fg-multiplier-requires-redstone",
-                    text: "Set Frame Generation back to 2× (3× and 4× require AMD Redstone).",
+                    text: "Set Frame Generation back to 2× (Auto, 3×, and 4× require AMD Redstone).",
                     group: "fg-multiplier-requires-redstone"
                 )
             case "invalid-fg-multiplier":

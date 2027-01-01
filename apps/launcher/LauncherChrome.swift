@@ -235,7 +235,8 @@ struct MemoryFitCard: View {
                         }
                         Spacer()
                         if let lastPeakRAMGB, lastPeakRAMGB > 0 {
-                            TelemetryChip(text: String(format: "Last peak: %.1f GB", lastPeakRAMGB), icon: "memorychip")
+                            TelemetryChip(text: String(format: "Last peak (CPU+GPU): %.1f GB", lastPeakRAMGB), icon: "memorychip")
+                                .help("Peak total Hayt process RAM (guest CPU memory + Metal GPU + runtime) from your last session — normally higher than the GPU-only estimate above.")
                         }
                         if !compact {
                             TelemetryChip(text: "Apple \(config.host.gpu_family)", tint: ibad)
@@ -307,7 +308,7 @@ struct MemoryFitCard: View {
                                         .foregroundStyle(spiceGlow)
                                 }
                             }
-                            Text("Estimate covers GPU/title memory against your Mac’s GPU limit. Activity Monitor’s total Memory Used also includes macOS, host/runtime overhead, and other open apps.")
+                            Text("Estimate covers Metal GPU memory against your Mac’s GPU limit. Live Process RAM and Last peak (CPU+GPU) track total Hayt process memory (guest CPU RAM + Metal GPU + runtime), and Activity Monitor also includes macOS and other open apps.")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -315,23 +316,29 @@ struct MemoryFitCard: View {
                                 .padding(.top, 2)
                         }
                     }
-                    HStack(spacing: 10) {
-                        Text(config.manifest)
-                            .font(.caption2.monospaced())
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Config summary (for bug reports)")
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.middle)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Button(copiedManifest ? "Copied" : "Copy") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(config.manifest, forType: .string)
-                            copiedManifest = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedManifest = false }
+                        HStack(spacing: 10) {
+                            Text(config.manifest)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button(copiedManifest ? "Copied" : "Copy config summary") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(config.manifest, forType: .string)
+                                copiedManifest = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedManifest = false }
+                            }
+                            .buttonStyle(ControlButton())
+                            .help("Copies a sanitized one-line summary of your active settings to paste into a GitHub issue or Discord.")
                         }
-                        .buttonStyle(ControlButton())
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(obsidian.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(.white.opacity(0.05), lineWidth: 1))
                     }
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(obsidian.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(.white.opacity(0.05), lineWidth: 1))
                 }
         }
         if compact {
@@ -457,7 +464,8 @@ struct HeaderMemoryBar: View {
                     }
                     Spacer(minLength: 4)
                     if let lastPeakRAMGB, lastPeakRAMGB > 0 {
-                        TelemetryChip(text: String(format: "Last peak: %.1f GB", lastPeakRAMGB), icon: "memorychip")
+                        TelemetryChip(text: String(format: "Last peak (CPU+GPU): %.1f GB", lastPeakRAMGB), icon: "memorychip")
+                            .help("Peak total Hayt process RAM (guest CPU memory + Metal GPU + runtime) from your last session — normally higher than the GPU-only estimate above.")
                     }
                 }
             }
@@ -851,7 +859,10 @@ struct PresetStrip: View {
             let aneOn = ["1", "2", "3", "on", "force", "worker"].contains(rawAne)
             let fg: String
             if rawFg == "redstone" {
-                let base = (rawMult == "3" || rawMult == "4") ? "Redstone \(rawMult)×" : "Redstone"
+                let multLower = rawMult.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let base = multLower == "auto"
+                    ? "Redstone Auto"
+                    : ((multLower == "3" || multLower == "4") ? "Redstone \(multLower)×" : "Redstone")
                 fg = aneOn ? "\(base) · ANE" : base
             } else {
                 fg = rawFg == "1" ? "On" : "Off"
@@ -1031,6 +1042,10 @@ struct QuickPerformanceBar: View {
                 if native >= 240 { return "Auto (Uncapped)" }
                 let rawFg = (env["HAYT_METALFX_FG"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let fgOn = !rawFg.isEmpty && rawFg != "0" && rawFg != "off" && rawFg != "false"
+                if fgOn && rawFg == "redstone"
+                    && (env["HAYT_FG_MULTIPLIER"] ?? "2").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto" {
+                    return "Auto (Match Hz)"
+                }
                 let mult = fgOn ? (rawFg == "redstone" ? (Int(env["HAYT_FG_MULTIPLIER"] ?? "2") ?? 2) : 2) : 1
                 return "Auto (\(native * mult) FPS)"
             }
@@ -1288,7 +1303,10 @@ struct OptionRow: View {
                 return "Locked at \(cap) FPS natively."
             }
             if opt.id == "HAYT_FG_MULTIPLIER" {
-                let sel = s.settings.values["HAYT_FG_MULTIPLIER"] ?? "2"
+                let sel = (s.settings.values["HAYT_FG_MULTIPLIER"] ?? "2").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if sel == "auto" {
+                    return "Adapts between 1×, 2×, and 3× generated frames dynamically to fill your \(s.maxDisplayHz) Hz display without stalling when native frame rate shifts."
+                }
                 if sel == "3" || sel == "4" {
                     if s.maxDisplayHz < 100 {
                         return "Your display is \(s.maxDisplayHz) Hz — 3× and 4× are designed for 120 Hz displays and automatically stay at 2× above 30 base FPS."
@@ -1710,6 +1728,10 @@ struct OptionRow: View {
                 let rawFg = (cfg.env["HAYT_METALFX_FG"] ?? "0").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let fgOn = !rawFg.isEmpty && rawFg != "0" && rawFg != "off" && rawFg != "false"
                 if fgOn {
+                    if rawFg == "redstone"
+                        && (cfg.env["HAYT_FG_MULTIPLIER"] ?? "2").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto" {
+                        return "Auto (Match Hz · Auto FG)"
+                    }
                     let mult = rawFg == "redstone" ? (Int(cfg.env["HAYT_FG_MULTIPLIER"] ?? "2") ?? 2) : 2
                     return "Auto (\(native * mult) FPS · \(mult)× FG)"
                 }
@@ -1807,7 +1829,13 @@ struct StickyLaunchBar: View {
                 case .coldPending:
                     return "Starting soon so launch is smooth — new areas or effects may still stutter once on first visit."
                 case .warming(let prog):
-                    let detail = prog?.detailLine ?? "Scanning shader pack…"
+                    let detail = prog?.detailLine ?? (s.prewarmMode == "pipelines" ? "Scanning shaders & pipelines…" : "Scanning shader pack…")
+                    if s.prewarmMode == "pipelines" {
+                        return "\(detail) · building GPU pipelines upfront for smoother first launch"
+                    }
+                    if s.prepareAllPipelinesAfterPrewarm {
+                        return "\(detail) · preparing all pipelines next"
+                    }
                     return "\(detail) · new areas may stutter once, then stay smooth"
                 case .failed(let msg):
                     return msg
@@ -1913,7 +1941,7 @@ struct StickyLaunchBar: View {
                     }
                 case .failed:
                     Button("Retry") {
-                        s.startBackgroundPrewarm(fullSpeed: true)
+                        s.startBackgroundPrewarm(fullSpeed: true, mode: s.prewarmMode)
                     }
                     .buttonStyle(ControlButton())
                 case .checking, .warm, .idle:
