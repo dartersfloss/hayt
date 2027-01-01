@@ -853,6 +853,7 @@ fn default_last_session_log_path() -> Option<PathBuf> {
 fn run_child_with_session_log(
     cmd: &mut Command,
     manifest_line: &str,
+    extra_header_lines: &[String],
     explicit_log: Option<&Path>,
     capture_rolling: bool,
     context_label: &str,
@@ -863,6 +864,9 @@ fn run_child_with_session_log(
         }
         let mut file = std::fs::File::create(log_path)?;
         let _ = writeln!(file, "{manifest_line}");
+        for line in extra_header_lines {
+            let _ = writeln!(file, "{line}");
+        }
         let _ = file.flush();
         let err_file = file.try_clone()?;
         cmd.stdout(file).stderr(err_file);
@@ -880,6 +884,9 @@ fn run_child_with_session_log(
         && let Ok(mut file) = std::fs::File::create(&rolling_path)
     {
         let _ = writeln!(file, "{manifest_line}");
+        for line in extra_header_lines {
+            let _ = writeln!(file, "{line}");
+        }
         let _ = file.flush();
         let shared = Arc::new(Mutex::new(file));
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -2306,18 +2313,83 @@ fn sync_mast_cache_out(container: &Path, host_cache: &Path) -> usize {
     synced
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SavesSyncOutcome {
+    saves_dir: Option<PathBuf>,
+    notices: Vec<String>,
+}
+
+fn parse_saves_sync_output(stdout: &[u8], stderr: &[u8]) -> SavesSyncOutcome {
+    let stdout_s = String::from_utf8_lossy(stdout);
+    let trimmed = stdout_s.trim();
+    let saves_dir = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+    let notices = String::from_utf8_lossy(stderr)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    SavesSyncOutcome { saves_dir, notices }
+}
+
+fn format_saves_session_lines(
+    outcome: &SavesSyncOutcome,
+    guest_saves_dir: Option<&str>,
+) -> Vec<String> {
+    let mut lines = outcome.notices.clone();
+    if let Some(dir) = &outcome.saves_dir {
+        if let Some(guest) = guest_saves_dir {
+            lines.push(format!("saves folder: {} (mirrored to {guest})", dir.display()));
+        } else {
+            lines.push(format!("saves folder: {}", dir.display()));
+        }
+    }
+    lines
+}
+
+fn format_doctor_arm64ec_runtime(built: bool, mast_only: bool) -> &'static str {
+    if built {
+        "ok"
+    } else if mast_only {
+        "not built (not needed with Mast)"
+    } else {
+        "not built (auto-built on `hayt run`)"
+    }
+}
+
+fn format_doctor_metal_bridge(
+    so_ok: bool,
+    dll_ok: bool,
+    mast_ok: bool,
+    mast_native_ok: bool,
+    mast_only: bool,
+) -> String {
+    let suffix = if !dll_ok && mast_only {
+        " (dll not needed with Mast)"
+    } else {
+        ""
+    };
+    format!(
+        "so={} dll={} mast={} mast_native={}{suffix}",
+        if so_ok { "ok" } else { "missing" },
+        if dll_ok { "ok" } else { "missing" },
+        if mast_ok { "ok" } else { "missing" },
+        if mast_native_ok { "ok" } else { "missing" },
+    )
+}
+
 fn sync_mast_saves(
     repo_root: &Path,
     resolved: &ResolvedConfig,
     container: &Path,
     action: &str,
-) -> Option<PathBuf> {
+) -> SavesSyncOutcome {
     if resolved.get("HAYT_SAVES_FOLDER") == "0" || !resolved.get("HAYT_DATA_DIR").is_empty() {
-        return None;
+        return SavesSyncOutcome::default();
     }
     let script = repo_root.join("tools/macos/saves-folder.sh");
     if !script.is_file() {
-        return None;
+        return SavesSyncOutcome::default();
     }
     let mast_saves = container.join("hayt/saves");
     match Command::new("sh")
@@ -2327,52 +2399,42 @@ fn sync_mast_saves(
         .current_dir(repo_root)
         .output()
     {
-        Ok(out) if out.status.success() => {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if path.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(path))
-            }
-        }
+        Ok(out) if out.status.success() => parse_saves_sync_output(&out.stdout, &out.stderr),
         Ok(out) => {
             let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
             eprintln!(
                 "hayt: warning: saves-folder.sh {action} failed ({}): {msg}",
                 out.status
             );
-            None
+            SavesSyncOutcome::default()
         }
         Err(err) => {
             eprintln!("hayt: warning: could not run saves-folder.sh {action}: {err}");
-            None
+            SavesSyncOutcome::default()
         }
     }
 }
 
-fn prepare_saves_folder(repo_root: &Path, resolved: &ResolvedConfig) -> Option<PathBuf> {
+fn prepare_saves_folder(repo_root: &Path, resolved: &ResolvedConfig) -> SavesSyncOutcome {
     if resolved.get("HAYT_SAVES_FOLDER") == "0" || !resolved.get("HAYT_DATA_DIR").is_empty() {
-        return None;
+        return SavesSyncOutcome::default();
     }
     let script = repo_root.join("tools/macos/saves-folder.sh");
     if !script.is_file() {
-        return None;
+        return SavesSyncOutcome::default();
     }
-    let out = Command::new("sh")
+    let Ok(out) = Command::new("sh")
         .arg(&script)
         .arg("prepare")
         .current_dir(repo_root)
         .output()
-        .ok()?;
+    else {
+        return SavesSyncOutcome::default();
+    };
     if !out.status.success() {
-        return None;
+        return SavesSyncOutcome::default();
     }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if path.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(path))
-    }
+    parse_saves_sync_output(&out.stdout, &out.stderr)
 }
 
 fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
@@ -2518,20 +2580,24 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
     println!(
         "  shaders:         Direct-AIR 2.7 (built-in, no MSC required)"
     );
+    let mast_only = mast.is_some() && mast_external_bridges_ok && wine.is_none();
     println!(
         "  arm64ec runtime: {}",
-        if rt_exe.is_file() { "ok" } else { "not built (auto-built on `hayt run`)" }
+        format_doctor_arm64ec_runtime(rt_exe.is_file(), mast_only)
     );
     println!(
         "  x86_64 runtime:  {}",
         if x64_rt_exe.is_file() { "ok" } else { "not built (auto-built on `hayt run --runtime mast`)" }
     );
     println!(
-        "  metal bridge:    so={} dll={} mast={} mast_native={}",
-        if bridge_so.is_file() { "ok" } else { "missing" },
-        if bridge_dll.is_file() { "ok" } else { "missing" },
-        if mast_plug.is_file() { "ok" } else { "missing" },
-        if mast_native_plug.is_file() { "ok" } else { "missing" }
+        "  metal bridge:    {}",
+        format_doctor_metal_bridge(
+            bridge_so.is_file(),
+            bridge_dll.is_file(),
+            mast_plug.is_file(),
+            mast_native_plug.is_file(),
+            mast_only,
+        )
     );
     println!(
         "  fsr4 runtime:    {}",
@@ -3870,8 +3936,15 @@ fn main() -> Result<ExitCode> {
                     );
                 }
                 let mast_container = find_mast_container_dir(&mast_fw, Some(&rt_exe), true);
+                let mut extra_header_lines = Vec::new();
                 if let Some(container) = &mast_container {
-                    sync_mast_saves(&repo_root, &resolved, container, "sync-mast-in");
+                    let saves_in =
+                        sync_mast_saves(&repo_root, &resolved, container, "sync-mast-in");
+                    for notice in &saves_in.notices {
+                        eprintln!("{notice}");
+                    }
+                    extra_header_lines =
+                        format_saves_session_lines(&saves_in, Some(r"C:\hayt\saves"));
                     if let Some(cache) = explicit_cache.as_deref() {
                         sync_mast_cache_in(Path::new(cache), container);
                     }
@@ -3908,6 +3981,7 @@ fn main() -> Result<ExitCode> {
                 let (status, captured) = run_child_with_session_log(
                     &mut cmd,
                     &manifest_line,
+                    &extra_header_lines,
                     log.as_deref(),
                     capture_rolling,
                     "launching Mast",
@@ -3920,8 +3994,11 @@ fn main() -> Result<ExitCode> {
                     if let Some(cache) = explicit_cache.as_deref() {
                         sync_mast_cache_out(container, Path::new(cache));
                     }
-                    let saves_root =
+                    let saves_out =
                         sync_mast_saves(&repo_root, &resolved, container, "sync-mast-out");
+                    for notice in &saves_out.notices {
+                        eprintln!("{notice}");
+                    }
                     for (_, clog) in collect_recent_mast_crash_logs(container, mast_started_at) {
                         if let Ok(t) = std::fs::read_to_string(&clog) {
                             mast_crash_tail.push_str(&t);
@@ -3930,7 +4007,7 @@ fn main() -> Result<ExitCode> {
                     }
                     report_mast_crash_logs(
                         container,
-                        saves_root.as_deref(),
+                        saves_out.saves_dir.as_deref(),
                         mast_started_at,
                         log.as_deref(),
                     );
@@ -4064,8 +4141,13 @@ fn main() -> Result<ExitCode> {
             if cache_dir.starts_with('/') {
                 cmd.env("HAYT_CACHE_DIR", to_wine_path(Path::new(cache_dir)));
             }
-            if let Some(saves_dir) = prepare_saves_folder(&repo_root, &resolved) {
-                let wine_saves = to_wine_path(&saves_dir);
+            let saves_in = prepare_saves_folder(&repo_root, &resolved);
+            for notice in &saves_in.notices {
+                eprintln!("{notice}");
+            }
+            let extra_header_lines = format_saves_session_lines(&saves_in, None);
+            if let Some(saves_dir) = &saves_in.saves_dir {
+                let wine_saves = to_wine_path(saves_dir);
                 cmd.env("HAYT_DATA_DIR", &wine_saves);
                 if std::env::var("HAYT_CONTROLS_FILE")
                     .map(|v| v.trim().is_empty())
@@ -4077,6 +4159,7 @@ fn main() -> Result<ExitCode> {
             let (status, captured) = run_child_with_session_log(
                 &mut cmd,
                 &manifest_line,
+                &extra_header_lines,
                 log.as_deref(),
                 capture_rolling,
                 "launching ARM64 Wine",
@@ -5840,6 +5923,65 @@ TeamIdentifier=ABCDE12345
         assert!(errors.is_empty(), "unexpected errors: {errors:?}");
         assert_eq!(freed, 0);
         assert!(not_target.join("wine-arm64-build/obj.o").is_file());
+    }
+
+    #[test]
+    fn doctor_formats_optional_wine_items_for_mast_only() {
+        assert_eq!(
+            format_doctor_arm64ec_runtime(false, true),
+            "not built (not needed with Mast)"
+        );
+        assert_eq!(
+            format_doctor_arm64ec_runtime(false, false),
+            "not built (auto-built on `hayt run`)"
+        );
+        assert_eq!(format_doctor_arm64ec_runtime(true, true), "ok");
+        assert_eq!(format_doctor_arm64ec_runtime(true, false), "ok");
+
+        assert_eq!(
+            format_doctor_metal_bridge(true, false, true, true, true),
+            "so=ok dll=missing mast=ok mast_native=ok (dll not needed with Mast)"
+        );
+        assert_eq!(
+            format_doctor_metal_bridge(true, true, true, true, true),
+            "so=ok dll=ok mast=ok mast_native=ok"
+        );
+        assert_eq!(
+            format_doctor_metal_bridge(true, false, true, true, false),
+            "so=ok dll=missing mast=ok mast_native=ok"
+        );
+    }
+
+    #[test]
+    fn saves_sync_output_parses_dir_and_formats_session_lines() {
+        let parsed = parse_saves_sync_output(
+            b"/tmp/hayt-saves\n",
+            b"\nsaves folder: brought in the saves of /tmp/prev-saves (left in place as they were)\n  \n",
+        );
+        assert_eq!(parsed.saves_dir, Some(PathBuf::from("/tmp/hayt-saves")));
+        assert_eq!(
+            parsed.notices,
+            vec!["saves folder: brought in the saves of /tmp/prev-saves (left in place as they were)"]
+        );
+
+        assert_eq!(
+            format_saves_session_lines(&parsed, Some(r"C:\hayt\saves")),
+            vec![
+                "saves folder: brought in the saves of /tmp/prev-saves (left in place as they were)",
+                r"saves folder: /tmp/hayt-saves (mirrored to C:\hayt\saves)",
+            ]
+        );
+        assert_eq!(
+            format_saves_session_lines(&parsed, None),
+            vec![
+                "saves folder: brought in the saves of /tmp/prev-saves (left in place as they were)",
+                "saves folder: /tmp/hayt-saves",
+            ]
+        );
+
+        let empty = parse_saves_sync_output(b"", b"");
+        assert_eq!(empty, SavesSyncOutcome::default());
+        assert!(format_saves_session_lines(&empty, Some(r"C:\hayt\saves")).is_empty());
     }
 }
 
