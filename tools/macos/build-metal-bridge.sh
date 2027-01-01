@@ -14,11 +14,11 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$script_dir/../.." && pwd)"
 bridge="$root/bridge/metal"
 controller="$bridge/dualsense.m"
-usb_flags="-DWM_USB_AUDIO_TRIAL -DWM_USB_SPEAKER -framework IOKit"
+usb_flags="-DWM_USB_AUDIO_TRIAL -DWM_USB_SPEAKER -DWM_BT_SPEAKER -framework IOKit"
 case "${3:-}" in
     --speaker-trial)
         [ "$out" = target/metal-speaker-trial ] || exit 2
-        usb_flags="-DWM_USB_AUDIO_TRIAL -DWM_USB_SPEAKER -framework IOKit"
+        usb_flags="-DWM_USB_AUDIO_TRIAL -DWM_USB_SPEAKER -DWM_BT_SPEAKER -framework IOKit"
         ;;
     --usb-audio-trial)
         [ "$out" = target/metal-usb-mode-trial ] || exit 2
@@ -50,6 +50,11 @@ dll_tmp="$tmp_dir/hayt_metal.dll"
 trap 'rm -rf "$tmp_dir"' EXIT
 
 set -- -mmacosx-version-min=15.0
+PATH="$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:$PATH"
+export PATH
+bt_opus_lib="${CARGO_TARGET_DIR:-$root/target}/release/libhayt_bt_opus.a"
+CARGO_INCREMENTAL=0 cargo build --release --manifest-path "$root/Cargo.toml" -p hayt-bt-opus
+[ -f "$bt_opus_lib" ] || { echo "missing built staticlib: $bt_opus_lib" >&2; exit 1; }
 redstone_obj="$tmp_dir/redstone-arm64.o"
 /usr/bin/clang++ -arch arm64 -std=c++17 -O2 -fobjc-arc -mmacosx-version-min=15.0 \
     -I"$bridge" -x objective-c++ -c "$bridge/redstone-glue.h" -o "$redstone_obj"
@@ -57,7 +62,7 @@ engine_dylib="$tmp_dir/redstone-engine.dylib"
 sh "$root/bridge/redstone/engine.sh" "$engine_dylib"
 worker_bin="$tmp_dir/redstone-ane-worker"
 sh "$root/bridge/redstone/engine.sh" --worker "$worker_bin"
-set -- "$@" -x none "$redstone_obj" -lc++
+set -- "$@" -x none "$redstone_obj" "$bt_opus_lib" -lc++
 if [ "${HAYT_BUILD_FSR4:-0}" = 1 ]; then
     fsr_src="$root/bridge/fsr4"
     fsr_dir="$out/fsr4"
@@ -71,7 +76,7 @@ if [ "${HAYT_BUILD_FSR4:-0}" = 1 ]; then
     fi
     HAYT_BRIDGE_ARCH=arm64 sh "$fsr_src/build.sh" "$fsr_root" "$fsr_dir/hayt_fsr4.o"
     printf '%s\n' "$fsr_root" > "$out/fsr4-root"
-    set -- -mmacosx-version-min=26.0 -DHAYT_HAVE_FSR4=1 -I"$fsr_dir" -x none "$fsr_dir/hayt_fsr4.o" "$redstone_obj" -lc++
+    set -- -mmacosx-version-min=26.0 -DHAYT_HAVE_FSR4=1 -I"$fsr_dir" -x none "$fsr_dir/hayt_fsr4.o" "$redstone_obj" "$bt_opus_lib" -lc++
 fi
 
 # Compile standalone Apple GPU family probe.

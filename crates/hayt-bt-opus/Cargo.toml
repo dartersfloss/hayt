@@ -1,0 +1,17 @@
+[package]
+name = "hayt-bt-opus"
+description = "Static C-ABI wrapper around opus-pure for DualSense Bluetooth speaker 10 ms CBR CELT encoding."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+opus-pure.workspace = true
+
+[lints]
+workspace = true

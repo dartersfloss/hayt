@@ -548,10 +548,11 @@ fn rule() -> Row {
 
 fn speaker_test_note(status: u32) -> &'static str {
     match status {
-        4 => "Speaker busy. Wait a moment and try again.",
+        4 | 5 => "Speaker busy. Wait a moment and try again.",
         1 => "Controller speaker is off or muted. Turn it on and raise volume.",
         3 => "Unplug any headset from the controller jack and try again.",
-        2 => "Chime needs a wired USB DualSense (Bluetooth not supported yet).",
+        6 => "Switch to native fullscreen (Game Mode) for Bluetooth speaker.",
+        2 => "Connect a DualSense over USB or Bluetooth (Game Mode fullscreen).",
         _ => "Controller speaker is not ready.",
     }
 }
@@ -743,14 +744,15 @@ mod page_tests {
 
     #[test]
     fn speaker_test_notes_cover_bluetooth_and_fit_menu_width() {
-        for status in [0u32, 1, 2, 3, 4, 99] {
+        for status in [0u32, 1, 2, 3, 4, 5, 6, 99] {
             let note = speaker_test_note(status);
             assert!(note.is_ascii() && !note.is_empty());
             assert!(wrap(note, (COLUMNS - 2) as usize).len() == 1, "note wrapped for status {status}: {note}");
         }
-        assert!(speaker_test_note(2).contains("wired USB"));
         assert!(speaker_test_note(2).contains("Bluetooth"));
+        assert!(speaker_test_note(6).contains("Game Mode"));
         assert!(speaker_test_note(4).contains("busy"));
+        assert!(speaker_test_note(5).contains("busy"));
     }
 
     #[test]

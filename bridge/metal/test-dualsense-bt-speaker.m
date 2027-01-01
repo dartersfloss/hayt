@@ -1,0 +1,116 @@
+// Offline fixture test for DualSense Bluetooth speaker framing, jack-detect,
+// Game Mode rate gating, silence hangover gating, and hayt-bt-opus encoding.
+#import <Foundation/Foundation.h>
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+enum { DS_FRAME = 256, DS_RING = 2048 };
+#define WM_BT_SPEAKER_FIXTURE
+#define WM_SPEAKER_FIXTURE
+#include "dualsense-speaker.h"
+#include "dualsense-bt-speaker.h"
+
+static uint32_t crc32_ref(const uint8_t *data, size_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    crc ^= 0xA2u;
+    for (int b = 0; b < 8; b++)
+        crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1u)));
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1u)));
+    }
+    return ~crc;
+}
+
+static uint32_t read_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+int main(void)
+{
+    // 1. CRC-32 seed 0xA2 check.
+    const uint8_t vec[] = {0x32, 0x00, 0x91, 0x06, 0x7E};
+    assert(bt_crc32(vec, 0) == 0xEADA2D49u);
+    assert(bt_crc32(vec, sizeof(vec)) == crc32_ref(vec, sizeof(vec)));
+
+    // 2. Packet builders: 0x31, 0x32 state, 0x32 60B audio, 0x33 80B audio.
+    uint8_t seq = 0, pkt = 0;
+    uint8_t r31[BT_REPORT_LEN_31];
+    bt_build_report_31(r31, &seq, true);
+    assert(r31[0] == 0x31 && r31[1] == 0x00 && r31[2] == 0x10);
+    assert(r31[3] == 0xB0 && r31[4] == 0x82 && r31[8] == 0x64 && r31[10] == 0x30 && r31[12] == 0x10);
+    assert(read_le32(r31 + 74) == crc32_ref(r31, 74));
+
+    uint8_t r32s[BT_REPORT_LEN_32];
+    bt_build_report_32_state(r32s, &seq, false);
+    assert(r32s[0] == 0x32 && r32s[1] == 0x10 && r32s[2] == 0x90 && r32s[3] == 0x3F);
+    assert(r32s[9] == 0x00 && r32s[11] == 0x00 && r32s[13] == 0x30);
+    assert(read_le32(r32s + 138) == crc32_ref(r32s, 138));
+
+    // 3. Opus CBR encode via hayt-bt-opus staticlib + speaker_pull_mono.
+    SpeakerQueue q = {0};
+    configure_speaker(&q, 1, 8, 1);
+    assert(speaker_test(&q, 1, 10.0));
+
+    HaytBtOpus *enc60 = hayt_bt_opus_new(BT_OPUS_BYTES_48K);
+    assert(enc60 != NULL);
+    float pcm0[BT_OPUS_FRAME_SAMPLES], pcm1[BT_OPUS_FRAME_SAMPLES];
+    bool a0 = speaker_pull_mono(&q, pcm0, BT_OPUS_FRAME_SAMPLES, 10.0);
+    bool a1 = speaker_pull_mono(&q, pcm1, BT_OPUS_FRAME_SAMPLES, 10.01);
+    assert(a0 && a1);
+
+    uint8_t opus120[120];
+    assert(hayt_bt_opus_encode_mono(enc60, pcm0, opus120, 60) == 60);
+    assert(hayt_bt_opus_encode_mono(enc60, pcm1, opus120 + 60, 60) == 60);
+    hayt_bt_opus_free(enc60);
+
+    uint8_t r32a[BT_REPORT_LEN_32];
+    bt_build_report_audio(r32a, BT_REPORT_ID_32, BT_REPORT_LEN_32, &seq, &pkt, 60, opus120);
+    assert(r32a[0] == 0x32 && r32a[1] == 0x20 && r32a[2] == 0x91 && r32a[3] == 6 && r32a[4] == 0x7E);
+    assert(r32a[9] == 2 && r32a[10] == 0xD3 && r32a[11] == 60);
+    assert(memcmp(r32a + 12, opus120, 120) == 0);
+    assert(read_le32(r32a + 138) == crc32_ref(r32a, 138));
+
+    uint8_t opus160[160];
+    memset(opus160, 0x5A, sizeof(opus160));
+    uint8_t r33a[BT_REPORT_LEN_33];
+    bt_build_report_audio(r33a, BT_REPORT_ID_33, BT_REPORT_LEN_33, &seq, &pkt, 80, opus160);
+    assert(r33a[0] == 0x33 && r33a[1] == 0x30 && r33a[9] == 4 && r33a[10] == 0xD3 && r33a[11] == 80);
+    assert(memcmp(r33a + 12, opus160, 160) == 0);
+    assert(read_le32(r33a + 202) == crc32_ref(r33a, 202));
+
+    // 4. Transport matching & BT jack-detect (ignores mic reports).
+    assert(bt_pad_matches(0x054C, 0x0CE6, 1, 5, @"Bluetooth"));
+    assert(bt_pad_matches(0x054C, 0x0DF2, 1, 5, @"Bluetooth"));
+    assert(!bt_pad_matches(0x054C, 0x0CE6, 1, 5, @"USB"));
+
+    uint8_t in[78] = {0};
+    in[0] = 0x31;
+    assert(no_headphones_bt(in, sizeof(in)));
+    in[55] = 1; // headphones plugged in
+    assert(!no_headphones_bt(in, sizeof(in)));
+    in[55] = 0;
+    in[1] = 0x02; // mic report
+    assert(!no_headphones_bt(in, sizeof(in)));
+
+    // 5. Game Mode rate gate & silence hangover gate.
+    assert(!bt_rate_ready(66.0, false));
+    assert(bt_rate_ready(66.0, true));
+    assert(bt_rate_ready(132.0, false));
+
+    double last_active = 0.0;
+    assert(!bt_hangover_active(false, 1.0, &last_active));
+    assert(bt_hangover_active(true, 2.0, &last_active));
+    assert(bt_hangover_active(false, 3.0, &last_active));
+    assert(!bt_hangover_active(false, 3.6, &last_active));
+
+    puts("test-dualsense-bt-speaker: ALL PASS");
+    return 0;
+}

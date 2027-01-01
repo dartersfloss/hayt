@@ -1,0 +1,221 @@
+//! Minimal C-ABI static library wrapping `opus-pure` for DualSense Bluetooth
+//! speaker audio (48 kHz, 2 ch, 10 ms CELT CBR frames).
+//!
+//! Uses `Application::RestrictedLowDelay` (CELT-only) and `RateControl::Cbr`
+//! so every encoded 480-sample frame fits inside the exact fixed byte budget
+//! required by DualSense Bluetooth HID output reports (`0x32` at 60 B / 48 kbps
+//! and `0x33` at 80 B / 64 kbps).
+
+use opus_pure::{Application, OpusEncoder, RateControl};
+
+/// Samples per channel in one 10 ms Opus frame at 48 kHz.
+pub const FRAME_SAMPLES: usize = 480;
+/// Interleaved stereo sample count for one 10 ms frame.
+pub const STEREO_SAMPLES: usize = FRAME_SAMPLES * 2;
+/// Allowed fixed frame byte sizes (40..=200 bytes = 32..=160 kbps CBR).
+pub const MIN_FRAME_BYTES: usize = 40;
+pub const MAX_FRAME_BYTES: usize = 200;
+
+/// Opaque encoder handle owned by the C/Objective-C bridge.
+pub struct HaytBtOpus {
+    encoder: OpusEncoder,
+    frame_bytes: usize,
+    stereo: [f32; STEREO_SAMPLES],
+}
+
+fn build_encoder(frame_bytes: usize) -> Option<OpusEncoder> {
+    if !(MIN_FRAME_BYTES..=MAX_FRAME_BYTES).contains(&frame_bytes) {
+        return None;
+    }
+    let mut encoder = OpusEncoder::new(48_000, 2, Application::RestrictedLowDelay).ok()?;
+    encoder.bitrate_bps = (frame_bytes as i32) * 8 * 100;
+    encoder.rate_control = RateControl::Cbr;
+    encoder.complexity = 4;
+    Some(encoder)
+}
+
+impl HaytBtOpus {
+    /// Creates a new 48 kHz stereo CELT CBR encoder targeting `frame_bytes` per 10 ms frame.
+    pub fn new(frame_bytes: usize) -> Option<Self> {
+        Some(Self {
+            encoder: build_encoder(frame_bytes)?,
+            frame_bytes,
+            stereo: [0.0; STEREO_SAMPLES],
+        })
+    }
+
+    /// Resets encoder state cleanly after a silence hangover gap.
+    pub fn reset(&mut self) {
+        if let Some(fresh) = build_encoder(self.frame_bytes) {
+            self.encoder = fresh;
+        }
+    }
+
+    /// Duplicates `FRAME_SAMPLES` mono samples to stereo and encodes one fixed-size CBR frame.
+    pub fn encode_mono(&mut self, mono: &[f32; FRAME_SAMPLES], out: &mut [u8]) -> Option<usize> {
+        if out.len() < self.frame_bytes {
+            return None;
+        }
+        for (i, &s) in mono.iter().enumerate() {
+            let v = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+            self.stereo[i * 2] = v;
+            self.stereo[i * 2 + 1] = v;
+        }
+        let target = &mut out[..self.frame_bytes];
+        let written = self.encoder.encode(&self.stereo, FRAME_SAMPLES, target).ok()?;
+        if written > self.frame_bytes {
+            return None;
+        }
+        if written < self.frame_bytes {
+            target[written..].fill(0);
+        }
+        Some(self.frame_bytes)
+    }
+}
+
+/// Allocates a new encoder handle for `frame_bytes` (`40..=200`). Returns null on invalid input.
+#[unsafe(no_mangle)]
+pub extern "C" fn hayt_bt_opus_new(frame_bytes: u32) -> *mut HaytBtOpus {
+    match HaytBtOpus::new(frame_bytes as usize) {
+        Some(enc) => Box::into_raw(Box::new(enc)),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Encodes 480 mono 48 kHz float samples into `enc->frame_bytes` CBR Opus bytes at `out`.
+///
+/// # Safety
+/// `enc` must be null or a valid pointer returned by `hayt_bt_opus_new` with exclusive access.
+/// `mono480` must be valid for 480 `f32` reads. `out` must be valid for `out_cap` byte writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hayt_bt_opus_encode_mono(
+    enc: *mut HaytBtOpus,
+    mono480: *const f32,
+    out: *mut u8,
+    out_cap: u32,
+) -> i32 {
+    if enc.is_null() || mono480.is_null() || out.is_null() {
+        return -1;
+    }
+    // SAFETY: Caller guarantees exclusive valid pointers for the duration of this call.
+    let state = unsafe { &mut *enc };
+    if (out_cap as usize) < state.frame_bytes {
+        return -1;
+    }
+    // SAFETY: `mono480` points to FRAME_SAMPLES readable floats.
+    let mono = unsafe { &*mono480.cast::<[f32; FRAME_SAMPLES]>() };
+    // SAFETY: `out` points to out_cap writable bytes.
+    let dst = unsafe { std::slice::from_raw_parts_mut(out, out_cap as usize) };
+    match state.encode_mono(mono, dst) {
+        Some(n) => n as i32,
+        None => -1,
+    }
+}
+
+/// Resets encoder history cleanly. Safe to call with null.
+///
+/// # Safety
+/// `enc` must be null or a valid pointer returned by `hayt_bt_opus_new` with exclusive access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hayt_bt_opus_reset(enc: *mut HaytBtOpus) {
+    if enc.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees exclusive valid pointer.
+    unsafe { (*enc).reset() };
+}
+
+/// Frees an encoder created by `hayt_bt_opus_new`. Safe to call with null.
+///
+/// # Safety
+/// `enc` must be null or a valid pointer returned by `hayt_bt_opus_new`, freed at most once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hayt_bt_opus_free(enc: *mut HaytBtOpus) {
+    if enc.is_null() {
+        return;
+    }
+    // SAFETY: Ownership transfers back to Box and is dropped once.
+    unsafe { drop(Box::from_raw(enc)) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opus_pure::OpusDecoder;
+
+    fn verify_cbr_round_trip(frame_bytes: usize) {
+        let mut enc = HaytBtOpus::new(frame_bytes).expect("encoder");
+        let mut dec = OpusDecoder::new(48_000, 2).expect("decoder");
+
+        // Silence check.
+        let silence = [0.0f32; FRAME_SAMPLES];
+        let mut pkt = vec![0u8; frame_bytes];
+        assert_eq!(enc.encode_mono(&silence, &mut pkt), Some(frame_bytes));
+        let mut pcm_out = vec![0.0f32; STEREO_SAMPLES];
+        let n = dec.decode(&pkt, FRAME_SAMPLES, &mut pcm_out).expect("decode silence");
+        assert_eq!(n, FRAME_SAMPLES);
+        let sil_rms = (pcm_out.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>()
+            / (STEREO_SAMPLES as f64))
+            .sqrt();
+        assert!(sil_rms < 0.01, "silence RMS too high for {frame_bytes} B: {sil_rms}");
+
+        // Chime round-trip check (660 Hz then 880 Hz).
+        enc.reset();
+        let mut dec = OpusDecoder::new(48_000, 2).expect("decoder reset");
+        let mut sum_sq = 0.0f64;
+        let mut count = 0usize;
+        for f in 0..40 {
+            let hz = if f < 20 { 660.0 } else { 880.0 };
+            let mut mono = [0.0f32; FRAME_SAMPLES];
+            for (s, slot) in mono.iter_mut().enumerate() {
+                let t = ((f * FRAME_SAMPLES + s) as f64) / 48_000.0;
+                *slot = (0.5 * (std::f64::consts::TAU * hz * t).sin()) as f32;
+            }
+            assert_eq!(enc.encode_mono(&mono, &mut pkt), Some(frame_bytes));
+            let decoded = dec.decode(&pkt, FRAME_SAMPLES, &mut pcm_out).expect("decode chime");
+            assert_eq!(decoded, FRAME_SAMPLES);
+            if f >= 4 {
+                for &sample in &pcm_out {
+                    sum_sq += (sample as f64) * (sample as f64);
+                    count += 1;
+                }
+            }
+        }
+        let chime_rms = (sum_sq / count as f64).sqrt();
+        assert!(
+            chime_rms > 0.15,
+            "chime RMS too low for {frame_bytes} B ({} kbps): {chime_rms}",
+            frame_bytes * 8 / 10
+        );
+    }
+
+    #[test]
+    fn encodes_48kbps_60b_and_64kbps_80b_celt_cbr() {
+        verify_cbr_round_trip(60);
+        verify_cbr_round_trip(80);
+    }
+
+    #[test]
+    fn c_abi_validates_bounds_and_null_pointers() {
+        assert!(hayt_bt_opus_new(0).is_null());
+        assert!(hayt_bt_opus_new(39).is_null());
+        assert!(hayt_bt_opus_new(201).is_null());
+
+        let enc = hayt_bt_opus_new(60);
+        assert!(!enc.is_null());
+        let mono = [0.0f32; FRAME_SAMPLES];
+        let mut out = [0u8; 60];
+        // SAFETY: Test owns valid pointers; null and short-cap cases return -1.
+        unsafe {
+            assert_eq!(hayt_bt_opus_encode_mono(std::ptr::null_mut(), mono.as_ptr(), out.as_mut_ptr(), 60), -1);
+            assert_eq!(hayt_bt_opus_encode_mono(enc, std::ptr::null(), out.as_mut_ptr(), 60), -1);
+            assert_eq!(hayt_bt_opus_encode_mono(enc, mono.as_ptr(), std::ptr::null_mut(), 60), -1);
+            assert_eq!(hayt_bt_opus_encode_mono(enc, mono.as_ptr(), out.as_mut_ptr(), 59), -1);
+            assert_eq!(hayt_bt_opus_encode_mono(enc, mono.as_ptr(), out.as_mut_ptr(), 60), 60);
+            hayt_bt_opus_reset(std::ptr::null_mut());
+            hayt_bt_opus_reset(enc);
+            hayt_bt_opus_free(std::ptr::null_mut());
+            hayt_bt_opus_free(enc);
+        }
+    }
+}

@@ -444,9 +444,11 @@ fn ours_status(target: Target) -> String {
                 1 => "Controller speaker is off or muted. Normal game audio stays on.",
                 2 if usb_status() == UsbStatus::SilentOutput => "Game audio stays on your Mac. See DualSense > Advanced, then relaunch.",
                 2 if usb_status() == UsbStatus::Trace => "Trace only. Select USB playback under USB haptics.",
-                2 => "Use one wired pad, USB playback and USB strength above zero.",
+                2 => "Connect a DualSense over USB or Bluetooth (Game Mode fullscreen).",
                 3 => "Waiting for a clear headphone jack and speaker route.",
                 4 => "Wired speaker ready. Normal game audio stays on.",
+                5 => "Bluetooth speaker ready (Game Mode). Normal game audio stays on.",
+                6 => "Bluetooth speaker needs native fullscreen (Game Mode) for smooth audio.",
                 _ => "Requires the experimental speaker bridge.",
             }.to_owned()
         }

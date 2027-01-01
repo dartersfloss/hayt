@@ -1397,6 +1397,18 @@ struct LauncherTests {
         precondition(!dsInheritedOff.padActive("HAYT_DUALSENSE_NOTCH", parent: ["HAYT_DUALSENSE": "0"]))
         precondition(dsInheritedOff.padDefault(PadOptions.byKey["HAYT_DUALSENSE"]!, parent: ["HAYT_DUALSENSE": "0"]) == "Inherited · Off")
 
+        var dsSpeaker = Settings(exe: exe.path, folder: temp.path)
+        dsSpeaker.selectPad("HAYT_DUALSENSE_CONTROLLER_SPEAKER", "1")
+        precondition(dsSpeaker.values["HAYT_DUALSENSE_AUDIO"] == "1")
+        precondition(dsSpeaker.values["HAYT_DUALSENSE_SPEAKER"] == "1")
+        precondition(dsSpeaker.padActive("HAYT_DUALSENSE_CONTROLLER_SPEAKER", parent: [:]))
+        precondition(dsSpeaker.padActive("HAYT_DUALSENSE_SPEAKER_LEVEL", parent: [:]))
+        precondition(dsSpeaker.padActive("HAYT_DUALSENSE_SCANNER", parent: [:]))
+        dsSpeaker.values["HAYT_DUALSENSE_AUDIO"] = "0"
+        precondition(dsSpeaker.padActive("HAYT_DUALSENSE_CONTROLLER_SPEAKER", parent: [:]), "BT speaker must stay active without USB audio observer")
+        precondition(dsSpeaker.padActive("HAYT_DUALSENSE_SPEAKER_LEVEL", parent: [:]), "BT speaker volume must stay active without USB audio observer")
+        precondition(dsSpeaker.padActive("HAYT_DUALSENSE_SCANNER", parent: [:]), "BT scanner must stay active without USB audio observer")
+
         print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull + PreflightFix + ExperimentCard + StorageCleanup + DualSenseDefaults)")
     }
 }

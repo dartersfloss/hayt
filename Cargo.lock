@@ -273,6 +273,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hayt-bt-opus"
+version = "0.4.1"
+dependencies = [
+ "opus-pure",
+]
+
+[[package]]
 name = "hayt-cli"
 version = "0.4.1"
 dependencies = [
