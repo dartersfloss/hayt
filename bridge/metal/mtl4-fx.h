@@ -2544,7 +2544,13 @@ static BOOL present_mtl4_body_impl(
         struct fps_hud_uniform hud;
         int fg_hud_kind = mfx_redstone_enabled ? HUD_FG_REDSTONE
             : ((mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok) ? HUD_FG_METALFX : HUD_FG_NONE);
+        id<MTLTexture> hud_out = scaled ?: plane;
+        uint32_t hud_pw = plane ? (uint32_t)plane.width : 0u;
+        uint32_t hud_ph = plane ? (uint32_t)plane.height : 0u;
+        uint32_t hud_ow = hud_out ? (uint32_t)hud_out.width : 0u;
+        uint32_t hud_oh = hud_out ? (uint32_t)hud_out.height : 0u;
         id<MTLTexture> htex = update_fps_hud(&hud, fg_hud_kind, scaled != nil, a->pq != 0,
+                                             hud_pw, hud_ph, hud_ow, hud_oh,
                                              target.width, viewport.width, viewport.height);
         if (htex) {
             [real_retain addObject:htex];

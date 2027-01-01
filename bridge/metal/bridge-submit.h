@@ -1125,7 +1125,7 @@ static NTSTATUS submit(void *p)
                                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                                 compute_dirty = 0;
                                 did_mfx = 1;
-                                hud_note_upscaler(encoded_fsr4 ? HUD_UP_FSR4 : HUD_UP_MFX_TEMPORAL);
+                                hud_note_upscaler(encoded_fsr4 ? HUD_UP_FSR4 : HUD_UP_MFX_TEMPORAL, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                             }
                         }
                     }
@@ -1343,7 +1343,7 @@ static NTSTATUS submit(void *p)
                                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                                 compute_dirty = 0;
                                 did_mfx = 1;
-                                hud_note_upscaler(HUD_UP_MFX_SPATIAL);
+                                hud_note_upscaler(HUD_UP_MFX_SPATIAL, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                             }
                         }
                     }
@@ -1364,7 +1364,7 @@ static NTSTATUS submit(void *p)
                             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                     [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                     compute_dirty = 0;
-                    hud_note_upscaler(HUD_UP_BILINEAR);
+                    hud_note_upscaler(HUD_UP_BILINEAR, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                 }
                 break;
             }

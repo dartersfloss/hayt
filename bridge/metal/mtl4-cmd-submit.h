@@ -3883,7 +3883,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         ce4_stages_dirty |= MTLStageDispatch;
                                         compute_dirty = 0;
                                         did_mfx = 1;
-                                        hud_note_upscaler(HUD_UP_FSR4);
+                                        hud_note_upscaler(HUD_UP_FSR4, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                                     }
                                 }
                             }
@@ -4076,7 +4076,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         did_mfx = 1;
                                     }
                                 }
-                                if (did_mfx) hud_note_upscaler(HUD_UP_MFX_TEMPORAL);
+                                if (did_mfx) hud_note_upscaler(HUD_UP_MFX_TEMPORAL, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                             }
                         }
                     }
@@ -4262,7 +4262,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     ce4_stages_dirty |= MTLStageDispatch;
                                     compute_dirty = 0;
                                     did_mfx = 1;
-                                    hud_note_upscaler(encoded_fsr4 ? HUD_UP_FSR4 : HUD_UP_MFX_TEMPORAL);
+                                    hud_note_upscaler(encoded_fsr4 ? HUD_UP_FSR4 : HUD_UP_MFX_TEMPORAL, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                                 }
                             }
                         }
@@ -4452,7 +4452,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         ce4_stages_dirty |= MTLStageDispatch;
                                         compute_dirty = 0;
                                         did_mfx = 1;
-                                        hud_note_upscaler(HUD_UP_MFX_SPATIAL);
+                                        hud_note_upscaler(HUD_UP_MFX_SPATIAL, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                                     }
                                 }
                             }
@@ -4529,7 +4529,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     ce4_stages_dirty |= MTLStageDispatch;
                                     compute_dirty = 0;
                                     did_mfx = 1;
-                                    hud_note_upscaler(HUD_UP_MFX_SPATIAL);
+                                    hud_note_upscaler(HUD_UP_MFX_SPATIAL, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                                 }
                             }
                         }
@@ -4556,7 +4556,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                  visibilityOptions:MTL4VisibilityOptionDevice];
                     ce4_stages_dirty |= MTLStageDispatch;
                     compute_dirty = 0;
-                    hud_note_upscaler(HUD_UP_BILINEAR);
+                    hud_note_upscaler(HUD_UP_BILINEAR, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                 }
                 break;
             }
