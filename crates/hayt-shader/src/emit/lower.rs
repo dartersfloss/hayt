@@ -47,6 +47,7 @@ pub(crate) mod lds_waits;
 mod loops;
 mod mac;
 pub(super) mod mesh;
+mod pull_once;
 mod quad_swap;
 mod thread_counts;
 mod together;
@@ -566,6 +567,8 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh-pull: `(ring, vertex_byte, index_byte, first_vertex)` made in entry block.
     pull: Option<(V, V, V, V)>,
+    /// Single-write primitive index tracking (`HAYT_METAL_PULL_ONCE=1`).
+    pull_once: Option<pull_once::Once>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: Set<usize>,
     /// Group barriers before these instructions (index = length: at the
@@ -1294,6 +1297,7 @@ impl<'a> Lower<'a> {
             round16: round16(p),
             mode16: Some(0),
             pull: None,
+            pull_once: None,
         }
     }
 
@@ -1649,6 +1653,7 @@ impl<'a> Lower<'a> {
                 };
                 self.vals.insert(phi.value, val);
             }
+            self.pull_once_enter(b, &preds);
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
@@ -1685,8 +1690,10 @@ impl<'a> Lower<'a> {
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
             self.level = self.cur;
+            self.pull_once_leave(b);
             self.exit(b)?;
         }
+        self.pull_once_fill();
         self.fill_phis()?;
         self.early_depth_flag();
         let user_data: Vec<_> = self.user_reads.values().copied().collect();

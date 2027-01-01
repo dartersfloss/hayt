@@ -2260,8 +2260,9 @@ fn refresh_due(dest: u64, previous: u32, interval: u32) -> bool {
 }
 
 /// Structure calls recorded: builds touching layer memory alone, builds reading title memory,
-/// title copies of a compacted size, and other copies that wait (`HAYT_MTL4_RT_LANE`).
-static LANE_CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// title copies of a compacted size, other copies that wait, and graphics draws that joined the
+/// lane (`HAYT_MTL4_RT_LANE`).
+static LANE_CALLS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// Title memory written beside the list: compacted sizes ([`answer`]) and the title's own copies of them.
 /// Each entry packs the virtual address in bits 16..64 and dword count in bits 0..16.
 static BESIDE: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
@@ -2349,17 +2350,19 @@ pub(crate) fn title_copy(dst: u64, src: u64, len: u64) -> (bool, bool) {
     (beside, !beside && (from || to))
 }
 
-/// A draw program was given a structure; disables the async lane for subsequent calls.
-static DRAWS_TRACE: AtomicBool = AtomicBool::new(false);
-
 /// Whether the next structure call may mark its builds (`HAYT_MTL4_RT_LANE`).
 pub(crate) fn lanes() -> bool {
-    crate::mac_switches::metal_rt_lane() && !crate::mac_switches::metal_rt_view() && !DRAWS_TRACE.load(Ordering::Relaxed)
+    crate::mac_switches::metal_rt_lane() && !crate::mac_switches::metal_rt_view()
 }
 
-pub(crate) fn draw_traces(hash: &str) {
-    if !DRAWS_TRACE.swap(true, Ordering::Relaxed) {
-        tracing::warn!(hash, "metal rt: a draw's program traces rays: structures are built in the list's order from now on (HAYT_MTL4_RT_LANE)");
+pub(crate) fn draw_joined(hash: &str) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    LANE_CALLS[4].fetch_add(1, Ordering::Relaxed);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            hash,
+            "metal rt: a draw's program traces rays: render pass waits for the async RT lane (HAYT_MTL4_RT_LANE)"
+        );
     }
 }
 
@@ -3378,10 +3381,10 @@ pub(crate) fn tick() {
         tracing::info!("metal rt: static top-level skips (HAYT_METAL_RT_SKIP_STATIC_TLAS): {}", TLAS_SKIPS.load(Ordering::Relaxed));
     }
     if crate::mac_switches::metal_rt_lane() {
-        let [beside, inline, copies, waits] = [0, 1, 2, 3].map(|k: usize| LANE_CALLS[k].swap(0, Ordering::Relaxed));
+        let [beside, inline, copies, waits, draw_joins] = [0, 1, 2, 3, 4].map(|k: usize| LANE_CALLS[k].swap(0, Ordering::Relaxed));
         tracing::info!(
             "metal rt: marked to run beside the list: {beside} structure calls, {copies} title copies of a compacted size; \
-             in its order: {inline} calls that read title memory, {waits} other copies that wait (HAYT_MTL4_RT_LANE)"
+             in its order: {inline} calls that read title memory, {waits} other copies that wait, {draw_joins} draw joins (HAYT_MTL4_RT_LANE)"
         );
     }
     if crate::mac_switches::metal_rt_coalesce_calls() {

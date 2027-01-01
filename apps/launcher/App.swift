@@ -1439,6 +1439,68 @@ struct Launcher: View {
                                             .labelsHidden()
                                         }
                                         .help(exp.flagTooltip)
+                                    } else if exp == .noBoundsCompute {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            HStack(spacing: 6) {
+                                                Text(exp.title)
+                                                    .font(.subheadline.weight(.semibold))
+                                                TestMetaTag(text: exp.badge, tint: s.settings.isNoBoundsComputeEnabled ? ibad : spiceGlow)
+                                                TestMetaTag(
+                                                    text: exp.requiresShaderPrewarm ? "Shader refresh" : "Instant",
+                                                    tint: exp.requiresShaderPrewarm ? spiceGlow : ibad
+                                                )
+                                                Spacer()
+                                            }
+                                            Text(exp.summary)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                            Picker("Faster background GPU work", selection: Binding<String>(
+                                                get: { s.settings.boundsTestStep?.rawValue ?? "off" },
+                                                set: { raw in
+                                                    s.selectBoundsTestStepOrOff(raw == "off" ? nil : Settings.BoundsTestStep(rawValue: raw))
+                                                }
+                                            )) {
+                                                Text("Off").tag("off")
+                                                ForEach(Settings.BoundsTestStep.allCases) { step in
+                                                    Text(step.shortLabel).tag(step.rawValue)
+                                                }
+                                            }
+                                            .pickerStyle(.segmented)
+                                            .labelsHidden()
+                                        }
+                                        .help(exp.flagTooltip)
+                                    } else if exp == .noFence {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            HStack(spacing: 6) {
+                                                Text(exp.title)
+                                                    .font(.subheadline.weight(.semibold))
+                                                TestMetaTag(text: exp.badge, tint: s.settings.isNoFenceEnabled ? ibad : spiceGlow)
+                                                TestMetaTag(
+                                                    text: exp.requiresShaderPrewarm ? "Shader refresh" : "Instant",
+                                                    tint: exp.requiresShaderPrewarm ? spiceGlow : ibad
+                                                )
+                                                Spacer()
+                                            }
+                                            Text(exp.summary)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                            Picker("Faster fog & lighting", selection: Binding<String>(
+                                                get: { s.settings.noFenceStep?.rawValue ?? "off" },
+                                                set: { raw in
+                                                    s.selectNoFenceStepOrOff(raw == "off" ? nil : Settings.NoFenceStep(rawValue: raw))
+                                                }
+                                            )) {
+                                                Text("Off").tag("off")
+                                                ForEach(Settings.NoFenceStep.allCases) { step in
+                                                    Text(step.shortLabel).tag(step.rawValue)
+                                                }
+                                            }
+                                            .pickerStyle(.segmented)
+                                            .labelsHidden()
+                                        }
+                                        .help(exp.flagTooltip)
                                     } else {
                                         HStack(alignment: .center, spacing: 10) {
                                             VStack(alignment: .leading, spacing: 3) {
@@ -2003,11 +2065,25 @@ struct StorageCleanupPanel: View {
         var items: [String] = []
         if let mp = report.meshPull { items.append(mp.compactBadge) }
         if let rv = report.rectVertex { items.append(rv.compactBadge) }
-        if report.noBoundsComputeActive { items.append("Bounds: Gfx only") }
-        if let nf = report.noFenceShaders { items.append(nf > 0 ? "NoFence (\(nf))" : "NoFence") }
+        if report.activeExperimentTags.contains("bounds-all") {
+            items.append("Bounds: All stages")
+        } else if report.noBoundsComputeActive {
+            items.append("Bounds: Gfx only")
+        }
+        if let nf = report.noFenceShaders {
+            let prefix = report.noFenceAll ? "NoFence All" : "NoFence"
+            items.append(nf > 0 ? "\(prefix) (\(nf))" : prefix)
+        }
         if let rt = report.rtLaneMode { items.append(rt == "2" ? "RT Lane (wide)" : "RT Lane") }
         for tag in report.activeExperimentTags {
-            if tag.hasPrefix("mesh-pull") || tag == "rect-vertex" || tag == "bounds-gfx" || tag == "nofence" || tag == "rt-lane" {
+            if tag.hasPrefix("mesh-pull")
+                || tag == "rect-vertex"
+                || tag == "bounds-gfx"
+                || tag == "bounds-all"
+                || tag == "nofence"
+                || tag == "nofence-all"
+                || tag == "rt-lane"
+            {
                 continue
             }
             items.append(tag)

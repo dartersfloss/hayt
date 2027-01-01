@@ -1878,6 +1878,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                 }
                 M4_END_R4();
+                if ((header >> 32) & 1) { M4_LANE_JOIN(); if (!ok) break; }
                 // The scene and its HUD's cover, before the one goes over the other (fg-scene.h).
                 if ((fg_project_enabled || mfx_redstone_enabled) && fg_scene_pass(o, w, at + len, a->words)) {
                     id<MTLTexture> scene = OBJ(o[0]), layer = fg_scene_layer;
@@ -2366,6 +2367,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 u64 scan_ind = facts.next_indirect;
                 u64 chain_extra = 0, last_after_end = pass1_after_end;
                 const u64 *last_pass_o = o;
+                int merged_traces = 0;
                 if (pass_merge && !gt_split && !will_split && pass1_pull_slot < 0 && pass1_after_end < a->words) {
                     u64 cur_pos = pass1_after_end;
                     while (cur_pos < a->words) {
@@ -2417,12 +2419,14 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         if (!body_ok) break;
                         if (o2_barrier && mtl4_pass_has_inpass_split(w, tmp_pos + nl, a->words)) break;
                         chain_extra++;
+                        if ((nh >> 32) & 1) merged_traces = 1;
                         last_pass_o = o2;
                         last_after_end = o2_after;
                         scan_ind = o2_ind;
                         cur_pos = o2_after;
                     }
                 }
+                if (merged_traces) { M4_LANE_JOIN(); if (!ok) break; M4_END_CE4(); }
                 uint32_t dc_mask = (tbdr_dontcare && !will_split && last_after_end <= a->words)
                     ? mtl4_lookahead_pass_store(last_pass_o, w, last_after_end, a->words)
                     : 0;

@@ -406,9 +406,12 @@ struct BenchmarkReport: Codable, Equatable {
         var totalDropped: Int
         var windows: Int
         var leanReads: Bool? = nil
+        var leanF16: Bool? = nil
+        var once: Bool? = nil
         var clip: Bool? = nil
         var linked: Bool? = nil
         var oneEnc: Bool? = nil
+        var ahead: Bool? = nil
 
         var modeLabel: String { mode ?? "on" }
 
@@ -438,6 +441,7 @@ struct BenchmarkReport: Codable, Equatable {
     var meshPull: MeshPullSummary? = nil
     var noBoundsComputeActive: Bool = false
     var noFenceShaders: Int? = nil
+    var noFenceAll: Bool = false
     var rtLaneMode: String? = nil
     var launchedExperiments: [String] = []
     var renderResolution: String? = nil
@@ -451,10 +455,11 @@ struct BenchmarkReport: Codable, Equatable {
         if let mp = meshPull { appendUnique("mesh-pull \(mp.stepTag)") }
         if rectVertex != nil { appendUnique("rect-vertex") }
         if noBoundsComputeActive { appendUnique("bounds-gfx") }
-        if noFenceShaders != nil { appendUnique("nofence") }
+        if noFenceShaders != nil { appendUnique(noFenceAll ? "nofence-all" : "nofence") }
         if let rt = rtLaneMode { appendUnique(rt == "2" ? "rt-lane-wide" : "rt-lane") }
         for tag in launchedExperiments {
             if tag.hasPrefix("mesh-pull ") && meshPull != nil { continue }
+            if (tag == "nofence" || tag == "nofence-all") && noFenceShaders != nil { continue }
             if tag == "rt-lane" && rtLaneMode != nil { continue }
             appendUnique(tag)
         }
@@ -613,7 +618,7 @@ struct BenchmarkReport: Codable, Equatable {
         pattern: #"HAYT_METAL_MESH_PULL enabled"#
     )
     private static let meshPullRingRegex = try! NSRegularExpression(
-        pattern: #"hayt_metal:\s*HAYT_METAL_MESH_PULL\s+ring=(\d+)\s+MiB(?:.*one_enc=(\d+))?"#
+        pattern: #"hayt_metal:\s*HAYT_METAL_MESH_PULL\s+ring=(\d+)\s+MiB(?:.*?\bahead=(\d+))?(?:.*?\bone_enc=(\d+))?"#
     )
     private static let meshPullWindowRegex = try! NSRegularExpression(
         pattern: #"hayt_metal:\s*mesh-pull\s*\(5\s*s\):\s*draws=(\d+)\s+groups=(\d+)\s+peak=([0-9.]+)/(\d+)\s+MiB\s+dropped=(\d+)"#
@@ -842,11 +847,15 @@ struct BenchmarkReport: Codable, Equatable {
         var pullDropped = 0
         var pullWindows = 0
         var pullLeanReads: Bool?
+        var pullLeanF16: Bool?
+        var pullOnce: Bool?
         var pullClip: Bool?
         var pullLinked: Bool?
         var pullOneEnc: Bool?
+        var pullAhead: Bool?
         var noBoundsComputeActive = false
         var noFenceSeen = false
+        var noFenceAll = false
         var noFenceShaderCount = 0
         var rtLaneMode: String?
         var renderResolution: String?
@@ -899,6 +908,9 @@ struct BenchmarkReport: Codable, Equatable {
             if isNoFence {
                 if line.contains("compute pre-write heap UAV texture loads") {
                     noFenceSeen = true
+                    if line.contains("all=true") {
+                        noFenceAll = true
+                    }
                 } else if line.contains("own_reads pass enabled for compute shader") {
                     noFenceSeen = true
                     noFenceShaderCount += 1
@@ -947,6 +959,8 @@ struct BenchmarkReport: Codable, Equatable {
                         if !cleanedMode.isEmpty { pullMode = cleanedMode }
                     }
                     if let b = parseBoolFlag(pkv["lean_reads"]) { pullLeanReads = b }
+                    if let b = parseBoolFlag(pkv["lean_f16"]) { pullLeanF16 = b }
+                    if let b = parseBoolFlag(pkv["once"]) { pullOnce = b }
                     if let b = parseBoolFlag(pkv["clip"]) { pullClip = b }
                     if let b = parseBoolFlag(pkv["linked"]) { pullLinked = b }
                 } else if let m = meshPullRingRegex.firstMatch(in: line, range: range),
@@ -954,7 +968,10 @@ struct BenchmarkReport: Codable, Equatable {
                           let cr = Range(m.range(at: 1), in: line) {
                     pullSeen = true
                     pullRingMiB = Int(line[cr])
-                    if m.numberOfRanges >= 3, let oe = Range(m.range(at: 2), in: line) {
+                    if m.numberOfRanges >= 3, m.range(at: 2).location != NSNotFound, let ah = Range(m.range(at: 2), in: line) {
+                        pullAhead = parseBoolFlag(String(line[ah]))
+                    }
+                    if m.numberOfRanges >= 4, m.range(at: 3).location != NSNotFound, let oe = Range(m.range(at: 3), in: line) {
                         pullOneEnc = parseBoolFlag(String(line[oe]))
                     }
                 } else if let m = meshPullWindowRegex.firstMatch(in: line, range: range),
@@ -1119,9 +1136,12 @@ struct BenchmarkReport: Codable, Equatable {
                 totalDropped: pullDropped,
                 windows: pullWindows,
                 leanReads: pullLeanReads,
+                leanF16: pullLeanF16,
+                once: pullOnce,
                 clip: pullClip,
                 linked: pullLinked,
-                oneEnc: pullOneEnc
+                oneEnc: pullOneEnc,
+                ahead: pullAhead
             )
             : nil
 
@@ -1136,6 +1156,7 @@ struct BenchmarkReport: Codable, Equatable {
             meshPull: meshPullSummary,
             noBoundsComputeActive: noBoundsComputeActive,
             noFenceShaders: noFenceSeen ? noFenceShaderCount : nil,
+            noFenceAll: noFenceAll,
             rtLaneMode: rtLaneMode,
             launchedExperiments: launchedExperiments,
             renderResolution: renderResolution,
@@ -1313,11 +1334,21 @@ struct BenchmarkReport: Codable, Equatable {
             } else if mp.clip == false && mp.linked == false {
                 parts.append("more=off")
             }
-            if mp.leanReads == true {
+            if mp.leanReads == true && mp.leanF16 == true {
+                parts.append("lean=reads,f16")
+            } else if mp.leanReads == true {
                 parts.append("lean=reads")
+            } else if mp.leanF16 == true {
+                parts.append("lean=f16")
+            }
+            if mp.once == true {
+                parts.append("once=1")
             }
             if mp.oneEnc == true {
                 parts.append("one_enc=1")
+            }
+            if mp.ahead == true {
+                parts.append("ahead=1")
             }
             if let peak = mp.peakRingMiB, let cap = mp.ringCapacityMiB {
                 parts.append(String(format: "peak %.1f / %d MiB", peak, cap))
@@ -1330,8 +1361,9 @@ struct BenchmarkReport: Codable, Equatable {
         }
         if !activeExperimentTags.isEmpty {
             var details = activeExperimentTags
-            if let nf = noFenceShaders, nf > 0, let idx = details.firstIndex(of: "nofence") {
-                details[idx] = "nofence (\(nf) shaders)"
+            let nfTag = noFenceAll ? "nofence-all" : "nofence"
+            if let nf = noFenceShaders, nf > 0, let idx = details.firstIndex(of: nfTag) {
+                details[idx] = "\(nfTag) (\(nf) shaders)"
             }
             lines.append("- **Active Experiments:** \(details.joined(separator: ", "))")
         }

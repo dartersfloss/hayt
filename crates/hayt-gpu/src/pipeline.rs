@@ -1158,9 +1158,12 @@ pub(crate) fn mesh_pull() -> bool {
         let on = matches!(mode, "1" | "all" | "depth");
         if on {
             let (clip, linked) = pull_more();
+            let (lean_reads, lean_f16) = pull_lean();
             tracing::info!(
                 mode,
-                lean_reads = pull_lean_reads(),
+                lean_reads,
+                lean_f16,
+                once = pull_once(),
                 clip,
                 linked,
                 "HAYT_METAL_MESH_PULL enabled (adapted from earlier GPL-3.0-or-later projects; see NOTICE)"
@@ -1179,12 +1182,34 @@ pub(crate) fn pull_all() -> bool {
     })
 }
 
-/// True when `HAYT_METAL_PULL_LEAN=reads` (omit vertex outputs unread by the paired pixel shader).
+/// `HAYT_METAL_PULL_LEAN`: comma-separated `(reads, f16)` opt-ins.
 #[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn pull_lean_reads() -> bool {
+pub(crate) fn pull_lean() -> (bool, bool) {
+    static LEAN: OnceLock<(bool, bool)> = OnceLock::new();
+    *LEAN.get_or_init(|| {
+        let raw = std::env::var("HAYT_METAL_PULL_LEAN").unwrap_or_default();
+        let (mut reads, mut f16) = (false, false);
+        for tok in raw.split(',').map(str::trim) {
+            match tok {
+                "reads" => reads = true,
+                "f16" => f16 = true,
+                "all" | "1" => {
+                    reads = true;
+                    f16 = true;
+                }
+                _ => {}
+            }
+        }
+        (reads, f16)
+    })
+}
+
+/// True when `HAYT_METAL_PULL_ONCE=1` (emit each mesh thread's primitive indices once).
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn pull_once() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("HAYT_METAL_PULL_LEAN").is_ok_and(|v| v.trim() == "reads")
+        std::env::var("HAYT_METAL_PULL_ONCE").is_ok_and(|v| v.trim() == "1")
     })
 }
 
@@ -1272,10 +1297,30 @@ pub(crate) fn translate_pull(
         let mut opts = ms.options.unwrap_or_else(crate::shader_cache::runtime_options);
         opts.mesh_pull = true;
         opts.mesh_pull_clip = pull_more().0;
+        opts.mesh_pull_once = pull_once();
         opts.pull_keep = keep;
         let (done, cached) = translate("mesh", &raw, Some(opts));
-        let mut tr = match done {
-            Ok(tr) => tr,
+        let (mut tr, cached) = match done {
+            Ok(tr) => (tr, cached),
+            Err(e) if keep.is_some_and(|k| k.half) => {
+                let fallback = keep
+                    .filter(|_| pull_lean().0)
+                    .map(|k| hayt_shader::emit::PullKeep { half: false, ..k });
+                tracing::debug!(
+                    mesh = %ms.hash,
+                    error = %e,
+                    "mesh-pull packed f16 refused; retrying without half packing"
+                );
+                opts.pull_keep = fallback;
+                let (retry, retry_cached) = translate("mesh", &raw, Some(opts));
+                match retry {
+                    Ok(tr) => (tr, retry_cached),
+                    Err(e2) => {
+                        tracing::debug!(mesh = %ms.hash, error = %e2, "mesh-pull translation refused");
+                        return None;
+                    }
+                }
+            }
             Err(e) => {
                 tracing::debug!(mesh = %ms.hash, error = %e, "mesh-pull translation refused");
                 return None;

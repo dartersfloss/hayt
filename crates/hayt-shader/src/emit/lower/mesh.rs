@@ -818,6 +818,9 @@ impl Lower<'_> {
             if let Some(why) = pull_refused(&self.s.outputs, &self.s.prims, self.x.mac.mesh_pull_clip) {
                 return Err(why);
             }
+            if self.pull_once_begin() {
+                return Ok(());
+            }
             let first = self.pull_base().3;
             self.pull_indices([first; 3]);
             return Ok(());
@@ -902,13 +905,20 @@ impl Lower<'_> {
     }
 
     /// Writes sorted `(output_id, col, bits)` vertex channels into [`PULL_RING`],
-    /// coalescing contiguous channels of the same element into one store.
-    pub(super) fn pull_vertex(&mut self, stores: &[(usize, u8, V)]) {
+    /// coalescing contiguous channels of the same element into one store (and
+    /// packing pairs of 16-bit float channels per dword when `PullKeep::half` is set).
+    pub(super) fn pull_vertex(&mut self, stores: &[(usize, u8, V)]) -> Result<(), Why> {
         let (ring, vertex, ..) = self.pull_base();
         let places = pull_places(&self.s.outputs, self.x.mac.pull_keep.as_ref()).0;
         let mut i = 0;
         while i < stores.len() {
             let (id, col, _) = stores[i];
+            if let Some(place) = places[id].filter(|p| p.packed) {
+                let end = i + stores[i..].iter().take_while(|s| s.0 == id).count();
+                self.pull_packed(ring, vertex, place, &stores[i..end])?;
+                i = end;
+                continue;
+            }
             let mut n = 1;
             while n < 4
                 && i + n < stores.len()
@@ -933,6 +943,64 @@ impl Lower<'_> {
             }
             i += n;
         }
+        Ok(())
+    }
+
+    /// Packs pairs of 16-bit float channels into 32-bit dwords for [`PULL_RING`].
+    /// Refuses shaders where the two halves of an in-ring dword arrive from separate exports.
+    fn pull_packed(
+        &mut self,
+        ring: V,
+        vertex: V,
+        place: PullPlace,
+        stores: &[(usize, u8, V)],
+    ) -> Result<(), Why> {
+        let mut halves: [Option<V>; 8] = [None; 8];
+        for &(_, col, x) in stores {
+            if let Some(slot) = halves.get_mut(usize::from(col)) {
+                *slot = Some(x);
+            }
+        }
+        let in_ring = |c: u8| c >= place.first && c < place.first + place.cols;
+        let mut words: Vec<(u32, V)> = Vec::new();
+        for d in 0..place.dwords() {
+            let low = place.first + 2 * d as u8;
+            let lo = halves[usize::from(low)];
+            let hi = halves
+                .get(usize::from(low) + 1)
+                .copied()
+                .flatten()
+                .filter(|_| in_ring(low + 1));
+            let word = match (lo, hi, in_ring(low + 1)) {
+                (None, None, _) => continue,
+                (Some(lo), None, false) => lo,
+                (Some(lo), Some(hi), true) => {
+                    let c = self.cur;
+                    let k16 = self.s.m.i32(16);
+                    let high = self.s.m.bin(c, Bin::Shl, hi, k16);
+                    self.s.m.bin(c, Bin::Or, lo, high)
+                }
+                _ => {
+                    return Err(
+                        "mesh pull: the two 16-bit channels of a dword come by different exports",
+                    );
+                }
+            };
+            words.push((d, word));
+        }
+        let mut i = 0;
+        while i < words.len() {
+            let mut n = 1;
+            while n < 4 && i + n < words.len() && words[i + n].0 == words[i].0 + n as u32 {
+                n += 1;
+            }
+            let values: Vec<V> = words[i..i + n].iter().map(|w| w.1).collect();
+            let byte = self.s.m.i32(place.at + 4 * words[i].0);
+            let at = self.s.m.bin(self.cur, Bin::Add, vertex, byte);
+            self.pull_store(ring, at, &values);
+            i += n;
+        }
+        Ok(())
     }
 
     fn pull_store(&mut self, ring: V, at: V, values: &[V]) {
@@ -953,6 +1021,23 @@ pub(crate) struct PullPlace {
     pub(crate) at: u32,
     pub(crate) first: u8,
     pub(crate) cols: u8,
+    pub(crate) packed: bool,
+}
+
+impl PullPlace {
+    /// Number of 32-bit dwords this element occupies in [`PULL_RING`].
+    pub(crate) fn dwords(&self) -> u32 {
+        if self.packed {
+            u32::from(self.cols.div_ceil(2))
+        } else {
+            u32::from(self.cols)
+        }
+    }
+}
+
+/// Whether `e` packs two 16-bit float channels per dword under `keep` (`PullKeep::half`).
+fn packs(e: &SigElement, keep: Option<&crate::emit::PullKeep>) -> bool {
+    keep.is_some_and(|k| k.half) && e.half && e.kind == 0 && e.comp == 9
 }
 
 /// Bitmask covering every declared channel of signature element `e`.
@@ -1003,8 +1088,13 @@ pub(crate) fn pull_places(
                         (8 - m.leading_zeros() - m.trailing_zeros()) as u8,
                     ),
                 };
-                let place = PullPlace { at: bytes, first, cols };
-                bytes += 4 * u32::from(cols);
+                let place = PullPlace {
+                    at: bytes,
+                    first,
+                    cols,
+                    packed: cols != 0 && packs(e, keep),
+                };
+                bytes += 4 * place.dwords();
                 place
             })
         })
@@ -1083,19 +1173,32 @@ pub(crate) fn pull_vertex_program(
     let base = s.m.bin(b, Bin::Mul, vertex, bytes);
     for (id, &(e, place)) in kept.iter().enumerate() {
         let float = e.comp == 9;
-        let (load, ret, store) = if float {
-            ("rawBufferLoad.f32", s.t.res_ret, "storeOutput.f32")
-        } else {
-            ("rawBufferLoad.i32", s.t.res_ret_i32, "storeOutput.i32")
+        let (load, ret, store) = match (float, place.packed) {
+            (true, false) => ("rawBufferLoad.f32", s.t.res_ret, "storeOutput.f32"),
+            (true, true) => ("rawBufferLoad.i32", s.t.res_ret_i32, "storeOutput.f32"),
+            (false, _) => ("rawBufferLoad.i32", s.t.res_ret_i32, "storeOutput.i32"),
         };
         let loaded = (place.cols != 0).then(|| {
             let byte = s.m.i32(place.at);
             let at = s.m.bin(b, Bin::Add, base, byte);
-            let (mask, align) = (s.m.i8(((1u16 << place.cols) - 1) as u8), s.m.i32(4));
+            let (mask, align) = (s.m.i8(((1u16 << place.dwords()) - 1) as u8), s.m.i32(4));
             s.op(b, load, Attr::ReadOnly, ret, 139, &[ring, at, undef, mask, align])
         });
         let values: Vec<V> = (0..e.cols)
             .map(|c| match loaded {
+                Some(loaded) if place.packed && c >= place.first && c < place.first + place.cols => {
+                    let k = u32::from(c - place.first);
+                    let word = s.m.extract(b, loaded, k / 2);
+                    let bits = if k % 2 == 1 {
+                        let k16 = s.m.i32(16);
+                        s.m.bin(b, Bin::LShr, word, k16)
+                    } else {
+                        let low = s.m.i32(0xFFFF);
+                        s.m.bin(b, Bin::And, word, low)
+                    };
+                    let f32t = s.t.f32;
+                    s.op(b, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[bits])
+                }
                 Some(loaded) if c >= place.first && c < place.first + place.cols => {
                     s.m.extract(b, loaded, u32::from(c - place.first))
                 }
@@ -1647,10 +1750,10 @@ mod tests {
 
         let (places, stride) = pull_places(&clipped, None);
         assert_eq!(stride, 4 * (4 + 3 + 4 + 2));
-        assert_eq!(places[0], Some(PullPlace { at: 0, first: 0, cols: 4 }));
-        assert_eq!(places[1], Some(PullPlace { at: 16, first: 0, cols: 3 }));
-        assert_eq!(places[2], Some(PullPlace { at: 28, first: 0, cols: 4 }));
-        assert_eq!(places[3], Some(PullPlace { at: 44, first: 0, cols: 2 }));
+        assert_eq!(places[0], Some(PullPlace { at: 0, first: 0, cols: 4, packed: false }));
+        assert_eq!(places[1], Some(PullPlace { at: 16, first: 0, cols: 3, packed: false }));
+        assert_eq!(places[2], Some(PullPlace { at: 28, first: 0, cols: 4, packed: false }));
+        assert_eq!(places[3], Some(PullPlace { at: 44, first: 0, cols: 2, packed: false }));
 
         // Pruned PullKeep keeps only TEXCOORD.yz (0b0110) and drops COLOR completely (0).
         let mut masks = [0u8; 32];
@@ -1658,11 +1761,34 @@ mod tests {
         masks[1] = 0b0111;
         masks[2] = 0b0110;
         masks[3] = 0;
-        let keep = crate::emit::PullKeep { count: 4, masks };
+        let keep = crate::emit::PullKeep { count: 4, masks, half: false };
         let (lean_places, lean_stride) = pull_places(&clipped, Some(&keep));
         assert_eq!(lean_stride, 4 * (4 + 3 + 2));
-        assert_eq!(lean_places[2], Some(PullPlace { at: 28, first: 1, cols: 2 }));
-        assert_eq!(lean_places[3], Some(PullPlace { at: 36, first: 0, cols: 0 }));
+        assert_eq!(lean_places[2], Some(PullPlace { at: 28, first: 1, cols: 2, packed: false }));
+        assert_eq!(lean_places[3], Some(PullPlace { at: 36, first: 0, cols: 0, packed: false }));
+
+        // Packed f16 mode halves stride for half-precision arbitrary float outputs only.
+        let mut half_clipped = clipped.clone();
+        half_clipped[0].half = true; // SV_Position stays unpacked
+        half_clipped[1].half = true; // SV_ClipDistance stays unpacked
+        half_clipped[2].half = true; // TEXCOORD f32+half packs 2 channels per dword
+        half_clipped[3].half = true; // integer COLOR stays unpacked
+        let mut half_masks = [0u8; 32];
+        half_masks[0] = 0b1111;
+        half_masks[1] = 0b0111;
+        half_masks[2] = 0b1111;
+        half_masks[3] = 0b0011;
+        let half_keep = crate::emit::PullKeep { count: 4, masks: half_masks, half: true };
+        let (half_places, half_stride) = pull_places(&half_clipped, Some(&half_keep));
+        assert_eq!(half_places[0].unwrap().packed, false);
+        assert_eq!(half_places[1].unwrap().packed, false);
+        assert_eq!(half_places[2], Some(PullPlace { at: 28, first: 0, cols: 4, packed: true }));
+        assert_eq!(half_places[2].unwrap().dwords(), 2);
+        assert_eq!(half_places[3].unwrap().packed, false);
+        assert_eq!(half_stride, 4 * (4 + 3 + 2 + 2));
+        let half_vs = pull_vertex_program(&half_clipped, Some(&half_keep), true, false);
+        let half_c = crate::dxbc::Container::parse(&half_vs).expect("valid packed f16 pull vertex DXBC");
+        assert!(half_c.part(crate::dxbc::FourCC(*b"HAIR")).is_some(), "packed f16 HAIR missing");
 
         // Vertex-pull program embeds Direct-AIR HAIR (both unpruned and pruned, bounds on/off).
         for (opt_keep, bc) in [(None, false), (None, true), (Some(&keep), false)] {

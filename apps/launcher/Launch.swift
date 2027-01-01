@@ -762,12 +762,12 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         switch self {
         case .meshPull: "HAYT_METAL_MESH_PULL"
         case .rectVertex: "HAYT_METAL_RECT_VERTEX=1"
-        case .noBoundsCompute: "HAYT_METAL_BOUNDS=nobounds_compute + HAYT_METAL_NULL_GUARD=1"
+        case .noBoundsCompute: "HAYT_METAL_BOUNDS=nobounds_compute or 0 + HAYT_METAL_NULL_GUARD=1"
         case .nativeF16Valu: "HAYT_NATIVE_F16=1 + HAYT_AGX_FAST_VALU=1"
         case .directIndirectCompute: "HAYT_METAL_DIRECT_INDIRECT_COMPUTE=3"
         case .clampBarrier: "HAYT_MTL4_CLAMP_BARRIER=1"
         case .nativeLodBias: "HAYT_METAL_NATIVE_LOD_BIAS=1"
-        case .noFence: "HAYT_NOFENCE=1"
+        case .noFence: "HAYT_NOFENCE=1 or all"
         case .rtLane: "HAYT_MTL4_RT_LANE=1"
         case .directTextures: "HAYT_DIRECT_TEXTURES=1"
         case .targetEvictAny: "HAYT_METAL_TARGET_EVICT_ANY=1"
@@ -782,7 +782,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .rectVertex:
             "Draws flat effects and UI boxes directly instead of emulating console geometry on M1/M2."
         case .noBoundsCompute:
-            "Skips extra safety checks on compute shaders while keeping them on 3D graphics with a memory guard."
+            "Skips extra safety checks on compute shaders (or all stages with the 23-shader keep-list) with a memory guard."
         case .nativeF16Valu:
             "Uses native M1/M2 half-float GPU math and vector ALU paths (default on M3–M5)."
         case .directIndirectCompute:
@@ -792,7 +792,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .nativeLodBias:
             "Uses Metal 4 hardware sampler LOD bias instead of manual shader math (default on M3–M5, macOS 26+)."
         case .noFence:
-            "Lets fog and light-beam shaders read textures faster without extra GPU waits."
+            "Lets fog and light-beam shaders (or all compute shaders) read textures faster without extra GPU waits."
         case .rtLane:
             "Updates ray-tracing scene data in the background while frames draw."
         case .directTextures:
@@ -970,10 +970,11 @@ struct Settings: Codable {
 
     var hardwareRays: Bool { values["RAYS"] == "1" }
 
-    /// The Upscaler menu says what will run: on M3/M4/M5 (Apple 9+), FSR 4 Lite is the default once installed;
-    /// on M1/M2 (Apple 7/8) or when FSR 4 is not installed, MetalFX temporal is the default.
+    /// The Upscaler menu says what will run: on M3/M4 (Apple 9) FSR 4 Lite reduced grid is the default once installed;
+    /// on M5 (Apple 10+) FSR 4 Lite is the default; on M1/M2 (Apple 7/8) or when FSR 4 is not installed, MetalFX temporal is the default.
     func upscalerDefault(fsrInstalled: Bool) -> String {
-        fsrInstalled && Self.fsrDefaultOnChip ? upscaler.defaultLabel : "MetalFX temporal (default)"
+        guard fsrInstalled && Self.fsrDefaultOnChip else { return "MetalFX temporal (default)" }
+        return Self.defaultFsrChoice == "fsr4-lite-rg" ? "FSR 4 Lite, reduced grid (default)" : upscaler.defaultLabel
     }
 
     func upscalerLabel(_ value: String, _ label: String, fsrInstalled: Bool, reducedGrid: Bool = true) -> String {
@@ -1067,11 +1068,16 @@ struct Settings: Codable {
         MTLGPUFamily(rawValue: 1010).map(device.supportsFamily) ?? false
     } ?? false
 
-    /// Whether FSR 4 Lite is the default upscaler once installed (Apple GPU family 9+, M3/M4/M5).
+    /// Whether FSR 4 is the default upscaler once installed (Apple GPU family 9+, M3/M4/M5).
     /// M1/M2 (Apple 7/8) keep MetalFX temporal as default while leaving FSR 4 selectable.
     static var fsrDefaultOnChip = MTLCreateSystemDefaultDevice().map { device in
         MTLGPUFamily(rawValue: 1009).map(device.supportsFamily) ?? false
     } ?? false
+
+    /// Default FSR 4 upscaler choice when `upscaler.id` is unset on Apple 9+.
+    static var defaultFsrChoice: String {
+        fsrNative ? "fsr4-lite" : "fsr4-lite-rg"
+    }
 
     var isRectVertexEnabled: Bool {
         let raw = (values["HAYT_METAL_RECT_VERTEX"] ?? extra["HAYT_METAL_RECT_VERTEX"] ?? "")
@@ -1084,26 +1090,98 @@ struct Settings: Codable {
         extra.removeValue(forKey: "HAYT_METAL_RECT_VERTEX")
     }
 
-    var isNoBoundsComputeEnabled: Bool {
+    /// Incremental bounds-check elimination steps for M1/M2 (Apple 7–8) testers.
+    enum BoundsTestStep: String, CaseIterable, Identifiable {
+        case compute = "nobounds_compute"
+        case all = "nobounds_all"
+
+        var id: String { rawValue }
+
+        var shortLabel: String {
+            switch self {
+            case .compute: "Compute only"
+            case .all: "All stages"
+            }
+        }
+
+        var runtimeValue: String {
+            switch self {
+            case .compute: "nobounds_compute"
+            case .all: "0"
+            }
+        }
+
+        var tag: String {
+            switch self {
+            case .compute: "bounds-gfx"
+            case .all: "bounds-all"
+            }
+        }
+    }
+
+    var boundsTestStep: BoundsTestStep? {
         let raw = (values["HAYT_METAL_BOUNDS"] ?? extra["HAYT_METAL_BOUNDS"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        return raw == "nobounds_compute" || raw == "graphics"
+        switch raw {
+        case "nobounds_compute", "graphics": return .compute
+        case "nobounds_all": return .all
+        default: return nil
+        }
     }
 
-    mutating func setNoBoundsComputeTestEnabled(_ enabled: Bool) {
-        if enabled {
-            values["HAYT_METAL_BOUNDS"] = "nobounds_compute"
+    var isNoBoundsComputeEnabled: Bool { boundsTestStep != nil }
+
+    mutating func selectBoundsTestStep(_ step: BoundsTestStep?) {
+        if let step {
+            values["HAYT_METAL_BOUNDS"] = step.rawValue
             extra.removeValue(forKey: "HAYT_METAL_BOUNDS")
         } else {
             if let v = values["HAYT_METAL_BOUNDS"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               v == "nobounds_compute" || v == "graphics" {
+               v == "nobounds_compute" || v == "graphics" || v == "nobounds_all" {
                 values.removeValue(forKey: "HAYT_METAL_BOUNDS")
             }
             if let v = extra["HAYT_METAL_BOUNDS"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               v == "nobounds_compute" || v == "graphics" {
+               v == "nobounds_compute" || v == "graphics" || v == "nobounds_all" {
                 extra.removeValue(forKey: "HAYT_METAL_BOUNDS")
             }
+        }
+    }
+
+    mutating func setNoBoundsComputeTestEnabled(_ enabled: Bool) {
+        selectBoundsTestStep(enabled ? .compute : nil)
+    }
+
+    /// Incremental `HAYT_NOFENCE` scope steps for Speed Boost Tests.
+    enum NoFenceStep: String, CaseIterable, Identifiable {
+        case fog = "1"
+        case all = "all"
+
+        var id: String { rawValue }
+
+        var shortLabel: String {
+            switch self {
+            case .fog: "Fog (32)"
+            case .all: "All compute"
+            }
+        }
+
+        var tag: String {
+            switch self {
+            case .fog: "nofence"
+            case .all: "nofence-all"
+            }
+        }
+    }
+
+    var noFenceStep: NoFenceStep? {
+        let raw = (values["HAYT_NOFENCE"] ?? extra["HAYT_NOFENCE"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        switch raw {
+        case "", "0": return nil
+        case "all": return .all
+        default: return .fog
         }
     }
 
@@ -1113,9 +1191,13 @@ struct Settings: Codable {
         return !raw.isEmpty && raw != "0"
     }
 
-    mutating func setNoFenceTestEnabled(_ enabled: Bool) {
-        values["HAYT_NOFENCE"] = enabled ? "1" : nil
+    mutating func selectNoFenceStep(_ step: NoFenceStep?) {
+        values["HAYT_NOFENCE"] = step?.rawValue
         extra.removeValue(forKey: "HAYT_NOFENCE")
+    }
+
+    mutating func setNoFenceTestEnabled(_ enabled: Bool) {
+        selectNoFenceStep(enabled ? .fog : nil)
     }
 
     /// Whether this Mac uses Apple GPU family 7 or 8 (M1/M2), which emulate mesh shaders
@@ -1138,7 +1220,7 @@ struct Settings: Codable {
 
         var label: String {
             switch self {
-            case .full: "Full (all + clip/linked)"
+            case .full: "Full (all + clip/linked + overlap)"
             case .lowRAM: "Full — 256 MiB ring (16 GB)"
             case .safeFull: "Safe full (plain mesh only)"
             case .depthOnly: "Depth & shadows only"
@@ -1172,6 +1254,27 @@ struct Settings: Codable {
             switch self {
             case .lowRAM: "256"
             case .full, .safeFull, .depthOnly: nil
+            }
+        }
+
+        var pullAhead: Bool {
+            switch self {
+            case .full: true
+            case .lowRAM, .safeFull, .depthOnly: false
+            }
+        }
+
+        var leanMode: String {
+            switch self {
+            case .full, .lowRAM, .depthOnly: "reads,f16"
+            case .safeFull: "reads"
+            }
+        }
+
+        var pullOnce: Bool {
+            switch self {
+            case .full, .lowRAM, .depthOnly: true
+            case .safeFull: false
             }
         }
     }
@@ -1458,12 +1561,12 @@ struct Settings: Codable {
             tags.append(stepTag)
         }
         if isRectVertexEnabled { tags.append("rect-vertex") }
-        if isNoBoundsComputeEnabled { tags.append("bounds-gfx") }
+        if let boundsStep = boundsTestStep { tags.append(boundsStep.tag) }
         if isNativeF16ValuEnabled { tags.append("native-f16") }
         if isDirectIndirectComputeEnabled { tags.append("direct-indirect") }
         if isClampBarrierEnabled { tags.append("clamp-barrier") }
         if isNativeLodBiasEnabled { tags.append("native-lod-bias") }
-        if isNoFenceEnabled { tags.append("nofence") }
+        if let nfStep = noFenceStep { tags.append(nfStep.tag) }
         if isRtLaneEnabled { tags.append("rt-lane") }
         if isDirectTexturesEnabled { tags.append("direct-textures") }
         if isTargetEvictAnyEnabled { tags.append("target-evict-any") }
@@ -1507,7 +1610,7 @@ struct Settings: Codable {
         for exp in ExperimentID.allCases {
             setExperiment(exp, enabled: false)
         }
-        for key in ["HAYT_METAL_NULL_GUARD", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_MB"] {
+        for key in ["HAYT_METAL_NULL_GUARD", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
             values.removeValue(forKey: key)
             extra.removeValue(forKey: key)
         }
@@ -1516,14 +1619,14 @@ struct Settings: Codable {
     /// The Upscaler choices listed: omit whichever option is already shown as the default entry.
     var upscalerChoices: [(String, String)] {
         Self.fsrDefaultOnChip
-            ? upscaler.choices.filter { $0.0 != "fsr4-lite" }
+            ? upscaler.choices.filter { $0.0 != Self.defaultFsrChoice }
             : upscaler.choices.filter { $0.0 != "temporal" }
     }
 
     /// The FSR 4 model asked for (a `HAYT_FSR4_MODE`), or nil for another upscaler.
-    /// Unset defaults to FSR 4 Lite on Apple 9+ (M3/M4/M5) and MetalFX temporal on Apple 7/8 (M1/M2).
+    /// Unset defaults to `Self.defaultFsrChoice` on Apple 9+ (M3/M4/M5) and MetalFX temporal on Apple 7/8 (M1/M2).
     var fsrMode: String? {
-        let choice = values[upscaler.id] ?? (Self.fsrDefaultOnChip ? "fsr4-lite" : "temporal")
+        let choice = values[upscaler.id] ?? (Self.fsrDefaultOnChip ? Self.defaultFsrChoice : "temporal")
         return choice.hasPrefix("fsr4-") ? String(choice.dropFirst(5)) : nil
     }
 
@@ -1718,8 +1821,11 @@ struct Settings: Codable {
         } else {
             result.removeValue(forKey: "HAYT_METAL_RECT_VERTEX")
         }
-        if isNoBoundsComputeEnabled && result["HAYT_METAL_NULL_GUARD"] == nil {
-            result["HAYT_METAL_NULL_GUARD"] = "1"
+        if let boundsStep = boundsTestStep {
+            result["HAYT_METAL_BOUNDS"] = boundsStep.runtimeValue
+            if result["HAYT_METAL_NULL_GUARD"] == nil {
+                result["HAYT_METAL_NULL_GUARD"] = "1"
+            }
         }
         if isNativeF16ValuEnabled {
             if values["HAYT_NATIVE_F16"] == "1" || extra["HAYT_NATIVE_F16"] == "1" {
@@ -1754,10 +1860,16 @@ struct Settings: Codable {
                 result["HAYT_METAL_MESH_PULL_MORE"] = more
             }
             if (result["HAYT_METAL_PULL_LEAN"] ?? "").isEmpty {
-                result["HAYT_METAL_PULL_LEAN"] = "reads"
+                result["HAYT_METAL_PULL_LEAN"] = step?.leanMode ?? "reads,f16"
+            }
+            if step?.pullOnce == true, (result["HAYT_METAL_PULL_ONCE"] ?? "").isEmpty {
+                result["HAYT_METAL_PULL_ONCE"] = "1"
             }
             if (result["HAYT_METAL_PULL_ONE_ENC"] ?? "").isEmpty {
                 result["HAYT_METAL_PULL_ONE_ENC"] = "1"
+            }
+            if step?.pullAhead == true, (result["HAYT_METAL_MESH_PULL_AHEAD"] ?? "").isEmpty {
+                result["HAYT_METAL_MESH_PULL_AHEAD"] = "1"
             }
             if let mb = step?.ringMB, (result["HAYT_METAL_MESH_PULL_MB"] ?? "").isEmpty {
                 result["HAYT_METAL_MESH_PULL_MB"] = mb
@@ -3206,10 +3318,18 @@ extension Settings {
         case "hybrid": rayText = "Hybrid RT"
         default: rayText = "No RT"
         }
-        let upChoice = values[upscaler.id] ?? ((fsrInstalled && Self.fsrDefaultOnChip) ? "fsr4-lite" : "temporal")
+        let upChoice = values[upscaler.id] ?? ((fsrInstalled && Self.fsrDefaultOnChip) ? Self.defaultFsrChoice : "temporal")
         let upText: String
         if upChoice.hasPrefix("fsr4-") {
-            upText = fsrInstalled ? (upChoice.contains("full") ? "FSR 4 Full" : "FSR 4 Lite") : "MetalFX"
+            if !fsrInstalled {
+                upText = "MetalFX"
+            } else if upChoice.contains("full") {
+                upText = "FSR 4 Full"
+            } else if upChoice == "fsr4-lite-rg" {
+                upText = "FSR 4 Lite (RG)"
+            } else {
+                upText = "FSR 4 Lite"
+            }
         } else if upChoice == "spatial" {
             upText = "MetalFX Spatial"
         } else if upChoice == "bilinear" {

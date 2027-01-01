@@ -776,6 +776,8 @@ pub(crate) struct Recording {
     pass: Option<PassKey>,
     /// Whether the open pass is for the targets set now: none were set since a draw found it so.
     pass_kept: bool,
+    /// Whether the draw currently being prepared traces rays and must join the async RT lane on its `K_PASS`.
+    draw_needs_rt_join: bool,
     /// The draws and dispatches recorded since the last [`Recording::count`].
     counted: (u64, u64),
     /// Thread counts of the dispatch being bound (`DispatchX` counted in threads).
@@ -864,6 +866,7 @@ impl Default for Recording {
             index: None,
             pass: None,
             pass_kept: false,
+            draw_needs_rt_join: false,
             counted: (0, 0),
             thread_counts: [0; 3],
             vertex: [None; 16],
@@ -1586,17 +1589,27 @@ impl Recording {
     }
 
     /// Refreshes active bindless `ResourceDescriptorHeap` RTAS entries in the
-    /// bound view heap's twin before dispatching a heap-indexed ray-query shader.
-    fn refresh_heap_structures(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+    /// bound view heap's twin before dispatching or drawing with a heap-indexed ray-query shader.
+    fn refresh_heap_structures(&mut self, p: &crate::pipeline::metal::MetalPipeline, compute: bool) {
         if !p.heap_ray_queries {
             return;
         }
         // Any heap-indexed ray-query shader may read structures rebuilt beside the stream.
         if crate::mac_switches::metal_rt_lane() {
-            self.current.stream.next_traces();
+            if compute {
+                self.current.stream.next_traces();
+            } else {
+                self.draw_needs_rt_join = true;
+            }
         }
         if p.heap_only_rtas && crate::mac_switches::ray_queries() {
-            if let Some((shader, _)) = p.stages.first() {
+            let stage = p
+                .stages
+                .iter()
+                .map(|(s, _)| s)
+                .find(|s| s.translated().is_some_and(|t| t.host.uses_ray_queries()))
+                .or_else(|| p.stages.first().map(|(s, _)| s));
+            if let Some(shader) = stage {
                 crate::metal::rt::heap_query_bound(&shader.hash);
             }
         }
@@ -1874,7 +1887,7 @@ impl Recording {
                         if compute {
                             self.current.stream.next_traces();
                         } else {
-                            crate::metal::rt::draw_traces(&shader.hash);
+                            self.draw_needs_rt_join = true;
                         }
                     }
                     if !array && crate::mac_switches::ray_queries() {
@@ -1884,14 +1897,22 @@ impl Recording {
                     if array { instances } else { header }
                 }
                 Address::Pool => {
-                    if compute && crate::metal::rt::wide() {
-                        self.current.stream.next_traces();
+                    if crate::metal::rt::wide() {
+                        if compute {
+                            self.current.stream.next_traces();
+                        } else {
+                            self.draw_needs_rt_join = true;
+                        }
                     }
                     crate::metal::rt::positions_views().map_or(0, |v| v.0)
                 }
                 Address::Counts => {
-                    if compute && crate::metal::rt::wide() {
-                        self.current.stream.next_traces();
+                    if crate::metal::rt::wide() {
+                        if compute {
+                            self.current.stream.next_traces();
+                        } else {
+                            self.draw_needs_rt_join = true;
+                        }
                     }
                     crate::metal::rt::positions_views().map_or(0, |v| v.1)
                 }
@@ -2624,6 +2645,7 @@ impl Recording {
         let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute && p.hair_share != Some(0.0))?;
         let mut pull = if pullable && expand.is_none() { self.pull_variant(p) } else { None };
         self.pending_twin_uses.clear();
+        self.draw_needs_rt_join = false;
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();
         let mut stages = std::mem::take(&mut self.stage_args);
@@ -2656,6 +2678,10 @@ impl Recording {
             self.stage_args = stages;
             return None;
         }
+        self.refresh_heap_structures(p, false);
+        if let Some(q) = pull {
+            self.refresh_heap_structures(&q.compute, false);
+        }
         if rect && p.handle_for(&self.pass_formats) != p.handle {
             rect = false;
             let fallback_stage = if p.fused_geom {
@@ -2684,6 +2710,17 @@ impl Recording {
                 self.stage_args = stages;
                 return None;
             }
+        }
+        if std::mem::take(&mut self.draw_needs_rt_join) {
+            self.current.stream.mark_pass_traces();
+            let hash = p
+                .stages
+                .iter()
+                .map(|(s, _)| s)
+                .find(|s| s.translated().is_some_and(|t| t.host.uses_ray_queries()))
+                .or_else(|| p.stages.first().map(|(s, _)| s))
+                .map_or("", |s| s.hash.as_str());
+            crate::metal::rt::draw_joined(hash);
         }
         // Prepare any expanded rectangle vertex buffers before writing into stream.
         let mut expanded_slots: Vec<(u32, Handle, u64, u32)> = Vec::new();
@@ -4046,7 +4083,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             }
         }
         r.apply_pending_twin_uses();
-        r.refresh_heap_structures(p);
+        r.refresh_heap_structures(p, true);
         r.initialize_probe_rays(p);
         // A barrier held at the end of the stream that is about memory this dispatch cannot reach stays behind
         // it: the dispatch need not wait for the ones before it.
@@ -5476,7 +5513,7 @@ impl Recording {
                 return true;
             }
             self.apply_pending_twin_uses();
-            self.refresh_heap_structures(p);
+            self.refresh_heap_structures(p, true);
             if let Some(wait) = drain_before(self.pipeline as This) {
                 self.current.stream.drain(wait);
             }

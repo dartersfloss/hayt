@@ -117,6 +117,7 @@ macro_rules! options {
             if let Some(keep) = pull_keep {
                 out.push(keep.count);
                 out.extend_from_slice(&keep.masks);
+                out.push(keep.half as u8);
             }
         }
         fn read_options(r: &mut Reader<'_>) -> Option<Options> {
@@ -132,7 +133,11 @@ macro_rules! options {
                     for slot in &mut masks {
                         *slot = r.byte()?;
                     }
-                    Some(emit::PullKeep { count, masks })
+                    Some(emit::PullKeep {
+                        count,
+                        masks,
+                        half: r.flag()?,
+                    })
                 } else {
                     None
                 },
@@ -209,6 +214,7 @@ options! {
     read_marks_verify,
     mesh_pull,
     mesh_pull_clip,
+    mesh_pull_once,
 }
 
 // These inputs are latched in the compiler. Reject a mismatch before translating.

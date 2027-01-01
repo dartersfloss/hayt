@@ -581,6 +581,7 @@ fn warm_stamp(dir: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
             "HAYT_METAL_MESH_PULL",
             "HAYT_METAL_MESH_PULL_MORE",
             "HAYT_METAL_PULL_LEAN",
+            "HAYT_METAL_PULL_ONCE",
         ] {
             key.update(&[0]);
             if let Some(value) = std::env::var_os(name) {

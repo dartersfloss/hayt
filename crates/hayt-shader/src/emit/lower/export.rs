@@ -191,10 +191,33 @@ impl<'a> Lower<'a> {
         // it exists, which the converter does not notice and the Apple GPU
         // compiler crashes on.
         // Compilers emit an element's stores together; hosts expect that.
+        let pull = mesh && !primitive && self.x.mac.mesh_pull;
+        let packed: Vec<bool> = if pull {
+            let keep = self.x.mac.pull_keep.as_ref();
+            mesh::pull_places(&self.s.outputs, keep)
+                .0
+                .iter()
+                .map(|p| p.is_some_and(|p| p.packed))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut ready = Vec::with_capacity(stores.len());
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
-            if let Some(high) = half {
+            let is_packed = packed.get(id).copied().unwrap_or(false);
+            if is_packed {
+                let Some(high) = half else {
+                    return Err("mesh pull: packed half output written without 16-bit compression");
+                };
+                let c = self.cur;
+                let k = if high {
+                    self.s.m.i32(16)
+                } else {
+                    self.s.m.i32(0xFFFF)
+                };
+                x = self.s.m.bin(c, if high { Bin::LShr } else { Bin::And }, x, k);
+            } else if let Some(high) = half {
                 // An f16 half, declared a 32-bit float on the host.
                 let c = self.cur;
                 if high {
@@ -207,6 +230,7 @@ impl<'a> Lower<'a> {
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
             let (suffix, x) = match el.comp {
+                _ if pull => (".i32", x),
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
                     let f = match self.floats.get(&value) {
@@ -242,13 +266,12 @@ impl<'a> Lower<'a> {
                 channel.3 = self.s.m.bin(c, Bin::Mul, channel.3, scale);
             }
         }
-        if mesh && !primitive && self.x.mac.mesh_pull {
+        if pull {
             let mut vertex = Vec::with_capacity(ready.len());
-            for (id, col, suffix, x) in ready {
-                let bits = if suffix == ".f32" { self.as_int(x) } else { x };
-                vertex.push((id, col, bits));
+            for (id, col, _, x) in ready {
+                vertex.push((id, col, x));
             }
-            self.pull_vertex(&vertex);
+            self.pull_vertex(&vertex)?;
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -282,6 +305,10 @@ impl<'a> Lower<'a> {
     pub(super) fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
+        if self.pull_once.is_some() {
+            self.pull_once_export(x, guard);
+            return Ok(());
+        }
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);

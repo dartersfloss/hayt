@@ -308,6 +308,8 @@ pub(crate) struct Stream {
     wide_end: Option<(usize, usize)>,
     /// The next dispatch or indirect dispatch reads a structure (`Stream::next_traces`).
     traces: bool,
+    /// Word index of the header of the currently open `Kind::Pass`, if any.
+    pass_head: Option<usize>,
     /// The next dispatch may run ahead of waiting lane parts (`Stream::next_ahead`).
     ahead: bool,
 }
@@ -431,9 +433,17 @@ impl Stream {
         {
             self.run_clear();
         }
+        let head = self.words.len();
         match kind {
             Kind::Dispatch | Kind::Discard => {}
-            Kind::Pass | Kind::EndPass => self.run_clear(),
+            Kind::Pass => {
+                self.run_clear();
+                self.pass_head = Some(head);
+            }
+            Kind::EndPass => {
+                self.run_clear();
+                self.pass_head = None;
+            }
             Kind::Barrier => {
                 // One between dispatches (unscoped, or scoped from dispatches to dispatches).
                 if operands.first().is_none_or(|f| f & 1 != 0 && f & 16 != 0) {
@@ -599,6 +609,14 @@ impl Stream {
     /// Marks the next dispatch or indirect dispatch as reading an acceleration structure.
     pub(crate) fn next_traces(&mut self) {
         self.traces = true;
+    }
+
+    /// Marks the currently open `Kind::Pass` as tracing rays (`HAYT_MTL4_RT_LANE`),
+    /// so the Metal 4 command path waits on `rl_fence` before opening the render encoder.
+    pub(crate) fn mark_pass_traces(&mut self) {
+        if let Some(at) = self.pass_head {
+            self.words[at] |= Self::TRACES;
+        }
     }
 
     /// Header flag of a dispatch that may run ahead of waiting lane parts.
@@ -1143,6 +1161,9 @@ impl Stream {
         self.last_barrier = other.last_barrier;
         self.held = None;
         self.run_known = false;
+        if let Some(at) = other.pass_head {
+            self.pass_head = Some(at + w);
+        }
     }
 
     /// One stage's root arguments (at buffer 2) and heaps (at 0 and 1).
@@ -1842,6 +1863,29 @@ mod tests {
         s.dispatch(9, [8, 8, 1], (3, 4), &[0; 16], [1, 1, 1]);
         s.dispatch(9, [8, 8, 1], (3, 4), &[0; 16], [1, 1, 1]);
         assert_eq!([s.words()[0], s.words()[12]], [1 | 12 << 16 | 1 << 34, 1 | 12 << 16]);
+    }
+
+    #[test]
+    fn rt_lane_marks_open_pass_traces() {
+        let mut s = Stream::default();
+        s.mark_pass_traces();
+        assert!(s.is_empty());
+
+        s.pass(&[], None, None, (64, 64), 1, 1);
+        s.barrier();
+        s.mark_pass_traces();
+        let expected_pass = (Kind::Pass as u64) | (53 << 16) | (1 << 32);
+        assert_eq!(s.words()[0], expected_pass);
+        s.mark_pass_traces();
+        assert_eq!(s.words()[0], expected_pass, "idempotent");
+
+        s.end_pass();
+        s.mark_pass_traces();
+        assert_eq!(s.words()[0], expected_pass);
+
+        let second_at = s.words().len();
+        s.pass(&[], None, None, (64, 64), 1, 1);
+        assert_eq!(s.words()[second_at], (Kind::Pass as u64) | (53 << 16));
     }
 }
 

@@ -342,6 +342,8 @@ pub(crate) struct Mac {
     pub mesh_pull_clip: bool,
     /// Optional mask of vertex channels retained in the mesh-pull scratch ring.
     pub pull_keep: Option<crate::emit::PullKeep>,
+    /// Emit each mesh thread's primitive indices once after its last export.
+    pub mesh_pull_once: bool,
 }
 
 thread_local! {
