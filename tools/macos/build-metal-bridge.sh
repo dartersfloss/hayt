@@ -52,8 +52,9 @@ trap 'rm -rf "$tmp_dir"' EXIT
 set -- -mmacosx-version-min=15.0
 PATH="$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:$PATH"
 export PATH
-bt_opus_lib="${CARGO_TARGET_DIR:-$root/target}/release/libhayt_bt_opus.a"
-CARGO_INCREMENTAL=0 cargo build --release --manifest-path "$root/Cargo.toml" -p hayt-bt-opus
+bt_opus_target="${CARGO_TARGET_DIR:-$root/target}/bt-opus"
+bt_opus_lib="$bt_opus_target/release/libhayt_bt_opus.a"
+CARGO_INCREMENTAL=0 cargo build --release --locked --manifest-path "$root/bridge/bt-opus/Cargo.toml" --target-dir "$bt_opus_target"
 [ -f "$bt_opus_lib" ] || { echo "missing built staticlib: $bt_opus_lib" >&2; exit 1; }
 redstone_obj="$tmp_dir/redstone-arm64.o"
 /usr/bin/clang++ -arch arm64 -std=c++17 -O2 -fobjc-arc -mmacosx-version-min=15.0 \

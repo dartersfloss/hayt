@@ -27,7 +27,7 @@
 #import <QuartzCore/QuartzCore.h>
 #endif
 
-// C-ABI exported by crates/hayt-bt-opus (linked statically into hayt_metal.so).
+// C-ABI exported by bridge/bt-opus (linked statically into hayt_metal.so).
 typedef struct HaytBtOpus HaytBtOpus;
 extern HaytBtOpus *hayt_bt_opus_new(uint32_t frame_bytes);
 extern int32_t hayt_bt_opus_encode_mono(HaytBtOpus *enc, const float *mono480, uint8_t *out, uint32_t out_cap);
