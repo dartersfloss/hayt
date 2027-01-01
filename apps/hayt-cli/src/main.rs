@@ -62,15 +62,18 @@ enum TopCommand {
         /// Lighting / ray tracing mode: off, compute, hw.
         #[arg(long)]
         rays: Option<String>,
-        /// Frame generation mode: on (metalfx), redstone, redstone/3x, redstone/4x, or off.
+        /// Frame generation mode: on (metalfx), redstone, redstone/auto, redstone/3x, redstone/4x, or off.
         #[arg(long)]
         fg: Option<String>,
-        /// Redstone frame generation multiplier: 2, 3, or 4 (also accepts 2x, 3x, 4x).
+        /// Redstone frame generation multiplier: 2, 3, 4, or auto (also accepts 2x, 3x, 4x; auto adapts 1-3x to match display Hz).
         #[arg(long)]
         fg_multiplier: Option<String>,
         /// Redstone Apple Neural Engine offload mode: off, on, force, or worker.
         #[arg(long)]
         fg_ane: Option<String>,
+        /// Low-latency 6-DOF Redstone frame extrapolation (0-frame holdback, experimental): on or off.
+        #[arg(long)]
+        fg_extrapolate: Option<String>,
         /// Target displayed frame-rate cap (10-240, uncapped, or off). Hayt coordinates frame generation automatically.
         #[arg(long, alias = "fps-cap")]
         fps: Option<String>,
@@ -457,11 +460,12 @@ fn parse_fg_flag(raw: &str) -> Result<(&'static str, Option<&'static str>)> {
         "0" | "off" | "false" | "no" => Ok(("0", None)),
         "1" | "on" | "true" | "yes" | "metalfx" => Ok(("1", None)),
         "redstone" => Ok(("redstone", None)),
+        "redstone/auto" => Ok(("redstone", Some("auto"))),
         "redstone/2" | "redstone/2x" => Ok(("redstone", Some("2"))),
         "redstone/3" | "redstone/3x" => Ok(("redstone", Some("3"))),
         "redstone/4" | "redstone/4x" => Ok(("redstone", Some("4"))),
         other => bail!(
-            "invalid --fg '{other}' (expected on, metalfx, redstone, redstone/2x, redstone/3x, redstone/4x, or off)"
+            "invalid --fg '{other}' (expected on, metalfx, redstone, redstone/auto, redstone/2x, redstone/3x, redstone/4x, or off)"
         ),
     }
 }
@@ -472,7 +476,8 @@ fn parse_fg_multiplier_flag(raw: &str) -> Result<&'static str> {
         "2" => Ok("2"),
         "3" => Ok("3"),
         "4" => Ok("4"),
-        _ => bail!("invalid --fg-multiplier '{raw}' (expected 2, 3, or 4)"),
+        "auto" => Ok("auto"),
+        _ => bail!("invalid --fg-multiplier '{raw}' (expected 2, 3, 4, or auto)"),
     }
 }
 
@@ -3573,6 +3578,7 @@ fn main() -> Result<ExitCode> {
             fg,
             fg_multiplier,
             fg_ane,
+            fg_extrapolate,
             fps,
             hdr,
             runtime,
@@ -3675,6 +3681,12 @@ fn main() -> Result<ExitCode> {
             if let Some(v) = fg_ane {
                 let ane = parse_fg_ane_flag(&v)?;
                 kv.insert("HAYT_REDSTONE_NEURAL".to_owned(), ane.to_owned());
+            }
+            if let Some(v) = fg_extrapolate {
+                kv.insert(
+                    "HAYT_FG_EXTRAPOLATE".to_owned(),
+                    parse_on_off("fg-extrapolate", &v)?.to_owned(),
+                );
             }
             if let Some(v) = fps {
                 let cap = parse_fps_cap_flag(&v)?;
@@ -4426,16 +4438,53 @@ mod tests {
             } if mode == "redstone/4x" && mult == "4x"
         ));
 
+        let parsed_auto =
+            Cli::try_parse_from(["hayt", "run", "--fg", "redstone/auto", "/tmp/game.exe"])
+                .expect("parse run --fg redstone/auto");
+        assert!(matches!(
+            parsed_auto.command,
+            TopCommand::Run { fg: Some(ref mode), fg_multiplier: None, .. } if mode == "redstone/auto"
+        ));
+        let parsed_mult_auto = Cli::try_parse_from([
+            "hayt",
+            "run",
+            "--fg",
+            "redstone",
+            "--fg-multiplier",
+            "auto",
+            "/tmp/game.exe",
+        ])
+        .expect("parse run --fg redstone --fg-multiplier auto");
+        assert!(matches!(
+            parsed_mult_auto.command,
+            TopCommand::Run {
+                fg: Some(ref mode),
+                fg_multiplier: Some(ref mult),
+                ..
+            } if mode == "redstone" && mult == "auto"
+        ));
+
         assert_eq!(parse_fg_flag("off").unwrap(), ("0", None));
         assert_eq!(parse_fg_flag("metalfx").unwrap(), ("1", None));
         assert_eq!(parse_fg_flag("redstone").unwrap(), ("redstone", None));
+        assert_eq!(parse_fg_flag("redstone/auto").unwrap(), ("redstone", Some("auto")));
+        assert_eq!(parse_fg_flag("redstone/AUTO").unwrap(), ("redstone", Some("auto")));
         assert_eq!(parse_fg_flag("redstone/2").unwrap(), ("redstone", Some("2")));
         assert_eq!(parse_fg_flag("redstone/2x").unwrap(), ("redstone", Some("2")));
         assert_eq!(parse_fg_flag("redstone/3x").unwrap(), ("redstone", Some("3")));
         assert_eq!(parse_fg_flag("redstone/4X").unwrap(), ("redstone", Some("4")));
         assert!(parse_fg_flag("metalfx/3x").is_err());
 
-        for (raw, want) in [("2", "2"), ("2x", "2"), ("3", "3"), ("3X", "3"), ("4", "4"), ("4x", "4")] {
+        for (raw, want) in [
+            ("2", "2"),
+            ("2x", "2"),
+            ("3", "3"),
+            ("3X", "3"),
+            ("4", "4"),
+            ("4x", "4"),
+            ("auto", "auto"),
+            ("AUTO", "auto"),
+        ] {
             assert_eq!(parse_fg_multiplier_flag(raw).unwrap(), want, "raw={raw:?}");
         }
         assert!(parse_fg_multiplier_flag("5x").is_err());
@@ -4496,6 +4545,45 @@ mod tests {
             assert_eq!(parse_fg_ane_flag(raw).unwrap(), want, "raw={raw:?}");
         }
         assert!(parse_fg_ane_flag("invalid").is_err());
+
+        let parsed_extrap_on = Cli::try_parse_from([
+            "hayt",
+            "run",
+            "--fg",
+            "redstone",
+            "--fg-extrapolate",
+            "on",
+            "/tmp/game.exe",
+        ])
+        .expect("parse run --fg redstone --fg-extrapolate on");
+        assert!(matches!(
+            parsed_extrap_on.command,
+            TopCommand::Run {
+                fg: Some(ref mode),
+                fg_extrapolate: Some(ref extrap),
+                ..
+            } if mode == "redstone" && extrap == "on"
+        ));
+        let parsed_extrap_off = Cli::try_parse_from([
+            "hayt",
+            "run",
+            "--fg",
+            "redstone",
+            "--fg-extrapolate",
+            "off",
+            "/tmp/game.exe",
+        ])
+        .expect("parse run --fg redstone --fg-extrapolate off");
+        assert!(matches!(
+            parsed_extrap_off.command,
+            TopCommand::Run {
+                fg: Some(ref mode),
+                fg_extrapolate: Some(ref extrap),
+                ..
+            } if mode == "redstone" && extrap == "off"
+        ));
+        assert_eq!(parse_on_off("fg-extrapolate", "on").unwrap(), "1");
+        assert_eq!(parse_on_off("fg-extrapolate", "off").unwrap(), "0");
     }
 
     #[test]

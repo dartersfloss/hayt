@@ -1125,7 +1125,7 @@ static NTSTATUS submit(void *p)
                                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                                 compute_dirty = 0;
                                 did_mfx = 1;
-                                hud_note_upscaler(encoded_fsr4 ? HUD_UP_FSR4 : HUD_UP_MFX_TEMPORAL);
+                                hud_note_upscaler(encoded_fsr4 ? HUD_UP_FSR4 : HUD_UP_MFX_TEMPORAL, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                             }
                         }
                     }
@@ -1343,7 +1343,7 @@ static NTSTATUS submit(void *p)
                                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                                 compute_dirty = 0;
                                 did_mfx = 1;
-                                hud_note_upscaler(HUD_UP_MFX_SPATIAL);
+                                hud_note_upscaler(HUD_UP_MFX_SPATIAL, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                             }
                         }
                     }
@@ -1364,7 +1364,7 @@ static NTSTATUS submit(void *p)
                             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                     [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                     compute_dirty = 0;
-                    hud_note_upscaler(HUD_UP_BILINEAR);
+                    hud_note_upscaler(HUD_UP_BILINEAR, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                 }
                 break;
             }
@@ -2495,6 +2495,12 @@ static NTSTATUS submit(void *p)
                 // ambient_raise bounds-checks the last partial row and column.
                 MTLSize groups = MTLSizeMake(o[4], o[5], o[6]);
                 MTLSize threads = tgs[o[0]];
+                // Use 8x8 (two full 32-wide SIMDs) for the 160x90 ambient_gather pass to avoid
+                // half-SIMD 8x2 groups and improve L1 locality on `cells` and `depth`.
+                if (o[0] == 3 && o[4] == 20 && o[5] == 45 && o[6] == 1 && ap.maxTotalThreadsPerThreadgroup >= 64) {
+                    threads = MTLSizeMake(8, 8, 1);
+                    groups = MTLSizeMake(20, 12, 1);
+                }
                 if (use_depth && cached_raise_threads.width) {
                     threads = cached_raise_threads;
                     groups.width = (groups.width * 8 + threads.width - 1) / threads.width;

@@ -869,11 +869,13 @@ static void mfx_fg_init_once(void)
             unsigned lim_fps = hayt_cfg_frame_rate();
             unsigned cap_fps = hayt_cfg_fps_cap();
             if (lim_fps || cap_fps) {
-                fprintf(stderr, "hayt_metal: AMD Redstone frame generation enabled (multiplier=%dx, pacing=%s, limit=%u, cap=%u)\n",
-                        redstone_multiplier(), redstone_pacing_enabled() ? "even" : "legacy", lim_fps, cap_fps);
+                fprintf(stderr, "hayt_metal: AMD Redstone frame generation enabled (multiplier=%s, pacing=%s, limit=%u, cap=%u)\n",
+                        redstone_adaptive() ? "auto" : (redstone_multiplier() == 4 ? "4x" : redstone_multiplier() == 3 ? "3x" : "2x"),
+                        redstone_pacing_enabled() ? "even" : "legacy", lim_fps, cap_fps);
             } else {
-                fprintf(stderr, "hayt_metal: AMD Redstone frame generation enabled (multiplier=%dx, pacing=%s)\n",
-                        redstone_multiplier(), redstone_pacing_enabled() ? "even" : "legacy");
+                fprintf(stderr, "hayt_metal: AMD Redstone frame generation enabled (multiplier=%s, pacing=%s)\n",
+                        redstone_adaptive() ? "auto" : (redstone_multiplier() == 4 ? "4x" : redstone_multiplier() == 3 ? "3x" : "2x"),
+                        redstone_pacing_enabled() ? "even" : "legacy");
             }
             return;
         }

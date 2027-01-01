@@ -847,6 +847,18 @@ struct LauncherTests {
             uncapSet.runtimeHint(arm64Installed: true, crossArch: true, mastInstalled: false, legacyLoader: true).contains("FEX-darwin"),
             "legacy loader hint must explain FEX-only support"
         )
+        precondition(
+            uncapSet.runtimeLabel("arm64-fex", "FEX-darwin", arm64Installed: true, crossArch: false, mastInstalled: true).contains("not recommended"),
+            "installed FEX runtime label must indicate not recommended"
+        )
+        precondition(
+            uncapSet.runtimeLabel("arm64-crossarch", "Apple CrossArch", arm64Installed: true, crossArch: true, mastInstalled: true, legacyLoader: false).contains("not recommended"),
+            "installed CrossArch runtime label must indicate not recommended"
+        )
+        precondition(
+            uncapSet.runtimeHint(arm64Installed: false, crossArch: false, mastInstalled: true).lowercased().contains("not recommended"),
+            "Mast-ready runtime hint must mark Native ARM64 Wine as not recommended"
+        )
 
         // 20c. Storage cleanup report decoding and byte formatting
         precondition(Settings.formatByteCount(0) == "0 MB")
@@ -861,8 +873,38 @@ struct LauncherTests {
         let fgMultOpt = allOptions.first { $0.id == "HAYT_FG_MULTIPLIER" }
         precondition(fgMultOpt != nil)
         precondition(fgMultOpt!.choices.contains { $0.0 == "2" && $0.1.contains("Recommended") })
+        precondition(fgMultOpt!.choices.contains { $0.0 == "auto" && $0.1.contains("Auto (Match display Hz)") })
         precondition(!fgMultOpt!.choices.contains { $0.1.localizedCaseInsensitiveContains("experimental") })
         precondition(!fgMultOpt!.hint.localizedCaseInsensitiveContains("experimental"))
+
+        var autoMultSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(autoMultSet.values["HAYT_FG_MULTIPLIER"] == nil && autoMultSet.environment["HAYT_FG_MULTIPLIER"] == nil, "Auto multiplier must remain opt-in")
+        autoMultSet.values["HAYT_METALFX_FG"] = "redstone"
+        autoMultSet.values["HAYT_FG_MULTIPLIER"] = "auto"
+        precondition(autoMultSet.environment["HAYT_FG_MULTIPLIER"] == "auto")
+        precondition(autoMultSet.recipeSummary(effective: nil, fsrInstalled: false, redstoneInstalled: true).contains("Redstone FG · Auto"))
+        autoMultSet.values["HAYT_METALFX_FG"] = "1"
+        precondition(autoMultSet.environment["HAYT_FG_MULTIPLIER"] == nil, "MetalFX FG must omit HAYT_FG_MULTIPLIER=auto")
+        autoMultSet.values["HAYT_METALFX_FG"] = "redstone"
+        autoMultSet.values["HAYT_FPS_CAP"] = "40"
+        precondition(!autoMultSet.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_MULTIPLIER" })
+
+        let fgExtrapOpt = allOptions.first { $0.id == "HAYT_FG_EXTRAPOLATE" }
+        precondition(fgExtrapOpt != nil)
+        precondition(fgExtrapOpt!.badges.contains(.experimental))
+        var extrapSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(extrapSet.values["HAYT_FG_EXTRAPOLATE"] == nil && extrapSet.environment["HAYT_FG_EXTRAPOLATE"] == nil, "Extrapolation must remain off by default")
+        extrapSet.values["HAYT_METALFX_FG"] = "redstone"
+        precondition(extrapSet.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_EXTRAPOLATE" })
+        extrapSet.values["HAYT_FG_EXTRAPOLATE"] = "1"
+        precondition(extrapSet.environment["HAYT_FG_EXTRAPOLATE"] == "1")
+        precondition(extrapSet.recipeSummary(effective: nil, fsrInstalled: false, redstoneInstalled: true).contains("Redstone FG · Extrap"))
+        extrapSet.values["HAYT_METALFX_FG"] = "1"
+        precondition(!extrapSet.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_EXTRAPOLATE" })
+        precondition(extrapSet.environment["HAYT_FG_EXTRAPOLATE"] == nil, "MetalFX FG must omit HAYT_FG_EXTRAPOLATE")
+        extrapSet.values["HAYT_METALFX_FG"] = "redstone"
+        extrapSet.values["HAYT_FPS_CAP"] = "40"
+        precondition(!extrapSet.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_EXTRAPOLATE" })
 
         var capSet = Settings(exe: exe.path, folder: temp.path)
         capSet.values["HAYT_METALFX_FG"] = "redstone"
@@ -1409,6 +1451,48 @@ struct LauncherTests {
         precondition(dsSpeaker.padActive("HAYT_DUALSENSE_SPEAKER_LEVEL", parent: [:]), "BT speaker volume must stay active without USB audio observer")
         precondition(dsSpeaker.padActive("HAYT_DUALSENSE_SCANNER", parent: [:]), "BT scanner must stay active without USB audio observer")
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull + PreflightFix + ExperimentCard + StorageCleanup + DualSenseDefaults)")
+        // 31. Play hero PreparePipelinesPrompt visibility & RAM/warmness timing estimates
+        for visibleState in [
+            PrewarmGateState.idle,
+            .warm,
+            .coldPending(secondsRemaining: 5),
+            .failed("boom"),
+        ] {
+            precondition(
+                PreparePipelinesPrompt.shouldShow(
+                    needsSetup: false,
+                    settingUp: false,
+                    running: false,
+                    updateBlocked: false,
+                    memBlocked: false,
+                    hasExe: true,
+                    prewarmDisabled: false,
+                    prewarmState: visibleState,
+                    prewarmMode: "auto",
+                    alreadyPrepared: false,
+                    dismissed: false
+                ),
+                "expected prompt visible for \(visibleState)"
+            )
+        }
+        precondition(PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: false, updateBlocked: false, memBlocked: false, hasExe: true, prewarmDisabled: false, prewarmState: .warming(nil), prewarmMode: "auto", alreadyPrepared: false, dismissed: false))
+        precondition(PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: false, updateBlocked: false, memBlocked: false, hasExe: true, prewarmDisabled: false, prewarmState: .warming(nil), prewarmMode: "recent", alreadyPrepared: false, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: true, settingUp: false, running: false, updateBlocked: false, memBlocked: false, hasExe: true, prewarmDisabled: false, prewarmState: .warm, prewarmMode: "auto", alreadyPrepared: false, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: true, running: false, updateBlocked: false, memBlocked: false, hasExe: true, prewarmDisabled: false, prewarmState: .warm, prewarmMode: "auto", alreadyPrepared: false, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: true, updateBlocked: false, memBlocked: false, hasExe: true, prewarmDisabled: false, prewarmState: .warm, prewarmMode: "auto", alreadyPrepared: false, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: false, updateBlocked: true, memBlocked: false, hasExe: true, prewarmDisabled: false, prewarmState: .warm, prewarmMode: "auto", alreadyPrepared: false, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: false, updateBlocked: false, memBlocked: true, hasExe: true, prewarmDisabled: false, prewarmState: .warm, prewarmMode: "auto", alreadyPrepared: false, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: false, updateBlocked: false, memBlocked: false, hasExe: false, prewarmDisabled: false, prewarmState: .warm, prewarmMode: "auto", alreadyPrepared: false, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: false, updateBlocked: false, memBlocked: false, hasExe: true, prewarmDisabled: true, prewarmState: .warm, prewarmMode: "auto", alreadyPrepared: false, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: false, updateBlocked: false, memBlocked: false, hasExe: true, prewarmDisabled: false, prewarmState: .warming(nil), prewarmMode: "pipelines", alreadyPrepared: false, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: false, updateBlocked: false, memBlocked: false, hasExe: true, prewarmDisabled: false, prewarmState: .warm, prewarmMode: "auto", alreadyPrepared: true, dismissed: false))
+        precondition(!PreparePipelinesPrompt.shouldShow(needsSetup: false, settingUp: false, running: false, updateBlocked: false, memBlocked: false, hasExe: true, prewarmDisabled: false, prewarmState: .warm, prewarmMode: "auto", alreadyPrepared: false, dismissed: true))
+
+        precondition(PreparePipelinesPrompt.timeEstimate(ramGB: 16, baseWarm: true) == "~8–9 min once")
+        precondition(PreparePipelinesPrompt.timeEstimate(ramGB: 16, baseWarm: false) == "~14 min once")
+        precondition(PreparePipelinesPrompt.timeEstimate(ramGB: 64, baseWarm: true) == "~3–4 min once")
+        precondition(PreparePipelinesPrompt.timeEstimate(ramGB: 64, baseWarm: false) == "~8–9 min once")
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull + PreflightFix + ExperimentCard + StorageCleanup + DualSenseDefaults + PreparePipelinesPrompt)")
     }
 }

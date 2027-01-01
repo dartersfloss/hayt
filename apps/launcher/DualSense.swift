@@ -56,6 +56,7 @@ struct DualSenseControls: View {
             }
             Spacer()
             Button("Configure…") { showing = true }
+                .buttonStyle(ControlButton())
                 .accessibilityLabel("Configure DualSense")
                 .sheet(isPresented: $showing) { DualSenseSettings(settings: $settings, seed: seed) }
         }
@@ -106,7 +107,9 @@ private struct DualSenseSettings: View {
             HStack {
                 Text("Changes apply on the next launch.").foregroundStyle(.secondary)
                 Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                Button("Done") { dismiss() }
+                    .buttonStyle(Primary())
+                    .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20).frame(width: 720, height: 600)
@@ -144,16 +147,15 @@ struct PadPanel: View {
                 }
             }.font(.callout).fixedSize(horizontal: false, vertical: true)
             group("Basic", settings.padBasics)
-            DisclosureGroup(isExpanded: $expanded) {
-                advanced.padding(.top, 12)
-            } label: {
+            LauncherSectionDisclosure(isExpanded: $expanded) {
                 HStack {
                     Text("Advanced").font(.headline)
                     Spacer()
                     Text("Driving, USB audio, radio and more").font(.callout).foregroundStyle(.secondary)
                 }
+            } content: {
+                advanced
             }
-            .tint(spice)
             Text("Saved F10 choices take priority. Choose Default in F10 to use the launcher setting.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
@@ -176,7 +178,7 @@ struct PadPanel: View {
                     TextField("RRGGBB", text: Binding(
                         get: { settings.values[PadOptions.rgb] ?? "" },
                         set: { settings.values[PadOptions.rgb] = $0.isEmpty ? nil : $0 }
-                    )).textFieldStyle(.roundedBorder).frame(width: 215)
+                    )).haytTextField().frame(width: 215)
                         .accessibilityLabel("Custom light color, six hexadecimal digits")
                         .accessibilityHint(colorHelp)
                         .disabled(colorReason != nil)

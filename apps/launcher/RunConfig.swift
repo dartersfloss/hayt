@@ -268,7 +268,7 @@ struct EffectiveConfig: Decodable, Equatable {
             {
                 appendNote(
                     id: "rule:fg-multiplier-requires-redstone",
-                    text: "Set Frame Generation back to 2× (3× and 4× require AMD Redstone).",
+                    text: "Set Frame Generation back to 2× (Auto, 3×, and 4× require AMD Redstone).",
                     group: "fg-multiplier-requires-redstone"
                 )
             } else if rule == "invalid-fg-multiplier"
@@ -294,6 +294,22 @@ struct EffectiveConfig: Decodable, Equatable {
                     id: "rule:invalid-fg-ane",
                     text: "Reset an invalid Neural Engine frame generation setting to Off.",
                     group: "invalid-fg-ane"
+                )
+            } else if rule == "fg-extrapolate-requires-redstone"
+                || (key == "HAYT_FG_EXTRAPOLATE" && lowerMsg.contains("redstone"))
+            {
+                appendNote(
+                    id: "rule:fg-extrapolate-requires-redstone",
+                    text: "Turned off low-latency frame extrapolation (requires AMD Redstone).",
+                    group: "fg-extrapolate-requires-redstone"
+                )
+            } else if rule == "invalid-fg-extrapolate"
+                || (key == "HAYT_FG_EXTRAPOLATE" && lowerMsg.contains("invalid"))
+            {
+                appendNote(
+                    id: "rule:invalid-fg-extrapolate",
+                    text: "Reset an invalid frame extrapolation setting to Off.",
+                    group: "invalid-fg-extrapolate"
                 )
             } else if key == "HAYT_FPS_CAP" && msg.contains("HAYT_FRAME_RATE") {
                 appendNote(
@@ -364,7 +380,7 @@ struct EffectiveConfig: Decodable, Equatable {
             case "fg-multiplier-requires-redstone":
                 appendNote(
                     id: "rule:fg-multiplier-requires-redstone",
-                    text: "Set Frame Generation back to 2× (3× and 4× require AMD Redstone).",
+                    text: "Set Frame Generation back to 2× (Auto, 3×, and 4× require AMD Redstone).",
                     group: "fg-multiplier-requires-redstone"
                 )
             case "invalid-fg-multiplier":
@@ -384,6 +400,18 @@ struct EffectiveConfig: Decodable, Equatable {
                     id: "rule:invalid-fg-ane",
                     text: "Reset an invalid Neural Engine frame generation setting to Off.",
                     group: "invalid-fg-ane"
+                )
+            case "fg-extrapolate-requires-redstone":
+                appendNote(
+                    id: "rule:fg-extrapolate-requires-redstone",
+                    text: "Turned off low-latency frame extrapolation (requires AMD Redstone).",
+                    group: "fg-extrapolate-requires-redstone"
+                )
+            case "invalid-fg-extrapolate":
+                appendNote(
+                    id: "rule:invalid-fg-extrapolate",
+                    text: "Reset an invalid frame extrapolation setting to Off.",
+                    group: "invalid-fg-extrapolate"
                 )
             case "invalid-fps-cap":
                 appendNote(

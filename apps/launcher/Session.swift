@@ -358,8 +358,11 @@ final class Session: ObservableObject {
     private var dismissedPastLogPaths: [String] = []
     @Published var acknowledgedShaderHashes: [String] = []
     @Published var experimentCardDismissed = false
+    @Published var preparedAllPipelinesFingerprints: [String] = []
+    @Published var preparePipelinesHintDismissed = false
     @Published var prewarmState: PrewarmGateState = .idle
     @Published var prewarmMode = "auto"
+    @Published var prepareAllPipelinesAfterPrewarm = false
     @Published var prewarmHasEarlyPipelines = false
     @Published var prewarmModeLabel = "Shaders & Metal IR"
     @Published var launchAfterPrewarm = false
@@ -406,6 +409,14 @@ final class Session: ObservableObject {
 
     private var experimentCardDismissedDefaultsKey: String {
         profile.isolated ? "\(profile.key).experimentCardDismissed" : "hayt.experimentCardDismissed"
+    }
+
+    private var preparedAllPipelinesDefaultsKey: String {
+        profile.isolated ? "\(profile.key).preparedAllPipelines" : "hayt.preparedAllPipelines"
+    }
+
+    private var preparePipelinesDismissedDefaultsKey: String {
+        profile.isolated ? "\(profile.key).preparePipelinesHintDismissed" : "hayt.preparePipelinesHintDismissed"
     }
 
     var isApple7Or8: Bool {
@@ -472,6 +483,76 @@ final class Session: ObservableObject {
     func dismissExperimentCard() {
         experimentCardDismissed = true
         defaults.set(true, forKey: experimentCardDismissedDefaultsKey)
+    }
+
+    var hasPreparedAllPipelinesForCurrentConfig: Bool {
+        !settings.exe.isEmpty && preparedAllPipelinesFingerprints.contains(currentPrewarmFingerprint())
+    }
+
+    var isWarmingBaseShaders: Bool {
+        prewarmState.isWarming && prewarmMode != "pipelines"
+    }
+
+    var showsPreparePipelinesPrompt: Bool {
+        PreparePipelinesPrompt.shouldShow(
+            needsSetup: needsSetup,
+            settingUp: settingUp,
+            running: running,
+            updateBlocked: mastUpgradeBlocksPlay || fsrUpdateBlocksPlay,
+            memBlocked: isMemoryHardBlocked,
+            hasExe: !settings.exe.isEmpty,
+            prewarmDisabled: settings.prewarmDisabled,
+            prewarmState: prewarmState,
+            prewarmMode: prewarmMode,
+            alreadyPrepared: hasPreparedAllPipelinesForCurrentConfig,
+            dismissed: preparePipelinesHintDismissed
+        )
+    }
+
+    var preparePipelinesTimeEstimate: String {
+        let ramGB = effectiveConfig?.host.ram_gb ?? Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024))
+        return PreparePipelinesPrompt.timeEstimate(ramGB: ramGB, baseWarm: prewarmState == .warm || isWarmingBaseShaders)
+    }
+
+    func requestPrepareAllPipelines() {
+        if isWarmingBaseShaders {
+            prepareAllPipelinesAfterPrewarm = true
+        } else {
+            prepareAllPipelinesAfterPrewarm = false
+            startBackgroundPrewarm(fullSpeed: true, mode: "pipelines")
+        }
+    }
+
+    func cancelQueuedPrepareAllPipelines() {
+        prepareAllPipelinesAfterPrewarm = false
+    }
+
+    func dismissPreparePipelinesHint() {
+        prepareAllPipelinesAfterPrewarm = false
+        preparePipelinesHintDismissed = true
+        defaults.set(true, forKey: preparePipelinesDismissedDefaultsKey)
+    }
+
+    func recordPreparedAllPipelines(fingerprint: String) {
+        guard !fingerprint.isEmpty else { return }
+        preparedAllPipelinesFingerprints.removeAll { $0 == fingerprint }
+        preparedAllPipelinesFingerprints.append(fingerprint)
+        if preparedAllPipelinesFingerprints.count > 16 {
+            preparedAllPipelinesFingerprints.removeFirst(preparedAllPipelinesFingerprints.count - 16)
+        }
+        defaults.set(preparedAllPipelinesFingerprints, forKey: preparedAllPipelinesDefaultsKey)
+    }
+
+    func clearPreparedAllPipelines(fingerprint: String? = nil) {
+        if let fingerprint {
+            let before = preparedAllPipelinesFingerprints.count
+            preparedAllPipelinesFingerprints.removeAll { $0 == fingerprint }
+            guard preparedAllPipelinesFingerprints.count != before else { return }
+        } else {
+            guard !preparedAllPipelinesFingerprints.isEmpty else { return }
+            preparedAllPipelinesFingerprints.removeAll()
+        }
+        defaults.set(preparedAllPipelinesFingerprints, forKey: preparedAllPipelinesDefaultsKey)
     }
 
     var activeShaderCacheKey: String {
@@ -661,6 +742,7 @@ final class Session: ObservableObject {
                 guard let self else { return }
                 if result.ok {
                     self.cacheResetNotice = result.message
+                    self.clearPreparedAllPipelines()
                     self.lastPrewarmFingerprint = nil
                     self.evaluatePrewarmIfNeeded()
                 } else {
@@ -898,6 +980,8 @@ final class Session: ObservableObject {
         dismissedPastLogPaths = defaults.stringArray(forKey: "hayt.dismissedPastLogPaths") ?? []
         acknowledgedShaderHashes = defaults.stringArray(forKey: profile.isolated ? "\(profile.key).acknowledgedShaderHashes" : "hayt.acknowledgedShaderHashes") ?? []
         experimentCardDismissed = defaults.bool(forKey: experimentCardDismissedDefaultsKey)
+        preparedAllPipelinesFingerprints = defaults.stringArray(forKey: preparedAllPipelinesDefaultsKey) ?? []
+        preparePipelinesHintDismissed = defaults.bool(forKey: preparePipelinesDismissedDefaultsKey)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let detected = BuildMeta.detect(root: root)
             DispatchQueue.main.async {
@@ -1180,6 +1264,7 @@ final class Session: ObservableObject {
                 if result?.warm == true {
                     self.prewarmState = .warm
                 } else {
+                    self.clearPreparedAllPipelines(fingerprint: fingerprint)
                     self.scheduleAutoPrewarm(gen: gen, seconds: 5)
                 }
             }
@@ -1263,8 +1348,19 @@ final class Session: ObservableObject {
                 self.prewarmCancelTimer = nil
                 if proc.terminationStatus == 0 {
                     if let finishedFP, finishedFP != self.currentPrewarmFingerprint() {
+                        self.prepareAllPipelinesAfterPrewarm = false
                         self.lastPrewarmFingerprint = nil
                         self.evaluatePrewarmIfNeeded()
+                        return
+                    }
+                    if self.prewarmMode == "pipelines" {
+                        self.prepareAllPipelinesAfterPrewarm = false
+                        self.recordPreparedAllPipelines(fingerprint: finishedFP ?? self.currentPrewarmFingerprint())
+                    } else if self.prepareAllPipelinesAfterPrewarm {
+                        let shouldLaunch = self.launchAfterPrewarm
+                        self.prepareAllPipelinesAfterPrewarm = false
+                        self.startBackgroundPrewarm(fullSpeed: true, mode: "pipelines")
+                        self.launchAfterPrewarm = shouldLaunch
                         return
                     }
                     self.prewarmState = .warm
@@ -1273,6 +1369,7 @@ final class Session: ObservableObject {
                         self.start()
                     }
                 } else if proc.terminationReason == .exit {
+                    self.prepareAllPipelinesAfterPrewarm = false
                     self.launchAfterPrewarm = false
                     let tail = self.prewarmLogTail.trimmingCharacters(in: .whitespacesAndNewlines)
                     let msg = tail.isEmpty
@@ -1287,6 +1384,7 @@ final class Session: ObservableObject {
             prewarmTask = p
             activePrewarmFingerprint = startedFP
         } catch {
+            prepareAllPipelinesAfterPrewarm = false
             launchAfterPrewarm = false
             activePrewarmFingerprint = nil
             prewarmState = .failed("Could not start shader prep: \(error.localizedDescription)")
@@ -1380,6 +1478,7 @@ final class Session: ObservableObject {
         activePrewarmFingerprint = nil
         prewarmGeneration += 1
         launchAfterPrewarm = false
+        prepareAllPipelinesAfterPrewarm = false
         if resetToIdle {
             prewarmState = .idle
         }

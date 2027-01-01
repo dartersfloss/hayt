@@ -1059,6 +1059,16 @@ static BOOL present_mtl4_body_impl(
     id<MTL4ArgumentTable> at_v = (id<MTL4ArgumentTable>)mtl4_at_pres_v;
     id<MTL4ArgumentTable> at_f = (id<MTL4ArgumentTable>)mtl4_at_pres_f;
     u64 frame_id = a->frame;
+#ifdef HAYT_PGO_GEN
+    if (frame_id >= 1200 && ((frame_id - 1200) % 1000) == 0) {
+        extern void __llvm_profile_set_filename(const char *name);
+        extern int __llvm_profile_write_file(void);
+        __llvm_profile_set_filename("/tmp/hayt-pgo/bridge/bridge.profraw");
+        int prc = __llvm_profile_write_file();
+        fprintf(stderr, "hayt_metal: flushed PGO bridge profile frame=%llu rc=%d\n",
+                (unsigned long long)frame_id, prc);
+    }
+#endif
 
     id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
     int filter = pipeline ? present_filter() : 0;
@@ -1297,9 +1307,26 @@ static BOOL present_mtl4_body_impl(
                         int ane_turn_busy = 0;
                         int n_want = 1;
                         float want_parts[FG_PRESENT_MAX_MADE] = { 0.5f, 0.5f, 0.5f };
+                        static int fg_extrap_mode = -1;
+                        if (fg_extrap_mode < 0) {
+                            const char *e = getenv("HAYT_FG_EXTRAPOLATE");
+                            fg_extrap_mode = (e && !strcmp(e, "1")) ? 1 : 0;
+                            if (fg_extrap_mode)
+                                fprintf(stderr, "hayt_metal: AMD Redstone 6-DOF extrapolation enabled (HAYT_FG_EXTRAPOLATE=1, 0-frame holdback)\n");
+                        }
+                        BOOL use_extrap = (fg_extrap_mode == 1);
                         BOOL use_paced_row = (job != nil && job->paced_redstone);
                         int rs_mult_eff = 2;
-                        if (use_paced_row) {
+                        if (use_paced_row && use_extrap) {
+                            disp_plan_pair = (FGPair){0};
+                            n_want = 1;
+                            want_parts[0] = 0.5f;
+                            disp_real_at = 0.0;
+                            disp_made_at[0] = 0.0;
+                            disp_made_last[0] = 0.0;
+                            disp_use_row = YES;
+                            rs_row_attempted = YES;
+                        } else if (use_paced_row) {
                             int rs_mult_req = redstone_multiplier();
                             int bt_st = (rs_mult_req >= 2) ? redstone_times_ready(rs_net_fmt, out_w, out_h) : 0;
                             rs_mult_eff = (rs_mult_req >= 3 && bt_st == 1) ? rs_mult_req : 2;
@@ -1312,6 +1339,7 @@ static BOOL present_mtl4_body_impl(
                             }
                             rs_fg_plan.own = 1;
                             rs_fg_plan.any = (bt_st == 1) ? 1 : 0;
+                            rs_fg_plan.adaptive = (bt_st == 1 && redstone_adaptive()) ? 1 : 0;
                             rs_fg_plan.most = (rs_mult_eff >= 3) ? (rs_mult_eff - 1) : 1;
                             unsigned lim_fps = hayt_cfg_frame_rate();
                             unsigned cap_fps = hayt_cfg_fps_cap();
@@ -1447,7 +1475,7 @@ static BOOL present_mtl4_body_impl(
                             };
                             char make_why[256] = "";
                             int ane_tried = 0;
-                            if (redstone_neural_asked() && redstone_neural() && rs_async) {
+                            if (!use_extrap && redstone_neural_asked() && redstone_neural() && rs_async) {
                                 ane_tried = 1;
                                 u64 ane_done = atomic_fetch_add_explicit(&mtl4_fg_val, 1, memory_order_acq_rel) + 1;
                                 HaytNeuralAbortBox *ane_abort = [HaytNeuralAbortBox new];
@@ -1480,7 +1508,11 @@ static BOOL present_mtl4_body_impl(
                                 }
                             }
                             if (!ane_tried) {
-                                made = redstone_make(rcb, &rp, make_why, sizeof make_why);
+                                if (use_extrap) {
+                                    made = redstone_extrapolate(rcb, &rp, 0.5f, make_why, sizeof make_why);
+                                } else {
+                                    made = redstone_make(rcb, &rp, make_why, sizeof make_why);
+                                }
                                 if (made >= 0) {
                                     rs_need_history_reset = 0;
                                     if (made == 0) rs_stat_rs_rst++;
@@ -2544,7 +2576,13 @@ static BOOL present_mtl4_body_impl(
         struct fps_hud_uniform hud;
         int fg_hud_kind = mfx_redstone_enabled ? HUD_FG_REDSTONE
             : ((mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok) ? HUD_FG_METALFX : HUD_FG_NONE);
+        id<MTLTexture> hud_out = scaled ?: plane;
+        uint32_t hud_pw = plane ? (uint32_t)plane.width : 0u;
+        uint32_t hud_ph = plane ? (uint32_t)plane.height : 0u;
+        uint32_t hud_ow = hud_out ? (uint32_t)hud_out.width : 0u;
+        uint32_t hud_oh = hud_out ? (uint32_t)hud_out.height : 0u;
         id<MTLTexture> htex = update_fps_hud(&hud, fg_hud_kind, scaled != nil, a->pq != 0,
+                                             hud_pw, hud_ph, hud_ow, hud_oh,
                                              target.width, viewport.width, viewport.height);
         if (htex) {
             [real_retain addObject:htex];
@@ -2695,10 +2733,12 @@ static BOOL present_mtl4_body_impl(
             present_in_turn(nil, 0, 0, ^{
                 const double at_buf[FG_PRESENT_MAX_MADE] = { at0, at1, at2 };
                 const double last_buf[FG_PRESENT_MAX_MADE] = { last0, last1, last2 };
-                fg_present_row(job, row_n, at_buf, last_buf, real_at_val, row_fallback_hold, row_pair,
+                const char *ee = getenv("HAYT_FG_EXTRAPOLATE");
+                BOOL rf = (ee && !strcmp(ee, "1"));
+                fg_present_row_ordered(job, row_n, at_buf, last_buf, real_at_val, row_fallback_hold, rf, row_pair,
                                ^{ fg_note_shown_kind(HUD_FG_REDSTONE); },
                                ^(const FGPair *done_p) {
-                                   if (done_p->shown_real > 0.0) {
+                                   if (!rf && done_p->shown_real > 0.0) {
                                        os_unfair_lock_lock(&rs_fg_plan_lock);
                                        plan_shown(&rs_fg_plan, done_p);
                                        os_unfair_lock_unlock(&rs_fg_plan_lock);

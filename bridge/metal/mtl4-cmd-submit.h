@@ -23,6 +23,7 @@
 
 #include "barrier-chains.h"
 #include "mtl4-pass-metadata.h"
+#include "rt-side.h"
 
 static void mtl4_dispatch_clamp_batch(
     id<MTL4ComputeCommandEncoder> ce4, id<MTL4ArgumentTable> at_c,
@@ -587,6 +588,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             }
         }
 
+        // Submission-wide lifetime lists for allocations shared across mid-CB splits
+        // (transient scratch, transient rt_scratch, replaced rect_scratch). Released
+        // only when the final command buffer of this submission completes.
+        NSMutableArray *sub_retain = nil;
+        NSMutableArray *sub_unres = nil;
         NSMutableArray *cb_retain = nil;
         NSMutableArray *unres_list = nil;
         NSMutableArray<void (^)(int)> *cb_post_done = nil;
@@ -594,29 +600,30 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         NSMutableData *ind_audit_offs = nil;
         int cb_wrote_fg_snap = 0;
         if (scratch && scratch_used_slot < 0) {
-            if (!cb_retain) cb_retain = [NSMutableArray new];
-            [cb_retain addObject:scratch];
-            if (!unres_list) unres_list = [NSMutableArray new];
-            [unres_list addObject:scratch];
+            if (!sub_retain) sub_retain = [NSMutableArray new];
+            [sub_retain addObject:scratch];
+            if (!sub_unres) sub_unres = [NSMutableArray new];
+            [sub_unres addObject:scratch];
         }
         if (rt_scratch && rt_used_slot < 0) {
-            if (!cb_retain) cb_retain = [NSMutableArray new];
-            [cb_retain addObject:rt_scratch];
-            if (!unres_list) unres_list = [NSMutableArray new];
-            [unres_list addObject:rt_scratch];
+            if (!sub_retain) sub_retain = [NSMutableArray new];
+            [sub_retain addObject:rt_scratch];
+            if (!sub_unres) sub_unres = [NSMutableArray new];
+            [sub_unres addObject:rt_scratch];
         }
 
         id<MTLBuffer> rect_scratch = nil;
         u64 *rect_offs = NULL;
         u64 rect_scratch_used = 0, rect_prepped = 0, rect_seen = 0;
         if (rect_expands > 0 && rect_scratch_bytes > 0) {
-            rect_scratch = rect_expand_scratch_buf(rect_scratch_bytes, &cb_retain);
+            rect_scratch = rect_expand_scratch_buf(rect_scratch_bytes, &sub_retain);
             rect_offs = calloc((size_t)rect_expands, sizeof(u64));
         }
 
         // Acquire initial command buffer ring slot.
         int slot = (int)(mtl4_ring_idx++ & (MTL4_CMD_RING - 1));
         if (!mtl4_wait_sem(mtl4_sem[slot], "submit_mtl4")) {
+            if (sub_unres) { for (id<MTLAllocation> al in sub_unres) unresident(al); }
             free(clamped_at);
             free(pull_ind);
             free(pull_dir);
@@ -675,7 +682,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         int rt_ind_count = 0, blas_cb_count = 0;
         u64 acc_dst[256], acc_src[256];
         u64 acc_sb[256], acc_se[256];
-        int acc_n = 0, acc_has_blas = 0, acc_has_tlas = 0;
+        int acc_n = 0, acc_fresh = 0, acc_has_blas = 0, acc_has_tlas = 0;
+        const int rt_side_lim = mtl4_rt_side_limit();
 
         // Compute & render CPU shadow caches.
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0, previous_indirect_buffer = 0;
@@ -808,7 +816,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         ce4_stages_dirty = 0; ce4_bar_disp = 0; ce4_bar_blit = 0; ce4_bar_accel = 0; \
         ce4_vis_disp = 0; ce4_vis_blit = 0; ce4_vis_accel = 0; \
         compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; \
-        rt_ind_count = 0; acc_n = 0; acc_has_blas = 0; acc_has_tlas = 0; rt_run.buffer = 0; \
+        rt_ind_count = 0; acc_n = 0; acc_fresh = 0; acc_has_blas = 0; acc_has_tlas = 0; rt_run.buffer = 0; \
         M4_BLIT_RESET(); M4_RESET_C(); \
     } \
 } while (0)
@@ -873,7 +881,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         if (ce4_bar_disp && profile_cpu) atomic_fetch_add(&bar_sent, 1); \
         ce4_bar_disp = 0; ce4_vis_disp = 0; \
         if (_w & MTLStageBlit) { ce4_stages_dirty &= ~MTLStageBlit; M4_BLIT_RESET(); } \
-        if (_w & MTLStageAccelerationStructure) { ce4_stages_dirty &= ~MTLStageAccelerationStructure; acc_n = 0; acc_has_blas = 0; acc_has_tlas = 0; } \
+        if (_w & MTLStageAccelerationStructure) { ce4_stages_dirty &= ~MTLStageAccelerationStructure; acc_n = 0; acc_fresh = 0; acc_has_blas = 0; acc_has_tlas = 0; } \
     } \
 } while (0)
 #define M4_PREP_BLIT() do { \
@@ -889,7 +897,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         if (ce4_bar_blit && profile_cpu) atomic_fetch_add(&bar_sent, 1); \
         ce4_bar_blit = 0; ce4_vis_blit = 0; \
         if (_w & MTLStageDispatch) { ce4_stages_dirty &= ~MTLStageDispatch; compute_dirty = 0; } \
-        if (_w & MTLStageAccelerationStructure) { ce4_stages_dirty &= ~MTLStageAccelerationStructure; acc_n = 0; acc_has_blas = 0; acc_has_tlas = 0; } \
+        if (_w & MTLStageAccelerationStructure) { ce4_stages_dirty &= ~MTLStageAccelerationStructure; acc_n = 0; acc_fresh = 0; acc_has_blas = 0; acc_has_tlas = 0; } \
         if (_w & MTLStageBlit) { M4_BLIT_RESET(); } \
     } \
 } while (0)
@@ -909,7 +917,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         ce4_bar_accel = 0; ce4_vis_accel = 0; \
         if (_w & MTLStageDispatch) { ce4_stages_dirty &= ~MTLStageDispatch; compute_dirty = 0; } \
         if (_w & MTLStageBlit) { ce4_stages_dirty &= ~MTLStageBlit; M4_BLIT_RESET(); } \
-        if (_w & MTLStageAccelerationStructure) { acc_n = 0; acc_has_blas = 0; acc_has_tlas = 0; } \
+        if (_w & MTLStageAccelerationStructure) { acc_n = 0; acc_fresh = 0; acc_has_blas = 0; acc_has_tlas = 0; } \
     } \
 } while (0)
 #define M4_BLIT_BARRIER() do { \
@@ -1147,6 +1155,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             ce4_stages_dirty = 0;
                             M4_BLIT_RESET();
                             acc_n = 0;
+                            acc_fresh = 0;
                         }
                     }
                 }
@@ -3067,6 +3076,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 };
                 MTLSize groups = MTLSizeMake((NSUInteger)o[4], (NSUInteger)o[5], (NSUInteger)o[6]);
                 MTLSize threads = tgs[o[0]];
+                // Use 8x8 (two full 32-wide SIMDs) for the 160x90 ambient_gather pass to avoid
+                // half-SIMD 8x2 groups and improve L1 locality on `cells` and `depth`.
+                if (o[0] == 3 && o[4] == 20 && o[5] == 45 && o[6] == 1 && ap.maxTotalThreadsPerThreadgroup >= 64) {
+                    threads = MTLSizeMake(8, 8, 1);
+                    groups = MTLSizeMake(20, 12, 1);
+                }
                 if (use_depth && cached_raise_threads.width) {
                     threads = cached_raise_threads;
                     groups.width = (groups.width * 8 + threads.width - 1) / threads.width;
@@ -3213,23 +3228,30 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         if (acc_dst[i] == o[0] || acc_src[i] == o[0] || (rt_at < acc_se[i] && acc_sb[i] < rt_at + rt_need)) { acc_haz = 1; break; }
                     }
                 }
-                if (acc_haz || acc_n >= 256) {
+                const int is_refit = (o[1] & 0x100) != 0;
+                const int side_wait = rt_side_should_barrier(is_refit, acc_fresh, rt_side_lim);
+                if (acc_haz || acc_n >= 256 || side_wait) {
+                    if (side_wait && !acc_haz && acc_n < 256) {
+                        atomic_fetch_add_explicit(&rt_side_waits, 1, memory_order_relaxed);
+                    }
                     [ce4 barrierAfterEncoderStages:MTLStageAccelerationStructure
                                beforeEncoderStages:MTLStageAccelerationStructure
                                  visibilityOptions:MTL4VisibilityOptionDevice];
                     acc_n = 0;
+                    acc_fresh = 0;
                     acc_has_blas = 0;
                     acc_has_tlas = 0;
                 }
                 MTL4PrimitiveAccelerationStructureDescriptor *desc = rt_bottom4(o + 5, o[3], o[1], o[4]);
                 MTL4BufferRange srange = MTL4BufferRangeMake(rt_scratch.gpuAddress + rt_at, rt_need);
-                if (o[1] & 0x100) {
+                if (is_refit) {
                     [ce4 refitAccelerationStructure:OBJ(o[0]) descriptor:desc destination:nil
                                       scratchBuffer:srange options:MTLAccelerationStructureRefitOptionVertexData];
                 } else {
                     [ce4 buildAccelerationStructure:OBJ(o[0]) descriptor:desc scratchBuffer:srange];
                 }
                 acc_dst[acc_n] = o[0]; acc_src[acc_n] = 0; acc_sb[acc_n] = rt_at; acc_se[acc_n] = rt_at + rt_need; acc_n++;
+                if (!is_refit) acc_fresh++;
                 acc_has_blas = 1;
                 ce4_stages_dirty |= MTLStageAccelerationStructure;
                 if (++blas_cb_count >= 128) {
@@ -3266,6 +3288,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                beforeEncoderStages:MTLStageAccelerationStructure
                                  visibilityOptions:MTL4VisibilityOptionDevice];
                     acc_n = 0;
+                    acc_fresh = 0;
                     acc_has_blas = 0;
                     acc_has_tlas = 0;
                 }
@@ -3303,6 +3326,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                beforeEncoderStages:MTLStageAccelerationStructure
                                  visibilityOptions:MTL4VisibilityOptionDevice];
                     acc_n = 0;
+                    acc_fresh = 0;
                     acc_has_blas = 0;
                     acc_has_tlas = 0;
                 }
@@ -3343,6 +3367,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                beforeEncoderStages:MTLStageAccelerationStructure
                                  visibilityOptions:MTL4VisibilityOptionDevice];
                     acc_n = 0;
+                    acc_fresh = 0;
                     acc_has_blas = 0;
                     acc_has_tlas = 0;
                 }
@@ -3883,7 +3908,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         ce4_stages_dirty |= MTLStageDispatch;
                                         compute_dirty = 0;
                                         did_mfx = 1;
-                                        hud_note_upscaler(HUD_UP_FSR4);
+                                        hud_note_upscaler(HUD_UP_FSR4, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                                     }
                                 }
                             }
@@ -4076,7 +4101,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         did_mfx = 1;
                                     }
                                 }
-                                if (did_mfx) hud_note_upscaler(HUD_UP_MFX_TEMPORAL);
+                                if (did_mfx) hud_note_upscaler(HUD_UP_MFX_TEMPORAL, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                             }
                         }
                     }
@@ -4262,7 +4287,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     ce4_stages_dirty |= MTLStageDispatch;
                                     compute_dirty = 0;
                                     did_mfx = 1;
-                                    hud_note_upscaler(encoded_fsr4 ? HUD_UP_FSR4 : HUD_UP_MFX_TEMPORAL);
+                                    hud_note_upscaler(encoded_fsr4 ? HUD_UP_FSR4 : HUD_UP_MFX_TEMPORAL, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                                 }
                             }
                         }
@@ -4452,7 +4477,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         ce4_stages_dirty |= MTLStageDispatch;
                                         compute_dirty = 0;
                                         did_mfx = 1;
-                                        hud_note_upscaler(HUD_UP_MFX_SPATIAL);
+                                        hud_note_upscaler(HUD_UP_MFX_SPATIAL, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                                     }
                                 }
                             }
@@ -4529,7 +4554,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     ce4_stages_dirty |= MTLStageDispatch;
                                     compute_dirty = 0;
                                     did_mfx = 1;
-                                    hud_note_upscaler(HUD_UP_MFX_SPATIAL);
+                                    hud_note_upscaler(HUD_UP_MFX_SPATIAL, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                                 }
                             }
                         }
@@ -4556,7 +4581,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                  visibilityOptions:MTL4VisibilityOptionDevice];
                     ce4_stages_dirty |= MTLStageDispatch;
                     compute_dirty = 0;
-                    hud_note_upscaler(HUD_UP_BILINEAR);
+                    hud_note_upscaler(HUD_UP_BILINEAR, (uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
                 }
                 break;
             }
@@ -4635,6 +4660,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             }
             if (gt4_heap) mtl4_gt_release(gt4_heap);
             if (unres_list) { for (id<MTLAllocation> al in unres_list) unresident(al); }
+            if (sub_unres) {
+                for (id<MTLAllocation> al in sub_unres) {
+                    if (mid_committed) defer_unresident(al);
+                    else unresident(al);
+                }
+            }
             if (cb_open) dispatch_semaphore_signal(mtl4_sem[slot]);
             a->bad = at;
             a->ok = 0;
@@ -4682,8 +4713,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             free(done_gtr);
             if (cb_post_done) { for (void (^blk)(int) in cb_post_done) blk(fb_ok); }
             if (unres_list) { for (id<MTLAllocation> al in unres_list) unresident(al); }
+            if (sub_unres) { for (id<MTLAllocation> al in sub_unres) unresident(al); }
             defer_unresident_drain(sub4_defer_unres);
             (void)cb_retain;
+            (void)sub_retain;
             mtl4_comp_mark(serial);
             dispatch_semaphore_signal(done_sem);
         }];

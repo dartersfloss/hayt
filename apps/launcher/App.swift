@@ -41,7 +41,7 @@ struct HaytApp: App {
 enum Page: String, CaseIterable {
     case play = "Play", graphics = "Graphics", controls = "Controls"
     case presets = "Configs"
-    case system = "System", session = "Session", advanced = "Advanced", troubleshoot = "Troubleshoot"
+    case system = "System", session = "Logs & Reports", advanced = "Advanced", troubleshoot = "Troubleshoot"
     var icon: String {
         switch self {
         case .play: "play.fill"
@@ -61,7 +61,7 @@ enum Page: String, CaseIterable {
         case .controls: "Controllers, DualSense features, and button prompts"
         case .presets: "Save your own presets locally, or export and import JSON configs"
         case .system: "Runtimes, executable paths, and shared saves folder"
-        case .session: "Live process output and reproducible launch command"
+        case .session: "Live telemetry, past reports, process log, and launch command"
         case .advanced: "Display compatibility, memory overrides, experimental, and raw switches"
         case .troubleshoot: "Targeted fixes, Safe Mode, glitch capture, and issue reporting"
         }
@@ -133,8 +133,9 @@ struct Launcher: View {
                                 )
                             }
                             Button("Later") { updater.dismissBanner() }
+                                .buttonStyle(ControlButton())
                             Button("Update & Restart") { updater.install() }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(ControlPrimary(accent: .spice))
                                 .disabled(s.profile.isolated || s.running || updater.checking)
                                 .help("Finish setup or stop the game before updating.")
                         }
@@ -184,7 +185,7 @@ struct Launcher: View {
                         icon: "exclamationmark.triangle.fill",
                         tint: coralAlert
                     ) {
-                        Button("View session") {
+                        Button("View logs") {
                             s.error = nil
                             navigate(to: .session)
                         }
@@ -224,13 +225,10 @@ struct Launcher: View {
                                     case .controls:
                                         Controls(settings: s.settings)
                                         OptionSection(s: s, title: "Input & controllers", list: controlsPrimary.filter { opt in s.settings.active.contains { $0.id == opt.id } })
-                                        DisclosureGroup(isExpanded: $showMoreControls) {
-                                            OptionSection(s: s, title: nil, list: controlsMore.filter { opt in s.settings.active.contains { $0.id == opt.id } })
-                                                .padding(.top, 8)
-                                        } label: {
+                                        LauncherSectionDisclosure(isExpanded: $showMoreControls) {
                                             HStack(spacing: 8) {
                                                 Text("MORE INPUT OPTIONS")
-                                                    .font(.caption.bold())
+                                                    .font(LauncherType.sectionHeader)
                                                     .tracking(1.6)
                                                     .foregroundStyle(.secondary)
                                                 let moreMod = s.settings.modifiedCount(in: controlsMore)
@@ -243,6 +241,8 @@ struct Launcher: View {
                                                         .background(spice.opacity(0.14), in: Capsule())
                                                 }
                                             }
+                                        } content: {
+                                            OptionSection(s: s, title: nil, list: controlsMore.filter { opt in s.settings.active.contains { $0.id == opt.id } })
                                         }
                                         .padding(.top, 4)
                                     case .presets: CommunityPresets(s: s)
@@ -298,8 +298,7 @@ struct Launcher: View {
                         }
                         Spacer(minLength: 8)
                         Button("Got it") { s.acknowledgeFirstRunShaderNote() }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .buttonStyle(ControlButton())
                     }
                     .padding(.horizontal, 24)
                     .padding(.vertical, 9)
@@ -753,20 +752,20 @@ struct Launcher: View {
                         Image(systemName: onlyChangedGraphics ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                         Text("Show changed (\(changedCount))")
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(onlyChangedGraphics ? obsidian : .white.opacity(0.84))
-                    .padding(.horizontal, 11).padding(.vertical, 6)
-                    .background(onlyChangedGraphics ? spice : basaltRaised, in: Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SelectableChipButton(isSelected: onlyChangedGraphics, compact: true))
                 .disabled(changedCount == 0 && !onlyChangedGraphics)
                 Spacer()
                 Button("Prepare all pipelines") {
                     s.startBackgroundPrewarm(fullSpeed: true, mode: "pipelines")
-                }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
+                }
+                .buttonStyle(ControlButton())
+                .disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
                 Button("Prepare recent pipelines") {
                     s.startBackgroundPrewarm(fullSpeed: true, mode: "recent")
-                }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
+                }
+                .buttonStyle(ControlButton())
+                .disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
             }
             if onlyChangedGraphics && changedCount == 0 {
                 Panel {
@@ -966,7 +965,7 @@ struct Launcher: View {
                         } else {
                             let labelTitle: String = gated
                                 ? (s.launchAfterPrewarm ? "Launching after prep · Cancel" : "Play game")
-                                : (s.running ? "View session" : s.settings.exe.isEmpty ? "Choose .exe" : "Play game")
+                                : (s.running ? "View logs" : s.settings.exe.isEmpty ? "Choose .exe" : "Play game")
                             let labelIcon: String = gated
                                 ? (s.launchAfterPrewarm ? "xmark.circle.fill" : "play.fill")
                                 : (s.running ? "waveform" : s.settings.exe.isEmpty ? "folder.fill" : "play.fill")
@@ -1010,6 +1009,67 @@ struct Launcher: View {
                             Button("Change game…") { s.choose("exe") }.buttonStyle(SecondaryCapsule())
                         }
                     }.padding(.top, 8)
+                    if s.showsPreparePipelinesPrompt {
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "cpu")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(spiceGlow)
+                                    Text("Prepare all pipelines")
+                                        .font(.callout.weight(.semibold))
+                                        .foregroundStyle(.white.opacity(0.95))
+                                    if s.prepareAllPipelinesAfterPrewarm {
+                                        TelemetryChip(
+                                            text: "Queued after shaders",
+                                            tint: ibad
+                                        )
+                                    } else {
+                                        TelemetryChip(
+                                            text: "Optional · \(s.preparePipelinesTimeEstimate)",
+                                            tint: spiceGlow
+                                        )
+                                    }
+                                }
+                                Text(
+                                    s.prepareAllPipelinesAfterPrewarm
+                                        ? "Will start automatically as soon as base shaders finish."
+                                        : "Builds GPU pipelines upfront to prevent missing water, surfaces, and first-launch pop-in."
+                                )
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.74))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            if s.prepareAllPipelinesAfterPrewarm {
+                                Button("Cancel queue") {
+                                    s.cancelQueuedPrepareAllPipelines()
+                                }
+                                .buttonStyle(CompactSecondary())
+                            } else {
+                                Button {
+                                    s.requestPrepareAllPipelines()
+                                } label: {
+                                    Label(
+                                        s.isWarmingBaseShaders ? "Queue after shaders" : "Prepare now",
+                                        systemImage: "cpu"
+                                    )
+                                }
+                                .buttonStyle(CompactSecondary())
+                                Button("Hide") {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        s.dismissPreparePipelinesHint()
+                                    }
+                                }
+                                .buttonStyle(LauncherLink(.subtle))
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(obsidian.opacity(0.54), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(spice.opacity(0.24), lineWidth: 1))
+                        .padding(.top, 4)
+                    }
                     if s.running && !s.settingUp && s.launchPhase.isPreparing {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 10) {
@@ -1031,11 +1091,9 @@ struct Launcher: View {
                                 }
                                 Spacer()
                                 Button("View live log") { navigate(to: .session) }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
+                                    .buttonStyle(ControlButton())
                                 Button("Cancel") { s.cancelPreparingLaunch() }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
+                                    .buttonStyle(ControlButton())
                             }
                             if let frac = s.launchPhase.progressFraction {
                                 ProgressView(value: frac)
@@ -1081,7 +1139,7 @@ struct Launcher: View {
                                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                                 HStack(spacing: 10) {
                                     Button("Upgrade Mast to \(Settings.recommendedMastVersion)") { confirmPlayMastUpgrade = true }
-                                        .buttonStyle(.borderedProminent)
+                                        .buttonStyle(CompactPrimary(accent: .spice))
                                         .disabled(s.running || confirmPlayMastUpgrade)
                                 }
                                 if confirmPlayMastUpgrade {
@@ -1111,9 +1169,9 @@ struct Launcher: View {
                                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             HStack(spacing: 10) {
                                 Button("Update FSR 4 (v5.3)") { navigate(to: .system) }
-                                    .buttonStyle(.borderedProminent)
+                                    .buttonStyle(CompactPrimary(accent: .spice))
                                 Button("Switch to MetalFX temporal") { s.settings.values[upscaler.id] = "temporal" }
-                                    .buttonStyle(.bordered)
+                                    .buttonStyle(CompactSecondary())
                             }
                         }
                     }
@@ -1154,7 +1212,7 @@ struct Launcher: View {
                                             confirmPlayRedstone = false
                                             confirmPlayFSR = true
                                         }
-                                        .buttonStyle(.borderedProminent)
+                                        .buttonStyle(CompactPrimary(accent: .spice))
                                         .disabled(s.running || confirmPlayFSR)
                                     }
                                     if missingRedstone {
@@ -1163,14 +1221,14 @@ struct Launcher: View {
                                                 confirmPlayFSR = false
                                                 confirmPlayRedstone = true
                                             }
-                                            .buttonStyle(.bordered)
+                                            .buttonStyle(CompactSecondary())
                                             .disabled(s.running || confirmPlayRedstone)
                                         } else {
                                             Button("Install AMD Redstone") {
                                                 confirmPlayFSR = false
                                                 confirmPlayRedstone = true
                                             }
-                                            .buttonStyle(.borderedProminent)
+                                            .buttonStyle(CompactPrimary(accent: .spice))
                                             .disabled(s.running || confirmPlayRedstone)
                                         }
                                     }
@@ -1179,7 +1237,7 @@ struct Launcher: View {
                                         confirmPlayRedstone = false
                                         dismissedBaseUpgrades = true
                                     }
-                                    .buttonStyle(.bordered)
+                                    .buttonStyle(LauncherLink(.subtle))
                                 }
                                 if confirmPlayFSR {
                                     InlineSetupConfirmation(
@@ -1384,16 +1442,17 @@ struct Launcher: View {
                                     )
                                 }
                                 Spacer()
-                                Button(s.settings.anyExperimentActive ? "Turn All Off" : "Try all recommended") {
-                                    if s.settings.anyExperimentActive {
+                                if s.settings.anyExperimentActive {
+                                    Button("Turn All Off") {
                                         s.disableAllExperiments()
-                                    } else {
+                                    }
+                                    .buttonStyle(ControlButton())
+                                } else {
+                                    Button("Try all recommended") {
                                         s.enableRecommendedExperiments()
                                     }
+                                    .buttonStyle(ControlPrimary(accent: .spice))
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .tint(s.settings.anyExperimentActive ? Color.white.opacity(0.22) : spice)
-                                .controlSize(.small)
                                 if !s.settings.anyExperimentActive {
                                     Button("Not now") {
                                         s.dismissExperimentCard()
@@ -1424,19 +1483,17 @@ struct Launcher: View {
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                                 .fixedSize(horizontal: false, vertical: true)
-                                            Picker("Faster 3D geometry (Mesh-Pull)", selection: Binding<String>(
-                                                get: { s.settings.meshPullStep?.rawValue ?? "off" },
-                                                set: { raw in
-                                                    s.selectMeshPullStepOrOff(raw == "off" ? nil : Settings.MeshPullStep(rawValue: raw))
-                                                }
-                                            )) {
-                                                Text("Off").tag("off")
-                                                ForEach(Settings.MeshPullStep.allCases) { step in
-                                                    Text(step.shortLabel).tag(step.rawValue)
-                                                }
-                                            }
-                                            .pickerStyle(.segmented)
-                                            .labelsHidden()
+                                            HaytSegmentedControl(
+                                                items: [HaytSegment(value: "off", label: "Off")]
+                                                    + Settings.MeshPullStep.allCases.map { HaytSegment(value: $0.rawValue, label: $0.shortLabel) },
+                                                selection: Binding<String>(
+                                                    get: { s.settings.meshPullStep?.rawValue ?? "off" },
+                                                    set: { raw in
+                                                        s.selectMeshPullStepOrOff(raw == "off" ? nil : Settings.MeshPullStep(rawValue: raw))
+                                                    }
+                                                ),
+                                                accessibilityLabel: "Faster 3D geometry (Mesh-Pull)"
+                                            )
                                         }
                                         .help(exp.flagTooltip)
                                     } else if exp == .noBoundsCompute {
@@ -1455,19 +1512,17 @@ struct Launcher: View {
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                                 .fixedSize(horizontal: false, vertical: true)
-                                            Picker("Faster background GPU work", selection: Binding<String>(
-                                                get: { s.settings.boundsTestStep?.rawValue ?? "off" },
-                                                set: { raw in
-                                                    s.selectBoundsTestStepOrOff(raw == "off" ? nil : Settings.BoundsTestStep(rawValue: raw))
-                                                }
-                                            )) {
-                                                Text("Off").tag("off")
-                                                ForEach(Settings.BoundsTestStep.allCases) { step in
-                                                    Text(step.shortLabel).tag(step.rawValue)
-                                                }
-                                            }
-                                            .pickerStyle(.segmented)
-                                            .labelsHidden()
+                                            HaytSegmentedControl(
+                                                items: [HaytSegment(value: "off", label: "Off")]
+                                                    + Settings.BoundsTestStep.allCases.map { HaytSegment(value: $0.rawValue, label: $0.shortLabel) },
+                                                selection: Binding<String>(
+                                                    get: { s.settings.boundsTestStep?.rawValue ?? "off" },
+                                                    set: { raw in
+                                                        s.selectBoundsTestStepOrOff(raw == "off" ? nil : Settings.BoundsTestStep(rawValue: raw))
+                                                    }
+                                                ),
+                                                accessibilityLabel: "Faster background GPU work"
+                                            )
                                         }
                                         .help(exp.flagTooltip)
                                     } else if exp == .noFence {
@@ -1486,19 +1541,17 @@ struct Launcher: View {
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                                 .fixedSize(horizontal: false, vertical: true)
-                                            Picker("Faster fog & lighting", selection: Binding<String>(
-                                                get: { s.settings.noFenceStep?.rawValue ?? "off" },
-                                                set: { raw in
-                                                    s.selectNoFenceStepOrOff(raw == "off" ? nil : Settings.NoFenceStep(rawValue: raw))
-                                                }
-                                            )) {
-                                                Text("Off").tag("off")
-                                                ForEach(Settings.NoFenceStep.allCases) { step in
-                                                    Text(step.shortLabel).tag(step.rawValue)
-                                                }
-                                            }
-                                            .pickerStyle(.segmented)
-                                            .labelsHidden()
+                                            HaytSegmentedControl(
+                                                items: [HaytSegment(value: "off", label: "Off")]
+                                                    + Settings.NoFenceStep.allCases.map { HaytSegment(value: $0.rawValue, label: $0.shortLabel) },
+                                                selection: Binding<String>(
+                                                    get: { s.settings.noFenceStep?.rawValue ?? "off" },
+                                                    set: { raw in
+                                                        s.selectNoFenceStepOrOff(raw == "off" ? nil : Settings.NoFenceStep(rawValue: raw))
+                                                    }
+                                                ),
+                                                accessibilityLabel: "Faster fog & lighting"
+                                            )
                                         }
                                         .help(exp.flagTooltip)
                                     } else {
@@ -1855,8 +1908,12 @@ struct Launcher: View {
                 Text(value.isEmpty ? "None selected" : value).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(value)
             }
             Spacer()
-            if kind == "toml" && !value.isEmpty { Button("Clear") { s.settings.profile = "" } }
+            if kind == "toml" && !value.isEmpty {
+                Button("Clear") { s.settings.profile = "" }
+                    .buttonStyle(ControlButton())
+            }
             Button("Choose…") { s.choose(kind) }
+                .buttonStyle(ControlButton())
         }
     }
 
@@ -1883,9 +1940,18 @@ struct Launcher: View {
                         try? fm.createDirectory(at: s.savesFolder, withIntermediateDirectories: true)
                         NSWorkspace.shared.open(s.savesFolder)
                     }
-                    Button("Import…") { s.importSavesFolder() }.disabled(s.running || !s.savesShared)
-                    if !s.savesDefault { Button("Use default") { s.resetSavesFolder() }.disabled(s.running) }
-                    Button("Change…") { s.chooseSavesFolder() }.disabled(s.running)
+                    .buttonStyle(ControlButton())
+                    Button("Import…") { s.importSavesFolder() }
+                        .buttonStyle(ControlButton())
+                        .disabled(s.running || !s.savesShared)
+                    if !s.savesDefault {
+                        Button("Use default") { s.resetSavesFolder() }
+                            .buttonStyle(ControlButton())
+                            .disabled(s.running)
+                    }
+                    Button("Change…") { s.chooseSavesFolder() }
+                        .buttonStyle(ControlButton())
+                        .disabled(s.running)
                 }
                 if let pending = s.pendingSaveImport {
                     InlineBanner(
@@ -1950,6 +2016,7 @@ struct StorageCleanupPanel: View {
                 }
                 Spacer()
                 Button("Refresh") { s.refreshStorageCleanup() }
+                    .buttonStyle(ControlButton())
                     .disabled(s.scanningStorage || s.cleaningStorage || s.running)
             }
 
@@ -1958,6 +2025,7 @@ struct StorageCleanupPanel: View {
                     confirmRemoveWine = false
                     confirmCleanBuild = true
                 }
+                .buttonStyle(ControlButton())
                 .disabled((s.storageCleanup?.build_bytes ?? 0) == 0 || s.running || s.cleaningStorage)
 
                 if s.mastReady && s.arm64Installed && (s.storageCleanup?.wine_runtime_bytes ?? 0) > 0 {
@@ -1965,6 +2033,7 @@ struct StorageCleanupPanel: View {
                         confirmCleanBuild = false
                         confirmRemoveWine = true
                     }
+                    .buttonStyle(ControlButton())
                     .disabled(s.running || s.cleaningStorage)
                 }
             }
@@ -2050,7 +2119,7 @@ struct StorageCleanupPanel: View {
         ]
         if report.telemetry.peakProcessTreeBytes > 0 {
             let gb = Double(report.telemetry.peakProcessTreeBytes) / 1_073_741_824.0
-            parts.append(String(format: "%.1f GB RAM", gb))
+            parts.append(String(format: "%.1f GB RAM (CPU+GPU)", gb))
         }
         if report.telemetry.sampleCount > 0 {
             parts.append(TelemetrySnapshot.thermalLabel(report.telemetry.peakThermalLevel))
@@ -2257,9 +2326,10 @@ struct StorageCleanupPanel: View {
                 }
                 if report.telemetry.peakProcessTreeBytes > 0 {
                     let gb = Double(report.telemetry.peakProcessTreeBytes) / 1_073_741_824.0
-                    Text(String(format: "· %.2f GB RAM", gb))
+                    Text(String(format: "· %.2f GB RAM (CPU+GPU)", gb))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .help("Peak total Hayt process RAM (guest CPU memory + Metal GPU + runtime combined) — normally higher than the GPU-only memory estimate.")
                 }
                 Text("· \(report.gpuErrorsMax) GPU err")
                     .font(.caption.monospacedDigit())
@@ -2347,7 +2417,8 @@ struct StorageCleanupPanel: View {
                         if let fps = live.latestFPS {
                             TelemetryChip(text: String(format: "%.1f FPS", fps), icon: "speedometer", tint: ibad)
                         }
-                        TelemetryChip(text: String(format: "Peak RAM %.2f GB", live.peakRAMGB), icon: "memorychip")
+                        TelemetryChip(text: String(format: "Process RAM %.2f GB", live.peakRAMGB), icon: "memorychip")
+                            .help("Peak total Hayt process RAM (guest CPU memory + Metal GPU + runtime combined) — normally higher than the GPU-only memory estimate.")
                         TelemetryChip(text: live.thermalLabel, icon: "thermometer.medium")
                         TelemetryChip(text: "GPU errors: \(live.gpuErrors)", tint: live.gpuErrors == 0 ? ibad : .red)
                         Spacer()
@@ -2360,8 +2431,7 @@ struct StorageCleanupPanel: View {
                             } label: {
                                 Label("Capture Glitch (6f)", systemImage: "camera.shutter.button")
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .buttonStyle(ControlPrimary(accent: .spice))
                         }
                     }
                 }
@@ -2551,8 +2621,7 @@ struct StorageCleanupPanel: View {
                             }
                             Spacer()
                             Button("Cancel") { s.cancelPreparingLaunch() }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+                                .buttonStyle(ControlButton())
                         }
                         if let frac = s.launchPhase.progressFraction {
                             ProgressView(value: frac)
@@ -2575,8 +2644,10 @@ struct StorageCleanupPanel: View {
                     Text(s.status).font(.title3.bold())
                     Spacer()
                     Button("Troubleshoot") { navigate(to: .troubleshoot) }
+                        .buttonStyle(ControlButton())
                     if let log = s.log {
                         Button("Show log in Finder") { NSWorkspace.shared.activateFileViewerSelecting([log]) }
+                            .buttonStyle(ControlButton())
                     }
                 }
                 Text(s.settingUp ? "Keep Hayt open during setup. When setup completes, return to Play and choose your game." : "Quit from the game menu or close its window. The latest output appears below.").foregroundStyle(.secondary)
@@ -2594,7 +2665,9 @@ struct StorageCleanupPanel: View {
                         NSPasteboard.general.setString(s.settings.command, forType: .string)
                         copied = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
-                    }.disabled(s.settings.exe.isEmpty)
+                    }
+                    .buttonStyle(ControlButton())
+                    .disabled(s.settings.exe.isEmpty)
                 }
             }
         }
@@ -2634,34 +2707,7 @@ struct StorageCleanupPanel: View {
                 Text("Hardware rays controls the replacement pack and tracing settings. Conflicting switches are dimmed.").foregroundStyle(ibad)
             }
             Panel {
-                DisclosureGroup(isExpanded: $showRawOverrides) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Raw registered environment switches for debugging and testing. Enable a switch to send its value, including an empty value.")
-                            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        HStack {
-                            TextField("Search switches", text: $search).textFieldStyle(.roundedBorder)
-                            Button("Tuning guide") { openFile("docs/tuning.md") }
-                        }
-                        if filtered.isEmpty {
-                            if Settings.validCustomKey(custom) && !managed.contains(custom) {
-                                Button("Add " + custom) { s.settings.extra[custom] = "" }
-                            } else {
-                                Text("No extra switches found. Use the regular controls for built-in options or type a full HAYT_ name to add a custom switch.").foregroundStyle(.secondary)
-                            }
-                        }
-                        LazyVStack(spacing: 12) {
-                            ForEach(filtered, id: \.self) { key in
-                                HStack {
-                                    Toggle(key, isOn: Binding(get: { s.settings.extra[key] != nil }, set: { s.settings.extra[key] = $0 ? "" : nil }))
-                                        .font(.system(.callout, design: .monospaced))
-                                    Spacer()
-                                    TextField("Value", text: Binding(get: { s.settings.extra[key] ?? "" }, set: { s.settings.extra[key] = $0 }))
-                                        .textFieldStyle(.roundedBorder).frame(width: 155).disabled(s.settings.extra[key] == nil)
-                                }.disabled(s.settings.ignoredOverrides.contains(key))
-                            }
-                        }
-                    }.padding(.top, 10)
-                } label: {
+                LauncherSectionDisclosure(isExpanded: $showRawOverrides) {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 8) {
                             Label("Raw overrides", systemImage: "terminal")
@@ -2674,6 +2720,37 @@ struct StorageCleanupPanel: View {
                         Text("Add or edit raw HAYT_* environment switches for debugging and testing.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+                } content: {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Raw registered environment switches for debugging and testing. Enable a switch to send its value, including an empty value.")
+                            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        HStack {
+                            TextField("Search switches", text: $search).haytTextField()
+                            Button("Tuning guide") { openFile("docs/tuning.md") }
+                                .buttonStyle(ControlButton())
+                        }
+                        if filtered.isEmpty {
+                            if Settings.validCustomKey(custom) && !managed.contains(custom) {
+                                Button("Add " + custom) { s.settings.extra[custom] = "" }
+                                    .buttonStyle(ControlPrimary(accent: .spice))
+                            } else {
+                                Text("No extra switches found. Use the regular controls for built-in options or type a full HAYT_ name to add a custom switch.").foregroundStyle(.secondary)
+                            }
+                        }
+                        LazyVStack(spacing: 12) {
+                            ForEach(filtered, id: \.self) { key in
+                                HStack {
+                                    Toggle(key, isOn: Binding(get: { s.settings.extra[key] != nil }, set: { s.settings.extra[key] = $0 ? "" : nil }))
+                                        .font(.system(.callout, design: .monospaced))
+                                    Spacer()
+                                    TextField("Value", text: Binding(get: { s.settings.extra[key] ?? "" }, set: { s.settings.extra[key] = $0 }))
+                                        .haytTextField()
+                                        .frame(width: 155)
+                                        .disabled(s.settings.extra[key] == nil)
+                                }.disabled(s.settings.ignoredOverrides.contains(key))
+                            }
+                        }
                     }
                 }
             }
@@ -2734,20 +2811,14 @@ private struct MemoryCrashBanner: View {
                 Button("Unlock in Advanced…") {
                     onOpenAdvanced()
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .foregroundStyle(.white.opacity(0.84))
-                .fixedSize()
+                .buttonStyle(ControlButton())
             }
             if let fallbackID = warning?.fallbackProfileID,
                let fallbackTitle = warning?.fallbackButtonTitle {
                 Button(fallbackTitle) {
                     onSwitchProfile(fallbackID)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(tint)
-                .controlSize(.small)
-                .fixedSize()
+                .buttonStyle(ControlPrimary(accent: isCritical ? .destructive : .spice))
             }
         }
         .padding(.horizontal, 24)
@@ -2961,7 +3032,7 @@ private struct ExperimentReportSheet: View {
                 Text("Notes (optional)")
                     .font(.subheadline.weight(.semibold))
                 TextField("Scene, time of day, or anything unusual…", text: $notes)
-                    .textFieldStyle(.roundedBorder)
+                    .haytTextField()
             }
 
             HStack {

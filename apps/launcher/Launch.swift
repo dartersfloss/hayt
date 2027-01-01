@@ -42,6 +42,7 @@ struct Option: Identifiable {
         case "HAYT_FPS_CAP": "Game default (30 native)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
         case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES", "HAYT_NOFENCE", "HAYT_MTL4_RT_LANE": "Off (default)"
+        case "HAYT_FG_EXTRAPOLATE": "Off (default)"
         case "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_MESH_PULL": "Off (default)"
         case "HAYT_DIRECT_TEXTURES", "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS", "HAYT_METAL_BOUNDS": "Automatic (default)"
         default: "Default"
@@ -273,10 +274,14 @@ let display = [
     upscaler,
     Option("METALFX_FG", "Frame generation", "1:MetalFX|redstone:AMD Redstone|0:Off",
            "Requires macOS 26 and temporal upscaling. On M3, M4, and M5 (Apple 9+), AMD Redstone is the default once installed (falling back to MetalFX if missing or on unsupported sizes); M1 and M2 default to MetalFX."),
-    Option("FG_MULTIPLIER", "Frame multiplier", "2:2× (Recommended)|3:3× (120 Hz)|4:4× (120 Hz)",
-           "Generates 1, 2, or 3 frames per real frame with AMD Redstone. 2× is recommended for most setups; 3× and 4× are built for 120 Hz displays."),
+    Option("FG_MULTIPLIER", "Frame multiplier", "2:2× (Recommended)|auto:Auto (Match display Hz)|3:3× (120 Hz)|4:4× (120 Hz)",
+           "Generates 1, 2, or 3 frames per real frame with AMD Redstone. 2× is recommended for most setups; Auto adapts 1–3× to match your display refresh rate; 3× and 4× are built for 120 Hz displays."),
     Option("REDSTONE_NEURAL", "Redstone Neural Engine", "0:Off (GPU)|worker:ANE Worker (recommended)|1:ANE In-process",
            "Offloads AMD Redstone optical-flow and blend networks to the Apple Neural Engine (Core ML), freeing GPU time on GPU-bound scenes. ANE Worker isolates Core ML in a helper process (~25 MB) so disabling FG reclaims 100% of its memory."),
+    Option("FG_EXTRAPOLATE", "Low-latency extrapolation", "1:On|0:Off",
+           "Experimental. Predicts one frame ahead using 6-DOF camera motion instead of holding a real frame back — cuts ~1 frame of input lag and lowers GPU cost on M3/M4/M5 with AMD Redstone.",
+           detail: "Off by default. Standard frame generation holds each real frame back by one frame so it can blend between two known frames. Extrapolation shows each real frame immediately (0-frame holdback) and projects one forward frame ahead, trading occasional edge disocclusion during fast turns for lower input latency and lighter GPU work. Runs at 2× on the GPU (skips 3×/4× and Neural Engine while enabled).",
+           badges: [.experimental]),
     Option("FPS_CAP", "Frame-rate limit", "uncapped:Uncapped (up to 240 FPS)|30:30 FPS|40:40 FPS|45:45 FPS|60:60 FPS|72:72 FPS|80:80 FPS|90:90 FPS|120:120 FPS",
            "Caps your frame rate for steadier pacing, lower heat, and fewer swings. Game default keeps the title’s built-in 30 FPS native limit.",
            detail: "Game default leaves the title’s built-in 30 FPS native limit alone (60 displayed with 2× frame generation; 20 native on fanless MacBook Air). Uncapped unlocks the title’s frame-rate limit up to 240 FPS while keeping physics, animations, and driving at normal speed. Below 60 FPS, Hayt pauses frame generation and renders natively for lower input latency and smooth pacing. At 60 FPS and above with frame generation on, Hayt automatically paces the game so the on-screen frame rate locks cleanly at your target."),
@@ -368,7 +373,7 @@ let controlsMore = [
 let inputOptions = controlsPrimary + controlsMore
 let wineRuntime = Option("WINE_RUNTIME", "Runtime / translator",
     "arm64-mast:Mast Framework (recommended)|arm64-crossarch:Apple CrossArch|arm64-fex:FEX-darwin",
-    "Hayt recommends Mast Framework (installed automatically). Native ARM64 Wine 12 (CrossArch or FEX) is optional.")
+    "Mast Framework is faster, simpler, and recommended. Native ARM64 Wine 12 (CrossArch or FEX) is optional and not recommended for most players.")
 let systemRuntimeOptions = [wineRuntime]
 let advancedDisplayFixes = [
     Option("METALFX_FG_CLEAN", "Motion clean-up", "1:On|0:Off",
@@ -867,6 +872,39 @@ enum ExperimentCatalog {
     }
 }
 
+/// Pure visibility and timing-estimate policy for the Play hero's opt-in
+/// "Prepare all pipelines" callout.
+enum PreparePipelinesPrompt {
+    static func shouldShow(
+        needsSetup: Bool,
+        settingUp: Bool,
+        running: Bool,
+        updateBlocked: Bool,
+        memBlocked: Bool,
+        hasExe: Bool,
+        prewarmDisabled: Bool,
+        prewarmState: PrewarmGateState,
+        prewarmMode: String,
+        alreadyPrepared: Bool,
+        dismissed: Bool
+    ) -> Bool {
+        guard !needsSetup, !settingUp, !running, !updateBlocked, !memBlocked, hasExe else { return false }
+        guard !prewarmDisabled, !alreadyPrepared, !dismissed else { return false }
+        if case .warming = prewarmState, prewarmMode == "pipelines" { return false }
+        return true
+    }
+
+    /// Calibrated from live measurements: Pro/Max/Ultra (~3-4 min on warm shaders, ~8-9 min cold)
+    /// and 16 GB fanless Air (~8-9 min on warm shaders, ~14 min cold).
+    static func timeEstimate(ramGB: Int, baseWarm: Bool) -> String {
+        let isSmallMac = ramGB > 0 && ramGB <= 18
+        if baseWarm {
+            return isSmallMac ? "~8–9 min once" : "~3–4 min once"
+        }
+        return isSmallMac ? "~14 min once" : "~8–9 min once"
+    }
+}
+
 struct Settings: Codable {
     var exe = ""
     var folder = ""
@@ -1031,8 +1069,8 @@ struct Settings: Codable {
         switch value {
         case "arm64-crossarch":
             if arm64Installed && legacyLoader { return label + " (needs SDK 13+ loader)" }
-            return (arm64Installed && crossArch) ? label : label + " (not installed)"
-        case "arm64-fex": return arm64Installed ? label : label + " (not installed)"
+            return (arm64Installed && crossArch) ? label + " (not recommended)" : label + " (not installed)"
+        case "arm64-fex": return arm64Installed ? label + " (not recommended)" : label + " (not installed)"
         case "arm64-mast": return mastInstalled ? label : label + " (not installed)"
         default: return label
         }
@@ -1041,21 +1079,21 @@ struct Settings: Codable {
     func runtimeHint(arm64Installed: Bool, crossArch: Bool, mastInstalled: Bool = false, legacyLoader: Bool = false) -> String {
         if mastInstalled && arm64Installed {
             if legacyLoader {
-                return "Mast Framework is ready (recommended and faster). Native ARM64 Wine 12 is installed with a macOS 12 SDK loader (FEX only; Apple CrossArch requires an SDK 13+ signed loader)."
+                return "Mast Framework is ready and recommended (faster). Native ARM64 Wine 12 is installed with a macOS 12 SDK loader (FEX only; Apple CrossArch requires an SDK 13+ signed loader) and is not recommended for everyday play."
             }
-            return "Mast Framework is ready (recommended). Native ARM64 Wine 12 is also installed."
+            return "Mast Framework is ready and recommended (faster). Native ARM64 Wine 12 is also installed as an optional fallback (not recommended for everyday play)."
         }
         if mastInstalled {
-            return "Mast Framework is ready."
+            return "Mast Framework is ready and recommended. Native ARM64 Wine is optional and not recommended for most players."
         }
         if arm64Installed && legacyLoader {
             return "Native ARM64 Wine 12 is running with the auto-fetched macOS 12 SDK loader, which supports FEX-darwin only (Apple CrossArch requires an SDK 13+ signed loader). Mast Framework is faster and recommended."
         }
         if arm64Installed && crossArch {
-            return "Native ARM64 Wine 12 is installed with Apple CrossArchitecture.framework and FEX-darwin. Install Mast Framework on System to switch."
+            return "Native ARM64 Wine 12 is installed with Apple CrossArchitecture.framework and FEX-darwin (not recommended vs Mast). Install Mast Framework above for better performance."
         }
         if arm64Installed {
-            return "Native ARM64 Wine 12 is installed with FEX-darwin. Install Mast Framework (recommended) or CrossArch on System."
+            return "Native ARM64 Wine 12 is installed with FEX-darwin (not recommended vs Mast). Install Mast Framework above for better performance."
         }
         return "Run ./setup.sh (or System → Setup) to install Mast Framework automatically."
     }
@@ -1690,11 +1728,11 @@ struct Settings: Codable {
     func activeOptions(redstoneInstalled: Bool) -> [Option] {
         var opts = active
         if fgPausedByFpsCap {
-            opts.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" || $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" }
+            opts.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" || $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" || $0.id == "HAYT_FG_EXTRAPOLATE" }
         } else if isRedstoneActive(redstoneInstalled: redstoneInstalled) {
             opts.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" }
         } else {
-            opts.removeAll { $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" }
+            opts.removeAll { $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" || $0.id == "HAYT_FG_EXTRAPOLATE" }
         }
         return opts
     }
@@ -1718,6 +1756,7 @@ struct Settings: Codable {
                 $0.id.hasPrefix("HAYT_METALFX_FG")
                     || $0.id == "HAYT_FG_MULTIPLIER"
                     || $0.id == "HAYT_REDSTONE_NEURAL"
+                    || $0.id == "HAYT_FG_EXTRAPOLATE"
             }
         }
         if fgPausedByFpsCap {
@@ -1725,13 +1764,14 @@ struct Settings: Codable {
                 $0.id == "HAYT_METALFX_FG_CLEAN"
                     || $0.id == "HAYT_FG_MULTIPLIER"
                     || $0.id == "HAYT_REDSTONE_NEURAL"
+                    || $0.id == "HAYT_FG_EXTRAPOLATE"
             }
         }
         if values["HAYT_METALFX_FG"] == "0" || values["HAYT_METALFX_FG"] == "redstone" {
             options.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" }
         }
         if values["HAYT_METALFX_FG"] == "0" || values["HAYT_METALFX_FG"] == "1" {
-            options.removeAll { $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" }
+            options.removeAll { $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" || $0.id == "HAYT_FG_EXTRAPOLATE" }
         }
         return options
     }
@@ -3347,9 +3387,19 @@ extension Settings {
         } else if rawFg == "redstone"
             || (values["HAYT_METALFX_FG"] == nil && !fgPausedByFpsCap && effective == nil && isRedstoneActive(redstoneInstalled: redstoneInstalled))
             || (rawFg == "1" && values["HAYT_METALFX_FG"] == nil && !fgPausedByFpsCap && redstoneInstalled && Self.redstoneDefaultOnChip && effective?.env["HAYT_METALFX_FG"] == "redstone") {
+            let rawExtrap = (values["HAYT_FG_EXTRAPOLATE"] ?? effective?.env["HAYT_FG_EXTRAPOLATE"] ?? "0").lowercased()
+            let extrapOn = ["1", "on", "true", "yes"].contains(rawExtrap)
+            let rawMult = (values["HAYT_FG_MULTIPLIER"] ?? effective?.env["HAYT_FG_MULTIPLIER"] ?? "2")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
             let rawAne = (values["HAYT_REDSTONE_NEURAL"] ?? effective?.env["HAYT_REDSTONE_NEURAL"] ?? "0").lowercased()
             let aneOn = ["1", "2", "3", "on", "force", "worker"].contains(rawAne)
-            fgText = aneOn ? "Redstone FG · ANE" : "Redstone FG"
+            if extrapOn {
+                fgText = "Redstone FG · Extrap"
+            } else {
+                let base = rawMult == "auto" ? "Redstone FG · Auto" : "Redstone FG"
+                fgText = aneOn ? "\(base) · ANE" : base
+            }
         } else if rawFg == "1" {
             fgText = "FG On"
         } else {

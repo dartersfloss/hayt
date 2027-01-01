@@ -333,9 +333,13 @@ fn launcher_design_system_violations(path: &str, text: &str) -> Vec<String> {
                 "line {line_no}: raw @State macro breaks CLT-only builds on macOS 27; use @ViewState from apps/launcher/Style.swift"
             ));
         }
-        if code.contains(".buttonStyle(.link)") || code.contains(".buttonStyle(.borderless)") {
+        if code.contains(".buttonStyle(.link)")
+            || code.contains(".buttonStyle(.borderless)")
+            || code.contains(".buttonStyle(.bordered)")
+            || code.contains(".buttonStyle(.borderedProminent)")
+        {
             violations.push(format!(
-                "line {line_no}: use .buttonStyle(LauncherLink(.accent | .utility | .subtle | .destructive)) from apps/launcher/Style.swift instead of .buttonStyle(.link/.borderless)"
+                "line {line_no}: use Style.swift button styles (Primary, SecondaryCapsule, CompactPrimary, CompactSecondary, DestructiveCapsule, HeroPlayButton, ControlButton, ControlPrimary, ControlIconButton, SelectableChipButton, LauncherLink) instead of built-in .link/.borderless/.bordered/.borderedProminent"
             ));
         }
         if !is_style_file && contains_ident_call(code, "Link(") {
@@ -349,15 +353,24 @@ fn launcher_design_system_violations(path: &str, text: &str) -> Vec<String> {
             ));
         }
         if contains_ident_call(code, "Picker(") {
-            let end = (idx + 16).min(code_lines.len());
-            let is_segmented = code_lines[idx..end]
-                .iter()
-                .any(|l| l.contains(".pickerStyle(.segmented)"));
-            if !is_segmented {
-                violations.push(format!(
-                    "line {line_no}: use HaytDropdown from apps/launcher/Style.swift for dropdown pickers (only .pickerStyle(.segmented) is permitted for SwiftUI Picker)"
-                ));
-            }
+            violations.push(format!(
+                "line {line_no}: use HaytDropdown (menus) or HaytSegmentedControl (segmented bars) from apps/launcher/Style.swift instead of raw SwiftUI Picker()"
+            ));
+        }
+        if code.contains(".textFieldStyle(.roundedBorder)") {
+            violations.push(format!(
+                "line {line_no}: use .haytTextField() from apps/launcher/Style.swift instead of .textFieldStyle(.roundedBorder)"
+            ));
+        }
+        if code.contains("DisclosureGroup") {
+            violations.push(format!(
+                "line {line_no}: use LauncherDisclosureButton or LauncherSectionDisclosure from apps/launcher/Style.swift instead of raw DisclosureGroup"
+            ));
+        }
+        if code.contains(".alert(") {
+            violations.push(format!(
+                "line {line_no}: use an inline themed InlineBanner confirmation instead of native .alert()"
+            ));
         }
         if !is_style_file && code.contains("Color(red:") {
             violations.push(format!(
@@ -719,7 +732,7 @@ mod tests {
             .is_empty()
         );
 
-        // Raw NSPopUpButton and non-segmented Picker() are rejected; segmented Picker() passes.
+        // Raw NSPopUpButton and any SwiftUI Picker() are rejected; HaytDropdown / HaytSegmentedControl pass.
         assert!(
             !check("apps/launcher/Foo.swift", b"let p = NSPopUpButton()\n").is_empty()
         );
@@ -731,11 +744,41 @@ mod tests {
             .is_empty()
         );
         assert!(
-            check(
+            !check(
                 "apps/launcher/Foo.swift",
                 b"Picker(\"Mode\", selection: $m) {\n    Text(\"A\").tag(0)\n}\n.pickerStyle(.segmented)\n"
             )
             .is_empty()
+        );
+        assert!(
+            check(
+                "apps/launcher/Foo.swift",
+                b"HaytSegmentedControl(items: [HaytSegment(value: 0, label: \"A\")], selection: $m)\n"
+            )
+            .is_empty()
+        );
+
+        // Built-in .bordered/.borderedProminent, .roundedBorder, DisclosureGroup, and .alert() are rejected.
+        assert!(
+            !check("apps/launcher/Foo.swift", b"Button(\"Run\") {}.buttonStyle(.bordered)\n").is_empty()
+        );
+        assert!(
+            !check("apps/launcher/Foo.swift", b"Button(\"Run\") {}.buttonStyle(.borderedProminent)\n").is_empty()
+        );
+        assert!(
+            check("apps/launcher/Foo.swift", b"Button(\"Run\") {}.buttonStyle(ControlButton())\n").is_empty()
+        );
+        assert!(
+            !check("apps/launcher/Foo.swift", b"TextField(\"Search\", text: $q).textFieldStyle(.roundedBorder)\n").is_empty()
+        );
+        assert!(
+            check("apps/launcher/Foo.swift", b"TextField(\"Search\", text: $q).haytTextField()\n").is_empty()
+        );
+        assert!(
+            !check("apps/launcher/Foo.swift", b"DisclosureGroup(isExpanded: $open) { Text(\"Hi\") } label: { Text(\"More\") }\n").is_empty()
+        );
+        assert!(
+            !check("apps/launcher/Foo.swift", b"Text(\"Hi\").alert(\"Sure?\", isPresented: $open) {}\n").is_empty()
         );
 
         // Hardcoded Color(red:) and ButtonStyle definitions must live in Style.swift.

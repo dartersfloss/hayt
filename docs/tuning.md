@@ -166,6 +166,10 @@ On the Metal 4 command path, `HAYT_MTL4_RT_LANE` lets acceleration-structure bui
 
 Run `sh tools/tests/rt-lane.sh` to verify mode parsing, opcode parity, and fence rotation on Metal.
 
+### Fresh BLAS concurrency cap (`HAYT_M4_RT_SIDE`)
+
+On Metal 4, large bursts of concurrent fresh (non-refit) bottom-level acceleration-structure builds inside one encoder can stall Apple's BVH builder. `HAYT_M4_RT_SIDE` defaults to `8`, inserting an intra-encoder `MTLStageAccelerationStructure` barrier before starting a 9th fresh build in the same barrier batch (`0` disables the cap; values above `256` clamp to `256`). Refits are not counted, and steady-state driving typically builds only 2–3 new BLASes per submission. Run `sh tools/tests/rt-side.sh` to verify parsing, barrier batching, and mid-CB scratch lifetime wiring.
+
 To profile the ray passes, set `HAYT_METAL_GPU_TIMES=2 HAYT_METAL_GPU_TIMES_ROWS=600 HAYT_PROGRAM_NAMES=1` for both logged launches. Use a warm cache and the same view. Pick a program that runs once per rendered frame from the output of `tools/macos/score-compute.py --details` and pass its exact name as the marker.
 
 ```bash
