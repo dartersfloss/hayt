@@ -241,6 +241,16 @@ struct LauncherTests {
         m1Settings.values[upscaler.id] = "fsr4-lite"
         precondition(m1Settings.fsrMode == "lite", "M1/M2 explicit FSR 4 Lite choice must still work")
         precondition(m1Settings.fsrUpdateBlocksPlay(root: repo, runtime: fakeFsrV47, legacyDirs: [fakeFsrV47]), "M1/M2 explicit FSR 4 choice must block Play on legacy v4.7")
+        let savedFsrNative = Settings.fsrNative
+        Settings.fsrDefaultOnChip = true
+        Settings.fsrNative = false
+        let m4Settings = Settings(exe: exe.path, folder: temp.path)
+        precondition(m4Settings.fsrMode == "lite-rg", "Apple 9 default fsrMode must be lite-rg")
+        precondition(m4Settings.upscalerDefault(fsrInstalled: true) == "FSR 4 Lite, reduced grid (default)")
+        precondition(m4Settings.upscalerChoices.contains { $0.0 == "fsr4-lite" }, "Apple 9 picker must keep FSR 4 Lite selectable")
+        precondition(!m4Settings.upscalerChoices.contains { $0.0 == "fsr4-lite-rg" }, "Apple 9 picker must omit default lite-rg choice")
+        precondition(m4Settings.recipeSummary(effective: nil, fsrInstalled: true, redstoneInstalled: false).contains("FSR 4 Lite (RG)"))
+        Settings.fsrNative = savedFsrNative
         Settings.fsrDefaultOnChip = savedFsrDefaultOnChip
 
         let savedRsDefaultOnChip = Settings.redstoneDefaultOnChip

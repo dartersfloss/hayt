@@ -970,10 +970,11 @@ struct Settings: Codable {
 
     var hardwareRays: Bool { values["RAYS"] == "1" }
 
-    /// The Upscaler menu says what will run: on M3/M4/M5 (Apple 9+), FSR 4 Lite is the default once installed;
-    /// on M1/M2 (Apple 7/8) or when FSR 4 is not installed, MetalFX temporal is the default.
+    /// The Upscaler menu says what will run: on M3/M4 (Apple 9) FSR 4 Lite reduced grid is the default once installed;
+    /// on M5 (Apple 10+) FSR 4 Lite is the default; on M1/M2 (Apple 7/8) or when FSR 4 is not installed, MetalFX temporal is the default.
     func upscalerDefault(fsrInstalled: Bool) -> String {
-        fsrInstalled && Self.fsrDefaultOnChip ? upscaler.defaultLabel : "MetalFX temporal (default)"
+        guard fsrInstalled && Self.fsrDefaultOnChip else { return "MetalFX temporal (default)" }
+        return Self.defaultFsrChoice == "fsr4-lite-rg" ? "FSR 4 Lite, reduced grid (default)" : upscaler.defaultLabel
     }
 
     func upscalerLabel(_ value: String, _ label: String, fsrInstalled: Bool, reducedGrid: Bool = true) -> String {
@@ -1067,11 +1068,16 @@ struct Settings: Codable {
         MTLGPUFamily(rawValue: 1010).map(device.supportsFamily) ?? false
     } ?? false
 
-    /// Whether FSR 4 Lite is the default upscaler once installed (Apple GPU family 9+, M3/M4/M5).
+    /// Whether FSR 4 is the default upscaler once installed (Apple GPU family 9+, M3/M4/M5).
     /// M1/M2 (Apple 7/8) keep MetalFX temporal as default while leaving FSR 4 selectable.
     static var fsrDefaultOnChip = MTLCreateSystemDefaultDevice().map { device in
         MTLGPUFamily(rawValue: 1009).map(device.supportsFamily) ?? false
     } ?? false
+
+    /// Default FSR 4 upscaler choice when `upscaler.id` is unset on Apple 9+.
+    static var defaultFsrChoice: String {
+        fsrNative ? "fsr4-lite" : "fsr4-lite-rg"
+    }
 
     var isRectVertexEnabled: Bool {
         let raw = (values["HAYT_METAL_RECT_VERTEX"] ?? extra["HAYT_METAL_RECT_VERTEX"] ?? "")
@@ -1502,14 +1508,14 @@ struct Settings: Codable {
     /// The Upscaler choices listed: omit whichever option is already shown as the default entry.
     var upscalerChoices: [(String, String)] {
         Self.fsrDefaultOnChip
-            ? upscaler.choices.filter { $0.0 != "fsr4-lite" }
+            ? upscaler.choices.filter { $0.0 != Self.defaultFsrChoice }
             : upscaler.choices.filter { $0.0 != "temporal" }
     }
 
     /// The FSR 4 model asked for (a `HAYT_FSR4_MODE`), or nil for another upscaler.
-    /// Unset defaults to FSR 4 Lite on Apple 9+ (M3/M4/M5) and MetalFX temporal on Apple 7/8 (M1/M2).
+    /// Unset defaults to `Self.defaultFsrChoice` on Apple 9+ (M3/M4/M5) and MetalFX temporal on Apple 7/8 (M1/M2).
     var fsrMode: String? {
-        let choice = values[upscaler.id] ?? (Self.fsrDefaultOnChip ? "fsr4-lite" : "temporal")
+        let choice = values[upscaler.id] ?? (Self.fsrDefaultOnChip ? Self.defaultFsrChoice : "temporal")
         return choice.hasPrefix("fsr4-") ? String(choice.dropFirst(5)) : nil
     }
 
@@ -3192,10 +3198,18 @@ extension Settings {
         case "hybrid": rayText = "Hybrid RT"
         default: rayText = "No RT"
         }
-        let upChoice = values[upscaler.id] ?? ((fsrInstalled && Self.fsrDefaultOnChip) ? "fsr4-lite" : "temporal")
+        let upChoice = values[upscaler.id] ?? ((fsrInstalled && Self.fsrDefaultOnChip) ? Self.defaultFsrChoice : "temporal")
         let upText: String
         if upChoice.hasPrefix("fsr4-") {
-            upText = fsrInstalled ? (upChoice.contains("full") ? "FSR 4 Full" : "FSR 4 Lite") : "MetalFX"
+            if !fsrInstalled {
+                upText = "MetalFX"
+            } else if upChoice.contains("full") {
+                upText = "FSR 4 Full"
+            } else if upChoice == "fsr4-lite-rg" {
+                upText = "FSR 4 Lite (RG)"
+            } else {
+                upText = "FSR 4 Lite"
+            }
         } else if upChoice == "spatial" {
             upText = "MetalFX Spatial"
         } else if upChoice == "bilinear" {

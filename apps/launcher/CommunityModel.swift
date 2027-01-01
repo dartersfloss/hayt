@@ -346,11 +346,15 @@ enum ConfigMapping {
         let path = rest.removeValue(forKey: upscaler.id)
         let known = Set(upscaler.choices.map(\.0))
         if let fsr, fsr != "0" {
-            let choice = "fsr4-" + (mode ?? "lite")
-            if choice == "fsr4-lite" {
+            if let mode {
+                let choice = "fsr4-" + mode
+                if choice == Settings.defaultFsrChoice && Settings.fsrDefaultOnChip {
+                    out.values[upscaler.id] = nil
+                } else if known.contains(choice) {
+                    out.values[upscaler.id] = choice
+                }
+            } else {
                 out.values[upscaler.id] = nil
-            } else if known.contains(choice) {
-                out.values[upscaler.id] = choice
             }
         } else if let path, known.contains(path), !path.hasPrefix("fsr4-") {
             out.values[upscaler.id] = path
@@ -492,7 +496,7 @@ struct ConfigFile: Encodable {
     private let values: [String: String?]
 
     private static func validate(_ value: String?, for option: Option) throws {
-        if let value, value == "fsr4-lite" || !option.choices.contains(where: { $0.0 == value }) {
+        if let value, !option.choices.contains(where: { $0.0 == value }) {
             throw CommunityError(message: configText("Invalid choice for ", "选项值无效：") + option.id)
         }
     }
@@ -502,7 +506,8 @@ struct ConfigFile: Encodable {
         // The launcher keeps dormant frame-generation choices when their controls are disabled.
         for option in settings.active where allowed.contains(option.id) {
             let saved = settings.values[option.id]
-            let value = saved == "fsr4-lite" ? nil : saved
+            let defaultValue = (option.id == upscaler.id && Settings.fsrDefaultOnChip) ? Settings.defaultFsrChoice : nil
+            let value = (defaultValue != nil && saved == defaultValue) ? nil : saved
             try validate(value, for: option)
             values.updateValue(value, forKey: option.id)
         }

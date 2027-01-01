@@ -2991,6 +2991,23 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         );
     }
 
+    // Default FSR 4 to reduced-grid Lite (`lite-rg`) on Apple 7-9 (simdgroup backend),
+    // keeping explicit overrides (e.g. HAYT_FSR4_MODE=lite) untouched.
+    let fsr4_mode_unset = entries.get("HAYT_FSR4_MODE").is_none_or(|e| {
+        matches!(
+            e.source,
+            ValueSource::CompiledDefault | ValueSource::HardwarePolicy(_)
+        )
+    });
+    if h.gpu_family <= 9 && h.fsr4_installed && fsr4_mode_unset {
+        set(
+            &mut entries,
+            "HAYT_FSR4_MODE",
+            "lite-rg",
+            ValueSource::HardwarePolicy("apple7-9-fsr4-lite-rg-default"),
+        );
+    }
+
     // Derive keymap -> one-pad merge
     let keymap = entries
         .get("HAYT_KEYMAP")
@@ -4945,8 +4962,22 @@ mod tests {
                 ..Default::default()
             });
             assert_eq!(resolved.get("HAYT_FSR4"), "1", "apple{family}");
-            assert_eq!(resolved.get("HAYT_FSR4_MODE"), "lite", "apple{family}");
+            let expected_mode = if family <= 9 { "lite-rg" } else { "lite" };
+            assert_eq!(resolved.get("HAYT_FSR4_MODE"), expected_mode, "apple{family}");
         }
+        // Explicit HAYT_FSR4_MODE=lite opt-out stays respected on Apple 9.
+        let mut opt_out_mode = BTreeMap::new();
+        opt_out_mode.insert("HAYT_FSR4_MODE".to_owned(), "lite".to_owned());
+        let resolved_opt_out_mode = resolve(&ResolveInput {
+            host: HostCaps {
+                gpu_family: 9,
+                fsr4_installed: true,
+                ..HostCaps::default()
+            },
+            explicit_env: opt_out_mode,
+            ..Default::default()
+        });
+        assert_eq!(resolved_opt_out_mode.get("HAYT_FSR4_MODE"), "lite");
         for family in [7, 8] {
             let resolved = resolve(&ResolveInput {
                 host: HostCaps {
@@ -4957,6 +4988,7 @@ mod tests {
                 ..Default::default()
             });
             assert_eq!(resolved.get("HAYT_FSR4"), "0", "apple{family}");
+            assert_eq!(resolved.get("HAYT_FSR4_MODE"), "lite-rg", "apple{family}");
         }
         let mut opt_out = BTreeMap::new();
         opt_out.insert("HAYT_FSR4".to_owned(), "0".to_owned());
