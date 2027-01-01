@@ -1010,6 +1010,67 @@ struct Launcher: View {
                             Button("Change game…") { s.choose("exe") }.buttonStyle(SecondaryCapsule())
                         }
                     }.padding(.top, 8)
+                    if s.showsPreparePipelinesPrompt {
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "cpu")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(spiceGlow)
+                                    Text("Prepare all pipelines")
+                                        .font(.callout.weight(.semibold))
+                                        .foregroundStyle(.white.opacity(0.95))
+                                    if s.prepareAllPipelinesAfterPrewarm {
+                                        TelemetryChip(
+                                            text: "Queued after shaders",
+                                            tint: ibad
+                                        )
+                                    } else {
+                                        TelemetryChip(
+                                            text: "Optional · \(s.preparePipelinesTimeEstimate)",
+                                            tint: spiceGlow
+                                        )
+                                    }
+                                }
+                                Text(
+                                    s.prepareAllPipelinesAfterPrewarm
+                                        ? "Will start automatically as soon as base shaders finish."
+                                        : "Builds GPU pipelines upfront to prevent missing water, surfaces, and first-launch pop-in."
+                                )
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.74))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            if s.prepareAllPipelinesAfterPrewarm {
+                                Button("Cancel queue") {
+                                    s.cancelQueuedPrepareAllPipelines()
+                                }
+                                .buttonStyle(CompactSecondary())
+                            } else {
+                                Button {
+                                    s.requestPrepareAllPipelines()
+                                } label: {
+                                    Label(
+                                        s.isWarmingBaseShaders ? "Queue after shaders" : "Prepare now",
+                                        systemImage: "cpu"
+                                    )
+                                }
+                                .buttonStyle(CompactSecondary())
+                                Button("Hide") {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        s.dismissPreparePipelinesHint()
+                                    }
+                                }
+                                .buttonStyle(LauncherLink(.subtle))
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(obsidian.opacity(0.54), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(spice.opacity(0.24), lineWidth: 1))
+                        .padding(.top, 4)
+                    }
                     if s.running && !s.settingUp && s.launchPhase.isPreparing {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 10) {
@@ -2050,7 +2111,7 @@ struct StorageCleanupPanel: View {
         ]
         if report.telemetry.peakProcessTreeBytes > 0 {
             let gb = Double(report.telemetry.peakProcessTreeBytes) / 1_073_741_824.0
-            parts.append(String(format: "%.1f GB RAM", gb))
+            parts.append(String(format: "%.1f GB RAM (CPU+GPU)", gb))
         }
         if report.telemetry.sampleCount > 0 {
             parts.append(TelemetrySnapshot.thermalLabel(report.telemetry.peakThermalLevel))
@@ -2257,9 +2318,10 @@ struct StorageCleanupPanel: View {
                 }
                 if report.telemetry.peakProcessTreeBytes > 0 {
                     let gb = Double(report.telemetry.peakProcessTreeBytes) / 1_073_741_824.0
-                    Text(String(format: "· %.2f GB RAM", gb))
+                    Text(String(format: "· %.2f GB RAM (CPU+GPU)", gb))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .help("Peak total Hayt process RAM (guest CPU memory + Metal GPU + runtime combined) — normally higher than the GPU-only memory estimate.")
                 }
                 Text("· \(report.gpuErrorsMax) GPU err")
                     .font(.caption.monospacedDigit())
@@ -2347,7 +2409,8 @@ struct StorageCleanupPanel: View {
                         if let fps = live.latestFPS {
                             TelemetryChip(text: String(format: "%.1f FPS", fps), icon: "speedometer", tint: ibad)
                         }
-                        TelemetryChip(text: String(format: "Peak RAM %.2f GB", live.peakRAMGB), icon: "memorychip")
+                        TelemetryChip(text: String(format: "Process RAM %.2f GB", live.peakRAMGB), icon: "memorychip")
+                            .help("Peak total Hayt process RAM (guest CPU memory + Metal GPU + runtime combined) — normally higher than the GPU-only memory estimate.")
                         TelemetryChip(text: live.thermalLabel, icon: "thermometer.medium")
                         TelemetryChip(text: "GPU errors: \(live.gpuErrors)", tint: live.gpuErrors == 0 ? ibad : .red)
                         Spacer()

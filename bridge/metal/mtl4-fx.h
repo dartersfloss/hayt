@@ -1059,6 +1059,16 @@ static BOOL present_mtl4_body_impl(
     id<MTL4ArgumentTable> at_v = (id<MTL4ArgumentTable>)mtl4_at_pres_v;
     id<MTL4ArgumentTable> at_f = (id<MTL4ArgumentTable>)mtl4_at_pres_f;
     u64 frame_id = a->frame;
+#ifdef HAYT_PGO_GEN
+    if (frame_id >= 1200 && ((frame_id - 1200) % 1000) == 0) {
+        extern void __llvm_profile_set_filename(const char *name);
+        extern int __llvm_profile_write_file(void);
+        __llvm_profile_set_filename("/tmp/hayt-pgo/bridge/bridge.profraw");
+        int prc = __llvm_profile_write_file();
+        fprintf(stderr, "hayt_metal: flushed PGO bridge profile frame=%llu rc=%d\n",
+                (unsigned long long)frame_id, prc);
+    }
+#endif
 
     id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
     int filter = pipeline ? present_filter() : 0;
@@ -1329,6 +1339,7 @@ static BOOL present_mtl4_body_impl(
                             }
                             rs_fg_plan.own = 1;
                             rs_fg_plan.any = (bt_st == 1) ? 1 : 0;
+                            rs_fg_plan.adaptive = (bt_st == 1 && redstone_adaptive()) ? 1 : 0;
                             rs_fg_plan.most = (rs_mult_eff >= 3) ? (rs_mult_eff - 1) : 1;
                             unsigned lim_fps = hayt_cfg_frame_rate();
                             unsigned cap_fps = hayt_cfg_fps_cap();
@@ -2565,7 +2576,13 @@ static BOOL present_mtl4_body_impl(
         struct fps_hud_uniform hud;
         int fg_hud_kind = mfx_redstone_enabled ? HUD_FG_REDSTONE
             : ((mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok) ? HUD_FG_METALFX : HUD_FG_NONE);
+        id<MTLTexture> hud_out = scaled ?: plane;
+        uint32_t hud_pw = plane ? (uint32_t)plane.width : 0u;
+        uint32_t hud_ph = plane ? (uint32_t)plane.height : 0u;
+        uint32_t hud_ow = hud_out ? (uint32_t)hud_out.width : 0u;
+        uint32_t hud_oh = hud_out ? (uint32_t)hud_out.height : 0u;
         id<MTLTexture> htex = update_fps_hud(&hud, fg_hud_kind, scaled != nil, a->pq != 0,
+                                             hud_pw, hud_ph, hud_ow, hud_oh,
                                              target.width, viewport.width, viewport.height);
         if (htex) {
             [real_retain addObject:htex];

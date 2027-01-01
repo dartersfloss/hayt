@@ -222,11 +222,6 @@ fn buffer_cache_on() -> bool {
     })
 }
 
-/// Kept buffer entries per generation in a thread's 2-generation cache.
-/// On `active` overflow, `active` rotates into `prev` so hot persistent views
-/// promote back without cold-cliff eviction.
-const BUFFER_CACHE_GEN_CAP: usize = 16384;
-
 /// A hasher for record keys (64 bits already spread over generation and index): one multiply.
 #[derive(Default)]
 struct KeyHasher(u64);
@@ -275,51 +270,95 @@ struct StructureRefreshCache {
     kept: Vec<crate::metal::rt::Kept>,
 }
 
+/// Number of 2-way sets in a thread's flat buffer view cache (32,768 total slots,
+/// matching the previous 2 x 16,384 generation capacity with zero HashMap probing).
+const BUFFER_CACHE_SETS: usize = 16384;
+const BUFFER_CACHE_SHIFT: u32 = 64 - 14; // log2(16384) = 14
+
+#[inline(always)]
+fn buffer_cache_set(key: u64) -> usize {
+    (((key ^ (key >> 29)).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> BUFFER_CACHE_SHIFT) as usize
+}
+
 struct BufferShard {
     epoch: u64,
-    active: KeyMap<CachedBufferView>,
-    prev: KeyMap<CachedBufferView>,
+    populated: bool,
+    /// Separate key array (256 KiB total) keeps cache misses in L2 without touching `vals`.
+    keys: Box<[[u64; 2]]>,
+    vals: Box<[[Option<CachedBufferView>; 2]]>,
+    lru: Box<[std::cell::Cell<u8>]>,
 }
 
 impl BufferShard {
-    #[inline]
     fn new(epoch: u64) -> Self {
+        let keys = vec![[0u64; 2]; BUFFER_CACHE_SETS].into_boxed_slice();
+        let vals = std::iter::repeat_with(|| [None, None])
+            .take(BUFFER_CACHE_SETS)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let lru = vec![std::cell::Cell::new(0u8); BUFFER_CACHE_SETS].into_boxed_slice();
         Self {
             epoch,
-            active: KeyMap::default(),
-            prev: KeyMap::default(),
+            populated: false,
+            keys,
+            vals,
+            lru,
         }
     }
 
-    #[inline]
     fn clear_epoch(&mut self, epoch: u64) {
-        if !self.active.is_empty() || !self.prev.is_empty() {
+        if self.populated {
             BUFFER_CLEARS.fetch_add(1, Ordering::Relaxed);
+            for k in &mut *self.keys {
+                *k = [0, 0];
+            }
+            for v in &mut *self.vals {
+                *v = [None, None];
+            }
+            self.populated = false;
         }
-        self.active.clear();
-        self.prev.clear();
         self.epoch = epoch;
     }
 
-    /// Looks up `key`, returning `(entry, from_prev)`.
-    #[inline]
-    fn get_with_gen(&self, key: &u64) -> Option<(&CachedBufferView, bool)> {
-        if let Some(v) = self.active.get(key) {
-            return Some((v, false));
-        }
-        if self.prev.is_empty() {
+    /// Looks up `key` in a single 2-way L2-friendly set probe (key `0` is never stored).
+    #[inline(always)]
+    fn get(&self, key: u64) -> Option<&CachedBufferView> {
+        if key == 0 || !self.populated {
             return None;
         }
-        self.prev.get(key).map(|v| (v, true))
+        let set = buffer_cache_set(key);
+        // SAFETY: `set` is shifted right by `64 - 14`, so `set < BUFFER_CACHE_SETS`.
+        let kpair = unsafe { *self.keys.get_unchecked(set) };
+        if kpair[0] == key {
+            unsafe { self.lru.get_unchecked(set).set(1) };
+            return unsafe { self.vals.get_unchecked(set)[0].as_ref() };
+        }
+        if kpair[1] == key {
+            unsafe { self.lru.get_unchecked(set).set(0) };
+            return unsafe { self.vals.get_unchecked(set)[1].as_ref() };
+        }
+        None
     }
 
     #[inline]
     fn insert(&mut self, key: u64, val: CachedBufferView) {
-        if self.active.len() >= BUFFER_CACHE_GEN_CAP {
-            std::mem::swap(&mut self.active, &mut self.prev);
-            self.active.clear();
+        if key == 0 {
+            return;
         }
-        self.active.insert(key, val);
+        let set = buffer_cache_set(key);
+        let kpair = &mut self.keys[set];
+        let vpair = &mut self.vals[set];
+        let way = if kpair[0] == key || kpair[0] == 0 {
+            0
+        } else if kpair[1] == key || kpair[1] == 0 {
+            1
+        } else {
+            usize::from(self.lru[set].get() & 1)
+        };
+        kpair[way] = key;
+        vpair[way] = Some(val);
+        self.lru[set].set(1 - way as u8);
+        self.populated = true;
     }
 }
 
@@ -380,7 +419,7 @@ fn with_buffer_cache<R>(
             shard.clear_epoch(now);
             return None;
         }
-        let (cached, _) = shard.get_with_gen(&key)?;
+        let cached = shard.get(key)?;
         Some(f(cached))
     })
 }
@@ -2266,7 +2305,7 @@ impl MetalHeap {
                                         && !super::inline::is_placed_buffer(i, generation));
                                 if may_be_buffer
                                     && let Some(s) = shard
-                                    && let Some((cached, from_prev)) = s.get_with_gen(&expected)
+                                    && let Some(cached) = s.get(expected)
                                     && self.write_cached_buffer_in_stripe(
                                         &mut stripe,
                                         idx,
@@ -2282,9 +2321,6 @@ impl MetalHeap {
                                         timed,
                                     )
                                 {
-                                    if from_prev {
-                                        buf_inserts.push((expected, move_epoch, cached.clone()));
-                                    }
                                     local_buf_hits += 1;
                                     continue;
                                 }
@@ -7269,28 +7305,34 @@ mod tests {
         let now = crate::metal::memory::move_epoch();
         let mut bc: Option<BufferShard> = None;
         insert_buffer_cache_into(&mut bc, &mut vec![(1, now, mk(0x100)), (2, now, mk(0x200))]);
-        assert_eq!(bc.as_ref().unwrap().active.len(), 2);
-        assert_eq!(bc.as_ref().unwrap().prev.len(), 0);
-        // Reaching BUFFER_CACHE_GEN_CAP rotates active into prev instead of wiping cold.
-        let mut fill: Vec<_> = (3..=BUFFER_CACHE_GEN_CAP as u64 + 1)
-            .map(|k| (k, now, mk(0x1000 + k)))
-            .collect();
-        insert_buffer_cache_into(&mut bc, &mut fill);
         let shard = bc.as_ref().unwrap();
-        assert_eq!(shard.active.len(), 1, "active rotated into prev before inserting newest entry");
-        assert_eq!(shard.prev.len(), BUFFER_CACHE_GEN_CAP);
-        assert!(matches!(shard.get_with_gen(&1), Some((v, true)) if v.entry.gpu == 0x100));
-        let newest = BUFFER_CACHE_GEN_CAP as u64 + 1;
-        assert!(matches!(shard.get_with_gen(&newest), Some((v, false)) if v.entry.gpu == 0x1000 + newest));
-        // Epoch bump clears both generations cleanly.
+        assert!(shard.populated);
+        assert!(matches!(shard.get(1), Some(v) if v.entry.gpu == 0x100));
+        assert!(matches!(shard.get(2), Some(v) if v.entry.gpu == 0x200));
+        // Find three distinct keys mapping to the same 2-way set; verify 2-way retention + LRU eviction.
+        let target_set = buffer_cache_set(100);
+        let colliding: Vec<u64> = (101u64..1_000_000)
+            .filter(|&k| buffer_cache_set(k) == target_set)
+            .take(2)
+            .collect();
+        assert_eq!(colliding.len(), 2);
+        let (k1, k2, k3) = (100u64, colliding[0], colliding[1]);
+        insert_buffer_cache_into(&mut bc, &mut vec![(k1, now, mk(0x1000)), (k2, now, mk(0x2000))]);
+        // Touch k1 so k2 becomes LRU and gets evicted by k3.
+        assert!(matches!(bc.as_ref().unwrap().get(k1), Some(v) if v.entry.gpu == 0x1000));
+        insert_buffer_cache_into(&mut bc, &mut vec![(k3, now, mk(0x3000))]);
+        let shard = bc.as_ref().unwrap();
+        assert!(matches!(shard.get(k1), Some(v) if v.entry.gpu == 0x1000));
+        assert!(shard.get(k2).is_none());
+        assert!(matches!(shard.get(k3), Some(v) if v.entry.gpu == 0x3000));
+        // Epoch bump clears all slots cleanly.
         bc.as_mut().unwrap().epoch = now.wrapping_sub(1);
         insert_buffer_cache_into(&mut bc, &mut vec![(99, now, mk(0x999))]);
         let shard = bc.as_ref().unwrap();
         assert_eq!(shard.epoch, now);
-        assert_eq!(shard.active.len(), 1);
-        assert_eq!(shard.prev.len(), 0);
-        assert!(matches!(shard.get_with_gen(&99), Some((v, false)) if v.entry.gpu == 0x999));
-        assert!(shard.get_with_gen(&1).is_none());
+        assert!(matches!(shard.get(99), Some(v) if v.entry.gpu == 0x999));
+        assert!(shard.get(1).is_none());
+        assert!(shard.get(k1).is_none());
     }
 
     #[test]

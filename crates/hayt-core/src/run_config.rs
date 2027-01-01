@@ -1399,6 +1399,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_RT_TRACE_EMPTY", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_VIEW_SPAN", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_MTL4_RT_LANE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_M4_RT_SIDE", category: SettingCategory::DiagnosticOrExperimental, default_value: "8", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_SERIAL_NO_BARRIER", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NOP_CLWB", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PARACHUTE_GUARD", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -2070,6 +2071,7 @@ impl ResolvedConfig {
                     let base = match self.get("HAYT_FG_MULTIPLIER").trim() {
                         "3" => "redstone/3x",
                         "4" => "redstone/4x",
+                        "auto" => "redstone/auto",
                         _ => "redstone",
                     };
                     match self.get("HAYT_REDSTONE_NEURAL").trim() {
@@ -3269,7 +3271,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         }
     }
 
-    // Normalize HAYT_FG_MULTIPLIER (2, 3, or 4) and clamp to 2 when Redstone is not active.
+    // Normalize HAYT_FG_MULTIPLIER (2, 3, 4, or auto) and clamp to 2 when Redstone is not active.
     if let Some(raw_mult) = entries.get("HAYT_FG_MULTIPLIER").map(|e| e.value.clone()) {
         let trimmed = raw_mult.trim();
         let stripped = trimmed.strip_suffix(['x', 'X']).unwrap_or(trimmed);
@@ -3278,6 +3280,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             "2" | "" => "2",
             "3" => "3",
             "4" => "4",
+            s if s.eq_ignore_ascii_case("auto") => "auto",
             _ => {
                 set(
                     &mut entries,
@@ -3289,13 +3292,13 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                     severity: DiagnosticSeverity::Warning,
                     key: "HAYT_FG_MULTIPLIER".to_owned(),
                     message: format!(
-                        "invalid HAYT_FG_MULTIPLIER '{trimmed}' (expected 2, 3, or 4); fell back to 2"
+                        "invalid HAYT_FG_MULTIPLIER '{trimmed}' (expected 2, 3, 4, or auto); fell back to 2"
                     ),
                 });
                 "2"
             }
         };
-        if matches!(norm, "2" | "3" | "4") && norm != raw_mult && !matches!(entries["HAYT_FG_MULTIPLIER"].source, ValueSource::Fallback(_)) {
+        if matches!(norm, "2" | "3" | "4" | "auto") && norm != raw_mult && !matches!(entries["HAYT_FG_MULTIPLIER"].source, ValueSource::Fallback(_)) {
             set(&mut entries, "HAYT_FG_MULTIPLIER", norm, src);
         }
     }
@@ -3305,7 +3308,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
     if !fg_is_redstone
         && entries
             .get("HAYT_FG_MULTIPLIER")
-            .is_some_and(|e| matches!(e.value.trim(), "3" | "4"))
+            .is_some_and(|e| matches!(e.value.trim(), "3" | "4" | "auto"))
     {
         let prev = entries["HAYT_FG_MULTIPLIER"].value.clone();
         set(
@@ -3409,6 +3412,10 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                 && fg_val != "off"
                 && fg_val != "false";
             let fg_is_redstone_now = fg_val == "redstone";
+            let fg_is_auto = fg_is_redstone_now
+                && entries
+                    .get("HAYT_FG_MULTIPLIER")
+                    .is_some_and(|e| e.value.trim().eq_ignore_ascii_case("auto"));
             let req_mult: u32 = if !fg_active {
                 1
             } else if fg_is_redstone_now {
@@ -3425,7 +3432,9 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                 .find(|m| normalized_fps_cap / *m >= 30)
                 .unwrap_or(1);
             let native_fps = (normalized_fps_cap + eff_mult / 2) / eff_mult;
-            if fg_active && eff_mult == 1 {
+            if fg_is_auto && normalized_fps_cap >= 60 {
+                // Target-Hz adaptive FG adapts 1..3 made frames dynamically up to HAYT_FPS_CAP without forcing a 30 FPS limit.
+            } else if fg_active && eff_mult == 1 {
                 set(
                     &mut entries,
                     "HAYT_METALFX_FG",
@@ -3434,7 +3443,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                 );
                 if entries
                     .get("HAYT_FG_MULTIPLIER")
-                    .is_some_and(|e| matches!(e.value.trim(), "3" | "4"))
+                    .is_some_and(|e| matches!(e.value.trim(), "3" | "4" | "auto"))
                 {
                     set(
                         &mut entries,
@@ -5748,6 +5757,8 @@ mod tests {
             ("3X", "3", " fg=redstone/3x "),
             ("4", "4", " fg=redstone/4x "),
             ("4x", "4", " fg=redstone/4x "),
+            ("auto", "auto", " fg=redstone/auto "),
+            ("AUTO", "auto", " fg=redstone/auto "),
         ] {
             let mut env = BTreeMap::new();
             env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
@@ -5764,6 +5775,24 @@ mod tests {
         let bad = resolve(&ResolveInput { host: host.clone(), explicit_env: bad_env, ..Default::default() });
         assert_eq!(bad.get("HAYT_FG_MULTIPLIER"), "2");
         assert!(matches!(bad.entries["HAYT_FG_MULTIPLIER"].source, ValueSource::Fallback(_)));
+
+        // Auto multiplier with FPS cap 120 stays redstone/auto; below 60 pauses FG and clamps to 2.
+        let mut auto_120_env = BTreeMap::new();
+        auto_120_env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        auto_120_env.insert("HAYT_FG_MULTIPLIER".to_owned(), "auto".to_owned());
+        auto_120_env.insert("HAYT_FPS_CAP".to_owned(), "120".to_owned());
+        let auto_120 = resolve(&ResolveInput { host: host.clone(), explicit_env: auto_120_env, ..Default::default() });
+        assert_eq!(auto_120.get("HAYT_METALFX_FG"), "redstone");
+        assert_eq!(auto_120.get("HAYT_FG_MULTIPLIER"), "auto");
+        assert!(auto_120.manifest_line().contains(" fg=redstone/auto "), "{}", auto_120.manifest_line());
+
+        let mut auto_40_env = BTreeMap::new();
+        auto_40_env.insert("HAYT_METALFX_FG".to_owned(), "redstone".to_owned());
+        auto_40_env.insert("HAYT_FG_MULTIPLIER".to_owned(), "auto".to_owned());
+        auto_40_env.insert("HAYT_FPS_CAP".to_owned(), "40".to_owned());
+        let auto_40 = resolve(&ResolveInput { host: host.clone(), explicit_env: auto_40_env, ..Default::default() });
+        assert_eq!(auto_40.get("HAYT_METALFX_FG"), "0");
+        assert_eq!(auto_40.get("HAYT_FG_MULTIPLIER"), "2");
 
         // Non-Redstone FG clamps 3/4 back to 2.
         let mut mfx_env = BTreeMap::new();
