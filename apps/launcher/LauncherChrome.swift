@@ -487,24 +487,30 @@ struct MemoryFitCard: View {
                                 .padding(.top, 2)
                         }
                     }
-                    HStack(spacing: 10) {
-                        Text(config.manifest)
-                            .font(.caption2.monospaced())
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Config summary (for bug reports)")
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.middle)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Button(copiedManifest ? "Copied" : "Copy") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(config.manifest, forType: .string)
-                            copiedManifest = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedManifest = false }
+                        HStack(spacing: 10) {
+                            Text(config.manifest)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button(copiedManifest ? "Copied" : "Copy config summary") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(config.manifest, forType: .string)
+                                copiedManifest = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedManifest = false }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .help("Copies a sanitized one-line summary of your active settings to paste into a GitHub issue or Discord.")
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(obsidian.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(.white.opacity(0.05), lineWidth: 1))
                     }
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(obsidian.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(.white.opacity(0.05), lineWidth: 1))
                 }
         }
         if compact {
