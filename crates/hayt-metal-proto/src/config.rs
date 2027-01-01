@@ -290,15 +290,9 @@ impl BridgeConfig {
             residency_detach: flag("HAYT_METAL_RESIDENCY_DETACH", 1),
             no_app_nap: flag("HAYT_METAL_NO_APP_NAP", 1),
             visual_shot_enabled,
-            // ABI 42 stays at 38 fields: `reserved[0]` carries the frame generation kind, `reserved[2]` carries HAYT_MTL4_RT_M3 (0..2),
-            // `reserved[3]` carries HAYT_MTL4_RT_M3_LEAN (0/1). See bridge-config.h.
-            reserved: [
-                fg_kind,
-                0,
-                num("HAYT_MTL4_RT_M3", 0).min(2),
-                flag("HAYT_MTL4_RT_M3_LEAN", 0),
-            ],
-            reserved: [fg_packed, 0, 0, 0],
+            // `reserved[0]` carries the packed frame generation settings, `reserved[2]` HAYT_MTL4_RT_M3 (0..2),
+            // `reserved[3]` HAYT_MTL4_RT_M3_LEAN (0/1). See bridge-config.h.
+            reserved: [fg_packed, 0, num("HAYT_MTL4_RT_M3", 0).min(2), flag("HAYT_MTL4_RT_M3_LEAN", 0)],
         }
     }
 
