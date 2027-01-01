@@ -5790,6 +5790,57 @@ TeamIdentifier=ABCDE12345
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"precious-save-bytes");
         assert!(saves_dir.is_dir());
     }
+
+    #[test]
+    fn clean_allows_external_symlinked_cache_target_and_preserves_wine_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let cache = dir.path().join("cache");
+        let external_target = dir.path().join("other_checkout/target");
+        std::fs::create_dir_all(repo.join("target")).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(external_target.join("wine-arm64-build")).unwrap();
+        std::fs::write(external_target.join("wine-arm64-build/obj.o"), vec![1u8; 64]).unwrap();
+        std::fs::create_dir_all(external_target.join("wine-arm64/bin")).unwrap();
+        std::fs::write(external_target.join("wine-arm64/bin/wine"), vec![2u8; 32]).unwrap();
+        std::fs::create_dir_all(external_target.join("wineprefix-arm64-play")).unwrap();
+        std::fs::write(external_target.join("wineprefix-arm64-play/keep"), b"keep").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external_target, cache.join("target")).unwrap();
+
+        let mut inv = collect_cleanup_inventory(&repo, &cache);
+        assert_eq!(inv.wine_build_bytes, 64);
+        let (freed, errors) = apply_cleanup(&repo, &cache, &mut inv.items, true, true, false);
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(freed, 64);
+        assert!(!external_target.join("wine-arm64-build").exists());
+        assert!(external_target.join("wine-arm64/bin/wine").is_file());
+        assert!(external_target.join("wineprefix-arm64-play/keep").is_file());
+    }
+
+    #[test]
+    fn clean_skips_cache_target_symlink_to_non_target_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let cache = dir.path().join("cache");
+        let not_target = dir.path().join("not_target");
+        std::fs::create_dir_all(repo.join("target")).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(not_target.join("wine-arm64-build")).unwrap();
+        std::fs::write(not_target.join("wine-arm64-build/obj.o"), vec![1u8; 64]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&not_target, cache.join("target")).unwrap();
+
+        let mut inv = collect_cleanup_inventory(&repo, &cache);
+        assert_eq!(inv.wine_build_bytes, 0);
+        assert_eq!(inv.cargo_build_bytes, 0);
+        assert_eq!(inv.wine_runtime_bytes, 0);
+        assert!(inv.items.is_empty(), "unexpected items: {:?}", inv.items);
+        let (freed, errors) = apply_cleanup(&repo, &cache, &mut inv.items, true, true, true);
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(freed, 0);
+        assert!(not_target.join("wine-arm64-build/obj.o").is_file());
+    }
 }
 
 fn json_escape(s: &str) -> String {
@@ -5839,15 +5890,39 @@ fn path_size_nofollow(path: &Path) -> u64 {
     total
 }
 
+fn cleanup_allowed_roots(repo_root: &Path, cache_root: &Path) -> Vec<PathBuf> {
+    let mut allowed = Vec::new();
+    for r in [repo_root.join("target"), cache_root.to_path_buf()] {
+        if let Ok(canon) = std::fs::canonicalize(&r)
+            && !allowed.contains(&canon)
+        {
+            allowed.push(canon);
+        }
+    }
+    let cache_target = cache_root.join("target");
+    if let Ok(canon) = std::fs::canonicalize(&cache_target)
+        && canon.is_dir()
+        && canon.file_name().and_then(|n| n.to_str()) == Some("target")
+        && !allowed.contains(&canon)
+    {
+        allowed.push(canon);
+    }
+    allowed
+}
+
 fn collect_cleanup_inventory(repo_root: &Path, cache_root: &Path) -> CleanupInventory {
     let mut inv = CleanupInventory::default();
     let mut seen = BTreeSet::<PathBuf>::new();
+    let allowed = cleanup_allowed_roots(repo_root, cache_root);
 
     let mut push_item = |category: &'static str, label: String, path: PathBuf| -> u64 {
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             return 0;
         };
         if meta.file_type().is_symlink() {
+            return 0;
+        }
+        if !is_safe_cleanup_target(&path, &allowed) {
             return 0;
         }
         let Ok(canon) = std::fs::canonicalize(&path) else {
@@ -5998,12 +6073,7 @@ fn apply_cleanup(
     clean_cargo_build: bool,
     clean_wine_runtime: bool,
 ) -> (u64, Vec<String>) {
-    let mut allowed = Vec::new();
-    for r in [repo_root.join("target"), cache_root.to_path_buf()] {
-        if let Ok(canon) = std::fs::canonicalize(&r) {
-            allowed.push(canon);
-        }
-    }
+    let allowed = cleanup_allowed_roots(repo_root, cache_root);
     let mut freed = 0u64;
     let mut errors = Vec::new();
     for item in items.iter_mut() {

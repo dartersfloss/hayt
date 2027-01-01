@@ -1253,6 +1253,26 @@ struct LauncherTests {
         recM4.enableRecommendedExperiments(from: m4_64_rt, ramGB: 64)
         precondition(recM4.isNoFenceEnabled && recM4.isRtLaneEnabled && !recM4.isMeshPullEnabled && !recM4.isRectVertexEnabled && !recM4.isNativeF16ValuEnabled)
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull + PreflightFix + ExperimentCard)")
+        // 29. Storage cleanup JSON output parsing (including exit 1 with partial warnings)
+        let cleanOkJson = Data(#"{"applied":true,"mast_ready":true,"build_bytes":0,"wine_build_bytes":0,"cargo_build_bytes":0,"wine_runtime_bytes":0,"freed_bytes":2097152,"items":[],"errors":[]}"#.utf8)
+        let cleanOk = Settings.parseStorageCleanupOutput(exitCode: 0, stdout: cleanOkJson, stderr: Data())
+        precondition(cleanOk.ok && cleanOk.message.contains("Freed 2 MB"), "unexpected clean ok result: \(cleanOk)")
+
+        let cleanEmptyJson = Data(#"{"applied":true,"mast_ready":true,"build_bytes":0,"wine_build_bytes":0,"cargo_build_bytes":0,"wine_runtime_bytes":0,"freed_bytes":0,"items":[],"errors":[]}"#.utf8)
+        let cleanEmpty = Settings.parseStorageCleanupOutput(exitCode: 0, stdout: cleanEmptyJson, stderr: Data())
+        precondition(cleanEmpty.ok && cleanEmpty.message.contains("Already clean"), "unexpected clean empty result: \(cleanEmpty)")
+
+        let partialJson = Data(#"{"applied":true,"mast_ready":true,"build_bytes":100,"wine_build_bytes":100,"cargo_build_bytes":0,"wine_runtime_bytes":0,"freed_bytes":1048576,"items":[],"errors":["refused unsafe path: /tmp/x"]}"#.utf8)
+        let partial = Settings.parseStorageCleanupOutput(exitCode: 1, stdout: partialJson, stderr: Data())
+        precondition(partial.ok && partial.message.contains("warning(s)") && partial.message.contains("refused unsafe path: /tmp/x"), "unexpected partial warning result: \(partial)")
+
+        let failedJson = Data(#"{"applied":true,"mast_ready":true,"build_bytes":100,"wine_build_bytes":100,"cargo_build_bytes":0,"wine_runtime_bytes":0,"freed_bytes":0,"items":[],"errors":["permission denied"]}"#.utf8)
+        let failed = Settings.parseStorageCleanupOutput(exitCode: 1, stdout: failedJson, stderr: Data())
+        precondition(!failed.ok && failed.message.contains("Cleanup failed:") && failed.message.contains("permission denied"), "unexpected failed JSON result: \(failed)")
+
+        let stderrFallback = Settings.parseStorageCleanupOutput(exitCode: 1, stdout: Data("not json".utf8), stderr: Data("refusing to remove Wine".utf8))
+        precondition(!stderrFallback.ok && stderrFallback.report == nil && stderrFallback.message == "refusing to remove Wine", "unexpected stderr fallback result: \(stderrFallback)")
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull + PreflightFix + ExperimentCard + StorageCleanup)")
     }
 }

@@ -2762,6 +2762,28 @@ sys.exit(1)
         return try? JSONDecoder().decode(StorageCleanupReport.self, from: data)
     }
 
+    static func parseStorageCleanupOutput(exitCode: Int32, stdout: Data, stderr: Data) -> (ok: Bool, report: StorageCleanupReport?, message: String) {
+        let errMsg = String(decoding: stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let report = try? JSONDecoder().decode(StorageCleanupReport.self, from: stdout) {
+            let freed = formatByteCount(report.freed_bytes)
+            if exitCode == 0 && report.errors.isEmpty {
+                return (true, report, report.freed_bytes > 0 ? "Freed \(freed). Saves, shader caches, and active runtimes were untouched." : "Already clean — nothing to remove.")
+            }
+            if !report.errors.isEmpty {
+                let joined = report.errors.joined(separator: "; ")
+                if report.freed_bytes > 0 {
+                    return (true, report, "Freed \(freed) with \(report.errors.count) warning(s): \(joined)")
+                }
+                return (false, report, "Cleanup failed: \(joined)")
+            }
+            return (false, report, errMsg.isEmpty ? "Cleanup failed (exit \(exitCode))." : errMsg)
+        }
+        if exitCode != 0 {
+            return (false, nil, errMsg.isEmpty ? "Cleanup failed (exit \(exitCode))." : errMsg)
+        }
+        return (true, nil, "Cleanup finished.")
+    }
+
     static func runStorageCleanup(root: URL, includeWineRuntime: Bool) -> (ok: Bool, report: StorageCleanupReport?, message: String) {
         guard let cli = RunConfigBridge.cliBinary(root: root) else {
             return (false, nil, "Hayt CLI not found.")
@@ -2786,18 +2808,7 @@ sys.exit(1)
         let data = out.fileHandleForReading.readDataToEndOfFile()
         let errData = err.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        guard p.terminationStatus == 0 else {
-            let msg = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            return (false, nil, msg.isEmpty ? "Cleanup failed (exit \(p.terminationStatus))." : msg)
-        }
-        if let report = try? JSONDecoder().decode(StorageCleanupReport.self, from: data) {
-            let freed = formatByteCount(report.freed_bytes)
-            if report.errors.isEmpty {
-                return (true, report, report.freed_bytes > 0 ? "Freed \(freed). Saves, shader caches, and active runtimes were untouched." : "Already clean — nothing to remove.")
-            }
-            return (true, report, "Freed \(freed) with \(report.errors.count) warning(s): \(report.errors.joined(separator: "; "))")
-        }
-        return (true, nil, "Cleanup finished.")
+        return parseStorageCleanupOutput(exitCode: p.terminationStatus, stdout: data, stderr: errData)
     }
 
     /// Native ARM64 Wine setup (System page): runs ./setup.sh --wine.
