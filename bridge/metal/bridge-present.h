@@ -1782,3 +1782,5 @@ static NTSTATUS resident(void *p)
 static void prune_empty_tex_heaps(void);
 static void keep_heaps(NSUInteger out[3]);
 struct release_args { u64 handle; };
+// 34: releases `count` handles from `handles` (array of u64) in chunked autorelease pools.
+struct release_batch_args { u64 handles; u64 count; };

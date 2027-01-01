@@ -1100,6 +1100,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_SHARED_PSO", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_MTL4_FLEX_PSO", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_ASYNC_REAP", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_UNMAP_BATCH", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_RELEASE_BATCH", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_REAP_MAX_PER_FRAME", category: SettingCategory::EngineBaseline, default_value: "64", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_EVICT_IDLE_WRAPS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_EVICT_MAX_PER_PASS", category: SettingCategory::EngineBaseline, default_value: "128", affects_shader_cache: false },
@@ -6279,6 +6281,36 @@ Load command 10
             m1_air.manifest_line()
         );
         assert!(m1_air.diagnostics.is_empty(), "unexpected diagnostics: {:?}", m1_air.diagnostics);
+    }
+
+    #[test]
+    fn unmap_and_release_batch_default_on_across_all_apple_families() {
+        for gpu_family in [7u32, 8, 9, 10] {
+            let r = resolve(&ResolveInput {
+                host: HostCaps {
+                    gpu_family,
+                    ram_gb: 16,
+                    macos_major: 27,
+                    runtime: WineRuntime::Arm64Mast,
+                    ..HostCaps::default()
+                },
+                ..Default::default()
+            });
+            assert_eq!(r.get("HAYT_METAL_UNMAP_BATCH"), "1", "apple{gpu_family}");
+            assert_eq!(r.get("HAYT_METAL_RELEASE_BATCH"), "1", "apple{gpu_family}");
+            assert!(r.diagnostics.is_empty(), "apple{gpu_family}: {:?}", r.diagnostics);
+        }
+
+        let mut opt_out = BTreeMap::new();
+        opt_out.insert("HAYT_METAL_UNMAP_BATCH".to_owned(), "0".to_owned());
+        opt_out.insert("HAYT_METAL_RELEASE_BATCH".to_owned(), "0".to_owned());
+        let r = resolve(&ResolveInput {
+            explicit_env: opt_out,
+            ..Default::default()
+        });
+        assert_eq!(r.get("HAYT_METAL_UNMAP_BATCH"), "0");
+        assert_eq!(r.get("HAYT_METAL_RELEASE_BATCH"), "0");
+        assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
     }
 
     #[test]

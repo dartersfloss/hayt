@@ -57,7 +57,8 @@ use std::time::Duration;
 #[cfg(all(test, windows, hayt_dxc_metal))]
 use bridge::RegionArgs;
 use bridge::{
-    Bridge, Call, HostMemoryArgs, InitArgs, PipelineArgs, ReleaseArgs, VmDetachArgs, VmRemapArgs,
+    Bridge, Call, HostMemoryArgs, InitArgs, PipelineArgs, ReleaseArgs, ReleaseBatchArgs,
+    VmDetachArgs, VmRemapArgs,
 };
 #[cfg(windows)]
 use bridge::{
@@ -685,6 +686,44 @@ impl Metal {
         let mut a = ReleaseArgs { handle };
         // SAFETY: the entry's struct; the handle is no longer used.
         unsafe { self.bridge.call(Call::Release, &mut a) };
+    }
+
+    /// Releases a slice of handles in one bridge crossing (`Call::ReleaseBatch`,
+    /// controlled by `HAYT_METAL_RELEASE_BATCH`, default ON).
+    pub(crate) fn release_batch(&self, handles: &[Handle]) {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        if handles.is_empty() {
+            return;
+        }
+        if handles.len() == 1 {
+            self.release(handles[0]);
+            return;
+        }
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        static UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+        let enabled = *ENABLED.get_or_init(|| match std::env::var_os("HAYT_METAL_RELEASE_BATCH") {
+            None => true,
+            set => crate::switch::value_is_on(set.as_deref()),
+        });
+        if !enabled || UNSUPPORTED.load(AtomicOrdering::Relaxed) {
+            for &handle in handles {
+                self.release(handle);
+            }
+            return;
+        }
+        let mut a = ReleaseBatchArgs {
+            handles: handles.as_ptr() as u64,
+            count: handles.len() as u64,
+        };
+        // SAFETY: `handles` stays valid and immutable for the duration of the call,
+        // and no handle in `handles` is used again.
+        let rc = unsafe { self.bridge.call(Call::ReleaseBatch, &mut a) };
+        if rc != 0 {
+            UNSUPPORTED.store(true, AtomicOrdering::Relaxed);
+            for &handle in handles {
+                self.release(handle);
+            }
+        }
     }
 
     /// Aliases `[src, src + size)` onto `[target, target + size)` in this task
