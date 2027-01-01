@@ -61,6 +61,7 @@ pub enum Call {
     Configure = 31,
     WindowDisplay = 32,
     PinMemory = 33,
+    ReleaseBatch = 34,
 }
 
 /// Entry 26 (`archive_stats`): binary archive and Metal 4 / Metal 3 compiler summary.
@@ -481,6 +482,13 @@ pub struct WrapArgs {
 #[repr(C)]
 pub struct ReleaseArgs {
     pub handle: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct ReleaseBatchArgs {
+    pub handles: u64,
+    pub count: u64,
 }
 
 /// Set in `InitArgs::flags`: keep binary archives read-only.

@@ -389,10 +389,10 @@ static NTSTATUS make_buffer(void *p)
 static const char *const ct_names[CT_N] = { "init", "nop", "layer", "present", "wrap", "release", "pipeline", "submit", "wait", "texture", "sampler",
     "tex_region", "graphics", "depth", "view", "buffer_view", "buffer", "resident", "panel" };
 static _Atomic u64 ct_ns[CT_N], ct_calls[CT_N], ct_last;
-static void ct_note(int i, u64 ns)
+static void ct_note_n(int i, u64 ns, u64 count)
 {
     atomic_fetch_add(&ct_ns[i], ns);
-    atomic_fetch_add(&ct_calls[i], 1);
+    atomic_fetch_add(&ct_calls[i], count);
     u64 now = now_ns(), last = atomic_load(&ct_last);
     if (!last) { atomic_compare_exchange_strong(&ct_last, &last, now); return; }
     if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&ct_last, &last, now)) return;
@@ -435,6 +435,7 @@ static void ct_note(int i, u64 ns)
              atomic_exchange(&gap_late_ns, 0) / 1000000, atomic_exchange(&scratch_skips, 0), atomic_exchange(&scratch_saved, 0) / 1024);
     fprintf(stderr, "%s\n", line);
 }
+static void ct_note(int i, u64 ns) { ct_note_n(i, ns, 1); }
 // HAYT_METAL_COMMIT_LOG=1 (with HAYT_METAL_HITCH_MS): a line for each call of 5 ms or more but the wait for a
 // serial (its number, ms, when it ended in the commits' clock, its thread), to set beside the long commits.
 static int call_log_on(void)
@@ -450,6 +451,21 @@ static int call_log_on(void)
 CT(0, init) CT(1, nop) CT(2, make_layer) CT(3, present) CT(4, wrap) CT(5, release_handle) CT(6, make_pipeline) CT(7, submit) CT(8, wait_serial)
 CT(9, make_texture) CT(10, make_sampler) CT(11, texture_region) CT(12, make_graphics) CT(13, make_depth) CT(14, make_view) CT(15, make_buffer_view)
 CT(16, make_buffer) CT(17, resident) CT(18, panel)
+
+static NTSTATUS release_handle_batch_ct(void *p)
+{
+    int lg = call_log_on();
+    if (!ct_on() && !lg && !pace_on()) return release_handle_batch(p);
+    struct release_batch_args *a = p;
+    u64 n = a ? a->count : 0;
+    u64 t = now_ns();
+    NTSTATUS r = release_handle_batch(p);
+    u64 d = now_ns() - t;
+    if (ct_on() && n) ct_note_n(5, d, n);
+    if (pace_on()) pace_note(&pace_release, d);
+    if (lg && d >= 5000000ull) fprintf(stderr, "hayt_metal: call 34 %.2f %.2f %u\n", d / 1e6, tl_now() * 1e3, pthread_mach_thread_np(pthread_self()));
+    return r;
+}
 
 struct thread_qos_args {
     u64 qos_class;
@@ -857,6 +873,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     configure_ct,
     window_display,
     pin_memory,
+    release_handle_batch_ct,
 };
 
 static int32_t hayt_mast_metal_call(uint32_t code, void *args)
