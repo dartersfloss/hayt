@@ -1155,27 +1155,96 @@ class BenchReportTests(unittest.TestCase):
             with self.assertRaises(report_bench.ReportError):
                 report_bench.generate_report(rs_log, require_fg_off=True)
 
-            for fg_tok, expected_variant in (
-                ("redstone/ane-worker", "ANE Worker"),
-                ("redstone/3x/ane-worker", "3x, ANE Worker"),
+            for fg_tok, expected_variant, expected_v22_mode in (
+                ("redstone", "2x", "redstone/2x"),
+                ("redstone/2x", "2x", "redstone/2x"),
+                ("redstone/3x", "3x", "redstone/3x"),
+                ("redstone/4x", "4x", "redstone/4x"),
+                ("redstone/auto", "Auto", "redstone/auto"),
+                ("redstone/extrap", "6-DOF Extrap", "redstone/extrap"),
+                ("redstone/ane-worker", "2x, ANE Worker", "redstone/2x/ane-worker"),
+                ("redstone/3x/ane-worker", "3x, ANE Worker", "redstone/3x/ane-worker"),
+                ("redstone/auto/ane-worker", "Auto, ANE Worker", "redstone/auto/ane-worker"),
             ):
                 var_log = Path(td) / f"fg_{fg_tok.replace('/', '_')}.log"
-                var_log.write_text(
-                    "\n".join(
-                        [
-                            f"2026-12-28T06:00:00.000Z INFO hayt-run: console=series-s fg={fg_tok} out=1920x1080 up=fsr4/balanced rays=1 hdr=0 | host=apple10/16g/macos27/arm64-mast",
-                            _synthetic_summary(5, 22.0, 45.4, 40.0),
-                            _synthetic_summary(10, 24.0, 41.6, 38.0),
-                        ]
-                    )
-                    + "\n",
-                    encoding="utf-8",
-                )
+                lines = [
+                    f"2026-12-28T06:00:00.000Z INFO hayt-run: console=series-s fg={fg_tok} out=1920x1080 up=fsr4/balanced rays=1 hdr=0 | host=apple10/16g/macos27/arm64-mast",
+                    _synthetic_summary(5, 22.0, 45.4, 40.0),
+                    _synthetic_cpu(5, 48.0, 0),
+                    _synthetic_summary(10, 24.0, 41.6, 38.0),
+                    _synthetic_cpu(10, 44.0, 0),
+                ]
+                var_log.write_text("\n".join(lines) + "\n", encoding="utf-8")
                 var_res = report_bench.generate_report(var_log, chip_override="Apple M5", ram_gb_override=16)
                 self.assertEqual(var_res["frame_gen_mode"], "redstone")
                 self.assertIn(f"AMD Redstone FG ON ({expected_variant};", var_res["markdown"])
+                var_v22 = json.loads(var_res["mw_bench_v22"][len("MW_BENCH_V22 "):])
+                self.assertEqual(var_v22["fg"], 1)
+                self.assertEqual(var_v22["extended"]["fg_mode"], expected_v22_mode)
                 with self.assertRaises(report_bench.ReportError):
                     report_bench.generate_report(var_log, require_fg_off=True)
+
+            # Runtime log fallback for bare fg=redstone (auto multiplier and 6-DOF extrap override)
+            auto_hint_log = Path(td) / "fg_redstone_auto_hint.log"
+            auto_hint_log.write_text(
+                "\n".join(
+                    [
+                        "2026-12-28T06:00:00.000Z INFO hayt-run: console=series-x fg=redstone out=2560x1440 up=fsr4/balanced rays=1 hdr=0 | host=apple9/64g/macos27/arm64-mast",
+                        "hayt_metal: AMD Redstone frame generation enabled (multiplier=auto, pacing=even)",
+                        _synthetic_summary(5, 38.0, 26.3, 25.0),
+                        _synthetic_cpu(5, 30.0, 0),
+                        _synthetic_summary(10, 40.0, 25.0, 24.0),
+                        _synthetic_cpu(10, 28.0, 0),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            auto_hint_res = report_bench.generate_report(auto_hint_log, chip_override="Apple M4 Max", ram_gb_override=64)
+            self.assertIn("AMD Redstone FG ON (Auto;", auto_hint_res["markdown"])
+            auto_hint_v22 = json.loads(auto_hint_res["mw_bench_v22"][len("MW_BENCH_V22 "):])
+            self.assertEqual(auto_hint_v22["extended"]["fg_mode"], "redstone/auto")
+
+            extrap_hint_log = Path(td) / "fg_redstone_extrap_hint.log"
+            extrap_hint_log.write_text(
+                "\n".join(
+                    [
+                        "2026-12-28T06:00:00.000Z INFO hayt-run: console=series-x fg=redstone out=2560x1440 up=fsr4/balanced rays=1 hdr=0 | host=apple9/64g/macos27/arm64-mast",
+                        "hayt_metal: AMD Redstone frame generation enabled (multiplier=2x, pacing=even)",
+                        "hayt_metal: AMD Redstone 6-DOF extrapolation enabled (HAYT_FG_EXTRAPOLATE=1, 0-frame holdback)",
+                        _synthetic_summary(5, 38.0, 26.3, 25.0),
+                        _synthetic_cpu(5, 30.0, 0),
+                        _synthetic_summary(10, 40.0, 25.0, 24.0),
+                        _synthetic_cpu(10, 28.0, 0),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            extrap_hint_res = report_bench.generate_report(extrap_hint_log, chip_override="Apple M4 Max", ram_gb_override=64)
+            self.assertIn("AMD Redstone FG ON (6-DOF Extrap;", extrap_hint_res["markdown"])
+            extrap_hint_v22 = json.loads(extrap_hint_res["mw_bench_v22"][len("MW_BENCH_V22 "):])
+            self.assertEqual(extrap_hint_v22["extended"]["fg_mode"], "redstone/extrap")
+
+            # MetalFX FG emits extended.fg_mode == "metalfx"
+            mfx_fg_log = Path(td) / "fg_metalfx_v22.log"
+            mfx_fg_log.write_text(
+                "\n".join(
+                    [
+                        "2026-12-28T06:00:00.000Z INFO hayt-run: console=series-s fg=1 out=1920x1080 up=metalfx/balanced rays=1 hdr=0 | host=apple9/24g/macos27/arm64-mast",
+                        _synthetic_summary(5, 30.0, 33.3, 28.0),
+                        _synthetic_cpu(5, 40.0, 0),
+                        _synthetic_summary(10, 32.0, 31.2, 27.0),
+                        _synthetic_cpu(10, 38.0, 0),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            mfx_fg_res = report_bench.generate_report(mfx_fg_log, chip_override="Apple M4 Pro", ram_gb_override=24)
+            mfx_fg_v22 = json.loads(mfx_fg_res["mw_bench_v22"][len("MW_BENCH_V22 "):])
+            self.assertEqual(mfx_fg_v22["fg"], 1)
+            self.assertEqual(mfx_fg_v22["extended"]["fg_mode"], "metalfx")
 
             ok_log = Path(td) / "ok.log"
             ok_log.write_text(
@@ -1557,6 +1626,7 @@ class BenchReportTests(unittest.TestCase):
             hist_entry[0]["report"]["renderResolution"] = "1280x720"
             hist_entry[0]["report"]["worldDensityReduced"] = False
             hist_entry[0]["report"]["over100MsTotal"] = 2
+            hist_entry[0]["report"]["redstoneModeHint"] = "auto"
             hist_file.write_text(json.dumps(hist_entry), encoding="utf-8")
             pick_v22_buf = io.StringIO()
             with redirect_stdout(pick_v22_buf):
@@ -1571,12 +1641,15 @@ class BenchReportTests(unittest.TestCase):
             self.assertIn("1% low 25.0, p10", picked_v22["metrics_line"])
             self.assertIn("1280x720->1920x1080", picked_v22["visuals_line"])
             self.assertEqual(picked_v22["world_density"], "full")
+            self.assertIn("AMD Redstone FG ON (Auto, ANE Worker;", picked_v22["markdown"])
             self.assertIsNotNone(picked_v22["mw_bench_v22"])
             self.assertTrue(picked_v22["mw_bench_v22"].startswith("MW_BENCH_V22 "))
             v22_hist = json.loads(picked_v22["mw_bench_v22"][len("MW_BENCH_V22 "):])
             self.assertEqual(v22_hist["low1"], 25.0)
             self.assertEqual(v22_hist["res_in"], "1280x720")
             self.assertEqual(v22_hist["world_density"], "full")
+            self.assertEqual(v22_hist["fg"], 1)
+            self.assertEqual(v22_hist["extended"]["fg_mode"], "redstone/auto/ane-worker")
             self.assertEqual(v22_hist["extended"]["res_out"], "1920x1080")
             self.assertEqual(v22_hist["extended"]["frames_gt100ms"], 2)
 
@@ -1611,6 +1684,7 @@ class BenchReportTests(unittest.TestCase):
             for key in ("hardware", "fps_avg", "fps_median", "low1", "res_in", "rt", "duration_s", "fg", "world_density", "extended"):
                 self.assertIn(key, payload)
             self.assertEqual(payload["fg"], 0)
+            self.assertNotIn("fg_mode", payload["extended"])
             self.assertEqual(payload["rt"], "Full")
             self.assertEqual(payload["low1"], 25.0)
             self.assertEqual(payload["res_in"], "1280x720")
@@ -1638,6 +1712,7 @@ class BenchReportTests(unittest.TestCase):
             self.assertEqual(rep2["world_density"], "reduced")
             p2 = json.loads(rep2["mw_bench_v22"][len("MW_BENCH_V22 "):])
             self.assertEqual(p2["fg"], 1)
+            self.assertEqual(p2["extended"]["fg_mode"], "redstone/2x")
             self.assertEqual(p2["rt"], "Compute")
             self.assertEqual(p2["low1"], 20.0)
             self.assertEqual(p2["world_density"], "reduced")

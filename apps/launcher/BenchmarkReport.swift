@@ -352,22 +352,66 @@ struct BenchmarkReport: Codable, Equatable {
             return .metalfx
         }
 
-        static func redstoneVariantLabel(from raw: String?) -> String? {
+        static func resolveRedstoneTokens(from raw: String?, hint: String? = nil) -> (mode: String, ane: String?)? {
             guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                  raw.hasPrefix("redstone/") else {
+                  raw == "redstone" || raw.hasPrefix("redstone/") else {
                 return nil
             }
-            let parts = raw.split(separator: "/").dropFirst().compactMap { token -> String? in
-                switch token {
-                case "3x": return "3x"
-                case "4x": return "4x"
-                case "ane": return "ANE"
-                case "ane-force": return "ANE Force"
-                case "ane-worker": return "ANE Worker"
-                default: return nil
-                }
+            let tokens = raw.hasPrefix("redstone/")
+                ? raw.split(separator: "/").dropFirst().map(String.init)
+                : []
+            let precedence = ["extrap", "auto", "4x", "3x", "2x"]
+            let modeTok: String
+            if let found = precedence.first(where: { tokens.contains($0) }) {
+                modeTok = found
+            } else if let hintNorm = hint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                      precedence.contains(hintNorm) {
+                modeTok = hintNorm
+            } else {
+                modeTok = "2x"
             }
-            return parts.isEmpty ? nil : parts.joined(separator: ", ")
+            let aneTok = ["ane-worker", "ane-force", "ane"].first(where: { tokens.contains($0) })
+            return (modeTok, aneTok)
+        }
+
+        static func redstoneVariantLabel(from raw: String?, hint: String? = nil) -> String? {
+            guard let resolved = resolveRedstoneTokens(from: raw, hint: hint) else {
+                return nil
+            }
+            let modeLabel: String
+            switch resolved.mode {
+            case "2x": modeLabel = "2x"
+            case "3x": modeLabel = "3x"
+            case "4x": modeLabel = "4x"
+            case "auto": modeLabel = "Auto"
+            case "extrap": modeLabel = "6-DOF Extrap"
+            default: modeLabel = "2x"
+            }
+            var parts = [modeLabel]
+            switch resolved.ane {
+            case "ane": parts.append("ANE")
+            case "ane-force": parts.append("ANE Force")
+            case "ane-worker": parts.append("ANE Worker")
+            default: break
+            }
+            return parts.joined(separator: ", ")
+        }
+
+        func mwBenchV22Mode(manifestFG: String?, hint: String? = nil) -> String? {
+            switch self {
+            case .off:
+                return nil
+            case .metalfx:
+                return "metalfx"
+            case .redstone:
+                guard let resolved = Self.resolveRedstoneTokens(from: manifestFG ?? "redstone", hint: hint) else {
+                    return "redstone/2x"
+                }
+                if let ane = resolved.ane {
+                    return "redstone/\(resolved.mode)/\(ane)"
+                }
+                return "redstone/\(resolved.mode)"
+            }
         }
     }
 
@@ -447,6 +491,7 @@ struct BenchmarkReport: Codable, Equatable {
     var renderResolution: String? = nil
     var reducedRTSwitches: Bool = false
     var worldDensityReduced: Bool? = nil
+    var redstoneModeHint: String? = nil
 
     var isWorldDensityReduced: Bool { worldDensityReduced == true }
 
@@ -473,6 +518,10 @@ struct BenchmarkReport: Codable, Equatable {
             if tokens.contains(where: { ["hayt_fg_extrapolate=1", "hayt_fg_extrapolate=on", "hayt_fg_extrapolate=true"].contains($0.lowercased()) }) {
                 appendUnique("fg-extrap")
             }
+        }
+        if let resolved = FrameGenMode.resolveRedstoneTokens(from: manifest?.fg, hint: redstoneModeHint) {
+            if resolved.mode == "auto" { appendUnique("fg-auto") }
+            if resolved.mode == "extrap" { appendUnique("fg-extrap") }
         }
         for tag in launchedExperiments {
             if tag.hasPrefix("mesh-pull ") && meshPull != nil { continue }
@@ -651,6 +700,10 @@ struct BenchmarkReport: Codable, Equatable {
     )
     private static let redstoneResRegex = try! NSRegularExpression(
         pattern: #"AMD Redstone(?:\s+active\s*\((?:m3,\s*)?|\s+)(\d+x\d+)\s*->\s*(\d+x\d+)"#
+    )
+    private static let redstoneMultRegex = try! NSRegularExpression(
+        pattern: #"multiplier=(2x|3x|4x|auto)\b"#,
+        options: [.caseInsensitive]
     )
     private static let mfxCtxRenderRegex = try! NSRegularExpression(
         pattern: #"MetalFX upscaler context created .*?max_render=\[(\d+),\s*(\d+)\]"#
@@ -897,6 +950,7 @@ struct BenchmarkReport: Codable, Equatable {
         var fallbackRenderResolution: String?
         var reducedRTSwitches = false
         var worldDensityReduced = false
+        var redstoneModeHint: String?
 
         func parseBoolFlag(_ raw: String?) -> Bool? {
             guard let v = raw?.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")).lowercased() else {
@@ -923,14 +977,27 @@ struct BenchmarkReport: Codable, Equatable {
             let isFsr4Res = renderResolution == nil && line.contains("first FSR 4 frame encoded")
             let isMfxScalerRes = renderResolution == nil && line.contains("MetalFX") && line.contains("scaler")
             let isRedstoneRes = renderResolution == nil && line.contains("AMD Redstone") && line.contains("->")
+            let isRedstoneExtrap = redstoneModeHint != "extrap" && line.contains("AMD Redstone 6-DOF extrapolation enabled")
+            let isRedstoneMult = redstoneModeHint != "extrap" && line.contains("AMD Redstone frame generation enabled")
             let isMfxCtxRes = renderResolution == nil && fallbackRenderResolution == nil && line.contains("MetalFX upscaler context created")
             let isRenderScaleRes = renderResolution == nil && fallbackRenderResolution == nil && line.contains("render scale")
             let isAlphaLight = !reducedRTSwitches && line.contains("HAYT_ALPHA_LIGHT: the ray-traced alpha light volume is")
             let isRaySkip = !reducedRTSwitches && line.contains("HAYT_RAY_SKIP")
             let isPopulation = !worldDensityReduced && line.contains("population ")
             let isDrawScale = !worldDensityReduced && line.contains("draw distance: the world detail scale set to")
-            if !(isManifest || isMetalCache || isIR || isSummary || isCPU || isRectVertex || isPull || isBoundsGfx || isNoFence || isRtLane || isFsr4Res || isMfxScalerRes || isRedstoneRes || isMfxCtxRes || isRenderScaleRes || isAlphaLight || isRaySkip || isPopulation || isDrawScale) {
+            if !(isManifest || isMetalCache || isIR || isSummary || isCPU || isRectVertex || isPull || isBoundsGfx || isNoFence || isRtLane || isFsr4Res || isMfxScalerRes || isRedstoneRes || isRedstoneExtrap || isRedstoneMult || isMfxCtxRes || isRenderScaleRes || isAlphaLight || isRaySkip || isPopulation || isDrawScale) {
                 continue
+            }
+
+            if isRedstoneExtrap {
+                redstoneModeHint = "extrap"
+            } else if isRedstoneMult {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let m = redstoneMultRegex.firstMatch(in: line, range: range),
+                   m.numberOfRanges >= 2,
+                   let r = Range(m.range(at: 1), in: line) {
+                    redstoneModeHint = String(line[r]).lowercased()
+                }
             }
 
             if isAlphaLight || isRaySkip {
@@ -1253,6 +1320,7 @@ struct BenchmarkReport: Codable, Equatable {
             renderResolution: renderResolution ?? fallbackRenderResolution,
             reducedRTSwitches: reducedRTSwitches && (manifest?.rays == "1" || manifest?.rays == "compute"),
             worldDensityReduced: worldDensityReduced ? true : nil,
+            redstoneModeHint: redstoneModeHint,
             totalGameplayWindows: gameplay.count,
             trimmedWarmupWindows: trimCount,
             measuredWindows: measured.count,
@@ -1397,6 +1465,9 @@ struct BenchmarkReport: Codable, Equatable {
         if !resOut.isEmpty {
             extFields.append("\"res_out\":\(Self.jsonString(resOut))")
         }
+        if let fgDetail = frameGenMode.mwBenchV22Mode(manifestFG: manifest?.fg, hint: redstoneModeHint) {
+            extFields.append("\"fg_mode\":\(Self.jsonString(fgDetail))")
+        }
         let power = telemetry.powerSource.lowercased().contains("battery") ? "battery" : "ac"
         extFields.append("\"power\":\(Self.jsonString(power))")
         extFields.append(String(format: "\"p10\":%.1f", fpsP10))
@@ -1469,7 +1540,7 @@ struct BenchmarkReport: Codable, Equatable {
 
     var frameGenDescription: String {
         if frameGenMode == .redstone,
-           let variant = FrameGenMode.redstoneVariantLabel(from: manifest?.fg) {
+           let variant = FrameGenMode.redstoneVariantLabel(from: manifest?.fg, hint: redstoneModeHint) {
             return "AMD Redstone FG ON (\(variant); rendered-only native FPS reported; includes FG GPU cost)"
         }
         return frameGenMode.description

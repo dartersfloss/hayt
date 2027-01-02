@@ -119,15 +119,24 @@ struct BenchmarkReportTests {
         let rsItems = URLComponents(url: rsReport.submitURL(overrideBase: nil)!, resolvingAgainstBaseURL: false)?.queryItems ?? []
         precondition(rsItems.first(where: { $0.name == "fg_mode" })?.value == "FG ON during run, reporting rendered-only native FPS (includes FG GPU cost)")
 
-        // 2c. Suffixed Redstone manifests (ANE worker / 3x multiplier) must still detect .redstone and include variant label
-        for (fgToken, expectedVariant) in [
-            ("redstone/ane-worker", "ANE Worker"),
-            ("redstone/3x/ane-worker", "3x, ANE Worker"),
+        // 2c. Redstone variant matrix (2x default, 3x, 4x, auto, extrap, ANE worker) + MW_BENCH_V22 extended.fg_mode
+        for (fgToken, expectedVariant, expectedV22Mode) in [
+            ("redstone", "2x", "redstone/2x"),
+            ("redstone/2x", "2x", "redstone/2x"),
+            ("redstone/3x", "3x", "redstone/3x"),
+            ("redstone/4x", "4x", "redstone/4x"),
+            ("redstone/auto", "Auto", "redstone/auto"),
+            ("redstone/extrap", "6-DOF Extrap", "redstone/extrap"),
+            ("redstone/ane-worker", "2x, ANE Worker", "redstone/2x/ane-worker"),
+            ("redstone/3x/ane-worker", "3x, ANE Worker", "redstone/3x/ane-worker"),
+            ("redstone/auto/ane-worker", "Auto, ANE Worker", "redstone/auto/ane-worker"),
         ] {
             let varLog = """
-            hayt-run: profile=default intent=11112222 effective=33334444 | console=series-s out=1920x1080 up=fsr4/balanced rays=1 fg=\(fgToken) hdr=0 | host=apple10/16g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0
+            hayt-run: profile=default intent=11112222 effective=33334444 | console=series-s out=1920x1080 up=fsr4/balanced rays=1 fg=\(fgToken) hdr=0 | host=apple10/16g/macos27/arm64-mast | overrides=1 fallbacks=0 warnings=0
             \(summaryLine(sec: 10, fps: 22.0, frameMs: 45.4, gpuMs: 40.0))
+            \(cpuLine(sec: 10, p99Ms: 48.0, over100Ms: 0))
             \(summaryLine(sec: 15, fps: 24.0, frameMs: 41.6, gpuMs: 38.0))
+            \(cpuLine(sec: 15, p99Ms: 44.0, over100Ms: 0))
             """
             let varResult = BenchmarkReport.parse(
                 logText: varLog,
@@ -141,7 +150,60 @@ struct BenchmarkReportTests {
             }
             precondition(varReport.frameGenMode == .redstone, "expected .redstone for \(fgToken), got \(varReport.frameGenMode)")
             precondition(varReport.markdown.contains("AMD Redstone FG ON (\(expectedVariant);"), "missing variant '\(expectedVariant)' in: \(varReport.markdown)")
+            let varV22 = try! JSONSerialization.jsonObject(
+                with: Data(varReport.mwBenchV22Line!.dropFirst("MW_BENCH_V22 ".count).utf8)
+            ) as! [String: Any]
+            precondition((varV22["fg"] as? Int) == 1)
+            precondition(((varV22["extended"] as? [String: Any])?["fg_mode"] as? String) == expectedV22Mode, "expected extended.fg_mode=\(expectedV22Mode) for \(fgToken)")
+            if fgToken.contains("/auto") {
+                precondition(varReport.activeExperimentTags.contains("fg-auto"), "missing fg-auto tag for \(fgToken)")
+                precondition(!varReport.isEligibleBaseline, "fg-auto run must not be eligible baseline")
+            }
+            if fgToken.contains("/extrap") {
+                precondition(varReport.activeExperimentTags.contains("fg-extrap"), "missing fg-extrap tag for \(fgToken)")
+                precondition(!varReport.isEligibleBaseline, "fg-extrap run must not be eligible baseline")
+            }
         }
+
+        // 2d. Runtime log fallback for bare fg=redstone (multiplier=auto and 6-DOF extrap override)
+        let autoHintLog = """
+        hayt-run: profile=default intent=11112222 effective=33334444 | console=series-x out=2560x1440 up=fsr4/balanced rays=1 fg=redstone hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=1 fallbacks=0 warnings=0
+        hayt_metal: AMD Redstone frame generation enabled (multiplier=auto, pacing=even)
+        \(summaryLine(sec: 10, fps: 38.0, frameMs: 26.3, gpuMs: 25.0))
+        \(cpuLine(sec: 10, p99Ms: 30.0, over100Ms: 0))
+        \(summaryLine(sec: 15, fps: 40.0, frameMs: 25.0, gpuMs: 24.0))
+        \(cpuLine(sec: 15, p99Ms: 28.0, over100Ms: 0))
+        """
+        guard case .ready(let autoHintReport) = BenchmarkReport.parse(
+            logText: autoHintLog, telemetry: sampleTelemetry(), hardware: sampleHardware(), build: sampleBuild(), benchmarkModeLaunch: false
+        ) else { fatalError("expected .ready for autoHintLog") }
+        precondition(autoHintReport.redstoneModeHint == "auto")
+        precondition(autoHintReport.markdown.contains("AMD Redstone FG ON (Auto;"))
+        precondition(autoHintReport.activeExperimentTags.contains("fg-auto"))
+        let autoHintV22 = try! JSONSerialization.jsonObject(
+            with: Data(autoHintReport.mwBenchV22Line!.dropFirst("MW_BENCH_V22 ".count).utf8)
+        ) as! [String: Any]
+        precondition(((autoHintV22["extended"] as? [String: Any])?["fg_mode"] as? String) == "redstone/auto")
+
+        let extrapHintLog = """
+        hayt-run: profile=default intent=11112222 effective=33334444 | console=series-x out=2560x1440 up=fsr4/balanced rays=1 fg=redstone hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=1 fallbacks=0 warnings=0
+        hayt_metal: AMD Redstone frame generation enabled (multiplier=2x, pacing=even)
+        hayt_metal: AMD Redstone 6-DOF extrapolation enabled (HAYT_FG_EXTRAPOLATE=1, 0-frame holdback)
+        \(summaryLine(sec: 10, fps: 38.0, frameMs: 26.3, gpuMs: 25.0))
+        \(cpuLine(sec: 10, p99Ms: 30.0, over100Ms: 0))
+        \(summaryLine(sec: 15, fps: 40.0, frameMs: 25.0, gpuMs: 24.0))
+        \(cpuLine(sec: 15, p99Ms: 28.0, over100Ms: 0))
+        """
+        guard case .ready(let extrapHintReport) = BenchmarkReport.parse(
+            logText: extrapHintLog, telemetry: sampleTelemetry(), hardware: sampleHardware(), build: sampleBuild(), benchmarkModeLaunch: false
+        ) else { fatalError("expected .ready for extrapHintLog") }
+        precondition(extrapHintReport.redstoneModeHint == "extrap")
+        precondition(extrapHintReport.markdown.contains("AMD Redstone FG ON (6-DOF Extrap;"))
+        precondition(extrapHintReport.activeExperimentTags.contains("fg-extrap"))
+        let extrapHintV22 = try! JSONSerialization.jsonObject(
+            with: Data(extrapHintReport.mwBenchV22Line!.dropFirst("MW_BENCH_V22 ".count).utf8)
+        ) as! [String: Any]
+        precondition(((extrapHintV22["extended"] as? [String: Any])?["fg_mode"] as? String) == "redstone/extrap")
 
         // 3. Insufficient data when only menu/loading windows are present
         let menuLog = """
@@ -947,8 +1009,26 @@ struct BenchmarkReportTests {
             precondition(v22Obj[k] != nil, "MW_BENCH_V22 missing key \(k)")
         }
         precondition((v22Obj["fg"] as? Int) == 0)
+        precondition((v22Obj["extended"] as? [String: Any])?["fg_mode"] == nil, "FG off must omit extended.fg_mode")
         precondition((v22Obj["world_density"] as? String) == "full")
         precondition((v22Obj["low1"] as? Double).map { approx($0, 31.7, tol: 0.1) } == true)
+
+        // MetalFX FG emits extended.fg_mode == "metalfx"
+        let mfxFgLog = """
+        hayt-run: profile=default intent=a1 effective=b2 | console=series-s out=1920x1080 up=metalfx/balanced rays=1 fg=1 hdr=0 | host=apple9/24g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0
+        \(summaryLine(sec: 10, fps: 30.0, frameMs: 33.3, gpuMs: 28.0))
+        \(cpuLine(sec: 10, p99Ms: 40.0, over100Ms: 0))
+        \(summaryLine(sec: 15, fps: 32.0, frameMs: 31.2, gpuMs: 27.0))
+        \(cpuLine(sec: 15, p99Ms: 38.0, over100Ms: 0))
+        """
+        guard case .ready(let mfxFgRep) = BenchmarkReport.parse(
+            logText: mfxFgLog, telemetry: sampleTelemetry(), hardware: sampleHardware(), build: sampleBuild(), benchmarkModeLaunch: false
+        ) else { fatalError("expected ready mfxFg report") }
+        let mfxFgV22Obj = try! JSONSerialization.jsonObject(
+            with: Data(mfxFgRep.mwBenchV22Line!.dropFirst("MW_BENCH_V22 ".count).utf8)
+        ) as! [String: Any]
+        precondition((mfxFgV22Obj["fg"] as? Int) == 1)
+        precondition(((mfxFgV22Obj["extended"] as? [String: Any])?["fg_mode"] as? String) == "metalfx")
 
         var mfxLines: [String] = [
             "2026-12-28T06:00:00.000Z INFO hayt-run: profile=default intent=a1 effective=b2 | console=series-s out=1920x1080 up=metalfx/balanced rays=1 fg=0 hdr=0 | host=apple9/24g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
@@ -988,13 +1068,15 @@ struct BenchmarkReportTests {
         precondition((mfxV22Obj["low1"] as? Double).map { approx($0, 25.0, tol: 0.1) } == true)
         precondition(((mfxV22Obj["extended"] as? [String: Any])?["power"] as? String) == "battery")
 
-        // Backwards-compatible decode without worldDensityReduced field
+        // Backwards-compatible decode without worldDensityReduced or redstoneModeHint fields
         let enc = try! JSONEncoder().encode(report)
         var rawDict = try! JSONSerialization.jsonObject(with: enc) as! [String: Any]
         rawDict.removeValue(forKey: "worldDensityReduced")
+        rawDict.removeValue(forKey: "redstoneModeHint")
         let legacyData = try! JSONSerialization.data(withJSONObject: rawDict)
         let decodedLegacy = try! JSONDecoder().decode(BenchmarkReport.self, from: legacyData)
         precondition(!decodedLegacy.isWorldDensityReduced)
+        precondition(decodedLegacy.redstoneModeHint == nil)
 
         print("BenchmarkReport tests passed")
     }

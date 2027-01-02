@@ -41,6 +41,7 @@ MFX_SCALER_RES_RE = re.compile(
 REDSTONE_RES_RE = re.compile(
     r"AMD Redstone(?:\s+active\s*\((?:m3,\s*)?|\s+)(\d+x\d+)\s*->\s*(\d+x\d+)"
 )
+REDSTONE_MULT_RE = re.compile(r"multiplier=(2x|3x|4x|auto)\b", re.IGNORECASE)
 MFX_CTX_RENDER_RE = re.compile(
     r"MetalFX upscaler context created .*?max_render=\[(\d+),\s*(\d+)\]"
 )
@@ -312,6 +313,7 @@ def format_mw_bench_v22(
     peak_ram_gb: float | None,
     swap_delta_mib: int | float | None,
     gpu_errors: int,
+    fg_detail: str | None = None,
 ) -> str | None:
     """Build the frozen 9-field MW_BENCH_V22 single-line JSON contract."""
     if fps_low1 is None:
@@ -327,6 +329,8 @@ def format_mw_bench_v22(
     extended: dict[str, Any] = {}
     if res_out:
         extended["res_out"] = res_out
+    if fg_mode != "off" and fg_detail:
+        extended["fg_mode"] = fg_detail
     extended["power"] = "battery" if "battery" in (hw.power_source or "").lower() else "ac"
     extended["p10"] = round(float(fps_p10), 1)
     if over_100 is not None:
@@ -352,14 +356,15 @@ def format_mw_bench_v22(
     return "MW_BENCH_V22 " + json.dumps(payload, separators=(",", ":"))
 
 
-def scan_log_extras(log_path: Path) -> tuple[str | None, bool, bool]:
-    """Extract (render_resolution, reduced_rt_switches, world_density_reduced) from a Hayt log file."""
+def scan_log_extras(log_path: Path) -> tuple[str | None, bool, bool, str | None]:
+    """Extract (render_resolution, reduced_rt_switches, world_density_reduced, redstone_mode_hint) from a Hayt log file."""
     runtime_res: str | None = None
     fallback_res: str | None = None
     reduced_rt = False
     world_density_reduced = False
+    redstone_mode_hint: str | None = None
     if not log_path.is_file():
-        return None, reduced_rt, world_density_reduced
+        return None, reduced_rt, world_density_reduced, redstone_mode_hint
     with log_path.open("r", encoding="utf-8", errors="replace") as f:
         for raw in f:
             line = score_log.ANSI_RE.sub("", raw)
@@ -385,6 +390,13 @@ def scan_log_extras(log_path: Path) -> tuple[str | None, bool, bool]:
                         m = RENDER_SCALE_RES_RE.search(line)
                         if m:
                             fallback_res = m.group(1)
+            if redstone_mode_hint != "extrap":
+                if "AMD Redstone 6-DOF extrapolation enabled" in line:
+                    redstone_mode_hint = "extrap"
+                elif "AMD Redstone frame generation enabled" in line:
+                    m = REDSTONE_MULT_RE.search(line)
+                    if m:
+                        redstone_mode_hint = m.group(1).lower()
             if not reduced_rt and (
                 "HAYT_ALPHA_LIGHT: the ray-traced alpha light volume is" in line
                 or "HAYT_RAY_SKIP" in line
@@ -407,9 +419,7 @@ def scan_log_extras(log_path: Path) -> tuple[str | None, bool, bool]:
                                 world_density_reduced = True
                         except ValueError:
                             pass
-            if runtime_res is not None and reduced_rt and world_density_reduced:
-                break
-    return (runtime_res or fallback_res), reduced_rt, world_density_reduced
+    return (runtime_res or fallback_res), reduced_rt, world_density_reduced, redstone_mode_hint
 
 
 def _standalone_cache_info(
@@ -513,19 +523,65 @@ def frame_gen_mode(manifest: dict[str, str]) -> str:
     return "metalfx"
 
 
-def _redstone_variant_label(raw_fg: str) -> str:
+def _resolve_redstone_tokens(
+    raw_fg: str, hint: str | None = None
+) -> tuple[str, str | None] | None:
     raw = (raw_fg or "").strip().lower()
-    if not raw.startswith("redstone/"):
+    if raw != "redstone" and not raw.startswith("redstone/"):
+        return None
+    tokens = raw.split("/")[1:] if raw.startswith("redstone/") else []
+    precedence = ("extrap", "auto", "4x", "3x", "2x")
+    mode_tok: str | None = None
+    for cand in precedence:
+        if cand in tokens:
+            mode_tok = cand
+            break
+    if mode_tok is None:
+        hint_norm = (hint or "").strip().lower()
+        mode_tok = hint_norm if hint_norm in precedence else "2x"
+    ane_tok: str | None = None
+    for cand in ("ane-worker", "ane-force", "ane"):
+        if cand in tokens:
+            ane_tok = cand
+            break
+    return mode_tok, ane_tok
+
+
+def _redstone_variant_label(raw_fg: str, hint: str | None = None) -> str:
+    resolved = _resolve_redstone_tokens(raw_fg, hint)
+    if resolved is None:
         return ""
-    mapping = {
+    mode_tok, ane_tok = resolved
+    mode_map = {
+        "2x": "2x",
         "3x": "3x",
         "4x": "4x",
+        "auto": "Auto",
+        "extrap": "6-DOF Extrap",
+    }
+    ane_map = {
         "ane": "ANE",
         "ane-force": "ANE Force",
         "ane-worker": "ANE Worker",
     }
-    parts = [mapping[tok] for tok in raw.split("/")[1:] if tok in mapping]
+    parts = [mode_map[mode_tok]]
+    if ane_tok and ane_tok in ane_map:
+        parts.append(ane_map[ane_tok])
     return ", ".join(parts)
+
+
+def _mw_v22_fg_mode(fg_mode: str, raw_fg: str = "", hint: str | None = None) -> str | None:
+    if fg_mode == "off":
+        return None
+    if fg_mode == "metalfx":
+        return "metalfx"
+    if fg_mode == "redstone":
+        resolved = _resolve_redstone_tokens(raw_fg or "redstone", hint)
+        if resolved is None:
+            return "redstone/2x"
+        mode_tok, ane_tok = resolved
+        return f"redstone/{mode_tok}/{ane_tok}" if ane_tok else f"redstone/{mode_tok}"
+    return None
 
 
 def _fg_dropdown(fg_mode: str) -> str:
@@ -534,11 +590,11 @@ def _fg_dropdown(fg_mode: str) -> str:
     return "FG ON during run, reporting rendered-only native FPS (includes FG GPU cost)"
 
 
-def _fg_description(fg_mode: str, raw_fg: str = "") -> str:
+def _fg_description(fg_mode: str, raw_fg: str = "", hint: str | None = None) -> str:
     if fg_mode == "metalfx":
         return "MetalFX FG ON (rendered-only native FPS reported; includes FG GPU cost)"
     if fg_mode == "redstone":
-        variant = _redstone_variant_label(raw_fg)
+        variant = _redstone_variant_label(raw_fg, hint)
         if variant:
             return f"AMD Redstone FG ON ({variant}; rendered-only native FPS reported; includes FG GPU cost)"
         return "AMD Redstone FG ON (rendered-only native FPS reported; includes FG GPU cost)"
@@ -761,7 +817,7 @@ def generate_report(
     stab_parts.append(hw.power_source)
     stability_line = ", ".join(stab_parts)
 
-    render_res, raw_reduced_rt, world_density_reduced = scan_log_extras(log_path)
+    render_res, raw_reduced_rt, world_density_reduced, redstone_mode_hint = scan_log_extras(log_path)
     reduced_rt = raw_reduced_rt and manifest.get("rays") in ("1", "compute")
     out_res = manifest.get("out") or ""
 
@@ -779,6 +835,7 @@ def generate_report(
         vis_parts.append(f"hdr={manifest['hdr']}")
     visuals_line = ", ".join(vis_parts)
 
+    fg_detail = _mw_v22_fg_mode(fg_mode, manifest.get("fg") or "", redstone_mode_hint)
     mw_bench_v22 = format_mw_bench_v22(
         hw=hw,
         fps_mean=fps_mean,
@@ -796,6 +853,7 @@ def generate_report(
         peak_ram_gb=peak_ram_gb,
         swap_delta_mib=swap_delta_mib,
         gpu_errors=gpu_errors,
+        fg_detail=fg_detail,
     )
 
     cache_state = "WARM" if cache_info.get("warm") else "COLD"
@@ -828,7 +886,7 @@ def generate_report(
         md_lines.append(f"- **Scene:** {scene}")
     if visuals_line:
         md_lines.append(f"- **Visuals:** {visuals_line}")
-    md_lines.append(f"- **Frame Generation:** {_fg_description(fg_mode, manifest.get('fg') or '')}")
+    md_lines.append(f"- **Frame Generation:** {_fg_description(fg_mode, manifest.get('fg') or '', redstone_mode_hint)}")
     md_lines.append(f"- **Cache Status:** {cache_state}{cache_detail}")
     md_lines.append("")
     if scripted:
@@ -1051,6 +1109,9 @@ def _history_entry_to_report_data(entry: dict[str, Any], submit_base: str | None
 
     fg_raw = str(rep.get("frameGenMode") or frame_gen_mode(manifest))
     fg_mode = fg_raw if fg_raw in ("off", "metalfx", "redstone") else frame_gen_mode(manifest)
+    redstone_mode_hint = rep.get("redstoneModeHint")
+    if not isinstance(redstone_mode_hint, str):
+        redstone_mode_hint = None
 
     over_suffix = f", {over_100} frames >100 ms" if over_100 is not None else ""
     low1_segment = f"1% low {fps_low1:.1f}, " if fps_low1 is not None else ""
@@ -1089,6 +1150,7 @@ def _history_entry_to_report_data(entry: dict[str, Any], submit_base: str | None
         vis_parts.append(f"hdr={manifest['hdr']}")
     visuals_line = ", ".join(vis_parts)
 
+    fg_detail = _mw_v22_fg_mode(fg_mode, manifest.get("fg") or "", redstone_mode_hint)
     mw_bench_v22 = format_mw_bench_v22(
         hw=hw,
         fps_mean=fps_mean,
@@ -1106,6 +1168,7 @@ def _history_entry_to_report_data(entry: dict[str, Any], submit_base: str | None
         peak_ram_gb=(peak_bytes / 1_073_741_824.0) if peak_bytes > 0 else None,
         swap_delta_mib=swap_delta_mib if sample_count > 0 else None,
         gpu_errors=gpu_errors,
+        fg_detail=fg_detail,
     )
 
     cache_state = "WARM" if warm_cache else "COLD"
@@ -1133,7 +1196,7 @@ def _history_entry_to_report_data(entry: dict[str, Any], submit_base: str | None
         md_lines.append(f"- **Profile:** `{manifest['profile']}` ({_profile_dropdown(manifest)})")
     if visuals_line:
         md_lines.append(f"- **Visuals:** {visuals_line}")
-    md_lines.append(f"- **Frame Generation:** {_fg_description(fg_mode, manifest.get('fg') or '')}")
+    md_lines.append(f"- **Frame Generation:** {_fg_description(fg_mode, manifest.get('fg') or '', redstone_mode_hint)}")
     md_lines.append(f"- **Cache Status:** {cache_state}{cache_detail}")
     md_lines.append("")
     md_lines.append(
