@@ -207,6 +207,56 @@ int main(void)
     bt_pcm_push(&ring, bulk, BT_MAX_BACKLOG_SAMPLES + 10, true, 5.0, &overflows);
     assert(overflows == 1 && ring.count == BT_MAX_BACKLOG_SAMPLES + 10 - BT_OPUS_FRAME_SAMPLES);
 
+    // 9. F10 two-tone cue drained via bt_cue_pull_budget completes cleanly with zero overflows/underruns.
+    assert(bt_cue_pull_budget(0) == BT_OPUS_FRAME_SAMPLES);
+    assert(bt_cue_pull_budget(BT_OPUS_PACKET_SAMPLES * 2u - 100u) == 100u);
+    assert(bt_cue_pull_budget(BT_OPUS_PACKET_SAMPLES * 2u) == 0u);
+    SpeakerQueue q_cue = {0};
+    configure_speaker(&q_cue, 1, 5, 2);
+    assert(speaker_test(&q_cue, 1, 0.0));
+    bt_pcm_reset(&ring);
+    underruns = 0;
+    overflows = 0;
+    double ct = 0.0, c_drain = 0.0, c_send = 0.0;
+    bool c_stream = false;
+    unsigned c_lead = 0;
+    while (ct <= 1.2) {
+        if (ct >= c_drain) {
+            float drain[1024];
+            bool act = false;
+            bool was_cue = (q_cue.cue_left != 0);
+            unsigned want = was_cue ? bt_cue_pull_budget(ring.count) : 1024u;
+            unsigned got = want ? speaker_pull_mono(&q_cue, drain, want, ct, &act) : 0u;
+            bool cue_act = was_cue || (q_cue.cue_left != 0);
+            if (got > 0 && (act || cue_act || ring.count > 0)) {
+                bt_pcm_push(&ring, drain, got, act || cue_act, ct, &overflows);
+            }
+            c_drain += 0.010;
+        }
+        if (ct >= c_send) {
+            bool cue_act = (q_cue.cue_left != 0);
+            if (!c_stream) {
+                if (bt_pcm_ready_to_start(&ring, cue_act, ct)) {
+                    c_stream = true;
+                    c_lead = BT_LEAD_SILENCE_PKTS;
+                    c_send = ct;
+                } else {
+                    ct += 0.0005;
+                    continue;
+                }
+            }
+            if (c_lead > 0) {
+                c_lead--;
+            } else if (bt_pcm_ready_to_pop(&ring, true, cue_act, ct)) {
+                bt_pcm_pop(&ring, popped, ring.count < BT_OPUS_PACKET_SAMPLES && cue_act, &underruns);
+            }
+            c_send += 0.020;
+        }
+        ct += 0.0005;
+    }
+    assert(q_cue.cue_left == 0 && q_cue.stats.completed == 1 && q_cue.stats.expired == 0);
+    assert(underruns == 0 && overflows == 0);
+
     puts("test-dualsense-bt-speaker: ALL PASS");
     return 0;
 }

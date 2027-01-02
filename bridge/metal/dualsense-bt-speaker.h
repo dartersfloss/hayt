@@ -259,6 +259,14 @@ static inline void bt_pcm_push(BtPcmRing *r, const float *samples, unsigned n, b
     }
 }
 
+static inline unsigned bt_cue_pull_budget(unsigned ring_count)
+{
+    const unsigned target = BT_OPUS_PACKET_SAMPLES * 2u; // 1920 samples (40 ms headroom)
+    if (ring_count >= target) return 0u;
+    unsigned room = target - ring_count;
+    return room > BT_OPUS_FRAME_SAMPLES ? BT_OPUS_FRAME_SAMPLES : room;
+}
+
 static inline bool bt_pcm_ready_to_start(const BtPcmRing *r, bool has_cue, double now)
 {
     if (r->count >= BT_OPUS_FRAME_SAMPLES) return true; // 10 ms; 40 ms lead-in fills jitter ring to ~50 ms
@@ -579,8 +587,10 @@ static void bt_stream_tick(void)
     bool cue_active = false;
     os_unfair_lock_lock(&stream_lock);
     configure_speaker(&speaker, bt_active_connection, bt_active_level, bt_active_scanner);
-    unsigned drained = speaker_pull_mono(&speaker, drain_buf, 1024u, now, &drain_active);
-    cue_active = (speaker.cue_left != 0);
+    bool was_cue = (speaker.cue_left != 0);
+    unsigned want = was_cue ? bt_cue_pull_budget(bt_pcm.count) : 1024u;
+    unsigned drained = want ? speaker_pull_mono(&speaker, drain_buf, want, now, &drain_active) : 0u;
+    cue_active = was_cue || (speaker.cue_left != 0);
     os_unfair_lock_unlock(&stream_lock);
 
     if (drained > 0 && (drain_active || cue_active || bt_pcm.count > 0)) {
