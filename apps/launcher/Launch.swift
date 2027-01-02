@@ -1143,10 +1143,11 @@ enum OptionalFeatureCatalog {
         settingUp: Bool,
         hasExe: Bool,
         anyCustomized: Bool,
+        hasPostRunFeedback: Bool = false,
         dismissedSignature: String
     ) -> Bool {
         guard !entries.isEmpty, !needsSetup, !running, !settingUp, hasExe else { return false }
-        return anyCustomized || dismissedSignature != spotlightSignature(for: entries)
+        return anyCustomized || hasPostRunFeedback || dismissedSignature != spotlightSignature(for: entries)
     }
 }
 
@@ -2214,6 +2215,21 @@ struct Settings: Codable {
     mutating func resetOptionalFeatures(in entries: [ResolvedOptionalFeature]) {
         for entry in entries {
             setOptionalFeature(entry.spec, value: nil)
+        }
+    }
+
+    /// Human-readable labels of currently active Tier 2 optional features for post-run feedback
+    /// (e.g. `"Pro graphics preset"`, `"RT directional shadows: High (2)"`). Never mixed into
+    /// `activeExperimentTags` or `[Experiment Test]` reporting.
+    func activeOptionalFeatureLabels(from entries: [ResolvedOptionalFeature]) -> [String] {
+        entries.compactMap { entry in
+            guard isOptionalFeatureCustomized(entry.spec),
+                  let raw = optionalFeatureValue(entry.spec) else { return nil }
+            if entry.option.resolvedControlStyle == .toggle {
+                return entry.spec.title
+            }
+            let choiceLabel = entry.option.choices.first(where: { $0.0 == raw })?.1 ?? raw
+            return "\(entry.spec.title): \(choiceLabel)"
         }
     }
 

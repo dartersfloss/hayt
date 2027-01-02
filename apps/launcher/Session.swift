@@ -359,6 +359,9 @@ final class Session: ObservableObject {
     @Published var acknowledgedShaderHashes: [String] = []
     @Published var experimentCardDismissed = false
     @Published var dismissedOptionalFeaturesSignature = ""
+    @Published var lastRunOptionalFeatures: [String] = []
+    @Published var optionalFeatureFeedbackDismissed = false
+    @Published var optionalFeatureFeedbackReported = false
     @Published var preparedAllPipelinesFingerprints: [String] = []
     @Published var preparePipelinesHintDismissed = false
     @Published var prewarmState: PrewarmGateState = .idle
@@ -524,6 +527,10 @@ final class Session: ObservableObject {
         eligibleOptionalFeatures.filter { settings.isOptionalFeatureCustomized($0.spec) }.count
     }
 
+    var showsOptionalFeaturePostRunBar: Bool {
+        !running && !needsSetup && !settingUp && !lastRunOptionalFeatures.isEmpty && !optionalFeatureFeedbackDismissed
+    }
+
     var showsOptionalFeaturesCard: Bool {
         let entries = eligibleOptionalFeatures
         return OptionalFeatureCatalog.shouldShowCard(
@@ -533,8 +540,29 @@ final class Session: ObservableObject {
             settingUp: settingUp,
             hasExe: !settings.exe.isEmpty,
             anyCustomized: optionalFeaturesActiveCount > 0,
+            hasPostRunFeedback: showsOptionalFeaturePostRunBar,
             dismissedSignature: dismissedOptionalFeaturesSignature
         )
+    }
+
+    func optionalFeatureIssueURL() -> URL? {
+        if let report = readyBenchmarkReport, !report.activeOptionalFeatures.isEmpty {
+            return report.optionalFeatureIssueURL()
+        }
+        return BenchmarkReport.optionalFeatureIssueURL(
+            features: lastRunOptionalFeatures,
+            hardware: BenchmarkHardware.current(),
+            build: buildMeta,
+            report: readyBenchmarkReport
+        )
+    }
+
+    func dismissOptionalFeatureFeedback() {
+        optionalFeatureFeedbackDismissed = true
+    }
+
+    func markOptionalFeatureFeedbackReported() {
+        optionalFeatureFeedbackReported = true
     }
 
     func setOptionalFeature(_ spec: OptionalFeatureSpec, value: String?) {
@@ -1906,6 +1934,9 @@ final class Session: ObservableObject {
                 currentSessionExperimentReported = false
                 currentSessionExperimentFeedback = nil
                 currentSessionMetalWatchSubmitted = false
+                lastRunOptionalFeatures = []
+                optionalFeatureFeedbackDismissed = false
+                optionalFeatureFeedbackReported = false
                 lastDiagnosis = nil
                 lastSessionExitCode = nil
                 diagnosisDismissed = false
@@ -1915,6 +1946,9 @@ final class Session: ObservableObject {
             }
             let wasSnapArmed = isGameplaySession && snapArmed
             let wasBaselineComparison = isGameplaySession && baselineComparisonActive
+            let launchedOptional = (isGameplaySession && !wasBaselineComparison)
+                ? settings.activeOptionalFeatureLabels(from: eligibleOptionalFeatures)
+                : []
             liveBenchmark = nil
             benchmarkModeActive = benchmarkMode
             telemetrySampler = nil
@@ -1948,8 +1982,10 @@ final class Session: ObservableObject {
                             hardware: BenchmarkHardware.current(),
                             build: detectedBuild,
                             benchmarkModeLaunch: self.benchmarkModeActive,
-                            launchedExperiments: wasBaselineComparison ? [] : self.settings.activeExperimentTags
+                            launchedExperiments: wasBaselineComparison ? [] : self.settings.activeExperimentTags,
+                            launchedOptionalFeatures: launchedOptional
                         )
+                        self.lastRunOptionalFeatures = launchedOptional
                         if case .ready(let report) = parsed {
                             SessionHistoryStore.record(
                                 report: report,

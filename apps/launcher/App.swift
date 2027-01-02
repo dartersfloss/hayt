@@ -1828,12 +1828,45 @@ struct Launcher: View {
                                     title: showOptionalFeatures ? "Hide" : "Browse (\(optionalEntries.count))",
                                     isExpanded: $showOptionalFeatures
                                 )
-                                if activeOptionalCount == 0 {
+                                if activeOptionalCount == 0 && !s.showsOptionalFeaturePostRunBar {
                                     Button("Not now") {
                                         s.dismissOptionalFeaturesCard()
                                     }
                                     .buttonStyle(LauncherLink(.subtle))
                                 }
+                            }
+                            if s.showsOptionalFeaturePostRunBar {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "bubble.left.and.exclamationmark.bubble.right.fill")
+                                        .foregroundStyle(ibad)
+                                        .font(.caption.weight(.semibold))
+                                    Text("Tried in last run: \(s.lastRunOptionalFeatures.joined(separator: ", "))")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white.opacity(0.92))
+                                        .lineLimit(2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 8)
+                                    Button {
+                                        if let url = s.optionalFeatureIssueURL() {
+                                            NSWorkspace.shared.open(url)
+                                            s.markOptionalFeatureFeedbackReported()
+                                        }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text(s.optionalFeatureFeedbackReported ? "Feedback opened ✓" : "Share feedback / Report issue")
+                                            Image(systemName: "arrow.up.right")
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                        }
+                                    }
+                                    .buttonStyle(CompactSecondary())
+                                    Button("Dismiss") {
+                                        s.dismissOptionalFeatureFeedback()
+                                    }
+                                    .buttonStyle(LauncherLink(.subtle))
+                                }
+                                .padding(10)
+                                .background(ibad.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(ibad.opacity(0.28), lineWidth: 1))
                             }
                             if showOptionalFeatures {
                                 Text("Permanent opt-in visual upgrades and hardware extras that stay off by default due to GPU/RAM cost or personal taste. Changes sync directly with Graphics and Controls and won’t tag sessions as experiment tests.")

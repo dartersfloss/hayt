@@ -1653,6 +1653,14 @@ struct LauncherTests {
         precondition(optSettings.environment["HAYT_PRO_LOOK"] == "1")
         precondition(optSettings.environment["HAYT_HDR"] == "1")
         precondition(optSettings.environment["HAYT_TITLE_SET"]?.contains("rt_directional_shadows=2") == true)
+        let activeOptLabels = optSettings.activeOptionalFeatureLabels(from: mainOptEntries64)
+        precondition(activeOptLabels.contains("Pro graphics preset"), "missing Pro label: \(activeOptLabels)")
+        precondition(activeOptLabels.contains("RT directional shadows: High (2)"), "missing RT shadows choice label: \(activeOptLabels)")
+        precondition(activeOptLabels.contains("HDR10 highlights"), "missing HDR10 label: \(activeOptLabels)")
+        precondition(OptionalFeatureCatalog.shouldShowCard(
+            entries: mainOptEntries64, needsSetup: false, running: false, settingUp: false,
+            hasExe: true, anyCustomized: false, hasPostRunFeedback: true, dismissedSignature: "base"
+        ), "post-run optional feature feedback must keep card visible until dismissed")
         precondition(!optSettings.anyExperimentActive, "Tier 2 optional features must never mark experiments active")
         precondition(optSettings.activeExperimentTags.isEmpty, "Tier 2 optional features must not emit experiment tags")
         optSettings.resetOptionalFeatures(in: mainOptEntries64)
