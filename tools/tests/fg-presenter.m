@@ -632,16 +632,31 @@ static void test_multi_frame_row(PresenterTestLayer *layer)
     puts("fg-presenter: multi-frame row (VRR rates, 2x/4x slots, presentAtTime order, late deadline skip, late-drawable release) PASS");
 }
 
-static void test_composition_timeout_recovery(PresenterTestLayer *layer)
+static void reset_timeout_test_state(PresenterTestLayer *layer, NSWindow *host,
+                                     u64 slot_wait_ms, u64 comp_stall_ms, u64 slot_stall_ms)
 {
     fg_present_stop(NO);
     os_unfair_lock_lock(&fg_present_lock);
     fg_present_failed = NO;
     os_unfair_lock_unlock(&fg_present_lock);
     atomic_store_explicit(&fg_present_comp_stalls, 0, memory_order_relaxed);
-    fg_present_comp_stall_ms = 25;
+    fg_present_exhausted_since = 0;
+    fg_present_slot_wait_ms = slot_wait_ms;
+    fg_present_comp_stall_ms = comp_stall_ms;
+    fg_present_slot_stall_ms = slot_stall_ms;
     atomic_store(&deny_drawable, false);
     atomic_store(&drawable_calls, 0);
+    fg_present_invalidate_surface();
+    fg_present_update_surface(layer, host, NO);
+    assert(fg_present_surface.supported);
+}
+
+static void test_composition_timeout_recovery(PresenterTestLayer *layer)
+{
+    // Production timeouts must give composition waits room to complete before
+    // slot exhaustion cancels the in-flight batch.
+    assert(FG_PRESENTER_STALL_MS > FG_COMPOSITION_STALL_MS);
+
     layer.displaySyncEnabled = YES;
     layer.allowsNextDrawableTimeout = YES;
     layer.presentsWithTransaction = NO;
@@ -657,43 +672,99 @@ static void test_composition_timeout_recovery(PresenterTestLayer *layer)
     window.visible = YES;
     window.occlusionState = NSWindowOcclusionStateVisible;
     NSWindow *host = (NSWindow *)window;
-    fg_present_invalidate_surface();
-    fg_present_update_surface(layer, host, NO);
-    assert(fg_present_surface.supported);
 
-    // Part 1: transient stalls drop the frame but keep the deferred presenter alive,
-    // and a subsequent healthy composition resets the consecutive stall counter.
-    for (unsigned expected = 1; expected <= 2; expected++) {
-        HaytFGPresent *stalled = acquire(layer, expected, NO);
-        dispatch_group_enter(stalled->users);
-        queue_pair(stalled, NO, 0);
+    // Case 1: 2-slot continuous pressure with a slow composition that finishes
+    // under comp_stall_ms (simulating a 600-1400 ms spike under continuous gameplay).
+    // Incoming frames must drop cleanly without preempting the slow composition
+    // or tearing down slot residency.
+    reset_timeout_test_state(layer, host, 5, 80, 140);
+    {
+        HaytFGPresent *slowA = acquire(layer, 1, NO);
+        HaytFGPresent *slowB = acquire(layer, 2, NO);
+        assert(slowA->slot != slowB->slot);
+        id<MTLResidencySet> resA = fg_present_slots[slowA->slot].residency;
+        id<MTLResidencySet> resB = fg_present_slots[slowB->slot].residency;
+        dispatch_group_enter(slowA->users);
+        dispatch_group_enter(slowB->users);
+        queue_pair(slowA, NO, 0);
+        queue_pair(slowB, NO, 0);
+
+        u64 press_start = now_ns();
+        unsigned dropped = 0;
+        while ((now_ns() - press_start) < 40 * NSEC_PER_MSEC) {
+            BOOL drop = NO;
+            HaytFGPresent *extra = fg_present_acquire(layer, layer.pixelFormat, 3 + dropped, YES, NO, &drop);
+            assert(!extra && drop);
+            dropped++;
+        }
+        assert(dropped >= 2);
+        assert(fg_present_exhausted_since != 0);
+        assert(fg_present_active && !fg_present_failed);
+        assert(atomic_load_explicit(&fg_present_comp_stalls, memory_order_relaxed) == 0);
+        assert(fg_present_live(slowA) && fg_present_live(slowB));
+
+        fg_present_composed(slowA, FG_PRESENT_REAL, YES);
+        fg_present_composed(slowB, FG_PRESENT_REAL, YES);
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         present_in_turn(nil, 0, 0, ^{ dispatch_semaphore_signal(done); });
         test_wait(done);
-        assert(!fg_present_live(stalled));
-        assert(!fg_present_failed && fg_present_active);
-        assert(atomic_load_explicit(&fg_present_comp_stalls, memory_order_relaxed) == expected);
-        fg_present_composed(stalled, FG_PRESENT_REAL, YES);
         drain_slots();
+        assert(fg_present_active && !fg_present_failed);
+        assert(atomic_load_explicit(&fg_present_comp_stalls, memory_order_relaxed) == 0);
+        assert(fg_present_slots[slowA->slot].residency == resA);
+        assert(fg_present_slots[slowB->slot].residency == resB);
     }
 
-    HaytFGPresent *healthy = acquire(layer, 3, NO);
-    dispatch_group_enter(healthy->users);
-    fg_present_composed(healthy, FG_PRESENT_REAL, YES);
-    queue_pair(healthy, NO, 0);
-    dispatch_semaphore_t healthy_done = dispatch_semaphore_create(0);
-    present_in_turn(nil, 0, 0, ^{ dispatch_semaphore_signal(healthy_done); });
-    test_wait(healthy_done);
-    drain_slots();
-    assert(!fg_present_failed && fg_present_active);
-    assert(atomic_load_explicit(&fg_present_comp_stalls, memory_order_relaxed) == 0);
+    // Case 2: 2-slot continuous pressure with a transient stall past comp_stall_ms.
+    // The composition timeout must fire before slot exhaustion, must count once
+    // (never double-counting the queued second slot), and a healthy frame resets stalls.
+    reset_timeout_test_state(layer, host, 5, 80, 140);
+    {
+        HaytFGPresent *stalledA = acquire(layer, 10, NO);
+        HaytFGPresent *queuedB = acquire(layer, 11, NO);
+        assert(stalledA->slot != queuedB->slot);
+        dispatch_group_enter(stalledA->users);
+        dispatch_group_enter(queuedB->users);
+        queue_pair(stalledA, NO, 0);
+        queue_pair(queuedB, NO, 0);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        present_in_turn(nil, 0, 0, ^{ dispatch_semaphore_signal(done); });
 
-    // Part 2: FG_COMPOSITION_MAX_STALLS consecutive timeouts permanently fall back
-    // to inline presentation and retire slot residency once drained.
+        while (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) != 0) {
+            BOOL drop = NO;
+            HaytFGPresent *extra = fg_present_acquire(layer, layer.pixelFormat, 12, YES, NO, &drop);
+            assert(!extra && drop);
+        }
+        assert(!fg_present_live(stalledA) && !fg_present_live(queuedB));
+        assert(fg_present_active && !fg_present_failed);
+        assert(atomic_load_explicit(&fg_present_comp_stalls, memory_order_relaxed) == 1);
+
+        fg_present_composed(stalledA, FG_PRESENT_REAL, YES);
+        fg_present_composed(queuedB, FG_PRESENT_REAL, YES);
+        drain_slots();
+
+        HaytFGPresent *healthy = acquire(layer, 13, NO);
+        assert(fg_present_exhausted_since == 0);
+        dispatch_group_enter(healthy->users);
+        fg_present_composed(healthy, FG_PRESENT_REAL, YES);
+        queue_pair(healthy, NO, 0);
+        dispatch_semaphore_t healthy_done = dispatch_semaphore_create(0);
+        present_in_turn(nil, 0, 0, ^{ dispatch_semaphore_signal(healthy_done); });
+        test_wait(healthy_done);
+        drain_slots();
+        assert(fg_present_active && !fg_present_failed);
+        assert(atomic_load_explicit(&fg_present_comp_stalls, memory_order_relaxed) == 0);
+    }
+
+    // Case 3a: Partial-queue hang (MADE succeeds, REAL stalls every frame).
+    // MADE completing must NOT reset the consecutive stall counter.
+    reset_timeout_test_state(layer, host, 5, 25, 80);
     for (unsigned i = 1; i <= FG_COMPOSITION_MAX_STALLS; i++) {
-        HaytFGPresent *stalled = acquire(layer, 10 + i, NO);
+        HaytFGPresent *stalled = acquire(layer, 20 + i, NO);
         dispatch_group_enter(stalled->users);
-        queue_pair(stalled, NO, 0);
+        dispatch_group_enter(stalled->users);
+        fg_present_composed(stalled, FG_PRESENT_MADE, YES);
+        queue_pair(stalled, YES, 0);
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         present_in_turn(nil, 0, 0, ^{ dispatch_semaphore_signal(done); });
         test_wait(done);
@@ -709,17 +780,116 @@ static void test_composition_timeout_recovery(PresenterTestLayer *layer)
     }
     for (NSUInteger i = 0; i < FG_PRESENT_SLOTS; i++) assert(!fg_present_slots[i].residency);
     fg_present_update_surface(layer, host, NO);
-    BOOL drop = NO;
-    assert(!fg_present_acquire(layer, layer.pixelFormat, 99, YES, NO, &drop) && !drop);
+    {
+        BOOL drop = NO;
+        assert(!fg_present_acquire(layer, layer.pixelFormat, 99, YES, NO, &drop) && !drop);
+    }
+
+    // Case 3b: Partial-queue hang in fg_present_row_ordered with real_first=YES
+    // (REAL succeeds, MADE stalls). REAL completing must NOT reset stalls.
+    reset_timeout_test_state(layer, host, 5, 25, 80);
+    for (unsigned i = 1; i <= 2; i++) {
+        HaytFGPresent *stalled = acquire(layer, 30 + i, NO);
+        dispatch_group_enter(stalled->users);
+        dispatch_group_enter(stalled->users);
+        dispatch_group_enter(stalled->users);
+        fg_present_composed(stalled, FG_PRESENT_REAL, YES);
+        FGPair pair = {};
+        pair.n = 1;
+        present_in_turn(nil, 0, 0, ^{
+            fg_present_row_ordered(stalled, 1, NULL, NULL, 0.0, 0.0, YES, pair, nil, nil);
+        });
+        fg_present_producer_done(stalled);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        present_in_turn(nil, 0, 0, ^{ dispatch_semaphore_signal(done); });
+        test_wait(done);
+        assert(!fg_present_live(stalled));
+        assert(!fg_present_failed && fg_present_active);
+        assert(atomic_load_explicit(&fg_present_comp_stalls, memory_order_relaxed) == i);
+        fg_present_composed(stalled, FG_PRESENT_MADE, YES);
+        drain_slots();
+    }
+
+    // Case 4: Permanent 2-slot lost-callback hang (GPU never calls fg_present_composed).
+    // Slot exhaustion must escalate to permanent inline fallback (drop=NO) instead of
+    // looping fg_present_stop(NO) forever.
+    reset_timeout_test_state(layer, host, 5, 30, 60);
+    {
+        HaytFGPresent *wedgedA = acquire(layer, 40, NO);
+        HaytFGPresent *wedgedB = acquire(layer, 41, NO);
+        assert(wedgedA->slot != wedgedB->slot);
+        dispatch_group_enter(wedgedA->users);
+        dispatch_group_enter(wedgedB->users);
+        queue_pair(wedgedA, NO, 0);
+        queue_pair(wedgedB, NO, 0);
+
+        u64 start = now_ns();
+        BOOL fell_back_inline = NO;
+        while ((now_ns() - start) < 1000 * NSEC_PER_MSEC) {
+            BOOL drop = NO;
+            HaytFGPresent *next = fg_present_acquire(layer, layer.pixelFormat, 42, YES, NO, &drop);
+            assert(!next);
+            if (!drop) {
+                fell_back_inline = YES;
+                break;
+            }
+        }
+        assert(fell_back_inline);
+        assert(fg_present_failed && !fg_present_active);
+        assert(atomic_load_explicit(&fg_present_comp_stalls, memory_order_relaxed) >= FG_COMPOSITION_MAX_STALLS);
+        // Release wedged jobs now so slots drain cleanly for subsequent tests.
+        fg_present_composed(wedgedA, FG_PRESENT_REAL, YES);
+        fg_present_composed(wedgedB, FG_PRESENT_REAL, YES);
+        drain_slots();
+    }
+
+    // Case 5: Single-slot-at-a-time lost-callback hang (FG_PRESENT_SLOTS=2 < MAX_STALLS=3).
+    // Wedging slot 0 (strike 1) then slot 1 (strike 2) leaves zero slots; subsequent
+    // acquires must escalate strike 3 via slot timeout and fall back inline (drop=NO).
+    reset_timeout_test_state(layer, host, 5, 25, 60);
+    {
+        HaytFGPresent *wedged0 = acquire(layer, 50, NO);
+        dispatch_group_enter(wedged0->users);
+        queue_pair(wedged0, NO, 0);
+        dispatch_semaphore_t d0 = dispatch_semaphore_create(0);
+        present_in_turn(nil, 0, 0, ^{ dispatch_semaphore_signal(d0); });
+        test_wait(d0);
+        assert(atomic_load_explicit(&fg_present_comp_stalls, memory_order_relaxed) == 1);
+        assert(!fg_present_failed && fg_present_active);
+
+        HaytFGPresent *wedged1 = acquire(layer, 51, NO);
+        assert(wedged1->slot != wedged0->slot);
+        dispatch_group_enter(wedged1->users);
+        queue_pair(wedged1, NO, 0);
+        dispatch_semaphore_t d1 = dispatch_semaphore_create(0);
+        present_in_turn(nil, 0, 0, ^{ dispatch_semaphore_signal(d1); });
+        test_wait(d1);
+        assert(atomic_load_explicit(&fg_present_comp_stalls, memory_order_relaxed) == 2);
+        assert(!fg_present_failed && fg_present_active);
+
+        u64 start = now_ns();
+        BOOL fell_back_inline = NO;
+        while ((now_ns() - start) < 1000 * NSEC_PER_MSEC) {
+            BOOL drop = NO;
+            HaytFGPresent *next = fg_present_acquire(layer, layer.pixelFormat, 52, YES, NO, &drop);
+            assert(!next);
+            if (!drop) {
+                fell_back_inline = YES;
+                break;
+            }
+        }
+        assert(fell_back_inline);
+        assert(fg_present_failed && !fg_present_active);
+        assert(atomic_load_explicit(&fg_present_comp_stalls, memory_order_relaxed) >= FG_COMPOSITION_MAX_STALLS);
+        fg_present_composed(wedged0, FG_PRESENT_REAL, YES);
+        fg_present_composed(wedged1, FG_PRESENT_REAL, YES);
+        drain_slots();
+    }
 
     // Restore defaults cleanly.
-    fg_present_comp_stall_ms = FG_COMPOSITION_STALL_MS;
-    os_unfair_lock_lock(&fg_present_lock);
-    fg_present_failed = NO;
-    os_unfair_lock_unlock(&fg_present_lock);
-    atomic_store_explicit(&fg_present_comp_stalls, 0, memory_order_relaxed);
+    reset_timeout_test_state(layer, host, FG_SLOT_WAIT_MS, FG_COMPOSITION_STALL_MS, FG_PRESENTER_STALL_MS);
     fg_present_stop(NO);
-    puts("fg-presenter: transient composition timeout recovery and 3-stall permanent fallback PASS");
+    puts("fg-presenter: hardened composition/slot timeout recovery, partial-queue and lost-callback fallback PASS");
 }
 
 int main(int argc, char **argv)

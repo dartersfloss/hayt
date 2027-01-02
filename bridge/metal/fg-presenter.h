@@ -14,7 +14,14 @@ enum {
     FG_PRESENT_MAX_MADE = 3,
     FG_PRESENT_MAX_IMAGES = 4,
 };
-enum { FG_SLOT_WAIT_MS = 50, FG_PRESENTER_STALL_MS = 500, FG_COMPOSITION_STALL_MS = 1500, FG_COMPOSITION_MAX_STALLS = 3 };
+enum {
+    FG_SLOT_WAIT_MS = 50,
+    FG_COMPOSITION_STALL_MS = 1500,
+    FG_PRESENTER_STALL_MS = 2000,
+    FG_COMPOSITION_MAX_STALLS = 3,
+};
+_Static_assert(FG_PRESENTER_STALL_MS > FG_COMPOSITION_STALL_MS,
+               "slot exhaustion timeout must exceed composition timeout");
 
 static inline unsigned fg_present_made_slot(unsigned i)
 {
@@ -73,6 +80,8 @@ static u64 fg_present_epoch = 1;
 static BOOL fg_present_active, fg_present_failed;
 static unsigned fg_present_copies; // Committed on the copy queue, including prior epochs.
 static u64 fg_present_exhausted_since; // Present caller only.
+static u64 fg_present_slot_wait_ms = FG_SLOT_WAIT_MS; // Overridable by standalone tests.
+static u64 fg_present_slot_stall_ms = FG_PRESENTER_STALL_MS; // Overridable by standalone tests.
 static u64 fg_present_comp_stall_ms = FG_COMPOSITION_STALL_MS; // Overridable by standalone tests.
 static _Atomic unsigned fg_present_comp_stalls;
 static double fg_present_last_at; // Serial presenter worker only.
@@ -256,6 +265,28 @@ static void fg_present_timeout_job(HaytFGPresent *job, u64 waited_ms)
     }
 }
 
+static void fg_present_slot_timeout(u64 waited_ms)
+{
+    unsigned stalls = 0;
+    BOOL permanent = NO;
+    os_unfair_lock_lock(&fg_present_lock);
+    stalls = atomic_fetch_add_explicit(&fg_present_comp_stalls, 1, memory_order_acq_rel) + 1;
+    permanent = (stalls >= FG_COMPOSITION_MAX_STALLS);
+    if (fg_present_active) fg_present_epoch++;
+    fg_present_active = NO;
+    if (permanent) fg_present_failed = YES;
+    fg_present_last_at = 0.0;
+    os_unfair_lock_unlock(&fg_present_lock);
+    fg_present_retire_unused();
+    if (permanent) {
+        fprintf(stderr, "hayt_metal: FG presenter composition timed out (%u consecutive, slot pool exhausted %llu ms), returning to inline presentation\n",
+                stalls, (unsigned long long)waited_ms);
+    } else {
+        fprintf(stderr, "hayt_metal: FG presenter slot stall (%u/%u, %llu ms), cancelling in-flight batch\n",
+                stalls, (unsigned)FG_COMPOSITION_MAX_STALLS, (unsigned long long)waited_ms);
+    }
+}
+
 static BOOL fg_present_live(HaytFGPresent *job)
 {
     os_unfair_lock_lock(&fg_present_lock);
@@ -350,12 +381,15 @@ static HaytFGPresent *fg_present_acquire_n(CAMetalLayer *camera, MTLPixelFormat 
     double called_s = CACurrentMediaTime();
     u64 started = now_ns();
     if (dispatch_semaphore_wait(fg_present_available,
-                                dispatch_time(DISPATCH_TIME_NOW, FG_SLOT_WAIT_MS * NSEC_PER_MSEC))) {
+                                dispatch_time(DISPATCH_TIME_NOW, fg_present_slot_wait_ms * NSEC_PER_MSEC))) {
         if (!fg_present_exhausted_since) fg_present_exhausted_since = started;
-        if (now_ns() - fg_present_exhausted_since >= FG_PRESENTER_STALL_MS * NSEC_PER_MSEC) {
-            // nextDrawable can outlast the watchdog while the window is changing.
-            // Cancel this batch but keep its slots owned until the worker and GPU retire.
-            fg_present_stop(NO);
+        u64 waited_ns = now_ns() - fg_present_exhausted_since;
+        if (waited_ns >= fg_present_slot_stall_ms * NSEC_PER_MSEC) {
+            // nextDrawable can outlast the watchdog while the window is changing,
+            // or a wedged GPU composition can hold every slot. Cancel this batch,
+            // keep slots owned until worker+GPU retire, and escalate after
+            // FG_COMPOSITION_MAX_STALLS consecutive stalls so a real hang falls back inline.
+            fg_present_slot_timeout(waited_ns / NSEC_PER_MSEC);
             fg_present_exhausted_since = 0;
         }
         *drop = YES;
@@ -458,11 +492,8 @@ static BOOL fg_present_wait(HaytFGPresent *job, unsigned image)
     u64 start = now_ns();
     u64 limit_ns = fg_present_comp_stall_ms * NSEC_PER_MSEC;
     while (fg_present_live(job)) {
-        if (dispatch_semaphore_wait(job->ready[image], dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_MSEC)) == 0) {
-            if (job->composed[image])
-                atomic_store_explicit(&fg_present_comp_stalls, 0, memory_order_relaxed);
+        if (dispatch_semaphore_wait(job->ready[image], dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_MSEC)) == 0)
             return job->composed[image];
-        }
         u64 elapsed = now_ns() - start;
         if (elapsed >= limit_ns) {
             fg_present_timeout_job(job, elapsed / NSEC_PER_MSEC);
@@ -631,8 +662,11 @@ static void fg_present_pair(HaytFGPresent *job, BOOL made, double hold)
     // This runs only after the producer has submitted the rendered picture.
     BOOL shown_made = made && fg_present_wait(job, FG_PRESENT_MADE)
                            && fg_present_show(job, FG_PRESENT_MADE, 0);
-    if (fg_present_wait(job, FG_PRESENT_REAL))
+    BOOL real_ok = fg_present_wait(job, FG_PRESENT_REAL);
+    if (real_ok)
         fg_present_show(job, FG_PRESENT_REAL, shown_made ? hold : 0);
+    if (real_ok && fg_present_live(job))
+        atomic_store_explicit(&fg_present_comp_stalls, 0, memory_order_relaxed);
     dispatch_group_leave(job->users); // Worker may no longer add copies.
 }
 
@@ -644,6 +678,7 @@ static void fg_present_row_ordered(HaytFGPresent *job, int made_count, const dou
     __block FGPair done_pair = pair;
     __block os_unfair_lock done_lock = OS_UNFAIR_LOCK_INIT;
     __block int pending = 1; // Real frame callback.
+    __block BOOL real_ok = NO;
     int shown_made = 0;
     double got_vals[FG_PRESENT_MAX_IMAGES] = {};
     double at_copy[FG_PRESENT_MAX_MADE] = {};
@@ -672,6 +707,7 @@ static void fg_present_row_ordered(HaytFGPresent *job, int made_count, const dou
 
     void (^show_real)(void) = ^{
         if (fg_present_wait(job, FG_PRESENT_REAL)) {
+            real_ok = YES;
             os_unfair_lock_lock(&done_lock);
             if (done_pair.ready <= 0.0 && job->gpu_ready_s > 0.0) {
                 done_pair.given = job->gpu_given_s;
@@ -731,6 +767,8 @@ static void fg_present_row_ordered(HaytFGPresent *job, int made_count, const dou
     os_unfair_lock_unlock(&done_lock);
 
     if (!real_first) show_real();
+    if (real_ok && fg_present_live(job))
+        atomic_store_explicit(&fg_present_comp_stalls, 0, memory_order_relaxed);
     dispatch_group_leave(job->users); // Worker may no longer add copies.
 }
 
