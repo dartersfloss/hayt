@@ -932,6 +932,225 @@ enum ExperimentCatalog {
     }
 }
 
+/// Settings page that owns the permanent control for a Tier 2 optional feature.
+enum OptionalFeatureDestination: String, Equatable {
+    case graphics
+    case controls
+}
+
+/// Single-source-of-truth spotlight entry for Tier 2 permanent opt-in / enthusiast features
+/// surfaced in the Play-screen New & Optional Features card. Never marks sessions as active
+/// experiments for `[Experiment Test]` issue reporting.
+struct OptionalFeatureSpec: Identifiable, Equatable {
+    let id: String
+    let optionId: String
+    /// When set, the entry only activates if the underlying `Option` exposes this choice value.
+    let requiredChoiceValue: String?
+    let title: String
+    let summary: String
+    let badge: String
+    /// Release version that introduced the feature (e.g. `"0.5.1"`). Drives `"New"` pills
+    /// and automatic one-time re-appearance after updating Hayt.
+    let addedInVersion: String?
+    let destination: OptionalFeatureDestination
+    let requiresRays: Bool
+    let requiresHDRDisplay: Bool
+    let minRamGB: Int?
+
+    init(
+        id: String,
+        optionId: String,
+        requiredChoiceValue: String? = nil,
+        title: String,
+        summary: String,
+        badge: String,
+        addedInVersion: String? = nil,
+        destination: OptionalFeatureDestination,
+        requiresRays: Bool = false,
+        requiresHDRDisplay: Bool = false,
+        minRamGB: Int? = nil
+    ) {
+        self.id = id
+        self.optionId = optionId
+        self.requiredChoiceValue = requiredChoiceValue
+        self.title = title
+        self.summary = summary
+        self.badge = badge
+        self.addedInVersion = addedInVersion
+        self.destination = destination
+        self.requiresRays = requiresRays
+        self.requiresHDRDisplay = requiresHDRDisplay
+        self.minRamGB = minRamGB
+    }
+}
+
+struct ResolvedOptionalFeature: Identifiable {
+    let spec: OptionalFeatureSpec
+    let option: Option
+    let isNew: Bool
+    var id: String { spec.id }
+}
+
+/// Pure catalog & release-spotlight policy for the Play-screen New & Optional Features card.
+enum OptionalFeatureCatalog {
+    static let all: [OptionalFeatureSpec] = [
+        OptionalFeatureSpec(
+            id: "ultra-gi",
+            optionId: "HAYT_TITLE_FIELD_global_illumination_quality",
+            requiredChoiceValue: "3",
+            title: "Ultra Global Illumination (3)",
+            summary: "Raises global illumination to Ultra for richer indirect bounce lighting at extra GPU and memory cost.",
+            badge: "36+ GB · Extra GPU",
+            addedInVersion: "0.5.1",
+            destination: .graphics,
+            minRamGB: 32
+        ),
+        OptionalFeatureSpec(
+            id: "anisotropy",
+            optionId: "HAYT_ANISOTROPY",
+            requiredChoiceValue: "16",
+            title: "8× / 16× Anisotropic filtering",
+            summary: "Sharpens roads, markings, and angled surfaces at a slight GPU cost without rebuilding shaders.",
+            badge: "Visual",
+            addedInVersion: "0.5.1",
+            destination: .graphics
+        ),
+        OptionalFeatureSpec(
+            id: "mip-bias",
+            optionId: "HAYT_MIP_BIAS",
+            requiredChoiceValue: "0.5",
+            title: "Texture sharpness (mip bias)",
+            summary: "Tunes texture mip-level sharpness — calm oversharpened upscaler shimmer or sharpen distant surfaces.",
+            badge: "Visual",
+            addedInVersion: "0.5.1",
+            destination: .graphics
+        ),
+        OptionalFeatureSpec(
+            id: "dualsense-smooth",
+            optionId: "HAYT_DUALSENSE_NOTCH",
+            requiredChoiceValue: "smooth",
+            title: "Smooth progressive driving triggers",
+            summary: "Even progressive DualSense R2 pedal tension instead of the 70% notch stop.",
+            badge: "DualSense",
+            addedInVersion: "0.5.1",
+            destination: .controls
+        ),
+        OptionalFeatureSpec(
+            id: "pro-look",
+            optionId: "HAYT_PRO_LOOK",
+            title: "Pro graphics preset",
+            summary: "Raises 38 visual settings, 5 RT tiers, and full-detail RT reflections above Series X defaults.",
+            badge: "Extra GPU",
+            destination: .graphics,
+            minRamGB: 32
+        ),
+        OptionalFeatureSpec(
+            id: "rt-dir-shadows",
+            optionId: "HAYT_TITLE_FIELD_rt_directional_shadows",
+            title: "RT directional shadows",
+            summary: "Adds ray-traced sun and directional shadows (Medium or High) at extra GPU cost.",
+            badge: "Extra GPU",
+            destination: .graphics,
+            requiresRays: true,
+            minRamGB: 24
+        ),
+        OptionalFeatureSpec(
+            id: "water-res",
+            optionId: "HAYT_TITLE_FIELD_water_res",
+            title: "High-res water reflections",
+            summary: "Doubles water reflection resolution to 1024 × 512 for crisper coastal and canal reflections.",
+            badge: "Visual",
+            destination: .graphics,
+            minRamGB: 24
+        ),
+        OptionalFeatureSpec(
+            id: "hdr10",
+            optionId: "HAYT_HDR",
+            title: "HDR10 highlights",
+            summary: "Extends bright specular highlights beyond SDR white on XDR and HDR external displays.",
+            badge: "HDR display",
+            destination: .graphics,
+            requiresHDRDisplay: true
+        ),
+    ]
+
+    private static func normalizeVersion(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let stripped = trimmed.hasPrefix("v") || trimmed.hasPrefix("V") ? String(trimmed.dropFirst()) : trimmed
+        guard stripped.range(of: #"^[0-9]+(\.[0-9]+)*$"#, options: .regularExpression) != nil else { return nil }
+        return stripped
+    }
+
+    static func isFeatureNew(addedInVersion: String?, currentVersion: String?) -> Bool {
+        guard let added = normalizeVersion(addedInVersion) else { return false }
+        guard let current = normalizeVersion(currentVersion) else { return true }
+        return added.compare(current, options: .numeric) != .orderedAscending
+    }
+
+    static func eligible(
+        options: [Option] = allOptions + PadOptions.all,
+        ramGB: Int,
+        raysEnabled: Bool,
+        hasHDRDisplay: Bool,
+        currentVersion: String?
+    ) -> [ResolvedOptionalFeature] {
+        var optionById: [String: Option] = [:]
+        for opt in options where optionById[opt.id] == nil {
+            optionById[opt.id] = opt
+        }
+        var result: [ResolvedOptionalFeature] = []
+        for spec in all {
+            guard let opt = optionById[spec.optionId] else { continue }
+            if let req = spec.requiredChoiceValue, !opt.choices.contains(where: { $0.0 == req }) {
+                continue
+            }
+            if let minRam = spec.minRamGB, ramGB > 0, ramGB < minRam {
+                continue
+            }
+            if spec.requiresRays && !raysEnabled {
+                continue
+            }
+            if spec.requiresHDRDisplay && !hasHDRDisplay {
+                continue
+            }
+            let isNew = isFeatureNew(addedInVersion: spec.addedInVersion, currentVersion: currentVersion)
+            result.append(ResolvedOptionalFeature(spec: spec, option: opt, isNew: isNew))
+        }
+        return result
+    }
+
+    static func spotlightSignature(for entries: [ResolvedOptionalFeature]) -> String {
+        let newTokens = entries
+            .filter(\.isNew)
+            .map { "\($0.spec.id)@\(normalizeVersion($0.spec.addedInVersion) ?? "")" }
+            .sorted()
+        return newTokens.isEmpty ? "base" : newTokens.joined(separator: "|")
+    }
+
+    static func latestNewVersion(in entries: [ResolvedOptionalFeature]) -> String? {
+        entries
+            .filter(\.isNew)
+            .compactMap { normalizeVersion($0.spec.addedInVersion) }
+            .max { $0.compare($1, options: .numeric) == .orderedAscending }
+    }
+
+    static func shouldShowCard(
+        entries: [ResolvedOptionalFeature],
+        needsSetup: Bool,
+        running: Bool,
+        settingUp: Bool,
+        hasExe: Bool,
+        anyCustomized: Bool,
+        hasPostRunFeedback: Bool = false,
+        dismissedSignature: String
+    ) -> Bool {
+        guard !entries.isEmpty, !needsSetup, !running, !settingUp, hasExe else { return false }
+        return anyCustomized || hasPostRunFeedback || dismissedSignature != spotlightSignature(for: entries)
+    }
+}
+
 /// Recorded profile coverage reported by `tools/macos/pgo-build.sh status --json`.
 struct PgoRecordedProfiles: Codable, Equatable {
     var guest: Bool
@@ -1971,6 +2190,50 @@ struct Settings: Codable {
         for key in ["HAYT_METAL_NULL_GUARD", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
             values.removeValue(forKey: key)
             extra.removeValue(forKey: key)
+        }
+    }
+
+    /// Reads the saved value for a Tier 2 optional feature directly from Settings (single source of truth).
+    func optionalFeatureValue(_ spec: OptionalFeatureSpec) -> String? {
+        values[spec.optionId]
+    }
+
+    /// Writes a Tier 2 optional feature directly to its underlying Settings key without marking experiments active.
+    mutating func setOptionalFeature(_ spec: OptionalFeatureSpec, value: String?) {
+        let normalized = value.flatMap { $0.isEmpty ? nil : $0 }
+        if PadOptions.keys.contains(spec.optionId) {
+            selectPad(spec.optionId, normalized)
+        } else {
+            values[spec.optionId] = normalized
+        }
+    }
+
+    /// Whether the user has explicitly selected a non-default choice for this Tier 2 optional feature.
+    func isOptionalFeatureCustomized(_ spec: OptionalFeatureSpec) -> Bool {
+        guard let raw = values[spec.optionId]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return false
+        }
+        return raw != "0"
+    }
+
+    mutating func resetOptionalFeatures(in entries: [ResolvedOptionalFeature]) {
+        for entry in entries {
+            setOptionalFeature(entry.spec, value: nil)
+        }
+    }
+
+    /// Human-readable labels of currently active Tier 2 optional features for post-run feedback
+    /// (e.g. `"Pro graphics preset"`, `"RT directional shadows: High (2)"`). Never mixed into
+    /// `activeExperimentTags` or `[Experiment Test]` reporting.
+    func activeOptionalFeatureLabels(from entries: [ResolvedOptionalFeature]) -> [String] {
+        entries.compactMap { entry in
+            guard isOptionalFeatureCustomized(entry.spec),
+                  let raw = optionalFeatureValue(entry.spec) else { return nil }
+            if entry.option.resolvedControlStyle == .toggle {
+                return entry.spec.title
+            }
+            let choiceLabel = entry.option.choices.first(where: { $0.0 == raw })?.1 ?? raw
+            return "\(entry.spec.title): \(choiceLabel)"
         }
     }
 
