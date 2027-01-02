@@ -259,6 +259,14 @@ static inline void bt_pcm_push(BtPcmRing *r, const float *samples, unsigned n, b
     }
 }
 
+static inline bool bt_pcm_ready_to_start(const BtPcmRing *r, bool has_cue, double now)
+{
+    if (r->count >= BT_OPUS_FRAME_SAMPLES) return true; // 10 ms; 40 ms lead-in fills jitter ring to ~50 ms
+    if (has_cue && r->count > 0) return true;
+    return r->count > 0 && !has_cue && r->first_active_time > 0.0
+        && now >= r->first_active_time && (now - r->first_active_time) >= 0.015;
+}
+
 static inline bool bt_pcm_ready_to_pop(const BtPcmRing *r, bool streaming, bool has_cue, double now)
 {
     if (r->count >= BT_PRIME_SAMPLES) return true;
@@ -336,6 +344,7 @@ static unsigned bt_active_scanner;
 static unsigned bt_last_logged_state;
 static bool bt_logged_wait_hz;
 static IOReturn bt_last_open_err;
+static int bt_last_find_miss = -1;
 
 static dispatch_queue_t bt_queue(void)
 {
@@ -383,22 +392,52 @@ static IOHIDDeviceRef bt_pad_find(void)
                                      &devices) != KERN_SUCCESS) return NULL;
     IOHIDDeviceRef pad = NULL;
     unsigned count = 0;
+    unsigned sony_seen = 0;
+    char sony_desc[256] = "";
+    size_t sony_pos = 0;
     io_service_t entry;
     while ((entry = IOIteratorNext(devices))) {
         CFMutableDictionaryRef props = NULL;
         if (IORegistryEntryCreateCFProperties(entry, &props, NULL, 0) == KERN_SUCCESS && props) {
             NSDictionary *p = CFBridgingRelease(props);
-            if (bt_pad_matches([p[@"VendorID"] intValue], [p[@"ProductID"] intValue],
-                               [p[@"PrimaryUsagePage"] intValue], [p[@"PrimaryUsage"] intValue],
-                               p[@"Transport"])) {
+            int vendor = [p[@"VendorID"] intValue];
+            int product = [p[@"ProductID"] intValue];
+            int page = [p[@"PrimaryUsagePage"] intValue];
+            int usage = [p[@"PrimaryUsage"] intValue];
+            NSString *transport = p[@"Transport"];
+            if (vendor == BT_DS_VID) {
+                sony_seen++;
+                if (sony_pos + 1 < sizeof(sony_desc)) {
+                    const char *tstr = transport ? [transport UTF8String] : "(null)";
+                    int wrote = snprintf(sony_desc + sony_pos, sizeof(sony_desc) - sony_pos,
+                                         "%sPID=0x%04X usage=0x%02X:0x%02X transport=%s",
+                                         sony_pos ? ", " : "", (unsigned)product,
+                                         (unsigned)page, (unsigned)usage, tstr);
+                    if (wrote > 0) {
+                        size_t avail = sizeof(sony_desc) - sony_pos - 1;
+                        sony_pos += (size_t)wrote < avail ? (size_t)wrote : avail;
+                    }
+                }
+            }
+            if (bt_pad_matches(vendor, product, page, usage, transport)) {
                 if (++count == 1) pad = IOHIDDeviceCreate(NULL, entry);
             }
         }
         IOObjectRelease(entry);
     }
     IOObjectRelease(devices);
+    if (count == 1 && pad) {
+        bt_last_find_miss = -1;
+        return pad;
+    }
     if (count > 1 && pad) { CFRelease(pad); pad = NULL; }
-    return pad;
+    int miss_sig = (int)(count * 100u + sony_seen);
+    if (miss_sig != bt_last_find_miss) {
+        bt_last_find_miss = miss_sig;
+        fprintf(stderr, "hayt_metal: DualSense BT speaker find missed (matches=%u sony_hid=%u%s%s)\n",
+                count, sony_seen, sony_pos ? "; " : "", sony_pos ? sony_desc : "");
+    }
+    return NULL;
 }
 
 static bool bt_attached(void)
@@ -582,7 +621,7 @@ static void bt_stream_tick(void)
     }
 
     if (!bt_was_streaming) {
-        if (!bt_pcm_ready_to_pop(&bt_pcm, false, cue_active, now)) return;
+        if (!bt_pcm_ready_to_start(&bt_pcm, cue_active, now)) return;
         hayt_bt_opus_reset(bt_opus);
         bt_was_streaming = true;
         bt_lead_left = BT_LEAD_SILENCE_PKTS;
@@ -645,6 +684,7 @@ static bool bt_speaker_open_locked(void)
         return false;
     }
     bt_last_open_err = kIOReturnSuccess;
+    bt_last_find_miss = -1;
     bt_last_logged_state = 0;
     bt_logged_wait_hz = false;
     bt_opus = hayt_bt_opus_new(bt_frame_bytes);

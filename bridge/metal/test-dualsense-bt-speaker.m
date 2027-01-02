@@ -147,25 +147,32 @@ int main(void)
     assert(bt_makeup_gain(1.0f) > 0.70f && bt_makeup_gain(1.0f) <= 0.85f);
     assert(bt_makeup_gain(-1.0f) < -0.70f && bt_makeup_gain(-1.0f) >= -0.85f);
 
-    // 8. BT jitter ring: priming, short-click timeout, 100-pkt continuous radio (0 underruns), overflow trim.
+    // 8. BT jitter ring: early start at 10 ms, short-click timeout, 100-pkt continuous radio with 40 ms lead-in (0 underruns/overflows), overflow trim.
     BtPcmRing ring = {0};
     unsigned underruns = 0, overflows = 0;
     float click[DS_FRAME];
     for (unsigned i = 0; i < DS_FRAME; i++) click[i] = 0.05f;
     bt_pcm_push(&ring, click, DS_FRAME, true, 1.000, &overflows);
+    assert(!bt_pcm_ready_to_start(&ring, false, 1.010));
+    assert(bt_pcm_ready_to_start(&ring, false, 1.016)); // short click starts at 15 ms
     assert(!bt_pcm_ready_to_pop(&ring, false, false, 1.010));
     assert(bt_pcm_ready_to_pop(&ring, false, false, 1.026)); // short click flushes at 25 ms
     float popped[BT_OPUS_PACKET_SAMPLES];
     bt_pcm_pop(&ring, popped, false, &underruns);
     assert(ring.count == 0 && underruns == 0);
+    bt_pcm_push(&ring, click, DS_FRAME, true, 2.000, &overflows);
+    bt_pcm_push(&ring, click, DS_FRAME, true, 2.005, &overflows);
+    assert(ring.count >= BT_OPUS_FRAME_SAMPLES && bt_pcm_ready_to_start(&ring, false, 2.005));
 
-    // Simulate 2 seconds of continuous 48 kHz 256-sample game radio drained into the BT ring
-    // and popped in 960-sample packets every 20 ms after priming to 1440 samples.
+    // Simulate 2 seconds of continuous 48 kHz 256-sample game radio drained into the BT ring:
+    // start at 10 ms (480 samples), send BT_LEAD_SILENCE_PKTS silent lead-in packets (40 ms),
+    // then pop 960-sample packets every 20 ms with zero underruns and zero overflows.
     bt_pcm_reset(&ring);
     double t = 0.0;
     double next_push = 0.0;
     double next_pop = 0.0;
     bool streaming = false;
+    unsigned lead_left = 0;
     unsigned pkts_popped = 0;
     while (pkts_popped < 100) {
         if (t >= next_push) {
@@ -174,12 +181,15 @@ int main(void)
         }
         if (t >= next_pop) {
             if (!streaming) {
-                if (bt_pcm_ready_to_pop(&ring, false, false, t)) {
+                if (bt_pcm_ready_to_start(&ring, false, t)) {
                     streaming = true;
-                    bt_pcm_pop(&ring, popped, true, &underruns);
-                    pkts_popped++;
+                    lead_left = BT_LEAD_SILENCE_PKTS;
                     next_pop = t + 0.020;
+                    lead_left--; // first silent lead-in packet sent immediately
                 }
+            } else if (lead_left > 0) {
+                lead_left--;
+                next_pop += 0.020;
             } else {
                 bt_pcm_pop(&ring, popped, true, &underruns);
                 pkts_popped++;
