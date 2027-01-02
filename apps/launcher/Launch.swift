@@ -41,7 +41,7 @@ struct Option: Identifiable {
         case "HAYT_PROFILE": "Default (Auto for this Mac)"
         case "HAYT_FPS_CAP": "Game default (30 native)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
-        case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES", "HAYT_NOFENCE", "HAYT_MTL4_RT_LANE": "Off (default)"
+        case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES", "HAYT_NOFENCE", "HAYT_MTL4_RT_LANE", "HAYT_METAL_RT_LOSSY": "Off (default)"
         case "HAYT_FG_EXTRAPOLATE": "Off (default)"
         case "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_MESH_PULL": "Off (default)"
         case "HAYT_DIRECT_TEXTURES", "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS", "HAYT_METAL_BOUNDS": "Automatic (default)"
@@ -441,6 +441,9 @@ let advancedExperimental = [
     Option("MTL4_RT_LANE", "Async Metal 4 RT lane (M3–M5 test)", "1:On|0:Off",
            "Off by default (experimental, M3/M4/M5 with ray tracing). Runs Metal 4 RT structure builds on an async compute lane beside drawing.",
            detail: "Designed for Apple 9+ (M3/M4/M5) Macs on macOS 26+ with Hardware Rays enabled. Leave Off if you see ray-tracing flicker or stalls.",
+           badges: [.experimental]),
+    Option("METAL_RT_LOSSY", "Lossy render-target compression (M2–M5 test)", "1:On|0:Off",
+           "Off by default (experimental, Apple 8+ / M2–M5). Uses hardware lossy compression on eligible color render targets to trim ~150 MiB of GPU memory without rebuilding shaders.",
            badges: [.experimental])
 ]
 let compute = [Option("COMPUTE_PACK", "Compute helpers of your shader folder"), Option("BVH_BRANCH", "Traversal mode", "2:Previous|3:Standard|4:Experimental")]
@@ -730,6 +733,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
     case directTextures = "direct-textures"
     case targetEvictAny = "target-evict-any"
     case firstLevel = "first-level"
+    case rtLossy = "rt-lossy"
 
     var id: String { rawValue }
 
@@ -751,6 +755,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .directTextures: "Direct texture memory"
         case .targetEvictAny: "Free idle render targets"
         case .firstLevel: "Lower memory spikes"
+        case .rtLossy: "Lossy render-target compression"
         }
     }
 
@@ -764,7 +769,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .fgAuto: "Smoother pacing"
         case .fgExtrap: "Lower input lag"
         case .fsr4LiteRg: "Sharper upscaling"
-        case .directTextures, .targetEvictAny, .firstLevel: "Saves RAM"
+        case .directTextures, .targetEvictAny, .firstLevel, .rtLossy: "Saves RAM"
         }
     }
 
@@ -773,13 +778,13 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence, .m1m2Rays: true
         case .directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane,
              .fgAuto, .fgExtrap, .fsr4LiteRg,
-             .directTextures, .targetEvictAny, .firstLevel: false
+             .directTextures, .targetEvictAny, .firstLevel, .rtLossy: false
         }
     }
 
     var isRecommendedForBulk: Bool {
         switch self {
-        case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays: false
+        case .firstLevel, .rtLossy, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays: false
         default: true
         }
     }
@@ -802,6 +807,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .directTextures: "HAYT_DIRECT_TEXTURES=1"
         case .targetEvictAny: "HAYT_METAL_TARGET_EVICT_ANY=1"
         case .firstLevel: "HAYT_FIRST_LEVEL=1"
+        case .rtLossy: "HAYT_METAL_RT_LOSSY=1"
         }
     }
 
@@ -839,6 +845,8 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
             "Releases unused render targets across cutscenes and new areas to curb RAM pile-up (default on M5)."
         case .firstLevel:
             "Delays full-resolution textures until viewed to cut RAM spikes during fast travel (may cause brief pop-in)."
+        case .rtLossy:
+            "Uses Apple Silicon lossy compression on color render targets (M2–M5) to trim ~150 MiB of GPU memory and slightly reduce GPU time. Confirm colors and gradients look clean and share your session report."
         }
     }
 }
@@ -849,6 +857,7 @@ enum ExperimentCatalog {
     static func eligible(
         gpuFamily: Int?,
         fallbackApple7Or8: Bool,
+        fallbackApple8Plus: Bool? = nil,
         ramGB: Int,
         macosMajor: Int,
         raysEnabled: Bool,
@@ -858,14 +867,17 @@ enum ExperimentCatalog {
         fsrReducedGrid: Bool = false
     ) -> [ExperimentID] {
         let isApple7Or8: Bool
+        let isApple8Plus: Bool
         let isApple9Plus: Bool
         let isApple7To9: Bool
         if let fam = gpuFamily, fam > 0 {
             isApple7Or8 = fam >= 7 && fam <= 8
+            isApple8Plus = fam >= 8
             isApple9Plus = fam >= 9
             isApple7To9 = fam >= 7 && fam <= 9
         } else {
             isApple7Or8 = fallbackApple7Or8
+            isApple8Plus = fallbackApple8Plus ?? !fallbackApple7Or8
             isApple9Plus = !fallbackApple7Or8
             isApple7To9 = fallbackApple7Or8 || !Settings.fsrNative
         }
@@ -904,6 +916,9 @@ enum ExperimentCatalog {
         }
         if ramGB > 0 && ramGB <= 24 {
             list.append(.firstLevel)
+        }
+        if isApple8Plus {
+            list.append(.rtLossy)
         }
         return list
     }
@@ -1422,6 +1437,11 @@ struct Settings: Codable {
         return hasApple7 && !hasApple9
     } ?? false
 
+    /// Whether this Mac uses Apple GPU family 8 or newer (M2–M5), which supports hardware lossy compression.
+    static var isApple8Plus = MTLCreateSystemDefaultDevice().map { device in
+        MTLGPUFamily(rawValue: 1008).map(device.supportsFamily) ?? false
+    } ?? false
+
     /// Incremental compute mesh-pull test steps for M1/M2 (Apple 7–8) testers.
     enum MeshPullStep: String, CaseIterable, Identifiable {
         case full = "all"
@@ -1820,6 +1840,22 @@ struct Settings: Codable {
         }
     }
 
+    var isRtLossyEnabled: Bool {
+        let raw = (values["HAYT_METAL_RT_LOSSY"] ?? extra["HAYT_METAL_RT_LOSSY"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw == "1"
+    }
+
+    mutating func setRtLossyTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_METAL_RT_LOSSY"] = "1"
+            extra.removeValue(forKey: "HAYT_METAL_RT_LOSSY")
+        } else {
+            if values["HAYT_METAL_RT_LOSSY"] == "1" { values.removeValue(forKey: "HAYT_METAL_RT_LOSSY") }
+            if extra["HAYT_METAL_RT_LOSSY"] == "1" { extra.removeValue(forKey: "HAYT_METAL_RT_LOSSY") }
+        }
+    }
+
     func effectiveRaysEnabled(effective: EffectiveConfig?) -> Bool {
         let raw = (values["RAYS"] ?? effective?.env["HAYT_RAYS"] ?? "0")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1845,6 +1881,7 @@ struct Settings: Codable {
         case .directTextures: isDirectTexturesEnabled
         case .targetEvictAny: isTargetEvictAnyEnabled
         case .firstLevel: isFirstLevelEnabled
+        case .rtLossy: isRtLossyEnabled
         }
     }
 
@@ -1883,6 +1920,7 @@ struct Settings: Codable {
         if isDirectTexturesEnabled { tags.append("direct-textures") }
         if isTargetEvictAnyEnabled { tags.append("target-evict-any") }
         if isFirstLevelEnabled { tags.append("first-level") }
+        if isRtLossyEnabled { tags.append("rt-lossy") }
         return tags
     }
 
@@ -1904,6 +1942,7 @@ struct Settings: Codable {
         case .directTextures: setDirectTexturesTestEnabled(enabled)
         case .targetEvictAny: setTargetEvictAnyTestEnabled(enabled)
         case .firstLevel: setFirstLevelTestEnabled(enabled)
+        case .rtLossy: setRtLossyTestEnabled(enabled)
         }
     }
 
@@ -1916,7 +1955,7 @@ struct Settings: Codable {
                  .clampBarrier, .nativeLodBias, .noFence, .rtLane,
                  .directTextures, .targetEvictAny:
                 setExperiment(exp, enabled: true)
-            case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays:
+            case .firstLevel, .rtLossy, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays:
                 break
             }
         }
@@ -2203,6 +2242,11 @@ struct Settings: Codable {
         }
         if !isFirstLevelEnabled {
             result.removeValue(forKey: "HAYT_FIRST_LEVEL")
+        }
+        if isRtLossyEnabled {
+            result["HAYT_METAL_RT_LOSSY"] = "1"
+        } else {
+            result.removeValue(forKey: "HAYT_METAL_RT_LOSSY")
         }
         return result
     }

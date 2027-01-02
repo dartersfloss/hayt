@@ -518,6 +518,9 @@ struct BenchmarkReport: Codable, Equatable {
             if tokens.contains(where: { ["hayt_fg_extrapolate=1", "hayt_fg_extrapolate=on", "hayt_fg_extrapolate=true"].contains($0.lowercased()) }) {
                 appendUnique("fg-extrap")
             }
+            if tokens.contains(where: { $0.lowercased() == "hayt_metal_rt_lossy=1" }) {
+                appendUnique("rt-lossy")
+            }
         }
         if let resolved = FrameGenMode.resolveRedstoneTokens(from: manifest?.fg, hint: redstoneModeHint) {
             if resolved.mode == "auto" { appendUnique("fg-auto") }

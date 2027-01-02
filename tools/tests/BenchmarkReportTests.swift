@@ -1078,6 +1078,20 @@ struct BenchmarkReportTests {
         precondition(!decodedLegacy.isWorldDensityReduced)
         precondition(decodedLegacy.redstoneModeHint == nil)
 
+        // Lossy RT compression manifest override surfaces as active experiment tag
+        let lossyLog = """
+        hayt-run: profile=default intent=a1 effective=b2 | console=series-s out=1920x1080 up=fsr4/balanced rays=1 fg=0 hdr=0 | host=apple10/16g/macos27/arm64-mast | overrides=HAYT_METAL_RT_LOSSY=1 fallbacks=0 warnings=0
+        \(summaryLine(sec: 10, fps: 30.0, frameMs: 33.3, gpuMs: 28.0))
+        \(cpuLine(sec: 10, p99Ms: 36.0, over100Ms: 0))
+        \(summaryLine(sec: 15, fps: 31.0, frameMs: 32.2, gpuMs: 27.5))
+        \(cpuLine(sec: 15, p99Ms: 35.0, over100Ms: 0))
+        """
+        guard case .ready(let lossyRep) = BenchmarkReport.parse(
+            logText: lossyLog, telemetry: sampleTelemetry(), hardware: sampleHardware(), build: sampleBuild(), benchmarkModeLaunch: false
+        ) else { fatalError("expected ready rt-lossy report") }
+        precondition(lossyRep.activeExperimentTags.contains("rt-lossy"), "missing rt-lossy tag: \(lossyRep.activeExperimentTags)")
+        precondition(lossyRep.hasActiveExperiments)
+
         print("BenchmarkReport tests passed")
     }
 }
