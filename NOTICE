@@ -112,6 +112,11 @@ Adapted code
   WinMac_M1_M2 (https://github.com/MarvinCdr/WinMac_M1_M2, GPL-3.0-or-later),
   re-implemented natively for Hayt's Direct-AIR 2.7 compiler and Metal 3/4
   bridge.
+- crates/hayt-shader/src/emit/lower/first_active.rs and
+  first_active_tests.rs (`HAYT_FIRST_ACTIVE_LANE`): the first active lane of a
+  narrowed EXEC, from WinMac PR #721 (https://github.com/sahib453/WinMac,
+  GPL-3.0-or-later) by way of florida-driving-sim (GPL-3.0-or-later), changed
+  for Hayt.
 - crates/hayt-gpu/src/metal/memory.rs and crates/hayt-gpu/src/watch.rs: the
   write watch keeps its blocks open while a Metal buffer is made over them,
   adapted from Silica (https://github.com/Silica01/Silica, commit 510df82,
