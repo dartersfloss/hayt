@@ -446,6 +446,14 @@ struct BenchmarkReport: Codable, Equatable {
     var launchedExperiments: [String] = []
     var renderResolution: String? = nil
     var reducedRTSwitches: Bool = false
+    var worldDensityReduced: Bool? = nil
+
+    var isWorldDensityReduced: Bool { worldDensityReduced == true }
+
+    var fpsLow1: Double? {
+        guard let p99 = p99MsMedian, p99 > 0 else { return nil }
+        return 1000.0 / p99
+    }
 
     var activeExperimentTags: [String] {
         var tags: [String] = []
@@ -637,6 +645,24 @@ struct BenchmarkReport: Codable, Equatable {
     )
     private static let fsr4ResRegex = try! NSRegularExpression(
         pattern: #"first FSR 4 frame encoded\s+(\d+x\d+)\s*->\s*(\d+x\d+)"#
+    )
+    private static let mfxScalerResRegex = try! NSRegularExpression(
+        pattern: #"MetalFX(?:\s*4|4)?\s+(?:temporal|spatial)\s+scaler(?:\s+created)?\s+(\d+x\d+)\s*->\s*(\d+x\d+)"#
+    )
+    private static let redstoneResRegex = try! NSRegularExpression(
+        pattern: #"AMD Redstone(?:\s+active\s*\((?:m3,\s*)?|\s+)(\d+x\d+)\s*->\s*(\d+x\d+)"#
+    )
+    private static let mfxCtxRenderRegex = try! NSRegularExpression(
+        pattern: #"MetalFX upscaler context created .*?max_render=\[(\d+),\s*(\d+)\]"#
+    )
+    private static let renderScaleResRegex = try! NSRegularExpression(
+        pattern: #"render scale\s+on:\s+[0-9.]+\s+\((\d+x\d+);"#
+    )
+    private static let popDensityRegex = try! NSRegularExpression(
+        pattern: #"(?:crowd|traffic)\s+density\s+([0-9.]+)"#
+    )
+    private static let drawScaleRegex = try! NSRegularExpression(
+        pattern: #"draw distance:\s*the world detail scale set to\s+([0-9.]+)"#
     )
     private static let manifestRegex = try! NSRegularExpression(pattern: #"hayt-run:\s+.+$"#)
     private static let macUserPathRegex = try! NSRegularExpression(pattern: #"/Users/[^\s,;:'"()\[\]]+"#)
@@ -868,7 +894,9 @@ struct BenchmarkReport: Codable, Equatable {
         var noFenceShaderCount = 0
         var rtLaneMode: String?
         var renderResolution: String?
+        var fallbackRenderResolution: String?
         var reducedRTSwitches = false
+        var worldDensityReduced = false
 
         func parseBoolFlag(_ raw: String?) -> Bool? {
             guard let v = raw?.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")).lowercased() else {
@@ -893,14 +921,39 @@ struct BenchmarkReport: Codable, Equatable {
             let isNoFence = line.contains("HAYT_NOFENCE:")
             let isRtLane = line.contains("HAYT_MTL4_RT_LANE")
             let isFsr4Res = renderResolution == nil && line.contains("first FSR 4 frame encoded")
+            let isMfxScalerRes = renderResolution == nil && line.contains("MetalFX") && line.contains("scaler")
+            let isRedstoneRes = renderResolution == nil && line.contains("AMD Redstone") && line.contains("->")
+            let isMfxCtxRes = renderResolution == nil && fallbackRenderResolution == nil && line.contains("MetalFX upscaler context created")
+            let isRenderScaleRes = renderResolution == nil && fallbackRenderResolution == nil && line.contains("render scale")
             let isAlphaLight = !reducedRTSwitches && line.contains("HAYT_ALPHA_LIGHT: the ray-traced alpha light volume is")
             let isRaySkip = !reducedRTSwitches && line.contains("HAYT_RAY_SKIP")
-            if !(isManifest || isMetalCache || isIR || isSummary || isCPU || isRectVertex || isPull || isBoundsGfx || isNoFence || isRtLane || isFsr4Res || isAlphaLight || isRaySkip) {
+            let isPopulation = !worldDensityReduced && line.contains("population ")
+            let isDrawScale = !worldDensityReduced && line.contains("draw distance: the world detail scale set to")
+            if !(isManifest || isMetalCache || isIR || isSummary || isCPU || isRectVertex || isPull || isBoundsGfx || isNoFence || isRtLane || isFsr4Res || isMfxScalerRes || isRedstoneRes || isMfxCtxRes || isRenderScaleRes || isAlphaLight || isRaySkip || isPopulation || isDrawScale) {
                 continue
             }
 
             if isAlphaLight || isRaySkip {
                 reducedRTSwitches = true
+            }
+            if isPopulation {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                for m in popDensityRegex.matches(in: line, range: range) where m.numberOfRanges >= 2 {
+                    if let r = Range(m.range(at: 1), in: line),
+                       let v = Double(line[r]), v < 0.999 {
+                        worldDensityReduced = true
+                        break
+                    }
+                }
+            }
+            if isDrawScale {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let m = drawScaleRegex.firstMatch(in: line, range: range),
+                   m.numberOfRanges >= 2,
+                   let r = Range(m.range(at: 1), in: line),
+                   let v = Double(line[r]), v < 0.999 {
+                    worldDensityReduced = true
+                }
             }
             if isFsr4Res {
                 let range = NSRange(line.startIndex..<line.endIndex, in: line)
@@ -908,6 +961,35 @@ struct BenchmarkReport: Codable, Equatable {
                    m.numberOfRanges >= 2,
                    let r = Range(m.range(at: 1), in: line) {
                     renderResolution = String(line[r])
+                }
+            } else if isMfxScalerRes {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let m = mfxScalerResRegex.firstMatch(in: line, range: range),
+                   m.numberOfRanges >= 2,
+                   let r = Range(m.range(at: 1), in: line) {
+                    renderResolution = String(line[r])
+                }
+            } else if isRedstoneRes {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let m = redstoneResRegex.firstMatch(in: line, range: range),
+                   m.numberOfRanges >= 2,
+                   let r = Range(m.range(at: 1), in: line) {
+                    renderResolution = String(line[r])
+                }
+            } else if isMfxCtxRes {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let m = mfxCtxRenderRegex.firstMatch(in: line, range: range),
+                   m.numberOfRanges >= 3,
+                   let wr = Range(m.range(at: 1), in: line),
+                   let hr = Range(m.range(at: 2), in: line) {
+                    fallbackRenderResolution = "\(line[wr])x\(line[hr])"
+                }
+            } else if isRenderScaleRes {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if let m = renderScaleResRegex.firstMatch(in: line, range: range),
+                   m.numberOfRanges >= 2,
+                   let r = Range(m.range(at: 1), in: line) {
+                    fallbackRenderResolution = String(line[r])
                 }
             }
 
@@ -1168,8 +1250,9 @@ struct BenchmarkReport: Codable, Equatable {
             noFenceAll: noFenceAll,
             rtLaneMode: rtLaneMode,
             launchedExperiments: launchedExperiments,
-            renderResolution: renderResolution,
+            renderResolution: renderResolution ?? fallbackRenderResolution,
             reducedRTSwitches: reducedRTSwitches && (manifest?.rays == "1" || manifest?.rays == "compute"),
+            worldDensityReduced: worldDensityReduced ? true : nil,
             totalGameplayWindows: gameplay.count,
             trimmedWarmupWindows: trimCount,
             measuredWindows: measured.count,
@@ -1212,9 +1295,10 @@ struct BenchmarkReport: Codable, Equatable {
         if let over = over100MsTotal {
             extra = ", \(over) frames >100 ms"
         }
+        let low1Segment = fpsLow1.map { String(format: "1%% low %.1f, ", $0) } ?? ""
         return String(
-            format: "%.2f avg / %.2f median native FPS (%.1f ms frame, %.1f ms GPU, %.1f ms CPU gap, p10 %.1f, slowest 5s %.1f%@)",
-            fpsMean, fpsMedian, frameMsMedian, gpuMsMedian, cpuGapMsMedian, fpsP10, fpsMin, extra
+            format: "%.2f avg / %.2f median native FPS (%.1f ms frame, %.1f ms GPU, %.1f ms CPU gap, %@p10 %.1f, slowest 5s %.1f%@)",
+            fpsMean, fpsMedian, frameMsMedian, gpuMsMedian, cpuGapMsMedian, low1Segment, fpsP10, fpsMin, extra
         )
     }
 
@@ -1253,16 +1337,98 @@ struct BenchmarkReport: Codable, Equatable {
         guard let m = manifest else { return "" }
         var parts: [String] = []
         if let out = m.output {
-            if let renderRes = renderResolution, !renderRes.isEmpty, renderRes != out {
-                parts.append("\(renderRes)->\(out)")
-            } else {
-                parts.append(out)
-            }
+            let resIn = (renderResolution?.isEmpty == false) ? renderResolution! : out
+            parts.append("\(resIn)->\(out)")
+        } else if let renderRes = renderResolution, !renderRes.isEmpty {
+            parts.append(renderRes)
         }
         if let up = m.upscaler { parts.append(up) }
         if let rays = m.rays { parts.append("rays=\(rays)") }
         if let hdr = m.hdr, hdr != "0" { parts.append("hdr=\(hdr)") }
         return parts.joined(separator: ", ")
+    }
+
+    private static func jsonString(_ value: String) -> String {
+        var out = "\""
+        out.reserveCapacity(value.count + 2)
+        for ch in value.unicodeScalars {
+            switch ch {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            default:
+                if ch.value < 0x20 {
+                    out += String(format: "\\u%04x", ch.value)
+                } else {
+                    out.unicodeScalars.append(ch)
+                }
+            }
+        }
+        out += "\""
+        return out
+    }
+
+    private var mwBenchV22RTLabel: String {
+        switch manifest?.rays {
+        case "0": return "Off"
+        case "1": return reducedRTSwitches ? "Reduced" : "Full"
+        case "compute": return reducedRTSwitches ? "Reduced" : "Compute"
+        default: return "Unknown"
+        }
+    }
+
+    /// Frozen 9-field MW_BENCH_V22 single-line JSON contract for MetalWatch v2.2.
+    var mwBenchV22Line: String? {
+        guard let low1 = fpsLow1 else { return nil }
+        let resOut = manifest?.output?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawIn = renderResolution?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resIn = !rawIn.isEmpty ? rawIn : resOut
+        guard !resIn.isEmpty else { return nil }
+
+        var hwFields: [String] = ["\"chip\":\(Self.jsonString(hardware.shortChip))"]
+        if let cores = hardware.gpuCores, cores > 0 {
+            hwFields.append("\"gpu_cores\":\(cores)")
+        }
+        hwFields.append("\"ram_gb\":\(hardware.ramGB)")
+
+        var extFields: [String] = []
+        if !resOut.isEmpty {
+            extFields.append("\"res_out\":\(Self.jsonString(resOut))")
+        }
+        let power = telemetry.powerSource.lowercased().contains("battery") ? "battery" : "ac"
+        extFields.append("\"power\":\(Self.jsonString(power))")
+        extFields.append(String(format: "\"p10\":%.1f", fpsP10))
+        if let over = over100MsTotal {
+            extFields.append("\"frames_gt100ms\":\(over)")
+        }
+        if telemetry.peakProcessTreeBytes > 0 {
+            let gb = Double(telemetry.peakProcessTreeBytes) / 1_073_741_824.0
+            extFields.append(String(format: "\"peak_ram_gb\":%.2f", gb))
+        }
+        if telemetry.sampleCount > 0 {
+            let swapMiB = Int((Double(telemetry.swapDeltaBytes) / 1_048_576.0).rounded())
+            extFields.append("\"swap_mb\":\(swapMiB)")
+        }
+        extFields.append("\"gpu_err\":\(gpuErrorsMax)")
+
+        let durationS = Int(measuredDurationSeconds.rounded())
+        let fgVal = frameGenMode.isEnabled ? 1 : 0
+        let density = isWorldDensityReduced ? "reduced" : "full"
+        let json = "{"
+            + "\"hardware\":{\(hwFields.joined(separator: ","))},"
+            + String(format: "\"fps_avg\":%.2f,", fpsMean)
+            + String(format: "\"fps_median\":%.2f,", fpsMedian)
+            + String(format: "\"low1\":%.1f,", low1)
+            + "\"res_in\":\(Self.jsonString(resIn)),"
+            + "\"rt\":\(Self.jsonString(mwBenchV22RTLabel)),"
+            + "\"duration_s\":\(durationS),"
+            + "\"fg\":\(fgVal),"
+            + "\"world_density\":\(Self.jsonString(density)),"
+            + "\"extended\":{\(extFields.joined(separator: ","))}"
+            + "}"
+        return "MW_BENCH_V22 \(json)"
     }
 
     private var profileDropdownValue: String {
@@ -1379,7 +1545,10 @@ struct BenchmarkReport: Codable, Equatable {
         lines.append("")
         lines.append("**Native Performance (\(measuredWindows) measured 5s windows, \(trimmedWarmupWindows) warmup trimmed of \(totalGameplayWindows) total):**")
         lines.append("- \(metricsLine)")
-        if let p99 = p99MsMedian {
+        if let p99 = p99MsMedian, let low1 = fpsLow1 {
+            let over = over100MsTotal ?? 0
+            lines.append(String(format: "- Frame pacing: 1%% low %.1f FPS (p99 %.1f ms), worst %.0f ms, %d frames >100 ms, skipped=%d", low1, p99, worstMsMax, over, skippedTotal))
+        } else if let p99 = p99MsMedian {
             let over = over100MsTotal ?? 0
             lines.append(String(format: "- Frame pacing: p99 %.1f ms, worst %.0f ms, %d frames >100 ms, skipped=%d", p99, worstMsMax, over, skippedTotal))
         } else if let over = over100MsTotal {
@@ -1397,10 +1566,17 @@ struct BenchmarkReport: Codable, Equatable {
             let delta = irMissesDelta.map { ", steady-state delta=+\($0)" } ?? ""
             lines.append("- Shader IR cache: hits=\(hits), misses=\(misses)\(delta)")
         }
+        var fenceLines: [String] = []
         if let rawManifest = manifest?.rawLine {
+            fenceLines.append(Self.sanitize(rawManifest))
+        }
+        if let v22 = mwBenchV22Line {
+            fenceLines.append(v22)
+        }
+        if !fenceLines.isEmpty {
             lines.append("")
             lines.append("```text")
-            lines.append(Self.sanitize(rawManifest))
+            lines.append(contentsOf: fenceLines)
             lines.append("```")
         }
         return Self.sanitize(lines.joined(separator: "\n"))

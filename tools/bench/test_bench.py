@@ -1552,6 +1552,111 @@ class BenchReportTests(unittest.TestCase):
                 ])
             self.assertEqual(rc, 2)
 
+            # History entry with p99MsMedian + renderResolution emits 1% low, res_in->res_out, and MW_BENCH_V22.
+            hist_entry[0]["report"]["p99MsMedian"] = 40.0
+            hist_entry[0]["report"]["renderResolution"] = "1280x720"
+            hist_entry[0]["report"]["worldDensityReduced"] = False
+            hist_entry[0]["report"]["over100MsTotal"] = 2
+            hist_file.write_text(json.dumps(hist_entry), encoding="utf-8")
+            pick_v22_buf = io.StringIO()
+            with redirect_stdout(pick_v22_buf):
+                rc = report_bench.main([
+                    "--pick", "1", "--json",
+                    "--repo", str(repo),
+                    "--history", str(hist_file),
+                    "--last-session", str(last_log),
+                ])
+            self.assertEqual(rc, 0)
+            picked_v22 = json.loads(pick_v22_buf.getvalue())
+            self.assertIn("1% low 25.0, p10", picked_v22["metrics_line"])
+            self.assertIn("1280x720->1920x1080", picked_v22["visuals_line"])
+            self.assertEqual(picked_v22["world_density"], "full")
+            self.assertIsNotNone(picked_v22["mw_bench_v22"])
+            self.assertTrue(picked_v22["mw_bench_v22"].startswith("MW_BENCH_V22 "))
+            v22_hist = json.loads(picked_v22["mw_bench_v22"][len("MW_BENCH_V22 "):])
+            self.assertEqual(v22_hist["low1"], 25.0)
+            self.assertEqual(v22_hist["res_in"], "1280x720")
+            self.assertEqual(v22_hist["world_density"], "full")
+            self.assertEqual(v22_hist["extended"]["res_out"], "1920x1080")
+            self.assertEqual(v22_hist["extended"]["frames_gt100ms"], 2)
+
+    def test_metalwatch_v22_low1_multi_upscaler_and_density(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hayt-mw-v22-") as td:
+            tmp = Path(td)
+            # Case 1: MetalFX temporal scaler + stock full density + FG=0 + p99_ms
+            mfx_lines = [
+                "2027-01-01T10:00:00.000Z INFO hayt-run: profile=default intent=a1 effective=b2 | console=series-s out=1920x1080 up=metalfx/balanced rays=1 fg=0 hdr=0 | host=apple9/24g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                "2027-01-01T10:00:01.000Z INFO hayt_metal: shader cache /tmp/c (compiler=metal4, 144 shards read)",
+                "2027-01-01T10:00:02.000Z INFO hayt_metal: MetalFX temporal scaler created 1280x720 -> 1920x1080 (cfmt=1 dfmt=1 mfmt=1 rfmt=1 auto_exp=1 dyn=0)",
+                "2027-01-01T10:00:03.000Z INFO hayt_gpu::shaders: shaders from the cache and translated so far hits=1000 misses=2",
+                "2027-01-01T10:00:03.500Z population     crowd density 1.0, traffic density 1.0 (HAYT_CROWD_DENSITY, HAYT_TRAFFIC_DENSITY)",
+            ]
+            for i in range(10):
+                mfx_lines.append(_synthetic_summary(10 + i * 5, 30.0, 33.3, 28.0))
+                mfx_lines.append(_synthetic_cpu(10 + i * 5, 40.0, 0))
+            mfx_log = tmp / "mfx.log"
+            mfx_log.write_text("\n".join(mfx_lines) + "\n", encoding="utf-8")
+            rep = report_bench.generate_report(
+                mfx_log, chip_override="Apple M4 Pro", ram_gb_override=24, peak_ram_gb=14.25, swap_delta_mib=0
+            )
+            self.assertEqual(rep["render_resolution"], "1280x720")
+            self.assertIn("1280x720->1920x1080", rep["visuals_line"])
+            self.assertIn("1% low 25.0, p10 30.0", rep["metrics_line"])
+            self.assertIn("Frame pacing: 1% low 25.0 FPS (p99 40.0 ms)", rep["markdown"])
+            self.assertEqual(rep["world_density"], "full")
+            line = rep["mw_bench_v22"]
+            self.assertIsNotNone(line)
+            self.assertIn(line, rep["markdown"])
+            payload = json.loads(line[len("MW_BENCH_V22 "):])
+            for key in ("hardware", "fps_avg", "fps_median", "low1", "res_in", "rt", "duration_s", "fg", "world_density", "extended"):
+                self.assertIn(key, payload)
+            self.assertEqual(payload["fg"], 0)
+            self.assertEqual(payload["rt"], "Full")
+            self.assertEqual(payload["low1"], 25.0)
+            self.assertEqual(payload["res_in"], "1280x720")
+            self.assertEqual(payload["world_density"], "full")
+            self.assertEqual(payload["extended"]["res_out"], "1920x1080")
+            self.assertEqual(payload["extended"]["gpu_err"], 0)
+            self.assertEqual(payload["extended"]["frames_gt100ms"], 0)
+            self.assertEqual(payload["extended"]["peak_ram_gb"], 14.25)
+
+            # Case 2: render scale fallback + reduced density + FG=redstone
+            rs_lines = [
+                "2027-01-01T10:00:00.000Z INFO hayt-run: profile=default intent=a1 effective=b2 | console=series-x out=2560x1440 up=metalfx/balanced rays=compute fg=redstone hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                "render scale   on: 0.5750 (1472x828; Series X FidelityFX default)",
+                "2027-01-01T10:00:01.000Z INFO hayt_metal: shader cache /tmp/c (compiler=metal4, 48 shards read)",
+                "2027-01-01T10:00:02.000Z INFO hayt_hle::population: draw distance: the world detail scale set to 0.7 (the title had stored 1)",
+                "2027-01-01T10:00:03.000Z INFO hayt_gpu::shaders: shaders from the cache and translated so far hits=1000 misses=2",
+            ]
+            for i in range(10):
+                rs_lines.append(_synthetic_summary(10 + i * 5, 30.0, 33.3, 28.0))
+                rs_lines.append(_synthetic_cpu(10 + i * 5, 50.0, 1 if i == 0 else 0))
+            rs_log = tmp / "rs.log"
+            rs_log.write_text("\n".join(rs_lines) + "\n", encoding="utf-8")
+            rep2 = report_bench.generate_report(rs_log, chip_override="Apple M4 Max", ram_gb_override=64)
+            self.assertEqual(rep2["render_resolution"], "1472x828")
+            self.assertEqual(rep2["world_density"], "reduced")
+            p2 = json.loads(rep2["mw_bench_v22"][len("MW_BENCH_V22 "):])
+            self.assertEqual(p2["fg"], 1)
+            self.assertEqual(p2["rt"], "Compute")
+            self.assertEqual(p2["low1"], 20.0)
+            self.assertEqual(p2["world_density"], "reduced")
+
+            # Case 3: native resolution (no scaler line) + no p99_ms => explicit out->out, no MW_BENCH_V22
+            nat_lines = [
+                "2027-01-01T10:00:00.000Z INFO hayt-run: profile=default intent=a1 effective=b2 | console=series-s out=1920x1080 up=none rays=0 fg=0 hdr=0 | host=apple9/24g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                "2027-01-01T10:00:01.000Z INFO hayt_metal: shader cache /tmp/c (compiler=metal4, 48 shards read)",
+                "2027-01-01T10:00:03.000Z INFO hayt_gpu::shaders: shaders from the cache and translated so far hits=1000 misses=2",
+            ]
+            for i in range(10):
+                nat_lines.append(_synthetic_summary(10 + i * 5, 30.0, 33.3, 28.0))
+            nat_log = tmp / "nat.log"
+            nat_log.write_text("\n".join(nat_lines) + "\n", encoding="utf-8")
+            rep3 = report_bench.generate_report(nat_log, chip_override="Apple M4 Pro", ram_gb_override=24)
+            self.assertIn("1920x1080->1920x1080", rep3["visuals_line"])
+            self.assertNotIn("1% low", rep3["metrics_line"])
+            self.assertIsNone(rep3["mw_bench_v22"])
+
 
 if __name__ == "__main__":
     unittest.main()

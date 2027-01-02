@@ -933,6 +933,69 @@ struct BenchmarkReportTests {
         )
         precondition(badVisAdv?.primaryAction == .turnAllOff && badVisAdv?.secondaryAction == .openTroubleshoot)
 
+        // 13. MetalWatch v2.2: 1% low, multi-upscaler res_in->res_out, world_density, MW_BENCH_V22, legacy decode
+        precondition(report.fpsLow1 != nil && approx(report.fpsLow1!, 1000.0 / 31.5), "expected fpsLow1=1000/p99")
+        precondition(report.metricsLine.contains("1% low 31.7, p10 "), "metricsLine missing 1% low next to p10: \(report.metricsLine)")
+        precondition(report.markdown.contains("Frame pacing: 1% low 31.7 FPS (p99 31.5 ms)"), "markdown missing 1% low frame pacing line")
+        precondition(report.visualsLine.contains("2560x1440->2560x1440"), "native visualsLine must include explicit res_in->res_out: \(report.visualsLine)")
+        guard let v22 = report.mwBenchV22Line else { fatalError("expected MW_BENCH_V22 line") }
+        precondition(v22.hasPrefix("MW_BENCH_V22 "), "bad MW_BENCH_V22 prefix")
+        precondition(report.markdown.contains(v22), "markdown must include MW_BENCH_V22 line")
+        let v22Data = Data(v22.dropFirst("MW_BENCH_V22 ".count).utf8)
+        let v22Obj = try! JSONSerialization.jsonObject(with: v22Data) as! [String: Any]
+        for k in ["hardware", "fps_avg", "fps_median", "low1", "res_in", "rt", "duration_s", "fg", "world_density", "extended"] {
+            precondition(v22Obj[k] != nil, "MW_BENCH_V22 missing key \(k)")
+        }
+        precondition((v22Obj["fg"] as? Int) == 0)
+        precondition((v22Obj["world_density"] as? String) == "full")
+        precondition((v22Obj["low1"] as? Double).map { approx($0, 31.7, tol: 0.1) } == true)
+
+        var mfxLines: [String] = [
+            "2026-12-28T06:00:00.000Z INFO hayt-run: profile=default intent=a1 effective=b2 | console=series-s out=1920x1080 up=metalfx/balanced rays=1 fg=0 hdr=0 | host=apple9/24g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+            "2026-12-28T06:00:01.000Z INFO hayt_metal: shader cache /tmp/c (compiler=metal4, 48 shards read)",
+            "2026-12-28T06:00:02.000Z INFO hayt_metal: MetalFX temporal scaler created 1280x720 -> 1920x1080 (cfmt=1 dfmt=1 mfmt=1 rfmt=1 auto_exp=1 dyn=0)",
+            "2026-12-28T06:00:03.000Z INFO hayt_hle::population: draw distance: the world detail scale set to 0.7 (the title had stored 1)",
+            "2026-12-28T06:00:04.000Z INFO hayt_gpu::shaders: shaders from the cache and translated so far hits=1000 misses=2",
+        ]
+        for i in 0..<10 {
+            let sec = 10 + i * 5
+            mfxLines.append(summaryLine(sec: sec, fps: 30.0, frameMs: 33.3, gpuMs: 28.0))
+            mfxLines.append(cpuLine(sec: sec, p99Ms: 40.0, over100Ms: 0))
+        }
+        guard case .ready(let mfxRep) = BenchmarkReport.parse(
+            logText: mfxLines.joined(separator: "\n"),
+            telemetry: TelemetrySnapshot(
+                startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+                endedAt: Date(timeIntervalSince1970: 1_700_000_050),
+                peakProcessTreeBytes: 15_000_000_000,
+                initialSwapBytes: 0,
+                peakSwapBytes: 0,
+                peakThermalLevel: 0,
+                powerSource: "Battery",
+                sampleCount: 10
+            ),
+            hardware: sampleHardware(),
+            build: sampleBuild(),
+            benchmarkModeLaunch: true
+        ) else { fatalError("expected ready mfx report") }
+        precondition(mfxRep.renderResolution == "1280x720")
+        precondition(mfxRep.visualsLine.contains("1280x720->1920x1080"))
+        precondition(mfxRep.isWorldDensityReduced)
+        let mfxV22Obj = try! JSONSerialization.jsonObject(
+            with: Data(mfxRep.mwBenchV22Line!.dropFirst("MW_BENCH_V22 ".count).utf8)
+        ) as! [String: Any]
+        precondition((mfxV22Obj["world_density"] as? String) == "reduced")
+        precondition((mfxV22Obj["low1"] as? Double).map { approx($0, 25.0, tol: 0.1) } == true)
+        precondition(((mfxV22Obj["extended"] as? [String: Any])?["power"] as? String) == "battery")
+
+        // Backwards-compatible decode without worldDensityReduced field
+        let enc = try! JSONEncoder().encode(report)
+        var rawDict = try! JSONSerialization.jsonObject(with: enc) as! [String: Any]
+        rawDict.removeValue(forKey: "worldDensityReduced")
+        let legacyData = try! JSONSerialization.data(withJSONObject: rawDict)
+        let decodedLegacy = try! JSONDecoder().decode(BenchmarkReport.self, from: legacyData)
+        precondition(!decodedLegacy.isWorldDensityReduced)
+
         print("BenchmarkReport tests passed")
     }
 }
