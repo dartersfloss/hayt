@@ -186,6 +186,48 @@ static void speaker_pull(SpeakerQueue *q, float *out, unsigned frames, double no
     }
 }
 
+#if defined(WM_BT_SPEAKER) || defined(WM_BT_SPEAKER_FIXTURE)
+// Shared mono pull for Bluetooth DualSense speaker transport.
+// Returns the exact number of real cue or game samples rendered (no zero-padding).
+// Sets *active_out true if any active cue or non-silent game sample was rendered.
+static unsigned speaker_pull_mono(SpeakerQueue *q, float *out_mono, unsigned frames, double now, bool *active_out)
+{
+    if (active_out) *active_out = false;
+    float gain = speaker_gain(q->level);
+    if (!gain || !q->connection) { speaker_flush(q); return 0; }
+    SpeakerStats *stats = &q->stats;
+    if (q->cue_left && now > q->cue_deadline) {
+        stats->expired++;
+        q->cue_left = 0;
+    }
+    if (now < q->last_mix || now - q->last_mix > .25) q->envelope = 0;
+    unsigned rendered = 0;
+    bool active = false;
+    for (unsigned i = 0; i < frames; i++) {
+        float value;
+        bool cue = q->cue_left != 0;
+        if (cue) {
+            value = speaker_note(DS_CUE - q->cue_left);
+            stats->cue_frames++;
+            if (--q->cue_left == 0) stats->completed++;
+        } else {
+            if (!speaker_mix(q, now, &value)) break;
+            q->last_mix = now;
+        }
+        float output = speaker_limit((cue ? value : speaker_voice(q, value)) * gain, stats);
+        out_mono[rendered++] = output;
+        stats->input_peak = fmaxf(stats->input_peak, fabsf(value));
+        stats->input_energy += value * value;
+        stats->peak = fmaxf(stats->peak, fabsf(output));
+        stats->energy += output * output;
+        stats->rendered++;
+        if (cue || fabsf(output) > 1e-5f) active = true;
+    }
+    if (active_out) *active_out = active;
+    return rendered;
+}
+#endif
+
 #ifndef WM_SPEAKER_FIXTURE
 static AudioDeviceID usb_find(bool describe);
 #include "dualsense-usb-mode.h"

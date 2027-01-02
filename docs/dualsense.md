@@ -1,8 +1,8 @@
 # DualSense on Mac
 
-**Choose Bluetooth** for wireless controls, ordinary vibration and adaptive triggers.
-**Choose USB** to try detailed grip effects and hear selected sounds through the controller.
-Native DualSense input and feedback are on by default with the Metal backend; adaptive driving triggers, game effects, map gestures, and wired USB audio remain opt-in.
+**Choose Bluetooth** for wireless controls, ordinary vibration, adaptive triggers, and controller speaker audio in native fullscreen (macOS Game Mode).
+**Choose USB** to try detailed audio-based grip effects or use the controller speaker without Game Mode.
+Native DualSense input and feedback are on by default with the Metal backend; adaptive driving triggers, game effects, map gestures, controller speaker, and wired USB haptics remain opt-in.
 
 ## USB and Bluetooth support
 
@@ -14,12 +14,12 @@ Native DualSense input and feedback are on by default with the Metal backend; ad
 | Map drag and pinch to zoom | Supported game build | Supported game build |
 | Light bar | Presets and optional game effects | Presets and optional game effects |
 | Audio-based grip effects from the game's stereo haptics track | Experimental USB playback | Ordinary rumble only |
-| Controller speaker for ringing, navigation and scanner audio | Separate speaker trial | Sounds stay on the Mac |
+| Controller speaker for ringing, navigation and scanner audio | Yes (wired speaker bridge) | Yes, in native fullscreen (Game Mode) |
 | Live settings in F10 | Yes, with native feedback | Yes, with native feedback |
 
 The driving, map, game effects and audio features depend on the supported Series build and
 the corresponding launch options. The table describes support in this branch. Bluetooth
-speaker playback and audio-based haptics are future work.
+audio-based grip haptics remain future work.
 
 ## First setup
 
@@ -70,26 +70,37 @@ jack, select a different Mac output, and use the same Wine prefix with temporary
 enabled. The helper checks the saved level before the next adjustment. A different manual
 volume takes priority. Check the controller’s output level before using headphones.
 
-For navigation and ringing, choose **Controller speaker → On** under **Basic** before starting
-the game. Setup and updates build the [wired speaker component](macos.md#wired-controller-speaker-trial).
+For navigation, phone ringing, and police scanner audio, choose **Controller speaker → On**
+under **Basic** before starting the game. This works over both **USB** (when USB playback is
+enabled with non-zero USB strength) and **Bluetooth** (in native fullscreen when macOS Game
+Mode raises the DualSense HID polling rate above ~95 Hz, using pure-Rust mono Opus CELT
+streaming with zero external dependencies). Setup and updates build the
+[speaker bridge components](macos.md#wired-controller-speaker-trial).
 The speaker bridge and volume helper are optional builds. If either fails, setup and
 updates can still finish. Rebuild the affected bridge before using the missing feature.
-Turning the speaker on enables the required audio options. Temporary USB volume still needs
-a separate opt-in. Leave the controller's headphone jack empty and start with **Speaker volume** at 3.
-Keep USB playback enabled and USB strength above zero. In F10, use **Test speaker**
-to play two notes. This works even when the scanner is off.
+Leave the controller's 3.5 mm headphone jack empty and start with **Speaker volume** at 3.
+On USB, keep USB playback enabled and USB strength above zero. On Bluetooth, enter native
+fullscreen so macOS Game Mode activates (F10 shows **Bluetooth speaker ready (Game Mode)**
+once active, or **needs native fullscreen (Game Mode)** while windowed). Optional Bluetooth
+environment overrides: `HAYT_DUALSENSE_BT_KBPS=64` (80 B / `0x33` higher-bitrate profile),
+`HAYT_DUALSENSE_BT_FORCE=1` (bypass the 95 Hz Game Mode rate gate), and
+`HAYT_DUALSENSE_BT_PAD_TO` (defaults to `200` for the controller's fixed Opus decode buffer;
+`0` disables Code 3 padding). In F10, use **Test speaker** to play two notes. This works even
+when the scanner is off.
 
-- **Navigation and phone**. Enable GPS tones or voice in the game's own settings. The wired
-  trial has reproduced both, plus phone ringing. A caller's voice can stay on the Mac.
-  Only sounds the game sends to the controller mix are copied. Normal game audio stays intact.
+- **Navigation and phone**. Enable GPS tones or voice in the game's own settings. Both USB
+  and Bluetooth speaker paths reproduce navigation tones and phone audio. A caller's voice
+  can stay on the Mac. Only sounds the game sends to the controller mix are copied. Normal
+  game audio stays intact.
 - **Police scanner**. Dispatch follows the game when it provides scanner audio. An explicit
   Off stays off. Environmental radio adds nearby chatter instead of dispatch. Automatic
   gives dispatch priority and plays nearby chatter during gaps.
 - **Silent controller**. If **Test speaker** is missing, turn on **Controller speaker** before
-  the next launch and check that the game build is supported. Reconnecting a cable cannot load
-  the speaker component during play.
-  Check F10 for a ready wired device and a saved mute or zero level.
-  The controller's own audio output can also be muted. Hayt never changes the Mac’s default output. On Bluetooth, changing USB strength cannot enable these effects.
+  the next launch and check that the game build is supported.
+  Check F10 for a ready USB or Bluetooth (Game Mode) speaker status, a saved mute or zero
+  speaker level, and an empty 3.5 mm headphone jack.
+  On USB, the controller's own audio output can also be muted; Hayt never changes the Mac’s
+  default output. On Bluetooth, changing USB strength only affects wired USB haptics.
 
 See [all live controls](tuning.md#dualsense-page), [launch defaults](tuning.md#dualsense-launch-defaults)
 and [diagnostics](macos.md#dualsense-diagnostics).

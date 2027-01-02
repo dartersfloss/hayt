@@ -490,7 +490,7 @@ enum PadOptions {
         Option("DUALSENSE_AUDIO", "USB audio observer", "1:On|0:Off", "Enables USB playback by default. A muted or unavailable controller output falls back to ordinary vibration."),
         Option("DUALSENSE_USB_VOLUME", "Temporary USB volume", "0:Off|1:On", "Raise a silent controller to −12 dB for USB playback. Keep headphones unplugged. Restores the previous level when playback ends."),
         Option("DUALSENSE_USB_DETAIL", "USB detail enhancement", "1:Standard|2:Strong|0:Off", "Boost quiet wired effects by up to 2.5× or 6×. Both settings preserve full-scale impacts."),
-        Option("DUALSENSE_SPEAKER", "USB speaker trial", "1:On|0:Off", "Enable wired speaker controls in F10. Requires the USB audio observer and USB playback."),
+        Option("DUALSENSE_SPEAKER", "Controller speaker observer", "1:On|0:Off", "Enable controller speaker controls in F10 (USB or Bluetooth in native fullscreen Game Mode)."),
         Option("DUALSENSE_TRACE", "Diagnostic trace", "1:On|0:Off", "Write controller activity summaries to the session log.")
     ]
     static let live = [
@@ -500,7 +500,7 @@ enum PadOptions {
         Option("DUALSENSE_GAIN", "USB strength", steps, "Lower this for gentler USB vibration. Zero also mutes the controller speaker.")
     ]
     static let speaker = [
-        Option("DUALSENSE_CONTROLLER_SPEAKER", "Controller speaker", "1:On|0:Off", "USB only. Turn on to enable wired audio for GPS and phone ringing on the next launch. Bluetooth keeps sound on your Mac."),
+        Option("DUALSENSE_CONTROLLER_SPEAKER", "Controller speaker", "1:On|0:Off", "Enable controller speaker for GPS, phone, and scanner on the next launch. Works over USB (with USB playback) or Bluetooth in native fullscreen (Game Mode)."),
         Option("DUALSENSE_SCANNER", "Police scanner", "0:Off|1:Dispatch|2:Environmental radio|3:Automatic", "Dispatch plays when the game sends it. Automatic adds nearby radio during quiet periods. Off mutes only the scanner."),
         Option("DUALSENSE_SPEAKER_LEVEL", "Speaker volume", steps, "Zero mutes only the controller speaker.")
     ]
@@ -584,18 +584,21 @@ extension Settings {
         guard padValue(key) != "0" else { return "Speaker off. Navigation plays through your Mac." }
         guard padActive(key) else {
             if padValue(key) == "1" {
-                return "Wired audio disabled. Enable USB audio observer and USB speaker trial in Advanced."
+                return "Controller speaker observer disabled. Enable Controller speaker observer in Advanced."
             }
             return PadOptions.byKey[key]!.hint
         }
-        let mode = padValue("HAYT_DUALSENSE_AUDIO_MODE") ?? padAudioDefault()
-        if mode != "2" { return "Select USB playback under Advanced → USB haptics or in F10 to hear sound." }
-        if padValue("HAYT_DUALSENSE_GAIN") == "0" { return "Set USB strength above zero in Advanced or F10 to hear sound." }
         if padValue("HAYT_DUALSENSE_SPEAKER_LEVEL") == "0" { return "Raise Speaker volume above zero to hear sound." }
+        let usbReady = padValue("HAYT_DUALSENSE_AUDIO") == "1"
+            && (padValue("HAYT_DUALSENSE_AUDIO_MODE") ?? padAudioDefault()) == "2"
+            && padValue("HAYT_DUALSENSE_GAIN") != "0"
+        if !usbReady {
+            return "Bluetooth ready in native fullscreen (Game Mode). For wired USB speaker, also enable USB audio observer, USB playback, and non-zero USB strength."
+        }
         let tip = padValue("HAYT_DUALSENSE_USB_VOLUME") == "1"
             ? "Temporary USB volume is on. Leave the headphone jack empty."
-            : "If the controller volume is at minimum, see Advanced → Temporary USB volume."
-        return "USB only. Check F10 → DualSense → Test speaker after launch. " + tip
+            : "Leave the controller headphone jack empty."
+        return "Works over USB or Bluetooth (native fullscreen / Game Mode). Check F10 → DualSense → Test speaker after launch. " + tip
     }
 
     func padNativeInputEnabled(parent: [String: String] = PadOptions.inherited) -> Bool {
@@ -634,24 +637,20 @@ extension Settings {
             if key == prefix + "_ADAPTIVE" && !on("_EFFECTS") {
                 return "Turn on Game effects under Advanced → Driving and game effects."
             }
-        case "HAYT_DUALSENSE_USB_DETAIL", "HAYT_DUALSENSE_USB_VOLUME", "HAYT_DUALSENSE_SPEAKER":
+        case "HAYT_DUALSENSE_USB_DETAIL", "HAYT_DUALSENSE_USB_VOLUME":
             if !on("_AUDIO") { return "Turn on USB audio observer above." }
         case "HAYT_DUALSENSE_AUDIO_MODE", "HAYT_DUALSENSE_GAIN":
             if !on("_AUDIO") { return "Turn on USB audio observer under Advanced → Gestures, USB and diagnostics." }
         case "HAYT_DUALSENSE_CONTROLLER_SPEAKER", "HAYT_DUALSENSE_SCANNER",
              "HAYT_DUALSENSE_SPEAKER_LEVEL":
-            if !on("_AUDIO") || !on("_SPEAKER") {
+            if !on("_SPEAKER") {
                 let master = padValue(prefix + "_CONTROLLER_SPEAKER", parent: parent)
-                if master == "0" || (master == nil && !on("_SPEAKER")) {
+                if master == "0" || master == nil {
                     return key == prefix + "_SCANNER"
                         ? "Turn on Controller speaker under Basic to use the police scanner."
                         : "Turn on Controller speaker under Basic."
                 }
-                if !on("_AUDIO") && !on("_SPEAKER") {
-                    return "Turn on USB audio observer and USB speaker trial under Advanced → Gestures, USB and diagnostics."
-                }
-                let needed = on("_AUDIO") ? "USB speaker trial" : "USB audio observer"
-                return "Turn on \(needed) under Advanced → Gestures, USB and diagnostics."
+                return "Turn on Controller speaker observer under Advanced → Gestures, USB and diagnostics."
             }
         default: break
         }
