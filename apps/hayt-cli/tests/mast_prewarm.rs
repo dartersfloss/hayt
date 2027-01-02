@@ -45,13 +45,17 @@ printf 'native metal cache=%s\n' "${HAYT_METAL_CACHE-}"
 printf 'native action=%s\n' "$3"
 "#,
         );
+        write_file(
+            &repo.join("target/mast/mast.framework/Versions/Current/Resources/Info.plist"),
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key><string>1.1.0</string></dict></plist>",
+        );
         write_script(
             &repo.join("target/mast/mast.framework/Versions/Current/Helpers/mast"),
             r#"#!/bin/sh
 set -eu
 case "$1" in
     inspect)
-        [ "$2" = "$PWD/target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe" ] || exit 1
+        [ "$2" = "$PWD/target/${FAKE_MAST_TARGET:-x86_64-pc-windows-gnullvm}/release/hayt-rt.exe" ] || exit 1
         [ "${FAKE_MAST_INSPECT_FAIL-}" != 1 ] || exit 1
         if [ "${FAKE_MAST_UNINITIALIZED-}" = 1 ]; then
             printf 'container created on first run\n'
@@ -242,15 +246,48 @@ fn mast_native_prewarm_does_not_use_unrelated_container_when_inspect_fails() {
     assert!(!prewarm_stdout.contains("native cache="));
     assert!(check_stdout.contains("\"reason\":\"mast-cache-not-initialized\""));
 
-    fixture.assert_native_cache(
-        fixture
-            .prewarm("mast", None, true)
-            .env("FAKE_MAST_INSPECT_FAIL", "1")
-            .output()
-            .unwrap(),
-        &unrelated.join("hayt/cache"),
-        true,
+    // Both guests are named hayt-rt.exe, so even a default cache requires a match.
+    let check = fixture
+        .prewarm("mast", None, true)
+        .env("FAKE_MAST_INSPECT_FAIL", "1")
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(3));
+    assert!(
+        String::from_utf8(check.stdout)
+            .unwrap()
+            .contains(r#""reason":"mast-cache-not-initialized""#)
     );
+}
+
+#[test]
+fn mast_arm64ec_prewarm_inspects_the_selected_guest_for_both_caches() {
+    let fixture = Fixture::new();
+    let target = "arm64ec-pc-windows-msvc";
+    write_file(
+        &fixture
+            .repo
+            .join("target")
+            .join(target)
+            .join("release/hayt-rt.exe"),
+        "",
+    );
+    for (cache, relative) in [
+        (None, "hayt/cache"),
+        (Some(GUEST_CACHE), "hayt/cache-namespaces/example"),
+    ] {
+        for check in [true, false] {
+            fixture.assert_native_cache(
+                fixture
+                    .prewarm("mast-arm64ec", cache, check)
+                    .env("FAKE_MAST_TARGET", target)
+                    .output()
+                    .unwrap(),
+                &fixture.container.join(relative),
+                check,
+            );
+        }
+    }
 }
 
 #[test]

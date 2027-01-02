@@ -168,6 +168,8 @@ int main(void)
             check(strcmp(hud_runtime_badge_for_env(0, "1", NULL, NULL), "") == 0, "HAYT_MAST=1 hides badge");
             check(strcmp(hud_runtime_badge_for_env(0, NULL, "mast", NULL), "") == 0, "translator=mast hides badge");
             check(strcmp(hud_runtime_badge_for_env(0, NULL, "arm64-mast", NULL), "") == 0, "translator=arm64-mast hides badge");
+            check(strcmp(hud_runtime_badge_for_env(0, NULL, "mast-arm64ec", NULL), "") == 0, "translator=mast-arm64ec hides badge");
+            check(strcmp(hud_runtime_badge_for_env(0, NULL, "arm64-mast-arm64ec", NULL), "") == 0, "translator=arm64-mast-arm64ec hides badge");
             check(strcmp(hud_runtime_badge_for_env(0, NULL, "crossarch", NULL), "CROSSARCH") == 0, "translator=crossarch shows badge");
             check(strcmp(hud_runtime_badge_for_env(0, NULL, "arm64-crossarch", NULL), "CROSSARCH") == 0, "translator=arm64-crossarch shows badge");
             check(strcmp(hud_runtime_badge_for_env(0, NULL, "fex", NULL), "FEX") == 0, "translator=fex shows badge");

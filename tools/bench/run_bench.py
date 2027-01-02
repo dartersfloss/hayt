@@ -17,6 +17,7 @@ import json
 import math
 import os
 import platform
+import plistlib
 import re
 import shutil
 import signal
@@ -380,13 +381,17 @@ def resolve_mast_bin(repo: Path | None = None) -> str | None:
     return None
 
 
-def resolve_mast_drive_c(repo: Path) -> Path:
+MAST_RUNTIMES = ("arm64-mast", "arm64-mast-arm64ec")
+
+
+def resolve_mast_drive_c(repo: Path, runtime: str) -> Path:
     mast_bin = resolve_mast_bin(repo)
     if not mast_bin:
         raise FileNotFoundError("Could not locate `mast` CLI binary (install with `brew install --cask metalsharp/tap/mast`).")
-    rt_exe = repo / "target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe"
+    target = "arm64ec-pc-windows-msvc" if runtime == "arm64-mast-arm64ec" else "x86_64-pc-windows-gnullvm"
+    rt_exe = repo / "target" / target / "release/hayt-rt.exe"
     if not rt_exe.is_file():
-        raise FileNotFoundError(f"x86_64 runtime not built yet at {rt_exe}")
+        raise FileNotFoundError(f"{runtime} runtime not built yet at {rt_exe}")
 
     def inspect_container() -> str | None:
         out = subprocess.check_output([mast_bin, "inspect", str(rt_exe)], text=True, stderr=subprocess.DEVNULL)
@@ -639,10 +644,16 @@ def extract_hayt_manifest(log_path: Path) -> str | None:
 
 
 def resolve_runtime(requested: str, repo: Path, *, probe_system: bool = True) -> str:
-    """Resolve `--runtime auto` to `arm64-mast`, `arm64-fex`, or `arm64-crossarch`."""
+    """Match Hayt's automatic Mast guest selection."""
+    if requested == "mast":
+        return "arm64-mast"
+    if requested == "mast-arm64ec":
+        return "arm64-mast-arm64ec"
     if requested != "auto":
         return requested
     env_tr = os.environ.get("HAYT_ARM64_TRANSLATOR", "").strip().lower()
+    if env_tr in ("mast-arm64ec", "arm64-mast-arm64ec"):
+        return "arm64-mast-arm64ec"
     if env_tr in ("mast", "arm64-mast"):
         return "arm64-mast"
     if env_tr in ("fex", "arm64-fex"):
@@ -662,20 +673,34 @@ def resolve_runtime(requested: str, repo: Path, *, probe_system: bool = True) ->
                 )
                 if proc.returncode == 0:
                     rt = json.loads(proc.stdout).get("runtime")
-                    if rt in ("arm64-mast", "arm64-crossarch", "arm64-fex"):
+                    if rt in (*MAST_RUNTIMES, "arm64-crossarch", "arm64-fex"):
                         return str(rt)
             except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
                 pass
-    if (repo / "target/mast/mast.framework/Versions/Current/Helpers/mast").is_file():
-        return "arm64-mast"
+    local_mast = repo / "target/mast/mast.framework"
+    if any((local_mast / path).is_file() for path in ("Versions/Current/Helpers/mast", "Helpers/mast")):
+        version = mast_plist_version(local_mast / "Resources/Info.plist") or mast_plist_version(
+            local_mast / "Versions/Current/Resources/Info.plist"
+        )
+        return "arm64-mast-arm64ec" if version >= (1, 1, 0) else "arm64-mast"
     if probe_system and platform.system() == "Darwin":
-        for app_fw in (
-            Path("/Applications/Mast.app/Contents/Frameworks/mast.framework"),
-            Path.home() / "Applications/Mast.app/Contents/Frameworks/mast.framework",
-        ):
-            if app_fw.is_dir():
-                return "arm64-mast"
+        apps = (Path("/Applications/Mast.app"), Path.home() / "Applications/Mast.app")
+        installed = [app for app in apps if (app / "Contents/Frameworks/mast.framework").is_dir()]
+        if installed:
+            newest = max(mast_plist_version(app / "Contents/Info.plist") for app in installed)
+            return "arm64-mast-arm64ec" if newest >= (1, 1, 0) else "arm64-mast"
     return "arm64-crossarch"
+
+
+def mast_plist_version(path: Path) -> tuple[int, ...]:
+    try:
+        version = plistlib.loads(path.read_bytes()).get("CFBundleShortVersionString", "")
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return ()
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version):
+        return ()
+    parts = tuple(int(part) for part in version.split("."))
+    return parts + (0,) * (3 - len(parts))
 
 
 def lock_without_own_versions(lock_text: str) -> str:
@@ -1123,7 +1148,7 @@ def find_surviving_game_pids(
             "hayt-rt.exe" in cmdline_l or "wine" in comm_l or "wine" in cmdline_l
         )
         is_mast_survivor = (
-            runtime == "arm64-mast"
+            runtime in MAST_RUNTIMES
             and "mast-host" in cmdline_l
             and ("hayt-rt.exe" in cmdline_l or game_needle in cmdline_l)
         )
@@ -1138,7 +1163,7 @@ def cleanup_wine_prefix(
     game_name: str,
     runtime: str = "arm64-crossarch",
 ) -> None:
-    if runtime != "arm64-mast":
+    if runtime not in MAST_RUNTIMES:
         wine_bin = proc_env.get("WINE")
         if wine_bin:
             wineserver = Path(wine_bin).parent / "wineserver"
@@ -1264,8 +1289,8 @@ def execute_single_pass(
     (pass_dir / "metrics").mkdir(exist_ok=True)
     mast_drive_c: Path | None = None
     mast_pass_dir: Path | None = None
-    if runtime == "arm64-mast":
-        mast_drive_c = resolve_mast_drive_c(repo)
+    if runtime in MAST_RUNTIMES:
+        mast_drive_c = resolve_mast_drive_c(repo, runtime)
         safe_pass_id = re.sub(r"[^A-Za-z0-9_-]+", "-", f"{pass_dir.name}-{pass_label}").strip("-")
         mast_pass_dir = mast_drive_c / "hayt-bench" / safe_pass_id
         if mast_pass_dir.exists():
@@ -1784,8 +1809,8 @@ def run_spawn_visual_check(
         return result
 
     mast_drive_c: Path | None = None
-    if runtime == "arm64-mast":
-        mast_drive_c = resolve_mast_drive_c(repo)
+    if runtime in MAST_RUNTIMES:
+        mast_drive_c = resolve_mast_drive_c(repo, runtime)
         if cache_dir is not None:
             sync_mast_cache_in(cache_dir, mast_drive_c)
 
@@ -1813,7 +1838,7 @@ def run_spawn_visual_check(
     profile_seeded = False
     if not caller_data_dir:
         proc_env["HAYT_SAVES_FOLDER"] = "0"
-        if runtime == "arm64-mast":
+        if runtime in MAST_RUNTIMES:
             assert mast_drive_c is not None
             safe_spawn_id = re.sub(r"[^A-Za-z0-9_-]+", "-", f"{run_dir.name}-spawn-shot").strip("-") or "spawn-shot"
             scratch_root = mast_drive_c / "hayt-bench" / safe_spawn_id
@@ -2048,7 +2073,7 @@ def main() -> int:
     ap.add_argument("--out-dir", type=Path, help="Explicit output directory for logs and markers")
     ap.add_argument(
         "--runtime",
-        choices=("auto", "arm64-mast", "arm64-crossarch", "arm64-fex"),
+        choices=("auto", *MAST_RUNTIMES, "mast", "mast-arm64ec", "arm64-crossarch", "arm64-fex"),
         default="auto",
         help="Runtime selection (default: auto, matching hayt doctor)",
     )
@@ -2240,7 +2265,9 @@ def main() -> int:
         extra_env["HAYT_CACHE_DIR"] = str(args.cache_dir.resolve())
     if args.fps_cap is not None:
         extra_env["HAYT_FRAME_RATE"] = str(args.fps_cap)
-    if runtime != "arm64-mast":
+    if runtime in MAST_RUNTIMES:
+        extra_env["HAYT_ARM64_TRANSLATOR"] = runtime.removeprefix("arm64-")
+    else:
         extra_env["HAYT_WINE_ARM64"] = "1"
         extra_env["HAYT_ARM64_TRANSLATOR"] = "fex" if runtime == "arm64-fex" else "crossarch"
 
@@ -2264,7 +2291,7 @@ def main() -> int:
     )
     seed_pipelines: Path | None = args.seed_pipelines.resolve() if args.seed_pipelines else None
 
-    if runtime == "arm64-mast":
+    if runtime in MAST_RUNTIMES:
         safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", f"{run_dir.name}-measured").strip("-")
         guest_run_preview = f"C:\\hayt-bench\\{safe_id}"
         bench_env = build_benchmark_env(

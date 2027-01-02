@@ -492,7 +492,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--profile", default="bench-seriesx-1440p-nofg")
     ap.add_argument(
         "--runtime",
-        choices=("auto", "arm64-mast", "arm64-crossarch", "arm64-fex"),
+        choices=("auto", "mast", "arm64-mast", "arm64-mast-arm64ec", "mast-arm64ec", "arm64-crossarch", "arm64-fex"),
         default="auto",
         help="Runtime selection (default: auto, matching hayt doctor)",
     )

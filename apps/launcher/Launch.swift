@@ -37,7 +37,7 @@ struct Option: Identifiable {
         case "HAYT_PREWARM": "Automatic (default)"
         case "HAYT_KEYMAP": "PC (default)"
         case "HAYT_KEYS": "Off (default)"
-        case "HAYT_WINE_RUNTIME": "Mast Framework (default)"
+        case "HAYT_WINE_RUNTIME": "Automatic"
         case "HAYT_PROFILE": "Default (Auto for this Mac)"
         case "HAYT_FPS_CAP": "Game default (30 native)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
@@ -372,8 +372,8 @@ let controlsMore = [
 ]
 let inputOptions = controlsPrimary + controlsMore
 let wineRuntime = Option("WINE_RUNTIME", "Runtime / translator",
-    "arm64-mast:Mast Framework (recommended)|arm64-crossarch:Apple CrossArch|arm64-fex:FEX-darwin",
-    "Mast Framework is faster, simpler, and recommended. Native ARM64 Wine 12 (CrossArch or FEX) is optional and not recommended for most players.")
+    "arm64-mast-arm64ec:Mast ARM64EC|arm64-mast:Mast x86-64|arm64-crossarch:Apple CrossArch|arm64-fex:FEX-darwin",
+    "Automatic selection uses ARM64EC with Mast 1.1.0 or later. Mast x86-64 is available as a fallback.")
 let systemRuntimeOptions = [wineRuntime]
 let advancedDisplayFixes = [
     Option("METALFX_FG_CLEAN", "Motion clean-up", "1:On|0:Off",
@@ -1184,7 +1184,7 @@ struct Settings: Codable {
         mastInstalled: Bool,
         mastExternalBridgesOK: Bool
     ) -> String {
-        guard activeTranslator == "mast" else { return "Run ARM64 setup" }
+        guard activeTranslator == "mast" || activeTranslator == "mast-arm64ec" else { return "Run ARM64 setup" }
         if !mastInstalled { return "Install Mast" }
         if !mastExternalBridgesOK { return "Upgrade Mast" }
         return "Finish setup"
@@ -1238,10 +1238,11 @@ struct Settings: Codable {
 
     var arm64Translator: String? {
         switch values[wineRuntime.id] {
+        case "arm64-mast-arm64ec": return "mast-arm64ec"
         case "arm64-crossarch": return "crossarch"
         case "arm64-fex": return "fex"
         case "arm64-mast": return "mast"
-        default: return "mast"
+        default: return nil
         }
     }
 
@@ -1256,12 +1257,15 @@ struct Settings: Codable {
             if arm64Installed && legacyLoader { return label + " (needs SDK 13+ loader)" }
             return (arm64Installed && crossArch) ? label + " (not recommended)" : label + " (not installed)"
         case "arm64-fex": return arm64Installed ? label + " (not recommended)" : label + " (not installed)"
-        case "arm64-mast": return mastInstalled ? label : label + " (not installed)"
+        case "arm64-mast", "arm64-mast-arm64ec": return mastInstalled ? label : label + " (not installed)"
         default: return label
         }
     }
 
     func runtimeHint(arm64Installed: Bool, crossArch: Bool, mastInstalled: Bool = false, legacyLoader: Bool = false) -> String {
+        if arm64Translator == "mast-arm64ec" {
+            return "Mast ARM64EC requires Mast 1.1.0 or later. Select Mast x86-64 to use the other guest."
+        }
         if mastInstalled && arm64Installed {
             if legacyLoader {
                 return "Mast Framework is ready and recommended (faster). Native ARM64 Wine 12 is installed with a macOS 12 SDK loader (FEX only; Apple CrossArch requires an SDK 13+ signed loader) and is not recommended for everyday play."
@@ -2142,8 +2146,8 @@ struct Settings: Codable {
         for (key, value) in extra where key == "WINEMSYNC" || Self.validCustomKey(key) {
             if !PadOptions.keys.contains(key) && key != "HAYT_TITLE_SET" { result[key] = value }
         }
+        result["HAYT_WINE_ARM64"] = "1"
         if let translator = arm64Translator {
-            result["HAYT_WINE_ARM64"] = "1"
             result["HAYT_ARM64_TRANSLATOR"] = translator
         }
         // FSR 4 takes MetalFX temporal's place on the same inputs, and frame generation works from them as before.
@@ -2616,7 +2620,7 @@ struct Settings: Codable {
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        p.arguments = [root.appendingPathComponent("setup.sh").path]
+        p.arguments = [root.appendingPathComponent("setup.sh").path, "--wine"]
         var env = baseEnvironment
         env["HAYT_SKIP_LAUNCHER_BUILD"] = "1"
         if let dmg { env["GPTK_DMG"] = dmg.path }
@@ -2624,11 +2628,11 @@ struct Settings: Codable {
         return p
     }
 
-    static func mastSetupProcess(root: URL) -> Process {
+    static func mastSetupProcess(root: URL, arm64ec: Bool = false) -> Process {
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        p.arguments = [root.appendingPathComponent("tools/macos/install-mast.sh").path]
+        p.arguments = [root.appendingPathComponent("setup.sh").path, arm64ec ? "--mast-arm64ec" : "--mast"]
         var env = baseEnvironment
         env["HAYT_SKIP_LAUNCHER_BUILD"] = "1"
         env["NONINTERACTIVE"] = "1"
@@ -2831,7 +2835,8 @@ struct Settings: Codable {
         }
     }
 
-    static let fallbackMastVersion = "1.0.40"
+    static let minimumMastArm64ECVersion = "1.1.0"
+    static let fallbackMastVersion = minimumMastArm64ECVersion
 
     /// Reads `MAST_VERSION="..."` from `tools/macos/install-mast.sh` so future Mast bumps
     /// automatically propagate to the launcher checklist, cards, and version gate.
@@ -2891,45 +2896,56 @@ struct Settings: Codable {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    /// Reads the highest installed stock `Mast.app` version (`CFBundleShortVersionString`).
-    /// Returns `nil` when using a custom `HAYT_MAST_DIR` or locally signed `target/mast/mast.framework`.
-    static func stockMastAppVersion(root: URL, systemFrameworkRoots: [String]? = nil) -> String? {
+    static func mastSupportsArm64EC(_ version: String) -> Bool {
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } && Int($0) != nil }
+            && !mastVersionLessThan(version, minimumMastArm64ECVersion)
+    }
+
+    private static func mastFrameworkVersion(_ path: String) -> String? {
         let fm = FileManager.default
-        if systemFrameworkRoots == nil {
-            if let explicit = ProcessInfo.processInfo.environment["HAYT_MAST_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !explicit.isEmpty {
-                return nil
+        guard fm.isExecutableFile(atPath: path + "/Versions/Current/Helpers/mast")
+                || fm.isExecutableFile(atPath: path + "/Helpers/mast") else { return nil }
+        let framework = URL(fileURLWithPath: path)
+        var ancestor = framework
+        while ancestor.path != "/" {
+            if ancestor.pathExtension == "app",
+               let version = plistShortVersion(at: ancestor.appendingPathComponent("Contents/Info.plist")) {
+                return version
+            }
+            ancestor.deleteLastPathComponent()
+        }
+        return plistShortVersion(at: framework.appendingPathComponent("Resources/Info.plist"))
+            ?? plistShortVersion(at: framework.appendingPathComponent("Versions/Current/Resources/Info.plist"))
+    }
+
+    /// Reads the highest stock version, or the selected custom version when requested.
+    static func stockMastAppVersion(root: URL, systemFrameworkRoots: [String]? = nil, includeOverrides: Bool = false) -> String? {
+        let fm = FileManager.default
+        let hasHelper: (String) -> Bool = {
+            fm.isExecutableFile(atPath: $0 + "/Versions/Current/Helpers/mast")
+                || fm.isExecutableFile(atPath: $0 + "/Helpers/mast")
+        }
+        if systemFrameworkRoots == nil,
+           let raw = ProcessInfo.processInfo.environment["HAYT_MAST_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            if !includeOverrides { return nil }
+            let candidates = [raw, raw + "/Contents/Frameworks/mast.framework", raw + "/mast.framework"]
+            if let framework = candidates.first(where: hasHelper) {
+                return mastFrameworkVersion(framework)
             }
         }
-        if fm.isExecutableFile(atPath: root.appendingPathComponent("target/mast/mast.framework/Versions/Current/Helpers/mast").path)
-            || fm.isExecutableFile(atPath: root.appendingPathComponent("target/mast/mast.framework/Helpers/mast").path) {
-            return nil
+        let local = root.appendingPathComponent("target/mast/mast.framework").path
+        if hasHelper(local) {
+            return includeOverrides ? mastFrameworkVersion(local) : nil
         }
-        let sysRoots = systemFrameworkRoots ?? defaultSystemMastFrameworkRoots
-        var best: String? = nil
-        for fwPath in sysRoots {
-            let hasMast = fm.isExecutableFile(atPath: fwPath + "/Versions/Current/Helpers/mast")
-                || fm.isExecutableFile(atPath: fwPath + "/Helpers/mast")
-            guard hasMast else { continue }
-            var ver: String? = nil
-            var cur = URL(fileURLWithPath: fwPath)
-            while cur.path != "/" {
-                if cur.pathExtension == "app" {
-                    ver = plistShortVersion(at: cur.appendingPathComponent("Contents/Info.plist"))
-                    break
-                }
-                cur.deleteLastPathComponent()
-            }
-            if ver == nil {
-                let fwURL = URL(fileURLWithPath: fwPath)
-                ver = plistShortVersion(at: fwURL.appendingPathComponent("Resources/Info.plist"))
-                    ?? plistShortVersion(at: fwURL.appendingPathComponent("Versions/Current/Resources/Info.plist"))
-            }
-            guard let found = ver else { continue }
+        var best: String?
+        for path in systemFrameworkRoots ?? defaultSystemMastFrameworkRoots {
+            guard let version = mastFrameworkVersion(path) else { continue }
             if let existing = best {
-                if mastVersionLessThan(existing, found) { best = found }
+                if mastVersionLessThan(existing, version) { best = version }
             } else {
-                best = found
+                best = version
             }
         }
         return best
@@ -3150,23 +3166,19 @@ sys.exit(1)
     ) -> String {
         _ = hasDevSigning
         if mastSupportsExternalBridges(root: root, systemFrameworkRoots: systemMastRoots) {
-            return "mast"
+            let version = stockMastAppVersion(root: root, systemFrameworkRoots: systemMastRoots, includeOverrides: true)
+            return arm64Supported && version.map(mastSupportsArm64EC) == true ? "mast-arm64ec" : "mast"
         }
         if arm64WineDir(root: root, cache: cache) != nil {
             let hasCrossArch = arm64CrossArchInstalled(root: root, cache: cache)
             let legacyLoader = arm64CrossArchBlockedByLegacyLoader(root: root, cache: cache)
             return (hasCrossArch && !legacyLoader) ? "crossarch" : "fex"
         }
-        return "mast"
+        return arm64Supported ? "mast-arm64ec" : "mast"
     }
 
     func effectiveTranslator(root: URL) -> String {
-        switch values[wineRuntime.id] {
-        case "arm64-mast": return "mast"
-        case "arm64-crossarch": return "crossarch"
-        case "arm64-fex": return "fex"
-        default: return Self.preferredDefaultTranslator(root: root)
-        }
+        arm64Translator ?? Self.preferredDefaultTranslator(root: root)
     }
 
     /// Whether Mast Framework and both of Hayt's Mast bridges are installed and ready.
