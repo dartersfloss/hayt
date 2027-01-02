@@ -187,7 +187,7 @@ let runProfile = Option("PROFILE", "Profile",
     "Declarative profile from profiles/*.toml. Default chooses console, resolution, and lighting for your Mac automatically; hardware policy applies to every profile.")
 let coreGraphics = [
     Option("CONSOLE", "Console profile", "series-s:Series S|series-x:Series X", "Series X needs more memory and GPU power.", badges: [.retranslatesShaders], controlStyle: .segmented),
-    Option("OUTPUT", "Output size", "1280x720:1280 × 720|1664x936:1664 × 936|1728x1080:1728 × 1080 (16:10, fills a MacBook screen)|1920x1080:1920 × 1080|2304x1440:2304 × 1440 (16:10, fills a MacBook screen)|2560x1440:2560 × 1440|3840x2160:3840 × 2160", "Series S normally outputs 1920 × 1080. The 16:10 sizes fill a MacBook screen with no black bars; sizes from 2304 × 1440 up need the Series X profile."),
+    Option("OUTPUT", "Output size", "1280x720:1280 × 720|1664x936:1664 × 936|1728x1080:1728 × 1080 (16:10, fills a MacBook screen)|1920x1080:1920 × 1080|1920x1248:1920 × 1248 (whole MacBook screen)|2304x1440:2304 × 1440 (16:10, fills a MacBook screen)|2560x1440:2560 × 1440|2560x1664:2560 × 1664 (whole MacBook screen)|3840x2160:3840 × 2160", "Series S normally outputs 1920 × 1080. The 16:10 sizes fill a MacBook screen below the camera with no black bars, the whole screen sizes also beside it, with the game's compass below the camera; sizes from 2304 × 1440 up need the Series X profile."),
     Option("RAYS", "Lighting", "0:No rays (fill)|1:Hardware rays|compute:Compute rays|hybrid:Hybrid (experimental)", badges: [.retranslatesShaders])
 ]
 let quick = [
@@ -1415,8 +1415,16 @@ struct Settings: Codable {
         return isSeriesXConsole
     }
 
+    /// The sizes that go beside the camera too (`HAYT_WHOLE_SCREEN`), offered with one of the Mac's screens around a camera.
+    static let wholeSizes: Set = ["1920x1248", "2560x1664"]
+
+    /// The output sizes to offer. A chosen one stays listed, also while the MacBook is closed.
+    func outputChoices(camera: Bool, _ choices: [(String, String)]) -> [(String, String)] {
+        choices.filter { camera || !Self.wholeSizes.contains($0.0) || values["HAYT_OUTPUT"] == $0.0 }
+    }
+
     func supportsOutput(_ size: String, effective: EffectiveConfig? = nil) -> Bool {
-        effectiveIsSeriesX(effective: effective) || !["2304x1440", "2560x1440", "3840x2160"].contains(size)
+        effectiveIsSeriesX(effective: effective) || !["2304x1440", "2560x1440", "2560x1664", "3840x2160"].contains(size)
     }
 
     /// Plain-language label for the primary setup button on Play and System.

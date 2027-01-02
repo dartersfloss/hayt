@@ -109,7 +109,7 @@ mod tests {
 
     #[test]
     fn macbook_sizes_shrink_series_s_pools() {
-        for res in [(1280, 800), (1440, 900), (1470, 956), (1728, 1080)] {
+        for res in [(1280, 800), (1440, 900), (1470, 956), (1728, 1080), (1920, 1248)] {
             let (heap, pages) = pools(&at(res), true);
             assert!(heap < 1700 * MB && pages / 16 < 400, "{res:?}: {} MB, {} MB", heap >> 20, pages / 16);
             assert!(heap >= 1277 * MB && pages / 16 >= 297);

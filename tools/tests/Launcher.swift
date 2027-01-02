@@ -113,6 +113,17 @@ struct LauncherTests {
         defaultProf.values["HAYT_CONSOLE"] = "series-x"
         precondition(defaultProf.supportsOutput("2560x1440"), "explicit series-x console must unlock 1440p")
 
+        // 3c. The whole MacBook screen: both sizes only with a screen around a camera, the larger only on Series X.
+        let outputs = coreGraphics.first { $0.id == "HAYT_OUTPUT" }!.choices
+        var whole = Settings(exe: exe.path, folder: temp.path)
+        precondition(whole.supportsOutput("1920x1248") && !whole.supportsOutput("2560x1664") && settings.supportsOutput("2560x1664"))
+        precondition(whole.outputChoices(camera: true, outputs).count == outputs.count)
+        let without = whole.outputChoices(camera: false, outputs).map(\.0)
+        precondition(without.count == outputs.count - 2 && Settings.wholeSizes.isDisjoint(with: without))
+        whole.values["HAYT_OUTPUT"] = "1920x1248"
+        precondition(whole.environment["HAYT_OUTPUT"] == "1920x1248")
+        precondition(whole.outputChoices(camera: false, outputs).contains { $0.0 == "1920x1248" }, "a chosen size stays listed")
+
         // 4. Process invocation targets native `hayt` CLI binary (`run` vs `prewarm`)
         let proc = settings.process(root: repo)
         precondition(proc.executableURL?.path == stubCli.path)

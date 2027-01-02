@@ -1635,7 +1635,9 @@ struct OptionRow: View {
             ? s.settings.upscalerChoices
             : opt.id == preferredDisplay.id
                 ? s.settings.displayChoices(connected)
-                : opt.choices
+                : opt.id == "HAYT_OUTPUT"
+                    ? s.settings.outputChoices(camera: Displays.aroundCamera, opt.choices)
+                    : opt.choices
         let currentSelection = s.settings.values[opt.id]
 
         var dropdownItems: [DropdownChoice] = [DropdownChoice(nil, defaultText)]
