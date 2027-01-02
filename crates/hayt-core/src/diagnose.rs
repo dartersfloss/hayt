@@ -1658,6 +1658,19 @@ pub fn analyze_session(
             names.push("Low-latency frame extrapolation");
             rollbacks.insert("HAYT_FG_EXTRAPOLATE".to_owned(), "0".to_owned());
         }
+        if is_opt_in("HAYT_FG_LATE_WARP")
+            && matches!(
+                resolved
+                    .get("HAYT_FG_LATE_WARP")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        {
+            names.push("Snappier camera aim (late-warp)");
+            rollbacks.insert("HAYT_FG_LATE_WARP".to_owned(), "0".to_owned());
+        }
         if resolved.host.gpu_family <= 8
             && is_opt_in("HAYT_FSR4")
             && matches!(resolved.get("HAYT_FSR4").trim(), "1" | "412")
@@ -5160,5 +5173,27 @@ mod tests {
             None,
         );
         assert!(!a9_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+
+        // 4. Live right-stick late-warp opt-in rolls back HAYT_FG_LATE_WARP=0 without shader rebuild.
+        let mut lw_env = BTreeMap::new();
+        lw_env.insert("HAYT_FG_LATE_WARP".to_owned(), "1".to_owned());
+        let lw_res = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            explicit_env: lw_env,
+            ..Default::default()
+        });
+        let lw_rep = analyze_session(
+            fault_log,
+            None,
+            Some(0),
+            &lw_res,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(lw_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        assert!(!lw_rep.candidates[0].rebuilds_shaders);
+        assert_eq!(lw_rep.candidates[0].env_overrides.get("HAYT_FG_LATE_WARP").map(String::as_str), Some("0"));
     }
 }

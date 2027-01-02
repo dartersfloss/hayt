@@ -725,6 +725,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
     case rtLane = "rt-lane"
     case fgAuto = "fg-auto"
     case fgExtrap = "fg-extrap"
+    case fgLateWarp = "fg-late-warp"
     case fsr4LiteRg = "fsr4-lite-rg"
     case directTextures = "direct-textures"
     case targetEvictAny = "target-evict-any"
@@ -745,6 +746,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .rtLane: "Parallel ray-tracing updates"
         case .fgAuto: "Adaptive display-Hz frame gen"
         case .fgExtrap: "Low-latency frame extrapolation"
+        case .fgLateWarp: "Snappier camera aim (late-warp)"
         case .fsr4LiteRg: "FSR 4 Lite (reduced grid)"
         case .directTextures: "Direct texture memory"
         case .targetEvictAny: "Free idle render targets"
@@ -760,6 +762,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .rtLane: "Smoother RT"
         case .fgAuto: "Smoother pacing"
         case .fgExtrap: "Lower input lag"
+        case .fgLateWarp: "Snappier aim"
         case .fsr4LiteRg: "Sharper upscaling"
         case .directTextures, .targetEvictAny, .firstLevel: "Saves RAM"
         }
@@ -769,14 +772,14 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         switch self {
         case .meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence: true
         case .directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane,
-             .fgAuto, .fgExtrap, .fsr4LiteRg,
+             .fgAuto, .fgExtrap, .fgLateWarp, .fsr4LiteRg,
              .directTextures, .targetEvictAny, .firstLevel: false
         }
     }
 
     var isRecommendedForBulk: Bool {
         switch self {
-        case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg: false
+        case .firstLevel, .fgAuto, .fgExtrap, .fgLateWarp, .fsr4LiteRg: false
         default: true
         }
     }
@@ -794,6 +797,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .rtLane: "HAYT_MTL4_RT_LANE=1"
         case .fgAuto: "HAYT_FG_MULTIPLIER=auto"
         case .fgExtrap: "HAYT_FG_EXTRAPOLATE=1"
+        case .fgLateWarp: "HAYT_FG_EXTRAPOLATE=1 + HAYT_FG_LATE_WARP=1"
         case .fsr4LiteRg: "HAYT_UPSCALER=temporal + HAYT_FSR4=412 + HAYT_FSR4_MODE=lite-rg"
         case .directTextures: "HAYT_DIRECT_TEXTURES=1"
         case .targetEvictAny: "HAYT_METAL_TARGET_EVICT_ANY=1"
@@ -825,6 +829,8 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
             "Matches AMD Redstone frame generation (2×–4×) to your high-refresh display automatically. Mutually exclusive with frame extrapolation."
         case .fgExtrap:
             "Generates 2× frames ahead with lower input delay instead of waiting for the next frame. Mutually exclusive with adaptive display-Hz FG."
+        case .fgLateWarp:
+            "Samples your controller's right stick right before extrapolated frames draw to cut aim lag and stop overshoot (auto-enables frame extrapolation; works with Xbox, DualSense, and other gamepads)."
         case .fsr4LiteRg:
             "Tests AMD FSR 4 Lite reduced-grid upscaling on M1/M2 instead of MetalFX temporal so we can measure real-world FPS and stability."
         case .directTextures:
@@ -885,6 +891,7 @@ enum ExperimentCatalog {
         }
         if isApple9Plus && macosMajor >= 26 && redstoneActive {
             list.append(.fgExtrap)
+            list.append(.fgLateWarp)
         }
         if isApple7Or8 && fsrInstalled && fsrReducedGrid {
             list.append(.fsr4LiteRg)
@@ -1759,6 +1766,25 @@ struct Settings: Codable {
         } else {
             values.removeValue(forKey: "HAYT_FG_EXTRAPOLATE")
             extra.removeValue(forKey: "HAYT_FG_EXTRAPOLATE")
+            setFgLateWarpTestEnabled(false)
+        }
+    }
+
+    var isFgLateWarpEnabled: Bool {
+        let raw = (values["HAYT_FG_LATE_WARP"] ?? extra["HAYT_FG_LATE_WARP"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return ["1", "on", "true", "yes"].contains(raw)
+    }
+
+    mutating func setFgLateWarpTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_FG_LATE_WARP"] = "1"
+            extra.removeValue(forKey: "HAYT_FG_LATE_WARP")
+            setFgExtrapTestEnabled(true)
+        } else {
+            values.removeValue(forKey: "HAYT_FG_LATE_WARP")
+            extra.removeValue(forKey: "HAYT_FG_LATE_WARP")
         }
     }
 
@@ -1808,6 +1834,7 @@ struct Settings: Codable {
         case .rtLane: isRtLaneEnabled
         case .fgAuto: isFgAutoEnabled
         case .fgExtrap: isFgExtrapEnabled
+        case .fgLateWarp: isFgLateWarpEnabled
         case .fsr4LiteRg: isFsr4LiteRgEnabled
         case .directTextures: isDirectTexturesEnabled
         case .targetEvictAny: isTargetEvictAnyEnabled
@@ -1845,6 +1872,7 @@ struct Settings: Codable {
         if isRtLaneEnabled { tags.append("rt-lane") }
         if isFgAutoEnabled { tags.append("fg-auto") }
         if isFgExtrapEnabled { tags.append("fg-extrap") }
+        if isFgLateWarpEnabled { tags.append("fg-late-warp") }
         if isFsr4LiteRgEnabled { tags.append("fsr4-lite-rg") }
         if isDirectTexturesEnabled { tags.append("direct-textures") }
         if isTargetEvictAnyEnabled { tags.append("target-evict-any") }
@@ -1865,6 +1893,7 @@ struct Settings: Codable {
         case .rtLane: setRtLaneTestEnabled(enabled)
         case .fgAuto: setFgAutoTestEnabled(enabled)
         case .fgExtrap: setFgExtrapTestEnabled(enabled)
+        case .fgLateWarp: setFgLateWarpTestEnabled(enabled)
         case .fsr4LiteRg: setFsr4LiteRgTestEnabled(enabled)
         case .directTextures: setDirectTexturesTestEnabled(enabled)
         case .targetEvictAny: setTargetEvictAnyTestEnabled(enabled)
@@ -1881,7 +1910,7 @@ struct Settings: Codable {
                  .clampBarrier, .nativeLodBias, .noFence, .rtLane,
                  .directTextures, .targetEvictAny:
                 setExperiment(exp, enabled: true)
-            case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg:
+            case .firstLevel, .fgAuto, .fgExtrap, .fgLateWarp, .fsr4LiteRg:
                 break
             }
         }
@@ -2165,6 +2194,11 @@ struct Settings: Codable {
         }
         if !isFirstLevelEnabled {
             result.removeValue(forKey: "HAYT_FIRST_LEVEL")
+        }
+        if isFgLateWarpEnabled && isFgExtrapEnabled {
+            result["HAYT_FG_LATE_WARP"] = "1"
+        } else {
+            result.removeValue(forKey: "HAYT_FG_LATE_WARP")
         }
         return result
     }

@@ -465,6 +465,9 @@ struct BenchmarkReport: Codable, Equatable {
             if tokens.contains(where: { ["hayt_fg_extrapolate=1", "hayt_fg_extrapolate=on", "hayt_fg_extrapolate=true"].contains($0.lowercased()) }) {
                 appendUnique("fg-extrap")
             }
+            if tokens.contains(where: { ["hayt_fg_late_warp=1", "hayt_fg_late_warp=on", "hayt_fg_late_warp=true"].contains($0.lowercased()) }) {
+                appendUnique("fg-late-warp")
+            }
         }
         for tag in launchedExperiments {
             if tag.hasPrefix("mesh-pull ") && meshPull != nil { continue }
