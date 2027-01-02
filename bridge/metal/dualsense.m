@@ -781,16 +781,35 @@ static void suspend_pad(void)
 }
 
 #if defined(WM_USB_SPEAKER) && !defined(WM_SPEAKER_FIXTURE)
+#ifdef WM_BT_SPEAKER
+#include "dualsense-bt-speaker.h"
+#endif
+static bool speaker_paused;
 // Only on the device queue. Leave ordinary output untouched if the HID
 // interface is unavailable. Retry failed discovery at most every 2 s.
 static unsigned update_speaker(uint64_t connection, unsigned level, unsigned scanner, double now)
 {
     static double retry_after;
-    if (!level || !connection || !usb_io || usb_blocked) {
+    if (!level || !connection) {
         if (speaker_pad) speaker_close();
+#ifdef WM_BT_SPEAKER
+        bt_speaker_close();
+#endif
         retry_after = 0;
         return level ? 2 : 1;
     }
+    if (!usb_io || usb_blocked) {
+        if (speaker_pad) speaker_close();
+        retry_after = 0;
+#ifdef WM_BT_SPEAKER
+        return bt_speaker_update(connection, level, scanner, now);
+#else
+        return 2;
+#endif
+    }
+#ifdef WM_BT_SPEAKER
+    bt_speaker_close();
+#endif
     if (!speaker_pad) {
         if (now < retry_after) return 3;
         retry_after = now + 2;
@@ -893,6 +912,9 @@ static void run_usb(void)
     if (r.revision == usb_request.revision) {
         usb_reply = r.connection ? reply : (UsbReply){0};
         usb_paused = !r.connection;
+#if defined(WM_USB_SPEAKER) && !defined(WM_SPEAKER_FIXTURE)
+        speaker_paused = !r.connection;
+#endif
     }
     os_unfair_lock_unlock(&stream_lock);
 }
@@ -902,7 +924,11 @@ static void run_usb(void)
 static void post_usb(UsbRequest next)
 {
     if (!usb_queue) {
-        if (!next.audio) return;
+        if (!next.audio
+#ifdef WM_BT_SPEAKER
+            && !next.level
+#endif
+            ) return;
         usb_queue = dispatch_queue_create("hayt.dualsense.usb", DISPATCH_QUEUE_SERIAL);
     }
     os_unfair_lock_lock(&stream_lock);
@@ -914,6 +940,9 @@ static void post_usb(UsbRequest next)
     if (changed) {
         usb_reply = (UsbReply){0};
         usb_paused = true;
+#if defined(WM_USB_SPEAKER) && !defined(WM_SPEAKER_FIXTURE)
+        speaker_paused = true;
+#endif
         if (route) atomic_store(&usb_retired, true);
         audio_flush(&stream);
 #ifdef WM_USB_SPEAKER
@@ -972,10 +1001,14 @@ static void tick(void)
         gesture = (struct swipe){0};
     }
     s.connection = controller ? generation : 0;
-    UsbReply usb = focused && active_tuning.audio ? read_usb(now) : (UsbReply){0};
-    s.motors[1] = usb.status;
+    bool want_speaker = false;
 #if defined(WM_USB_SPEAKER) && !defined(WM_SPEAKER_FIXTURE)
-    if (focused) s.motors[2] = active_tuning.audio ? usb.speaker :
+    want_speaker = active_tuning.speaker_enabled && active_tuning.speaker_level > 0;
+#endif
+    UsbReply usb = focused && (active_tuning.audio || want_speaker) ? read_usb(now) : (UsbReply){0};
+    s.motors[1] = active_tuning.audio ? usb.status : 0;
+#if defined(WM_USB_SPEAKER) && !defined(WM_SPEAKER_FIXTURE)
+    if (focused) s.motors[2] = (active_tuning.audio || want_speaker) ? usb.speaker :
         (active_tuning.speaker_enabled && active_tuning.speaker_level ? 2 : 1);
 #endif
     s.packet = ++packet;
@@ -997,8 +1030,9 @@ static void tick(void)
     if (!game_trigger(p.rightTrigger, 1, notch_level))
         right_trigger(p.rightTrigger, out.motors[3], notch_level);
     static bool audio_active;
-    if (active_tuning.audio || audio_active) {
-        audio_active = active_tuning.audio != 0;
+    bool need_device_q = active_tuning.audio != 0 || want_speaker;
+    if (need_device_q || audio_active) {
+        audio_active = need_device_q;
         post_usb((UsbRequest){
             .connection = s.connection, .audio = active_tuning.audio,
             .gain = active_tuning.gain, .pads = native_count, .triggers = trigger_dirty,
@@ -1031,7 +1065,11 @@ static void shutdown_pad(void)
     dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 75 * NSEC_PER_MSEC);
     if (usb_queue) {
         dispatch_semaphore_t drained = dispatch_semaphore_create(0);
+#ifdef WM_BT_SPEAKER
+        dispatch_async(usb_queue, ^{ bt_speaker_close(); dispatch_semaphore_signal(drained); });
+#else
         dispatch_async(usb_queue, ^{ dispatch_semaphore_signal(drained); });
+#endif
         if (dispatch_semaphore_wait(drained, deadline))
             fprintf(stderr, "hayt_metal: DualSense USB stop timed out\n");
     }
@@ -1047,7 +1085,7 @@ uint32_t wm_dualsense_call(void *args)
     if (a->op == 12) {
         os_unfair_lock_lock(&stream_lock);
         unsigned level = speaker.level;
-        bool ok = !usb_paused && speaker_test(&speaker, a->connection, CACurrentMediaTime());
+        bool ok = !speaker_paused && speaker_test(&speaker, a->connection, CACurrentMediaTime());
         os_unfair_lock_unlock(&stream_lock);
         if (ok) a->op = 0;
         if (trace) fprintf(stderr, "DualSense speaker chime accepted=%d volume=%u gain=%.3f\n",
@@ -1056,11 +1094,10 @@ uint32_t wm_dualsense_call(void *args)
     }
     if (a->op == 11) {
         if (a->buttons != sizeof(PadAudio) || a->packet >= DS_SOURCES) return 1;
-        if (os_unfair_lock_trylock(&stream_lock)) {
-            if (!usb_paused) speaker_push(&speaker, (unsigned)a->packet, ((PadAudio *)args)->left,
-                         a->connection, CACurrentMediaTime());
-            os_unfair_lock_unlock(&stream_lock);
-        }
+        os_unfair_lock_lock(&stream_lock);
+        if (!speaker_paused) speaker_push(&speaker, (unsigned)a->packet, ((PadAudio *)args)->left,
+                     a->connection, CACurrentMediaTime());
+        os_unfair_lock_unlock(&stream_lock);
         return 0;
     }
 #endif

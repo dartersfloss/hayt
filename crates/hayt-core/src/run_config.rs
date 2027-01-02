@@ -26,6 +26,7 @@ pub enum WineRuntime {
     Arm64CrossArch,
     Arm64Fex,
     Arm64Mast,
+    Arm64MastEc,
 }
 
 impl WineRuntime {
@@ -34,6 +35,18 @@ impl WineRuntime {
             Self::Arm64CrossArch => "arm64-crossarch",
             Self::Arm64Fex => "arm64-fex",
             Self::Arm64Mast => "arm64-mast",
+            Self::Arm64MastEc => "arm64-mast-arm64ec",
+        }
+    }
+
+    pub const fn is_mast(self) -> bool {
+        matches!(self, Self::Arm64Mast | Self::Arm64MastEc)
+    }
+
+    pub const fn guest_target(self) -> &'static str {
+        match self {
+            Self::Arm64Mast => "x86_64-pc-windows-gnullvm",
+            Self::Arm64MastEc | Self::Arm64CrossArch | Self::Arm64Fex => "arm64ec-pc-windows-msvc",
         }
     }
 
@@ -42,7 +55,8 @@ impl WineRuntime {
             "crossarch" | "arm64-crossarch" | "arm64" => Ok(Self::Arm64CrossArch),
             "fex" | "arm64-fex" => Ok(Self::Arm64Fex),
             "mast" | "arm64-mast" => Ok(Self::Arm64Mast),
-            other => bail!("unsupported runtime '{other}' (expected crossarch, fex, or mast)"),
+            "mast-arm64ec" | "arm64-mast-arm64ec" => Ok(Self::Arm64MastEc),
+            other => bail!("unsupported runtime '{other}' (expected crossarch, fex, mast, or mast-arm64ec)"),
         }
     }
 }
@@ -287,13 +301,12 @@ impl HostCaps {
         let gpu_family = detect_gpu_family(repo_root, selected_bridge_dir).unwrap_or(9);
         let ram_gb = detect_ram_gb().unwrap_or(24);
         let macos_major = detect_macos_major().unwrap_or(26);
-        let runtime = match std::env::var("HAYT_ARM64_TRANSLATOR").as_deref() {
-            Ok("fex" | "arm64-fex") => WineRuntime::Arm64Fex,
-            Ok("mast" | "arm64-mast") => WineRuntime::Arm64Mast,
-            Ok("crossarch" | "arm64-crossarch" | "arm64") => WineRuntime::Arm64CrossArch,
-            _ => {
-                if detect_mast_usable(repo_root) {
-                    WineRuntime::Arm64Mast
+        let runtime = std::env::var("HAYT_ARM64_TRANSLATOR")
+            .ok()
+            .and_then(|value| WineRuntime::parse(&value).ok())
+            .unwrap_or_else(|| {
+                if let Some(runtime) = detect_mast_runtime(repo_root, macos_major) {
+                    runtime
                 } else if let Some(wine_dir) = detect_arm64_wine_dir(repo_root)
                     && (!wine_has_crossarch(&wine_dir)
                         || !wine_loader_supports_crossarch(&wine_dir))
@@ -302,8 +315,7 @@ impl HostCaps {
                 } else {
                     WineRuntime::Arm64CrossArch
                 }
-            }
-        };
+            });
         let fsr4_installed = detect_fsr4_installed_in(repo_root);
         let redstone_installed = detect_redstone_installed();
         let form_factor = detect_form_factor();
@@ -660,31 +672,166 @@ pub fn mast_framework_allows_external_bridges(fw: &Path) -> bool {
     false
 }
 
-fn detect_mast_usable(repo_root: &Path) -> bool {
-    let has_helper = |fw: &Path| {
-        fw.join("Versions/Current/Helpers/mast").is_file() || fw.join("Helpers/mast").is_file()
-    };
-    let local_fw = repo_root.join("target/mast/mast.framework");
-    if has_helper(&local_fw) {
-        return true;
+pub const MAST_ARM64EC_MIN_VERSION: &str = "1.1.0";
+
+pub fn mast_arm64ec_supported(version: &str) -> bool {
+    parse_numeric_version(version).is_some() && !version_is_newer(MAST_ARM64EC_MIN_VERSION, version)
+}
+
+pub fn parse_numeric_version(raw: &str) -> Option<Vec<u32>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    let mut candidates = Vec::new();
+    let mut parts = Vec::new();
+    for seg in trimmed.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(seg.parse::<u32>().ok()?);
+    }
+    Some(parts)
+}
+
+pub fn version_is_newer(candidate: &str, current: &str) -> bool {
+    let Some(cand) = parse_numeric_version(candidate) else {
+        return false;
+    };
+    let Some(curr) = parse_numeric_version(current) else {
+        return true;
+    };
+    let max_len = cand.len().max(curr.len());
+    for i in 0..max_len {
+        let a = cand.get(i).copied().unwrap_or(0);
+        let b = curr.get(i).copied().unwrap_or(0);
+        if a != b {
+            return a > b;
+        }
+    }
+    false
+}
+
+fn plist_short_version(plist: &Path) -> Option<String> {
+    if !plist.is_file() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/usr/libexec/PlistBuddy")
+            .args(["-c", "Print :CFBundleShortVersionString"])
+            .arg(plist)
+            .output()
+            && out.status.success()
+        {
+            let v = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    let text = std::fs::read_to_string(plist).ok()?;
+    let key_idx = text.find("<key>CFBundleShortVersionString</key>")?;
+    let rest = &text[key_idx + "<key>CFBundleShortVersionString</key>".len()..];
+    let s_idx = rest.find("<string>")?;
+    let after = &rest[s_idx + "<string>".len()..];
+    let e_idx = after.find("</string>")?;
+    let v = after[..e_idx].trim();
+    (!v.is_empty()).then(|| v.to_owned())
+}
+
+pub fn mast_version_for_framework(fw: &Path) -> Option<String> {
+    for anc in fw.ancestors() {
+        if anc.extension().and_then(|e| e.to_str()) == Some("app")
+            && let Some(v) = plist_short_version(&anc.join("Contents/Info.plist"))
+        {
+            return Some(v);
+        }
+    }
+    plist_short_version(&fw.join("Resources/Info.plist"))
+        .or_else(|| plist_short_version(&fw.join("Versions/Current/Resources/Info.plist")))
+}
+
+pub fn select_newest_mast_framework(candidates: &[PathBuf]) -> Option<PathBuf> {
+    let mut best: Option<(PathBuf, Option<String>)> = None;
+    for cand in candidates {
+        if !mast_cli_bin(cand).is_file() {
+            continue;
+        }
+        let ver = mast_version_for_framework(cand);
+        match &best {
+            None => best = Some((cand.clone(), ver)),
+            Some((_, best_ver)) => {
+                let newer = match (ver.as_deref(), best_ver.as_deref()) {
+                    (Some(v), Some(b)) => version_is_newer(v, b),
+                    (Some(v), None) => parse_numeric_version(v).is_some(),
+                    _ => false,
+                };
+                if newer {
+                    best = Some((cand.clone(), ver));
+                }
+            }
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
+pub fn find_mast_framework(repo_root: &Path) -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("HAYT_MAST_DIR")
         && !explicit.trim().is_empty()
     {
         let p = PathBuf::from(explicit.trim());
-        candidates.push(p.join("Contents/Frameworks/mast.framework"));
-        candidates.push(p.join("mast.framework"));
-        candidates.push(p);
+        if mast_cli_bin(&p).is_file() {
+            return Some(p);
+        }
+        let nested = p.join("Contents/Frameworks/mast.framework");
+        if mast_cli_bin(&nested).is_file() {
+            return Some(nested);
+        }
+        let nested_fw = p.join("mast.framework");
+        if mast_cli_bin(&nested_fw).is_file() {
+            return Some(nested_fw);
+        }
+    }
+    let local = repo_root.join("target/mast/mast.framework");
+    if mast_cli_bin(&local).is_file() {
+        return Some(local);
     }
     let home = std::env::var("HOME").unwrap_or_default();
-    candidates.push(PathBuf::from("/Applications/Mast.app/Contents/Frameworks/mast.framework"));
-    candidates.push(PathBuf::from(&home).join("Applications/Mast.app/Contents/Frameworks/mast.framework"));
-    candidates.push(PathBuf::from("/Library/Frameworks/mast.framework"));
-    if let Some(fw) = candidates.into_iter().find(|p| has_helper(p)) {
-        return mast_framework_allows_external_bridges(&fw);
+    let app_candidates = [
+        PathBuf::from("/Applications/Mast.app/Contents/Frameworks/mast.framework"),
+        PathBuf::from(&home).join("Applications/Mast.app/Contents/Frameworks/mast.framework"),
+    ];
+    if let Some(best) = select_newest_mast_framework(&app_candidates) {
+        return Some(best);
     }
-    false
+    let sys_fw = PathBuf::from("/Library/Frameworks/mast.framework");
+    mast_cli_bin(&sys_fw).is_file().then_some(sys_fw)
+}
+
+pub fn mast_cli_bin(fw: &Path) -> PathBuf {
+    let current = fw.join("Versions/Current/Helpers/mast");
+    if current.is_file() {
+        return current;
+    }
+    fw.join("Helpers/mast")
+}
+
+fn detect_mast_runtime(repo_root: &Path, macos_major: u32) -> Option<WineRuntime> {
+    let framework = find_mast_framework(repo_root)?;
+    if !framework.starts_with(repo_root.join("target/mast"))
+        && !mast_framework_allows_external_bridges(&framework)
+    {
+        return None;
+    }
+    let supports_arm64ec = macos_major >= 27
+        && mast_version_for_framework(&framework)
+            .as_deref()
+            .is_some_and(mast_arm64ec_supported);
+    Some(if supports_arm64ec {
+        WineRuntime::Arm64MastEc
+    } else {
+        WineRuntime::Arm64Mast
+    })
 }
 
 fn detect_arm64_wine_dir(repo_root: &Path) -> Option<PathBuf> {
@@ -869,7 +1016,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METALFX_FG", category: SettingCategory::UserIntent, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_FG_MULTIPLIER", category: SettingCategory::UserIntent, default_value: "2", affects_shader_cache: false },
     SettingSpec { key: "HAYT_REDSTONE_NEURAL", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_FG_EXTRAPOLATE", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FG_HOLDOVER", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HDR", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_RAYS", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_CROWD_DENSITY", category: SettingCategory::UserIntent, default_value: "0.5", affects_shader_cache: false },
@@ -911,6 +1058,10 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_DUALSENSE_AUDIO_MODE", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DUALSENSE_BOOST", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DUALSENSE_BRAKE", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_DUALSENSE_BT_FORCE", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_DUALSENSE_BT_KBPS", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_DUALSENSE_BT_PACE_MS", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_DUALSENSE_BT_PAD_TO", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DUALSENSE_CONTROLLER_SPEAKER", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DUALSENSE_EARLY_BRAKE", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DUALSENSE_EFFECTS", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
@@ -954,6 +1105,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_MTL4_RT_M3_LEAN", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TARGET_EVICT_ANY", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WIRE_OVERLAY", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WIRE_OVERLAY_STEADY_2X2", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_GOVERNOR", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_BUF_HEAP_MB", category: SettingCategory::HardwarePolicy, default_value: "256", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TEX_HEAP_MB", category: SettingCategory::HardwarePolicy, default_value: "32", affects_shader_cache: false },
@@ -1072,6 +1224,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_WRAP_RETRY", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_COMPILE_RETRY", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_RT_COMPRESS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_VIEW_USAGE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_RT_LOSSY", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TRACK_LEVELS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_MIP_COPY_WHOLE", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TARGET_EVICT", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
@@ -1161,6 +1315,10 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_GLASS_SMOOTH", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WIRE_OVERLAY_ONCE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WIRE_OVERLAY_SPREAD", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WIRE_OVERLAY_SMOOTH", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WIRE_OVERLAY_KNEE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WIRE_OVERLAY_EDGE", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WIRE_OVERLAY_GUARD", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HDR_SHADOWS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HDR_SLIDERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NO_DEPTH_WRITE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -1204,6 +1362,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METALFX_FG_SETTLE_UNSPLIT", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_LINK_SCALER", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_PASS_CAPTURE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FG_EXTRAPOLATE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_CANONICAL_SPANS", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WATCH_QUIET", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_DISPLAY_SYNC", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
@@ -1289,6 +1448,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_CHARACTER_GRAPH", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PRO_LOOK", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_FULL_REFLECTIONS", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_WEATHER_FIX", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_RAIN_FIX", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SERIES_S_POOLS", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_IDLE_TEXTURE_MEMORY", category: SettingCategory::HardwarePolicy, default_value: "60", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DIRECT_TEXTURES", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
@@ -2440,10 +2601,11 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             WineRuntime::Arm64CrossArch => "crossarch",
             WineRuntime::Arm64Fex => "fex",
             WineRuntime::Arm64Mast => "mast",
+            WineRuntime::Arm64MastEc => "mast-arm64ec",
         },
         ValueSource::HardwarePolicy("arm64-runtime"),
     );
-    if h.runtime == WineRuntime::Arm64Mast {
+    if h.runtime.is_mast() {
         // Under Mast, Win32 THREAD_PRIORITY_ABOVE_NORMAL (+1) maps directly to
         // macOS QOS_CLASS_USER_INTERACTIVE (PRI 46T), while default-priority (0)
         // threads (including the title's 5 subrender workers) run at
@@ -2488,6 +2650,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_AGX_FAST_VALU", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_METAL_RT_TOP_REFIT", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_FSR4_KERNELS", "port", ValueSource::HardwarePolicy("apple7-8-fsr4"));
+        set(&mut entries, "HAYT_WIRE_OVERLAY_STEADY_2X2", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
     } else if h.gpu_family == 9 {
         set(&mut entries, "HAYT_NATIVE_ATOMICS", "1", ValueSource::HardwarePolicy("apple9-atomics"));
         set(&mut entries, "HAYT_HAIR_ORDER", "0", ValueSource::HardwarePolicy("apple9-atomics"));
@@ -2502,6 +2665,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         // #551: Apple-10-only defaults remain off on Apple family 9 unless profile/user opts in
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "0", ValueSource::HardwarePolicy("apple9-guard"));
         set(&mut entries, "HAYT_WIRE_OVERLAY", "0", ValueSource::HardwarePolicy("apple9-guard"));
+        set(&mut entries, "HAYT_WIRE_OVERLAY_STEADY_2X2", "1", ValueSource::HardwarePolicy("apple9-wire-steady"));
     } else {
         // Apple family 10+ (M5+)
         set(&mut entries, "HAYT_NATIVE_ATOMICS", "1", ValueSource::HardwarePolicy("apple10-atomics"));
@@ -2517,6 +2681,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple10-native-lod-bias"));
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "1", ValueSource::HardwarePolicy("apple10-evict"));
         set(&mut entries, "HAYT_WIRE_OVERLAY", "1", ValueSource::HardwarePolicy("apple10-wires"));
+        set(&mut entries, "HAYT_WIRE_OVERLAY_STEADY_2X2", "1", ValueSource::HardwarePolicy("apple10-wire-steady"));
     }
 
     if h.ram_gb <= 18 {
@@ -2546,23 +2711,23 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
     } else if h.ram_gb >= 48 {
         set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "4096", ValueSource::HardwarePolicy("ram-48gb+"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "4096", ValueSource::HardwarePolicy("ram-48gb+"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "1024", ValueSource::HardwarePolicy("ram-48gb+"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "512", ValueSource::HardwarePolicy("ram-48gb+"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "4096", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "60", ValueSource::HardwarePolicy("ram-32gb+-idle"));
     } else if h.ram_gb >= 32 {
         set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-32gb+"));
         set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "2048", ValueSource::HardwarePolicy("ram-32gb+"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "1024", ValueSource::HardwarePolicy("ram-32gb+"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "512", ValueSource::HardwarePolicy("ram-32gb+"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "256", ValueSource::HardwarePolicy("ram-32gb+"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "1536", ValueSource::HardwarePolicy("ram-32gb+"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-32gb+"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "60", ValueSource::HardwarePolicy("ram-32gb+-idle"));
     } else {
         set(&mut entries, "HAYT_METAL_GOVERNOR", "1", ValueSource::HardwarePolicy("ram-24gb"));
         set(&mut entries, "HAYT_METAL_BUF_HEAP_MB", "128", ValueSource::HardwarePolicy("ram-24gb"));
         set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "512", ValueSource::HardwarePolicy("ram-24gb+"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "512", ValueSource::HardwarePolicy("ram-24gb+"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "256", ValueSource::HardwarePolicy("ram-24gb+"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "256", ValueSource::HardwarePolicy("ram-24gb+"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "512", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "30", ValueSource::HardwarePolicy("ram-24gb-idle"));
         set(&mut entries, "HAYT_LEAN_SHADERS", "1", ValueSource::HardwarePolicy("ram-24gb-lean-shaders"));
@@ -3861,6 +4026,7 @@ mod tests {
                         WineRuntime::Arm64CrossArch,
                         WineRuntime::Arm64Fex,
                         WineRuntime::Arm64Mast,
+                        WineRuntime::Arm64MastEc,
                     ] {
                         let resolved = resolve(&ResolveInput {
                             host: HostCaps {
@@ -3919,6 +4085,7 @@ mod tests {
                             );
                             assert_eq!(resolved.get("HAYT_METAL_TARGET_EVICT_ANY"), "0");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY"), "0");
+                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_STEADY_2X2"), "1");
                         }
                         // Invariant 5: Apple 10 gets Apple-10-proven defaults
                         if gpu_family >= 10 {
@@ -3931,6 +4098,7 @@ mod tests {
                             );
                             assert_eq!(resolved.get("HAYT_METALFX_FG_SPACING"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_PRESENT_FILTER"), "metalfx");
+                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_STEADY_2X2"), "1");
                         }
                         // Invariant 6: <=24 GB Macs get governor + lean/spilled shaders; <=16 GB also gets tight heap caps
                         if ram_gb <= 24 {
@@ -3956,21 +4124,22 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "4096");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE"), "1");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB"), "1");
-                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "4096");
-                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "1024");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "512");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "4096");
                         } else if ram_gb >= 32 {
                             assert_eq!(resolved.get("HAYT_METAL_TEX_HEAP_MB"), "64");
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "2048");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE"), "1");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB"), "1");
-                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "1024");
-                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "512");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "256");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "1536");
                         } else if ram_gb > 16 {
                             assert_eq!(resolved.get("HAYT_METAL_BUF_HEAP_MB"), "128");
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "512");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE"), "1");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB"), "1");
-                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "512");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "256");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "512");
                         }
                         // Invariant 8: RAY_EMPTY_PROGRAMS is never enabled by default
                         assert_eq!(resolved.get("HAYT_RAY_EMPTY_PROGRAMS"), "");
@@ -3994,13 +4163,13 @@ mod tests {
                         assert_eq!(resolved.get("HAYT_METAL_SHARED_PSO"), "1");
                         assert_eq!(
                             resolved.get("HAYT_THREAD_PRIORITY_CAP"),
-                            if runtime == WineRuntime::Arm64Mast { "0" } else { "1" }
+                            if runtime.is_mast() { "0" } else { "1" }
                         );
                         assert_eq!(resolved.get("HAYT_METAL_RECORD_QOS"), "1");
                         assert_eq!(resolved.get("HAYT_PIN_TABLES"), "1");
                         assert_eq!(
                             resolved.get("HAYT_METAL_PUMP_WRAP_CACHE"),
-                            if runtime == WineRuntime::Arm64Mast { "1" } else { "0" }
+                            if runtime.is_mast() { "1" } else { "0" }
                         );
                         // Invariant 13: Promoted Batch 1 & 2 defaults are active everywhere
                         for key in [
@@ -4169,6 +4338,34 @@ mod tests {
         });
         assert_eq!(resolved.get("HAYT_METAL_RESIDENCY_KEEP"), "250");
         assert!(resolved.fallback_count() >= 1);
+    }
+
+    #[test]
+    fn mast_arm64ec_auto_selection_requires_a_supported_version() {
+        assert!(!mast_arm64ec_supported("1.0.40"));
+        assert!(!mast_arm64ec_supported("dev"));
+        assert!(mast_arm64ec_supported("1.1.0"));
+        assert!(mast_arm64ec_supported("1.1.1"));
+        assert!(mast_arm64ec_supported("2.0"));
+    }
+
+    #[test]
+    fn mast_ec_round_trips_and_retains_the_explicit_x86_64_guest() {
+        let host = HostCaps::parse_override("runtime=mast-arm64ec", &HostCaps::default()).unwrap();
+        assert_eq!(host.runtime, WineRuntime::Arm64MastEc);
+        assert_eq!(host.runtime.as_str(), "arm64-mast-arm64ec");
+        let parsed = HostCaps::parse_override(&host.to_spec(), &HostCaps::default()).unwrap();
+        assert_eq!(parsed.runtime, host.runtime);
+        assert_eq!(host.runtime.guest_target(), "arm64ec-pc-windows-msvc");
+        let mut x64 = host.clone();
+        x64.runtime = WineRuntime::parse("mast").unwrap();
+        assert_eq!(x64.runtime.guest_target(), "x86_64-pc-windows-gnullvm");
+        let fallback = resolve(&ResolveInput { host: x64, ..Default::default() });
+        let resolved = resolve(&ResolveInput { host, ..Default::default() });
+        assert_eq!(resolved.shader_option_bitmask(), fallback.shader_option_bitmask());
+        assert_eq!(resolved.get("HAYT_ARM64_TRANSLATOR"), "mast-arm64ec");
+        assert_eq!(resolved.get("HAYT_THREAD_PRIORITY_CAP"), "0");
+        assert_eq!(resolved.get("HAYT_METAL_PUMP_WRAP_CACHE"), "1");
     }
 
     #[test]
@@ -5666,7 +5863,8 @@ mod tests {
         assert_eq!(m5_pro_24.get("HAYT_SHADER_CLEAN_PASSES"), "991");
         assert_eq!(m5_pro_24.get("HAYT_METAL_BUF_HEAP_MB"), "128");
         assert_eq!(m5_pro_24.get("HAYT_METAL_KEPT_MIPS_MB"), "512");
-        assert_eq!(m5_pro_24.get("HAYT_DSTORAGE_MEMCACHE_MB"), "512");
+        assert_eq!(m5_pro_24.get("HAYT_DSTORAGE_MEMCACHE_MB"), "256");
+        assert_eq!(m5_pro_24.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "512");
         let m5_pro_24_mem = m5_pro_24.memory_estimate();
         assert_eq!(m5_pro_24_mem.status, FitStatus::Tight, "{m5_pro_24_mem:?}");
         assert_eq!(m5_pro_24_mem.overflow_mb, 0);
@@ -5995,6 +6193,13 @@ mod tests {
 
     #[test]
     fn fg_extrapolate_normalizes_and_clamps_without_redstone() {
+        let spec = REGISTRY
+            .iter()
+            .find(|s| s.key == "HAYT_FG_EXTRAPOLATE")
+            .expect("HAYT_FG_EXTRAPOLATE must remain registered in REGISTRY");
+        assert_eq!(spec.category, SettingCategory::DiagnosticOrExperimental);
+        assert!(!spec.affects_shader_cache);
+
         let host = HostCaps {
             gpu_family: 9,
             ram_gb: 64,
@@ -6842,5 +7047,31 @@ Load command 10
             assert_eq!(r.get("HAYT_METAL_PULL_LEAN"), "reads");
             assert!(!r.has_conflicts(), "unexpected diagnostics: {:?}", r.diagnostics);
         }
+    }
+
+    #[test]
+    fn weather_and_rain_fix_switches_are_registered_and_non_shader() {
+        let base = resolve(&ResolveInput::default());
+        for key in ["HAYT_WEATHER_FIX", "HAYT_RAIN_FIX"] {
+            let spec = REGISTRY
+                .iter()
+                .find(|s| s.key == key)
+                .unwrap_or_else(|| panic!("{key} must be registered in REGISTRY"));
+            assert_eq!(spec.category, SettingCategory::UserIntent);
+            assert!(!spec.affects_shader_cache);
+            assert_eq!(base.get(key), "0");
+        }
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_WEATHER_FIX".to_owned(), "1".to_owned());
+        env.insert("HAYT_RAIN_FIX".to_owned(), "1".to_owned());
+        let r = resolve(&ResolveInput {
+            explicit_env: env,
+            ..Default::default()
+        });
+        assert_eq!(r.get("HAYT_WEATHER_FIX"), "1");
+        assert_eq!(r.get("HAYT_RAIN_FIX"), "1");
+        assert!(!r.has_conflicts());
+        assert_eq!(r.warning_count(), 0);
+        assert_eq!(r.shader_option_bitmask(), base.shader_option_bitmask());
     }
 }

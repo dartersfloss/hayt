@@ -11,7 +11,8 @@ use hayt_metal_bridge::dualsense;
 #[cfg(windows)]
 pub fn requested() -> bool {
     let flag = |k| std::env::var(k).ok();
-    flag("HAYT_DUALSENSE_AUDIO").as_deref() == Some("1")
+    (flag("HAYT_DUALSENSE_AUDIO").as_deref() == Some("1")
+        || flag("HAYT_DUALSENSE_SPEAKER").as_deref() == Some("1"))
         && flag("HAYT_DUALSENSE").as_deref() == Some("1")
         && flag("HAYT_DUALSENSE_FEEDBACK").as_deref() != Some("0")
         && flag("HAYT_HOST_PADS").as_deref() != Some("0")
@@ -51,7 +52,7 @@ const GROUP_ID: usize = 0xaa3_6944;
 
 #[cfg(windows)]
 unsafe extern "system" fn output(group: usize) -> usize {
-    if let Some(connection) = dualsense::audio_connection() {
+    if let Some(connection) = dualsense::speaker_connection() {
         let base = BASE.load(Ordering::Acquire);
         // SAFETY: the manager, group table and id belong to this build and
         // are live on its mixer thread. Compare identity before reading audio.
@@ -62,7 +63,7 @@ unsafe extern "system" fn output(group: usize) -> usize {
                 let count = manager.add(0x14).cast::<u32>().read_unaligned();
                 let groups = manager.add(0x18).cast::<usize>().read_unaligned();
                 speaker::observe(base, groups, count, group, connection);
-                if selected(groups, count, id, group) {
+                if dualsense::audio_connection() == Some(connection) && selected(groups, count, id, group) {
                     read_group(group as *const u8, |left, right| {
                         dualsense::pad_audio(connection, left, right)
                     });
@@ -103,7 +104,9 @@ pub unsafe fn install(image: &hayt_loader::LoadedImage) -> anyhow::Result<()> {
     BASE.store(image.base(), Ordering::Release);
     // SAFETY: full non-relative instructions, exact ABI and pre-start install.
     unsafe { hayt_loader::detour(entry, ENTRY, &[], output as *const () as usize, &ORIGINAL)? };
-    dualsense::Observer::Audio.installed();
+    if std::env::var("HAYT_DUALSENSE_AUDIO").as_deref() == Ok("1") {
+        dualsense::Observer::Audio.installed();
+    }
     // SAFETY: still before startup on the same verified image. Leave the
     // independent haptic observer available if speaker checks fail.
     if let Err(e) = unsafe { speaker::install(image) } {

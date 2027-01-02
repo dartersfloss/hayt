@@ -179,7 +179,7 @@ impl Table {
             (gpu, gpu, len.min(u64::from(u32::MAX)))
         };
         // SAFETY: the twin keeps PAIR_ENTRIES buffer slots from `first`;
-        // its texture half already holds `stand_in_default()` from `MetalHeap::new`.
+        // its texture half already holds `stand_in(0)` from `MetalHeap::new`.
         unsafe {
             crate::descriptor::metal::write_slot16(self.entries.add((self.first + 2 * id) as usize), lo_srv, hi);
             crate::descriptor::metal::write_slot16(self.entries.add((self.first + 2 * id + 1) as usize), lo_uav, hi);

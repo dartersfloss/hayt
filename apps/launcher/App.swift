@@ -94,6 +94,8 @@ struct Launcher: View {
     @ViewState private var confirmPlayFSR = false
     @ViewState private var confirmPlayRedstone = false
     @ViewState private var showPgoHowItWorks = false
+    @ViewState private var showOptionalFeatures = false
+    @ViewState private var didInitOptionalFeaturesExpansion = false
     @AppStorage("dismissedBaseUpgradesV1") private var dismissedBaseUpgrades = false
     @ViewState private var showLaunchActions = false
     @ViewState private var pendingGraphicsCustomScroll = false
@@ -1330,7 +1332,9 @@ struct Launcher: View {
                                 if confirmPlayMastUpgrade {
                                     InlineSetupConfirmation(
                                         title: "Upgrade Mast to \(Settings.recommendedMastVersion)?",
-                                        message: "This runs tools/macos/install-mast.sh --upgrade-mast-only from \(root.path). It downloads and verifies official signed Mast.app \(Settings.recommendedMastVersion) (about 5 seconds, no Homebrew or Xcode required) without touching your saves or shader cache. Quit the game first.",
+                                        message: s.mastFastUpgradeOnly
+                                            ? "This runs tools/macos/install-mast.sh --upgrade-mast-only from \(root.path). It downloads and verifies official signed Mast.app \(Settings.recommendedMastVersion) (about 5 seconds, no Homebrew or Xcode required) without touching your saves or shader cache. Quit the game first."
+                                            : "This runs ./setup.sh --mast-arm64ec from \(root.path). It upgrades Mast.app to \(Settings.recommendedMastVersion), installs ARM64EC build tools (LLVM-MinGW and the ARM64EC SDK), and builds the ARM64EC guest in one pass without touching your saves or shader cache. Quit the game first and keep Hayt open.",
                                         confirmLabel: "Upgrade Mast",
                                         onCancel: { confirmPlayMastUpgrade = false },
                                         onConfirm: {
@@ -1803,6 +1807,157 @@ struct Launcher: View {
                         }
                     }
                     .animation(.easeInOut(duration: 0.2), value: s.showsHelpImproveResultsInCard)
+                }
+
+                if s.showsOptionalFeaturesCard {
+                    let optionalEntries = s.eligibleOptionalFeatures
+                    let activeOptionalCount = s.optionalFeaturesActiveCount
+                    let newVersion = OptionalFeatureCatalog.latestNewVersion(in: optionalEntries)
+                    Panel {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 8) {
+                                Label("New & Optional Features", systemImage: "sparkles.rectangle.stack")
+                                    .font(.headline)
+                                    .foregroundStyle(spiceGlow)
+                                if let ver = newVersion {
+                                    TelemetryChip(text: "New in v\(ver)", tint: ibad)
+                                }
+                                if activeOptionalCount > 0 {
+                                    TelemetryChip(text: "\(activeOptionalCount) on", tint: spiceGlow)
+                                }
+                                Spacer()
+                                LauncherDisclosureButton(
+                                    title: showOptionalFeatures ? "Hide" : "Browse (\(optionalEntries.count))",
+                                    isExpanded: $showOptionalFeatures
+                                )
+                                if activeOptionalCount == 0 && !s.showsOptionalFeaturePostRunBar {
+                                    Button("Not now") {
+                                        s.dismissOptionalFeaturesCard()
+                                    }
+                                    .buttonStyle(LauncherLink(.subtle))
+                                }
+                            }
+                            if s.showsOptionalFeaturePostRunBar {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "bubble.left.and.exclamationmark.bubble.right.fill")
+                                        .foregroundStyle(ibad)
+                                        .font(.caption.weight(.semibold))
+                                    Text("Tried in last run: \(s.lastRunOptionalFeatures.joined(separator: ", "))")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white.opacity(0.92))
+                                        .lineLimit(2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 8)
+                                    Button {
+                                        if let url = s.optionalFeatureIssueURL() {
+                                            NSWorkspace.shared.open(url)
+                                            s.markOptionalFeatureFeedbackReported()
+                                        }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text(s.optionalFeatureFeedbackReported ? "Feedback opened ✓" : "Share feedback / Report issue")
+                                            Image(systemName: "arrow.up.right")
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                        }
+                                    }
+                                    .buttonStyle(CompactSecondary())
+                                    Button("Dismiss") {
+                                        s.dismissOptionalFeatureFeedback()
+                                    }
+                                    .buttonStyle(LauncherLink(.subtle))
+                                }
+                                .padding(10)
+                                .background(ibad.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(ibad.opacity(0.28), lineWidth: 1))
+                            }
+                            if showOptionalFeatures {
+                                Text("Permanent opt-in visual upgrades and hardware extras that stay off by default due to GPU/RAM cost or personal taste. Changes sync directly with Graphics and Controls and won’t tag sessions as experiment tests.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                VStack(alignment: .leading, spacing: 10) {
+                                    ForEach(optionalEntries) { entry in
+                                        let spec = entry.spec
+                                        let opt = entry.option
+                                        let customized = s.settings.isOptionalFeatureCustomized(spec)
+                                        HStack(alignment: .center, spacing: 10) {
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                HStack(spacing: 6) {
+                                                    Text(spec.title)
+                                                        .font(.subheadline.weight(.semibold))
+                                                    if entry.isNew {
+                                                        TestMetaTag(text: "New", tint: ibad)
+                                                    }
+                                                    TestMetaTag(text: spec.badge, tint: customized ? ibad : spiceGlow)
+                                                    if opt.badges.contains(.retranslatesShaders) {
+                                                        TestMetaTag(text: "Shader refresh", tint: spiceGlow)
+                                                    }
+                                                }
+                                                Text(spec.summary)
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                            }
+                                            Spacer(minLength: 8)
+                                            if opt.resolvedControlStyle == .toggle {
+                                                Toggle("", isOn: Binding<Bool>(
+                                                    get: { s.settings.optionalFeatureValue(spec) == "1" },
+                                                    set: { s.setOptionalFeature(spec, value: $0 ? "1" : nil) }
+                                                ))
+                                                .toggleStyle(.switch)
+                                                .labelsHidden()
+                                            } else {
+                                                let dropdownItems = [DropdownChoice(nil, opt.defaultLabel)]
+                                                    + opt.choices.map { DropdownChoice($0.0, $0.1) }
+                                                HaytDropdown(
+                                                    items: dropdownItems,
+                                                    selection: s.settings.optionalFeatureValue(spec),
+                                                    width: 195,
+                                                    separatorAfterFirst: true,
+                                                    accessibilityLabel: spec.title,
+                                                    onSelect: { s.setOptionalFeature(spec, value: $0) }
+                                                )
+                                                .frame(width: 195)
+                                            }
+                                        }
+                                        .help(opt.id)
+                                        if entry.id != optionalEntries.last?.id {
+                                            Divider().opacity(0.25)
+                                        }
+                                    }
+                                }
+
+                                HStack(spacing: 10) {
+                                    if optionalEntries.contains(where: { $0.spec.destination == .graphics }) {
+                                        Button("Open Graphics") { navigate(to: .graphics) }
+                                            .buttonStyle(LauncherLink(.utility))
+                                    }
+                                    if optionalEntries.contains(where: { $0.spec.destination == .controls }) {
+                                        Button("Open Controls") { navigate(to: .controls) }
+                                            .buttonStyle(LauncherLink(.utility))
+                                    }
+                                    Spacer()
+                                    if activeOptionalCount > 0 {
+                                        Button("Reset optional") { s.resetOptionalFeatures() }
+                                            .buttonStyle(LauncherLink(.subtle))
+                                    }
+                                }
+                            } else {
+                                Text("Optional high-cost visual upgrades and hardware extras (synced with Settings; never marks experiment reports).")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .onAppear {
+                        if !didInitOptionalFeaturesExpansion {
+                            didInitOptionalFeaturesExpansion = true
+                            showOptionalFeatures = optionalEntries.contains(where: \.isNew) || activeOptionalCount > 0
+                        }
+                    }
+                    .animation(.easeInOut(duration: 0.18), value: showOptionalFeatures)
                 }
 
                 if s.showsStandaloneMetalWatchBanner, let report = s.readyBenchmarkReport {
@@ -2868,7 +3023,7 @@ struct StorageCleanupPanel: View {
         let known = Set(Self.switches).union(s.settings.extra.keys).subtracting(managed)
         let filtered = known.filter { search.isEmpty || $0.localizedCaseInsensitiveContains(search) }.sorted()
         let custom = search.uppercased()
-        let displayFixes = advancedDisplayFixes.filter { $0.id != "HAYT_APP" || s.activeTranslator != "mast" }
+        let displayFixes = advancedDisplayFixes.filter { $0.id != "HAYT_APP" || !s.usesMast }
         return Group {
             Text("Proven stability, visual, and GPU optimizations are enabled automatically for your Mac. Only change the switches below if you are troubleshooting, opting into an experimental feature, or overriding an automatic memory policy.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

@@ -143,6 +143,29 @@ assert isinstance(d["redstone_installed"], bool), f"expected bool redstone_insta
 assert isinstance(d["mast_needs_upgrade"], bool), f"expected bool mast_needs_upgrade: {d}"
 PY
 
+# 7b. Only explicit Mast ARM64EC uses the MSVC guest. Both Mast modes use the Mast CLI.
+doc_ec=$("$CLI_BIN" doctor --runtime mast-arm64ec --json)
+python3 - "$doc_ec" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["runtime"] == "arm64-mast-arm64ec" and d["guest_target"] == "arm64ec-pc-windows-msvc", d
+PY
+for rt in mast mast-arm64ec arm64-mast-arm64ec fex crossarch; do
+    plan=$(HAYT_PREWARM=0 "$CLI_BIN" run --runtime "$rt" --no-build --dry-run /tmp/example.exe)
+    case "$rt" in
+        mast) target=x86_64-pc-windows-gnullvm ;;
+        *) target=arm64ec-pc-windows-msvc ;;
+    esac
+    case "$rt" in
+        *mast*) printf '%s\n' "$plan" | grep -q '^mast:'
+                printf '%s\n' "$plan" | grep -q 'HAYT_MAST=' ;;
+        *) printf '%s\n' "$plan" | grep -q '^wine:' ;;
+    esac
+    printf '%s\n' "$plan" | grep -q "target/$target/release/hayt-rt.exe"
+done
+env_ec=$(HAYT_ARM64_TRANSLATOR=fex "$CLI_BIN" config --host runtime=mast-arm64ec --format env)
+printf '%s\n' "$env_ec" | grep -q "HAYT_ARM64_TRANSLATOR='mast-arm64ec'"
+
 # 8. Fast Safe Mode (`--safe`) preserves shader_hash and reverts soaking defaults.
 norm_a9=$("$CLI_BIN" config --effective --profile seriesx-1440p-rt --host gpu=apple9,ram=64,macos=27,runtime=mast,fsr4=1,redstone=1 --format json)
 safe_a9=$("$CLI_BIN" config --effective --profile seriesx-1440p-rt --host gpu=apple9,ram=64,macos=27,runtime=mast,fsr4=1,redstone=1 --safe --format json)
@@ -228,4 +251,4 @@ test ! -d "$DIAG_TMP/cache/shaders"
 test ! -d "$DIAG_TMP/cache/pipelines"
 test -f "$DIAG_TMP/cache/saves/slot0.sav"
 
-echo "config-resolver: PASS (12 profiles, fanless Air defaults, Apple 7/9 clamps, Pro RT auto-follow, JSON/TOML/env, --strict, --allow-var, doctor --json, safe mode, diagnose, workarounds, confirmed cache reset)"
+echo "config-resolver: PASS (12 profiles, fanless Air defaults, Apple 7/9 clamps, Pro RT auto-follow, JSON/TOML/env, --strict, --allow-var, doctor --json, guest selection, safe mode, diagnose, workarounds, confirmed cache reset)"

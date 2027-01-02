@@ -257,6 +257,9 @@ static double pool_gib(NSMutableArray<id<MTLHeap>> *pool, int *n, double *used)
 // and direct-texture slabs (direct-textures.h; HAYT_DIRECT_TEXTURES).
 static _Atomic long long placed_heaps, placed_heap_bytes;
 static _Atomic long long direct_tex_heaps, direct_tex_heap_bytes;
+static _Atomic u64 rt_lossy_placed_n, rt_lossy_placed_bytes, rt_lossy_placed_saved;
+static _Atomic u64 rt_lossy_standalone_n, rt_lossy_standalone_bytes, rt_lossy_standalone_saved;
+static _Atomic u64 rt_lossy_fallback_n;
 static id<MTLBuffer> rt_diag_buf;
 static _Atomic u64 rt_index_batches_n, rt_index_jobs_batched;
 static _Atomic u64 rt_index_packed_batches_n, rt_index_packed_jobs_batched, rt_index_pass0_scalar_n;
@@ -279,6 +282,13 @@ static void say_memory(const char *when)
         fprintf(stderr, "hayt_metal: alias pool heaps %lld (%.2f GiB)\n", atomic_load(&placed_heaps), atomic_load(&placed_heap_bytes) / 1073741824.0);
     if (atomic_load(&direct_tex_heaps))
         fprintf(stderr, "hayt_metal: direct texture heaps %lld (%.2f GiB)\n", atomic_load(&direct_tex_heaps), atomic_load(&direct_tex_heap_bytes) / 1073741824.0);
+    u64 lp_n = atomic_load(&rt_lossy_placed_n), ls_n = atomic_load(&rt_lossy_standalone_n), lf_n = atomic_load(&rt_lossy_fallback_n);
+    if (lp_n || ls_n || lf_n) {
+        fprintf(stderr, "hayt_metal: rt_lossy: placed=%llu (%.1f MiB alloc, ~%.1f MiB saved) standalone=%llu (%.1f MiB alloc, ~%.1f MiB saved) fallback=%llu\n",
+                (unsigned long long)lp_n, atomic_load(&rt_lossy_placed_bytes) / 1048576.0, atomic_load(&rt_lossy_placed_saved) / 1048576.0,
+                (unsigned long long)ls_n, atomic_load(&rt_lossy_standalone_bytes) / 1048576.0, atomic_load(&rt_lossy_standalone_saved) / 1048576.0,
+                (unsigned long long)lf_n);
+    }
     u64 resident = 0, count = 0;
     residency_totals(&resident, &count);
     fprintf(stderr, "hayt_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations\n",

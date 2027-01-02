@@ -66,6 +66,7 @@ struct Config {
     opacity: f32,
     steady: bool,
     once: bool,
+    guard: bool,
     samples: Vec<(f32, f32)>,
 }
 
@@ -89,6 +90,8 @@ fn config() -> &'static Config {
             .map_or([0.05; 3], |c| c.map(|x| x.max(0.0)));
         let n = std::env::var("HAYT_WIRE_OVERLAY_SAMPLES").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(9);
         let once = crate::switch::on("HAYT_WIRE_OVERLAY_ONCE");
+        let smooth = crate::switch::on("HAYT_WIRE_OVERLAY_SMOOTH");
+        let guard = std::env::var("HAYT_WIRE_OVERLAY_GUARD").map_or(true, |v| v.trim() != "0");
         let c = Config {
             on: crate::switch::on("HAYT_WIRE_OVERLAY"),
             color,
@@ -99,7 +102,14 @@ fn config() -> &'static Config {
             opacity: env_f32("HAYT_WIRE_OVERLAY_OPACITY").map_or(4.0, |o| o.max(0.0)),
             steady: std::env::var("HAYT_WIRE_OVERLAY_STEADY").map_or(true, |v| v.trim() != "0"),
             once,
-            samples: if crate::switch::on("HAYT_WIRE_OVERLAY_SPREAD") && n > 4 { spread_offsets() } else { sample_offsets(n) },
+            guard,
+            samples: if smooth {
+                smooth_offsets()
+            } else if crate::switch::on("HAYT_WIRE_OVERLAY_SPREAD") && n > 4 {
+                spread_offsets()
+            } else {
+                sample_offsets(n)
+            },
         };
         if c.on {
             tracing::info!(
@@ -112,6 +122,8 @@ fn config() -> &'static Config {
                 opacity = c.opacity,
                 steady = c.steady,
                 once = c.once,
+                smooth,
+                guard = c.guard,
                 "HAYT_WIRE_OVERLAY: wires drawn again at output resolution after the upscale"
             );
         }
@@ -135,6 +147,44 @@ fn sample_offsets(n: u32) -> Vec<(f32, f32)> {
 /// `HAYT_WIRE_OVERLAY_SPREAD`: 9 offsets of which no two share a row or a column of a 9x9 grid over the pixel.
 fn spread_offsets() -> Vec<(f32, f32)> {
     [4u8, 8, 2, 6, 0, 5, 1, 7, 3].iter().enumerate().map(|(x, &y)| ((x as f32 - 4.0) / 9.0, (f32::from(y) - 4.0) / 9.0)).collect()
+}
+
+/// `HAYT_WIRE_OVERLAY_SMOOTH`: 32 low-discrepancy tent-distributed offsets in `(-1, 1)` so sub-pixel wires glide
+/// smoothly across pixel rows instead of stepping between discrete 3x3 bands.
+fn smooth_offsets() -> Vec<(f32, f32)> {
+    let halton = |mut i: u32, b: u32| -> f32 {
+        let (mut f, mut r) = (1.0f32, 0.0f32);
+        while i > 0 {
+            f /= b as f32;
+            r += f * (i % b) as f32;
+            i /= b;
+        }
+        r
+    };
+    let tent = |u: f32| -> f32 {
+        let u = u.clamp(1e-4, 1.0 - 1e-4);
+        if u < 0.5 { (2.0 * u).sqrt() - 1.0 } else { 1.0 - (2.0 * (1.0 - u)).sqrt() }
+    };
+    let mut pts: Vec<(f32, f32)> = (1..=32u32)
+        .map(|i| (tent(halton(i, 2)) * 0.95, tent(halton(i, 3)) * 0.95))
+        .collect();
+    let mx = pts.iter().map(|p| p.0).sum::<f32>() / pts.len() as f32;
+    let my = pts.iter().map(|p| p.1).sum::<f32>() / pts.len() as f32;
+    for p in &mut pts {
+        p.0 -= mx;
+        p.1 -= my;
+    }
+    pts
+}
+
+/// Whether `HAYT_WIRE_OVERLAY_GUARD` skips oversized / non-zero-offset shared-buffer draws.
+pub(crate) fn guard_on() -> bool {
+    config().guard
+}
+
+/// Records one draw skipped by `HAYT_WIRE_OVERLAY_GUARD`.
+pub(crate) fn note_guarded() {
+    GUARDED.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The frame of the last [`resolve`] that had something to draw over.
@@ -224,6 +274,7 @@ pub(crate) fn upscaled(jitter: [f32; 2]) {
 static PASSES: AtomicU64 = AtomicU64::new(0);
 static DRAWS: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+static GUARDED: AtomicU64 = AtomicU64::new(0);
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -410,6 +461,7 @@ pub(crate) fn resolve(t: &Target) -> Option<Stream> {
             passes = PASSES.load(Ordering::Relaxed),
             wires = DRAWS.load(Ordering::Relaxed),
             dropped = DROPPED.load(Ordering::Relaxed),
+            guarded = GUARDED.load(Ordering::Relaxed),
             steady = STEADY[0].load(Ordering::Relaxed),
             shifted = STEADY[1].load(Ordering::Relaxed),
             mixed = STEADY[2].load(Ordering::Relaxed),
@@ -482,5 +534,17 @@ mod tests {
         assert_eq!(nine.len(), 9);
         assert!(nine.iter().all(|&(x, y)| x.abs() < 0.5 && y.abs() < 0.5));
         assert!((nine.iter().map(|p| p.0).sum::<f32>()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn smooth_offsets_are_tent_distributed_and_zero_mean() {
+        let s = smooth_offsets();
+        assert_eq!(s.len(), 32);
+        assert!(s.iter().all(|&(x, y)| x.abs() < 1.0 && y.abs() < 1.0));
+        assert!((s.iter().map(|p| p.0).sum::<f32>()).abs() < 1e-4);
+        assert!((s.iter().map(|p| p.1).sum::<f32>()).abs() < 1e-4);
+        let inner = s.iter().filter(|&&(x, y)| x.abs() <= 0.5 && y.abs() <= 0.5).count();
+        let outer = s.len() - inner;
+        assert!(inner > outer / 2, "expected tent density concentrated near pixel center (inner={inner}, outer={outer})");
     }
 }

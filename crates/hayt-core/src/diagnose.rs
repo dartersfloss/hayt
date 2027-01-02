@@ -1286,7 +1286,7 @@ pub fn analyze_session(
     };
 
     // Rule 1: Outdated Mast Framework
-    if resolved.host.runtime == WineRuntime::Arm64Mast && host_health.mast_needs_upgrade {
+    if resolved.host.runtime.is_mast() && host_health.mast_needs_upgrade {
         let cur = host_health.mast_version.as_deref().unwrap_or("unknown");
         let rec = host_health
             .recommended_mast_version
@@ -1658,6 +1658,49 @@ pub fn analyze_session(
             names.push("Low-latency frame extrapolation");
             rollbacks.insert("HAYT_FG_EXTRAPOLATE".to_owned(), "0".to_owned());
         }
+        if is_opt_in("HAYT_FG_HOLDOVER")
+            && matches!(
+                resolved
+                    .get("HAYT_FG_HOLDOVER")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        {
+            names.push("Hitch-resilient holdover frames");
+            rollbacks.insert("HAYT_FG_HOLDOVER".to_owned(), "0".to_owned());
+        }
+        if is_opt_in("HAYT_WEATHER_FIX")
+            && matches!(
+                resolved
+                    .get("HAYT_WEATHER_FIX")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        {
+            names.push("Dynamic weather fix");
+            rollbacks.insert("HAYT_WEATHER_FIX".to_owned(), "0".to_owned());
+        }
+        if is_opt_in("HAYT_RAIN_FIX")
+            && matches!(
+                resolved
+                    .get("HAYT_RAIN_FIX")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        {
+            names.push("Free-roam rain fix");
+            rollbacks.insert("HAYT_RAIN_FIX".to_owned(), "0".to_owned());
+        }
+        if is_opt_in("HAYT_METAL_RT_LOSSY") && resolved.get("HAYT_METAL_RT_LOSSY").trim() == "1" {
+            names.push("Lossy render-target compression");
+            rollbacks.insert("HAYT_METAL_RT_LOSSY".to_owned(), "0".to_owned());
+        }
         if resolved.host.gpu_family <= 8
             && is_opt_in("HAYT_FSR4")
             && matches!(resolved.get("HAYT_FSR4").trim(), "1" | "412")
@@ -2018,14 +2061,37 @@ pub fn analyze_session(
                 rule: "log:guest-crash-secondary".to_owned(),
             });
         }
-    } else if resolved.host.runtime == WineRuntime::Arm64Mast && log_summary.mast_sigbus {
+    } else if resolved.host.runtime.is_mast() && log_summary.mast_sigbus {
+        let is_mast_ec = resolved.host.runtime == WineRuntime::Arm64MastEc;
+        let detail = if is_mast_ec {
+            "A host-level signal under Mast ARM64EC with no prior GPU or memory error may be guest-translator specific. Retry with the Mast x86-64 guest (--runtime mast) first, or test ARM64 Wine CrossArch (--runtime crossarch) / Fast Safe Mode (--safe)."
+        } else {
+            "A host-level signal under Mast with no prior GPU or memory error may be runtime-specific. If ARM64 Wine CrossArch is installed, retry once with --runtime crossarch, or test Fast Safe Mode (--safe)."
+        };
         findings.push(DiagnosisFinding {
             id: "mast-host-signal".to_owned(),
             severity: FindingSeverity::Critical,
             title: "Host process faulted under Mast (SIGBUS / EXC_BAD_ACCESS)".to_owned(),
-            detail: "A host-level signal under Mast with no prior GPU or memory error may be runtime-specific. If ARM64 Wine CrossArch is installed, retry once with --runtime crossarch, or test Fast Safe Mode (--safe).".to_owned(),
+            detail: detail.to_owned(),
             rule: "log:mast-host-signal".to_owned(),
         });
+        if is_mast_ec {
+            push_pinpointed(TroubleshootCandidate {
+                id: "runtime-mast-x64".to_owned(),
+                title: "Fall back to Mast x86-64 guest (--runtime mast)".to_owned(),
+                reason: "Isolates whether the host-level signal is specific to the Mast ARM64EC guest."
+                    .to_owned(),
+                env_overrides: BTreeMap::new(),
+                cli_flags: vec!["--runtime".to_owned(), "mast".to_owned()],
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: false,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: true,
+            });
+        }
         push_pinpointed(TroubleshootCandidate {
             id: "runtime-crossarch".to_owned(),
             title: "Test with ARM64 CrossArch runtime (--runtime crossarch)".to_owned(),
@@ -2177,7 +2243,24 @@ pub fn analyze_session(
             detail,
             rule: "log:guest-crash-exception".to_owned(),
         });
-        if resolved.host.runtime == WineRuntime::Arm64Mast {
+        if resolved.host.runtime.is_mast() {
+            if resolved.host.runtime == WineRuntime::Arm64MastEc {
+                tip_candidates.push(TroubleshootCandidate {
+                    id: "runtime-mast-x64".to_owned(),
+                    title: "Fall back to Mast x86-64 guest (--runtime mast)".to_owned(),
+                    reason: "Checks whether an unexplained guest crash repeats on the x86-64 Mast guest."
+                        .to_owned(),
+                    env_overrides: BTreeMap::new(),
+                    cli_flags: vec!["--runtime".to_owned(), "mast".to_owned()],
+                    safe_mode: SafeMode::Off,
+                    cache_bypass: false,
+                    rebuilds_shaders: false,
+                    requires_confirmation: false,
+                    confirmation_prompt: None,
+                    changed_since_last_good: false,
+                    pinpointed: false,
+                });
+            }
             tip_candidates.push(TroubleshootCandidate {
                 id: "runtime-crossarch".to_owned(),
                 title: "Optional: test with ARM64 CrossArch if installed (--runtime crossarch)".to_owned(),
@@ -2229,6 +2312,23 @@ pub fn analyze_session(
             detail,
             rule: "log:unclassified".to_owned(),
         });
+        if resolved.host.runtime == WineRuntime::Arm64MastEc && abnormal_exit {
+            tip_candidates.push(TroubleshootCandidate {
+                id: "runtime-mast-x64".to_owned(),
+                title: "Fall back to Mast x86-64 guest (--runtime mast)".to_owned(),
+                reason: "Checks whether the abnormal exit under Mast ARM64EC repeats on the x86-64 guest."
+                    .to_owned(),
+                env_overrides: BTreeMap::new(),
+                cli_flags: vec!["--runtime".to_owned(), "mast".to_owned()],
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: false,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: false,
+            });
+        }
     }
 
     // Rule 8: Folded host health checks (Bottles / Whisky style)
@@ -4799,6 +4899,72 @@ mod tests {
         assert!(report.findings.iter().any(|f| f.id == "mast-host-signal"));
         assert_eq!(report.candidates[0].id, "runtime-crossarch");
         assert!(report.candidates[0].pinpointed);
+        assert!(!report.candidates.iter().any(|c| c.id == "runtime-mast-x64"));
+    }
+
+    #[test]
+    fn mast_arm64ec_failures_suggest_x86_64_rollback() {
+        let resolved_ec = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64MastEc),
+            ..Default::default()
+        });
+        let sigbus = analyze_session(
+            "mast: caught SIGBUS at address 0x0\n",
+            None,
+            Some(138),
+            &resolved_ec,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(sigbus.candidates[0].id, "runtime-mast-x64");
+        assert!(sigbus.candidates[0].pinpointed);
+        assert_eq!(sigbus.candidates[0].cli_flags, vec!["--runtime", "mast"]);
+        assert_eq!(sigbus.candidates[1].id, "runtime-crossarch");
+
+        let exc = analyze_session(
+            "Hayt: unhandled exception 0xc0000005 at title.dll+0xdeadbeef\n",
+            None,
+            Some(1),
+            &resolved_ec,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        let x64_pos = exc.candidates.iter().position(|c| c.id == "runtime-mast-x64").unwrap();
+        let ca_pos = exc.candidates.iter().position(|c| c.id == "runtime-crossarch").unwrap();
+        assert!(x64_pos < ca_pos);
+        assert!(!exc.candidates[x64_pos].pinpointed);
+
+        let abn = analyze_session(
+            "hayt-run: profile=default intent=11111111 effective=22222222\n",
+            None,
+            Some(42),
+            &resolved_ec,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(abn.candidates.iter().any(|c| c.id == "runtime-mast-x64"));
+
+        let resolved_x64 = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            ..Default::default()
+        });
+        let abn_x64 = analyze_session(
+            "hayt-run: profile=default intent=11111111 effective=22222222\n",
+            None,
+            Some(42),
+            &resolved_x64,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(!abn_x64.candidates.iter().any(|c| c.id == "runtime-mast-x64"));
     }
 
     #[test]
@@ -5210,5 +5376,75 @@ mod tests {
             None,
         );
         assert!(!a9_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+
+        // 4. Dynamic weather & free-roam rain fix opt-in rolls back without shader rebuild.
+        let mut wr_env = BTreeMap::new();
+        wr_env.insert("HAYT_WEATHER_FIX".to_owned(), "1".to_owned());
+        wr_env.insert("HAYT_RAIN_FIX".to_owned(), "1".to_owned());
+        let wr_res = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            explicit_env: wr_env,
+            ..Default::default()
+        });
+        let wr_rep = analyze_session(
+            fault_log,
+            None,
+            Some(0),
+            &wr_res,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(wr_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        let wr_top = &wr_rep.candidates[0];
+        assert!(!wr_top.rebuilds_shaders);
+        assert_eq!(wr_top.env_overrides.get("HAYT_WEATHER_FIX").map(String::as_str), Some("0"));
+        assert_eq!(wr_top.env_overrides.get("HAYT_RAIN_FIX").map(String::as_str), Some("0"));
+
+        // 5. Lossy RT compression opt-in rolls back HAYT_METAL_RT_LOSSY=0 without shader rebuild.
+        let mut lossy_env = BTreeMap::new();
+        lossy_env.insert("HAYT_METAL_RT_LOSSY".to_owned(), "1".to_owned());
+        let lossy_res = resolve(&ResolveInput {
+            host: sample_host(10, 16, WineRuntime::Arm64Mast),
+            explicit_env: lossy_env,
+            ..Default::default()
+        });
+        let lossy_rep = analyze_session(
+            fault_log,
+            None,
+            Some(0),
+            &lossy_res,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(lossy_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        let lossy_top = &lossy_rep.candidates[0];
+        assert!(!lossy_top.rebuilds_shaders);
+        assert_eq!(lossy_top.env_overrides.get("HAYT_METAL_RT_LOSSY").map(String::as_str), Some("0"));
+
+        // 6. Hitch-resilient holdover opt-in rolls back HAYT_FG_HOLDOVER=0 without shader rebuild.
+        let mut ho_env = BTreeMap::new();
+        ho_env.insert("HAYT_FG_HOLDOVER".to_owned(), "1".to_owned());
+        let ho_res = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            explicit_env: ho_env,
+            ..Default::default()
+        });
+        let ho_rep = analyze_session(
+            fault_log,
+            None,
+            Some(0),
+            &ho_res,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(ho_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        assert!(!ho_rep.candidates[0].rebuilds_shaders);
+        assert_eq!(ho_rep.candidates[0].env_overrides.get("HAYT_FG_HOLDOVER").map(String::as_str), Some("0"));
     }
 }

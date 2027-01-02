@@ -72,6 +72,11 @@ int redstone_times(id<MTLCommandBuffer> commands, float t, id<MTLTexture> before
 // 6-DOF positional late-warp extrapolation (now -> T + t_extra, 0-frame holdback):
 // returns 1 on success, 0 if skipped/fresh, -1 on failure (`why`).
 int redstone_extrapolate(id<MTLCommandBuffer> commands, const struct redstone_picture *picture, float t_extra, char *why, size_t room);
+// Fast holdover extrapolation reusing the camera pose already solved for the latest real frame
+// (skips camera_program; runs splat + warp only). Returns 1 on success, -1 on failure.
+int redstone_extrapolate_holdover(id<MTLCommandBuffer> commands, const struct redstone_picture *picture, float t_extra, char *why, size_t room);
+// Last completed Redstone camera agreement share (0..1).
+float redstone_last_share(void);
 // Async Neural Engine split API (act 0 -> net 0 -> act 1 -> net 1 -> act 2).
 struct redstone_ahead;
 int redstone_ahead(id<MTLCommandBuffer> commands, const struct redstone_picture *picture, struct redstone_ahead **ahead, char *why, size_t room);

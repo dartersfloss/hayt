@@ -1090,12 +1090,12 @@ extern "system" fn hook_update_dynamic() {
 // Installation
 // ---------------------------------------------------------------------------
 
-/// Whether `HAYT_WEATHER_FIX` asks for the fixes: opt-in, only when it is `1`.
+/// Whether `HAYT_WEATHER_FIX` asks for the fixes: opt-in (`1`, `on`, or `true`).
 ///
 /// The fixes patch a module of the title in memory and arm a season sync and a
 /// watchdog of their own, so they stay off until the user asks for them.
 fn parse_enabled(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+    value.is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
 }
 
 fn env_enabled() -> bool {
@@ -1292,15 +1292,16 @@ pub fn install(base: usize) {
 mod tests {
     use super::{AT, AtomicUsize, Ordering, install_all_atomic, parse_enabled};
 
-    /// The fixes are opt-in: unset, and everything but `1`, leaves the title
-    /// exactly as it is.
+    /// The fixes are opt-in: unset, and off values, leave the title
+    /// exactly as it is; `1`, `on`, and `true` enable them (matching `rain.rs`).
     #[test]
     fn weather_fix_is_opt_in() {
         assert!(!parse_enabled(None));
         assert!(!parse_enabled(Some("")));
         assert!(!parse_enabled(Some("0")));
         assert!(!parse_enabled(Some("off")));
-        assert!(!parse_enabled(Some("true")));
+        assert!(parse_enabled(Some("true")));
+        assert!(parse_enabled(Some("on")));
         assert!(parse_enabled(Some("1")));
         assert!(parse_enabled(Some(" 1 ")));
     }

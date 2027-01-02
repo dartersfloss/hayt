@@ -9,6 +9,9 @@ trap 'rm -f "$tmp/check.m" "$tmp/check"; rmdir "$tmp"' EXIT
 #import <Metal/Metal.h>
 #include <assert.h>
 #include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 typedef uint64_t u64;
 typedef int NTSTATUS;
@@ -17,6 +20,8 @@ static int hayt_family(id gpu) { return family; }
 static id<MTLDevice> device;
 static MTLTextureUsage seen;
 static _Atomic long long placed_heaps, placed_heap_bytes;
+static _Atomic u64 rt_lossy_placed_n, rt_lossy_placed_bytes, rt_lossy_placed_saved;
+static _Atomic u64 rt_lossy_fallback_n;
 static void make_resident(id obj) { abort(); }
 static u64 hand_out(id obj) { abort(); }
 #define OBJ(handle) ((__bridge id)(void *)(uintptr_t)(handle))
@@ -33,7 +38,10 @@ static u64 hand_out(id obj) { abort(); }
 OBJC
     bridge="$root/bridge/metal/bridge-resources.h"
     sed -n '/^static int format_supports_shader_atomic(/,/^}/p
-            /^static MTLTextureUsage sanitize_texture_usage(/,/^}/p' "$bridge"
+            /^static MTLTextureUsage sanitize_texture_usage(/,/^}/p
+            /^static int rt_lossy_enabled(/,/^}/p
+            /^static int format_supports_rt_lossy(/,/^}/p
+            /^static int texture_eligible_rt_lossy(/,/^}/p' "$bridge"
     sed -n '/^struct placed_args {/p' "$root/bridge/metal/direct-textures.h"
     echo 'static void direct_textures(struct placed_args *a) { abort(); }'
     sed -n '/^static NTSTATUS placed(/,/^}/p' "$bridge"
