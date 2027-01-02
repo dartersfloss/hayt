@@ -607,6 +607,14 @@ fn run_display(hwnd: HWND) {
         unsafe { wm::SetTimer(hwnd, DISPLAY_WATCH_TIMER, display_target::WATCH_MS, None) };
         tracing::info!("display: following the preferred display ({})", display_target::preference().token());
     }
+    static CAME: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let since = CAME.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let opening = display_mode::opening_ms(since, hayt_core::platform::whole_screen(), hayt_core::platform::under_mast());
+    if opening > 0 {
+        // SAFETY: our window, on its thread.
+        unsafe { wm::SetTimer(hwnd, DISPLAY_TIMER, opening, None) };
+        return;
+    }
     for _ in 0..4 {
         let host = display_host();
         let (step, change) = display_mode::with(|c| (c.next(host, milliseconds()), c.take_change()));

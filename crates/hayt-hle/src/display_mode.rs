@@ -163,6 +163,18 @@ pub fn cover_height(height: i32, whole: bool, mast: bool) -> i32 {
     if whole && mast { height - 1 } else { height }
 }
 
+/// How long a window for the whole display has to be there first under Mast.
+/// One that covers the display while macOS still opens it (about 0.3 s) is
+/// taken for full screen for a moment only, and then Game Mode stays off for
+/// as long as the title runs.
+const OPENING_MS: u64 = 1_000;
+
+/// How long the display mode still waits, `since` milliseconds after the
+/// window came.
+pub fn opening_ms(since: u64, whole: bool, mast: bool) -> u32 {
+    if whole && mast { OPENING_MS.saturating_sub(since) as u32 } else { 0 }
+}
+
 /// `style` as `winemac.drv` needs it to offer macOS's full screen: resizable
 /// (`WS_THICKFRAME`), with a zoom button. Only a window with a title bar
 /// gets it; a popup stays as it is.
@@ -485,6 +497,16 @@ mod tests {
         assert_eq!(cover_height(982, true, false), 982, "Wine covers the display as it is");
         assert_eq!(cover_height(982, false, true), 982, "borderless without the switch is unchanged");
         assert_eq!(cover_height(982, false, false), 982);
+    }
+
+    #[test]
+    fn only_the_whole_screen_under_mast_waits_for_the_window_to_open() {
+        assert_eq!(opening_ms(0, true, true), 1_000);
+        assert_eq!(opening_ms(700, true, true), 300);
+        assert_eq!(opening_ms(1_000, true, true), 0);
+        assert_eq!(opening_ms(60_000, true, true), 0);
+        assert_eq!(opening_ms(0, true, false), 0);
+        assert_eq!(opening_ms(0, false, true), 0);
     }
 
     #[test]
