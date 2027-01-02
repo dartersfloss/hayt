@@ -1,5 +1,5 @@
 //! Minimal C-ABI static library wrapping `opus-pure` for DualSense Bluetooth
-//! speaker audio (48 kHz, 2 ch, 10 ms CELT CBR frames).
+//! speaker audio (48 kHz, mono, 10 ms CELT CBR frames, complexity 10).
 //!
 //! Uses `Application::RestrictedLowDelay` (CELT-only) and `RateControl::Cbr`
 //! so every encoded 480-sample frame fits inside the exact fixed byte budget
@@ -10,13 +10,13 @@
 //! wrapped into an RFC 6716 §3.2.5 Code 3 (`c=3`, `p=1`, `M=1`) packet whose
 //! declared padding expands the frame to `pad_to_bytes` (e.g. 200 B for the
 //! DualSense hardware Opus decoder) without inflating Bluetooth wire size.
+//! Mono (`0xF3` TOC) doubles bits per channel on the physically mono speaker
+//! and decodes cleanly through the DualSense's 2-channel Opus decoder.
 
 use opus_pure::{Application, OpusEncoder, RateControl};
 
 /// Samples per channel in one 10 ms Opus frame at 48 kHz.
 pub const FRAME_SAMPLES: usize = 480;
-/// Interleaved stereo sample count for one 10 ms frame.
-pub const STEREO_SAMPLES: usize = FRAME_SAMPLES * 2;
 /// Allowed fixed frame byte sizes (40..=200 bytes = 32..=160 kbps CBR).
 pub const MIN_FRAME_BYTES: usize = 40;
 pub const MAX_FRAME_BYTES: usize = 200;
@@ -29,7 +29,7 @@ pub struct HaytBtOpus {
     wire_bytes: usize,
     raw_bytes: usize,
     pad_to_bytes: usize,
-    stereo: [f32; STEREO_SAMPLES],
+    mono: [f32; FRAME_SAMPLES],
     raw_scratch: [u8; MAX_FRAME_BYTES],
 }
 
@@ -37,21 +37,20 @@ fn build_encoder(raw_bytes: usize) -> Option<OpusEncoder> {
     if !(MIN_FRAME_BYTES..=MAX_FRAME_BYTES).contains(&raw_bytes) {
         return None;
     }
-    let mut encoder = OpusEncoder::new(48_000, 2, Application::RestrictedLowDelay).ok()?;
+    let mut encoder = OpusEncoder::new(48_000, 1, Application::RestrictedLowDelay).ok()?;
     encoder.bitrate_bps = (raw_bytes as i32) * 8 * 100;
     encoder.rate_control = RateControl::Cbr;
-    encoder.complexity = 4;
-    encoder.force_channels = Some(2);
+    encoder.complexity = 10;
     Some(encoder)
 }
 
 impl HaytBtOpus {
-    /// Creates a new unpadded 48 kHz stereo CELT CBR encoder targeting `frame_bytes` per 10 ms frame.
+    /// Creates a new unpadded 48 kHz mono CELT CBR encoder targeting `frame_bytes` per 10 ms frame.
     pub fn new(frame_bytes: usize) -> Option<Self> {
         Self::new_padded(frame_bytes, 0)
     }
 
-    /// Creates a 48 kHz stereo CELT CBR encoder emitting `wire_bytes` per 10 ms frame.
+    /// Creates a 48 kHz mono CELT CBR encoder emitting `wire_bytes` per 10 ms frame.
     ///
     /// When `pad_to_bytes > wire_bytes`, encodes `wire_bytes - 2` raw bytes and wraps
     /// the frame in RFC 6716 §3.2.5 Code 3 padding (`pad_len = pad_to_bytes - wire_bytes`)
@@ -80,7 +79,7 @@ impl HaytBtOpus {
             wire_bytes,
             raw_bytes,
             pad_to_bytes: effective_pad_to,
-            stereo: [0.0; STEREO_SAMPLES],
+            mono: [0.0; FRAME_SAMPLES],
             raw_scratch: [0u8; MAX_FRAME_BYTES],
         })
     }
@@ -92,19 +91,17 @@ impl HaytBtOpus {
         }
     }
 
-    /// Duplicates `FRAME_SAMPLES` mono samples to stereo and encodes one fixed-size CBR frame.
+    /// Sanitizes `FRAME_SAMPLES` mono samples and encodes one fixed-size CBR mono frame.
     pub fn encode_mono(&mut self, mono: &[f32; FRAME_SAMPLES], out: &mut [u8]) -> Option<usize> {
         if out.len() < self.wire_bytes {
             return None;
         }
-        for (i, &s) in mono.iter().enumerate() {
-            let v = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
-            self.stereo[i * 2] = v;
-            self.stereo[i * 2 + 1] = v;
+        for (dst, &s) in self.mono.iter_mut().zip(mono.iter()) {
+            *dst = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
         }
         if self.pad_to_bytes == 0 {
             let target = &mut out[..self.wire_bytes];
-            let written = self.encoder.encode(&self.stereo, FRAME_SAMPLES, target).ok()?;
+            let written = self.encoder.encode(&self.mono, FRAME_SAMPLES, target).ok()?;
             if written > self.wire_bytes {
                 return None;
             }
@@ -115,7 +112,7 @@ impl HaytBtOpus {
         }
 
         let raw = &mut self.raw_scratch[..self.raw_bytes];
-        let written = self.encoder.encode(&self.stereo, FRAME_SAMPLES, raw).ok()?;
+        let written = self.encoder.encode(&self.mono, FRAME_SAMPLES, raw).ok()?;
         if written == 0 || written > self.raw_bytes {
             return None;
         }
@@ -216,6 +213,8 @@ mod tests {
     use super::*;
     use opus_pure::OpusDecoder;
 
+    const STEREO_SAMPLES: usize = FRAME_SAMPLES * 2;
+
     fn verify_cbr_round_trip(frame_bytes: usize) {
         let mut enc = HaytBtOpus::new(frame_bytes).expect("encoder");
         let mut dec = OpusDecoder::new(48_000, 2).expect("decoder");
@@ -300,34 +299,39 @@ mod tests {
 
     fn verify_code3_padded_round_trip(wire_bytes: usize, pad_to_bytes: usize) {
         let mut enc = HaytBtOpus::new_padded(wire_bytes, pad_to_bytes).expect("padded encoder");
-        let mut dec = OpusDecoder::new(48_000, 2).expect("decoder");
+        let mut dec_stereo = OpusDecoder::new(48_000, 2).expect("stereo decoder");
+        let mut dec_mono = OpusDecoder::new(48_000, 1).expect("mono decoder");
         let expected_pad = (pad_to_bytes - wire_bytes) as u8;
 
         // Silence with non-zero garbage tail past wire_bytes simulating fixed HW buffer.
         let silence = [0.0f32; FRAME_SAMPLES];
         let mut wire = vec![0u8; wire_bytes];
         assert_eq!(enc.encode_mono(&silence, &mut wire), Some(wire_bytes));
-        assert_eq!(wire[0], 0xF7);
+        assert_eq!(wire[0], 0xF3);
         assert_eq!(wire[1], 0x41);
         assert_eq!(wire[2], expected_pad);
 
         let mut hw_buf = vec![0xA5u8; pad_to_bytes];
         hw_buf[..wire_bytes].copy_from_slice(&wire);
-        let mut pcm_out = vec![0.0f32; STEREO_SAMPLES];
-        let n = dec.decode(&hw_buf, FRAME_SAMPLES, &mut pcm_out).expect("decode padded silence");
-        assert_eq!(n, FRAME_SAMPLES);
-        let sil_rms = (pcm_out.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>()
+        let mut pcm_stereo = vec![0.0f32; STEREO_SAMPLES];
+        let mut pcm_mono = vec![0.0f32; FRAME_SAMPLES];
+        assert_eq!(dec_stereo.decode(&hw_buf, FRAME_SAMPLES, &mut pcm_stereo).expect("decode padded silence stereo"), FRAME_SAMPLES);
+        assert_eq!(dec_mono.decode(&hw_buf, FRAME_SAMPLES, &mut pcm_mono).expect("decode padded silence mono"), FRAME_SAMPLES);
+        let sil_rms = (pcm_stereo.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>()
             / (STEREO_SAMPLES as f64))
             .sqrt();
         assert!(sil_rms < 0.01, "padded silence RMS too high for {wire_bytes}->{pad_to_bytes}: {sil_rms}");
 
         // 660/880 Hz chime with non-zero garbage tail past wire_bytes.
         enc.reset();
-        let mut dec = OpusDecoder::new(48_000, 2).expect("decoder reset");
+        let mut dec_stereo = OpusDecoder::new(48_000, 2).expect("stereo decoder reset");
+        let mut dec_mono = OpusDecoder::new(48_000, 1).expect("mono decoder reset");
         let amp = 0.153f64;
         let expected_rms = amp / std::f64::consts::SQRT_2;
         let mut sum_sq = 0.0f64;
         let mut count = 0usize;
+        let mut ref_all = Vec::with_capacity(40 * FRAME_SAMPLES);
+        let mut dec_all = Vec::with_capacity(40 * FRAME_SAMPLES);
         for f in 0..40 {
             let hz = if f < 20 { 660.0 } else { 880.0 };
             let mut mono = [0.0f32; FRAME_SAMPLES];
@@ -335,16 +339,21 @@ mod tests {
                 let t = ((f * FRAME_SAMPLES + s) as f64) / 48_000.0;
                 *slot = (amp * (std::f64::consts::TAU * hz * t).sin()) as f32;
             }
+            ref_all.extend_from_slice(&mono);
             assert_eq!(enc.encode_mono(&mono, &mut wire), Some(wire_bytes));
-            assert_eq!(wire[0], 0xF7);
+            assert_eq!(wire[0], 0xF3);
             assert_eq!(wire[1], 0x41);
             assert_eq!(wire[2], expected_pad);
             hw_buf.fill(0xA5);
             hw_buf[..wire_bytes].copy_from_slice(&wire);
-            let decoded = dec.decode(&hw_buf, FRAME_SAMPLES, &mut pcm_out).expect("decode padded chime");
-            assert_eq!(decoded, FRAME_SAMPLES);
+            assert_eq!(dec_stereo.decode(&hw_buf, FRAME_SAMPLES, &mut pcm_stereo).expect("decode padded chime stereo"), FRAME_SAMPLES);
+            assert_eq!(dec_mono.decode(&hw_buf, FRAME_SAMPLES, &mut pcm_mono).expect("decode padded chime mono"), FRAME_SAMPLES);
+            for s in 0..FRAME_SAMPLES {
+                assert!((pcm_stereo[2 * s] - pcm_stereo[2 * s + 1]).abs() < 1e-6);
+                dec_all.push(pcm_stereo[2 * s]);
+            }
             if f >= 4 {
-                for &sample in &pcm_out {
+                for &sample in &pcm_stereo {
                     sum_sq += (sample as f64) * (sample as f64);
                     count += 1;
                 }
@@ -354,6 +363,25 @@ mod tests {
         assert!(
             (chime_rms - expected_rms).abs() < expected_rms * 0.20,
             "padded chime RMS drifted for {wire_bytes}->{pad_to_bytes}: got {chime_rms}, expected ~{expected_rms}"
+        );
+        // Verify aligned steady-state SNR (around 120-sample CELT algorithmic delay).
+        let mut best_snr = f64::NEG_INFINITY;
+        for lag in 100..=140usize {
+            let (mut se, mut ee) = (0.0f64, 0.0f64);
+            for i in (4 * FRAME_SAMPLES)..(18 * FRAME_SAMPLES) {
+                let r = ref_all[i] as f64;
+                let d = dec_all[i + lag] as f64 - r;
+                se += r * r;
+                ee += d * d;
+            }
+            let snr = 10.0 * (se / (ee + 1e-30)).log10();
+            if snr > best_snr {
+                best_snr = snr;
+            }
+        }
+        assert!(
+            best_snr > 35.0,
+            "mono complexity-10 padded chime SNR too low for {wire_bytes}->{pad_to_bytes}: {best_snr:.2} dB"
         );
     }
 
@@ -395,7 +423,7 @@ mod tests {
         // SAFETY: Test owns valid padded encoder handle and buffers.
         unsafe {
             assert_eq!(hayt_bt_opus_encode_mono(penc, mono.as_ptr(), pout.as_mut_ptr(), 60), 60);
-            assert_eq!(&pout[..3], &[0xF7, 0x41, 140]);
+            assert_eq!(&pout[..3], &[0xF3, 0x41, 140]);
             hayt_bt_opus_free(penc);
         }
     }

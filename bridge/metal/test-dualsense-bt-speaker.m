@@ -312,15 +312,15 @@ int main(void)
             assert(penc != NULL);
             uint8_t two[2 * BT_MAX_OPUS_BYTES] = {0};
             assert(hayt_bt_opus_encode_mono(penc, sil, two, cases[c].frame_bytes) == (int32_t)cases[c].frame_bytes);
-            assert(two[0] == 0xF7 && two[1] == 0x41 && two[2] == cases[c].expected_pad);
+            assert(two[0] == 0xF3 && two[1] == 0x41 && two[2] == cases[c].expected_pad);
             assert(hayt_bt_opus_encode_mono(penc, tone, two + cases[c].frame_bytes, cases[c].frame_bytes) == (int32_t)cases[c].frame_bytes);
-            assert(two[cases[c].frame_bytes] == 0xF7 && two[cases[c].frame_bytes + 1] == 0x41 && two[cases[c].frame_bytes + 2] == cases[c].expected_pad);
+            assert(two[cases[c].frame_bytes] == 0xF3 && two[cases[c].frame_bytes + 1] == 0x41 && two[cases[c].frame_bytes + 2] == cases[c].expected_pad);
             uint8_t rep[BT_REPORT_LEN_33] = {0};
             uint8_t rseq = 3, rcnt = 10;
             bt_build_report_audio(rep, cases[c].report_id, cases[c].report_len, &rseq, &rcnt, cases[c].frame_bytes, two);
             assert(rep[0] == cases[c].report_id && rep[10] == 0xD3 && rep[11] == cases[c].frame_bytes);
-            assert(rep[12] == 0xF7 && rep[13] == 0x41 && rep[14] == cases[c].expected_pad);
-            assert(rep[12 + cases[c].frame_bytes] == 0xF7 && rep[13 + cases[c].frame_bytes] == 0x41 &&
+            assert(rep[12] == 0xF3 && rep[13] == 0x41 && rep[14] == cases[c].expected_pad);
+            assert(rep[12 + cases[c].frame_bytes] == 0xF3 && rep[13 + cases[c].frame_bytes] == 0x41 &&
                    rep[14 + cases[c].frame_bytes] == cases[c].expected_pad);
             uint32_t got_crc = (uint32_t)rep[cases[c].report_len - 4] |
                                ((uint32_t)rep[cases[c].report_len - 3] << 8) |

@@ -1,11 +1,12 @@
 // Clean-room Bluetooth DualSense speaker transport over macOS IOHIDDevice.
 //
 // Uses proven Game Mode sweet-spot framing (verified on macOS 27.2.1):
-//   - Default: report 0x32 (142 B), two 60-byte 48 kbps CBR CELT frames (~6.69 KB/s)
+//   - Default: report 0x32 (142 B), two 60-byte 48 kbps mono CBR CELT frames (complexity 10, ~6.69 KB/s)
 //   - Optional: HAYT_DUALSENSE_BT_KBPS=64 -> report 0x33 (206 B), two 80-byte frames (~9.51 KB/s)
+//   - Optional: HAYT_DUALSENSE_BT_PAD_TO (default 200 B RFC 6716 Code 3 padding; 0 disables)
 //   - Optional: HAYT_DUALSENSE_BT_PACE_MS (default 21.3333 ms = 1024/48000 s, clamped 18.0..24.0 ms)
 //   - Exact 16:15 Kaiser-sinc polyphase FIR resampler (1024 host @ 48 kHz -> 960 Opus @ 45 kHz DAC clock)
-//   - Drains game ring every 5.3333 ms (256 samples) into an 8192-sample jitter ring (64 ms silent lead-in)
+//   - Drains game ring every 5.3333 ms (256 samples) into an 8192-sample jitter ring (42.67 ms back-to-back silent lead-in)
 //   - Silence hangover gate stops all BT audio packets after 1.5 s of silence
 //   - Game Mode input-rate gate with hysteresis (enter >= 95 Hz, exit < 75 Hz for 1.5 s; HAYT_DUALSENSE_BT_FORCE=1)
 //
@@ -68,8 +69,8 @@ enum {
 
     BT_PCM_RING = 8192,            // ~170.7 ms @ 48 kHz host rate
     BT_PRIME_SAMPLES = 1536,       // 32 ms prime target (1.5 host packets)
-    BT_MAX_BACKLOG_SAMPLES = 4608, // 96 ms max backlog (4.5 host packets, 0 trims across 64 ms lead-in)
-    BT_LEAD_SILENCE_PKTS = 3,      // 64 ms silent Opus lead-in to wake BT speaker amp
+    BT_MAX_BACKLOG_SAMPLES = 4608, // 96 ms max backlog (4.5 host packets)
+    BT_LEAD_SILENCE_PKTS = 2,      // 42.67 ms (4 Opus frames) back-to-back silent lead-in (< 48 ms bufLen)
     BT_RATE_LOW_STREAK_LIMIT = 3,  // 3 * 0.5 s = 1.5 s below exit threshold
 };
 
@@ -421,7 +422,6 @@ static double bt_retry_after;
 static double bt_last_stats_time;
 static BtPcmRing bt_pcm;
 static BtResampler16to15 bt_resampler;
-static unsigned bt_lead_left;
 static BtAsyncSlot bt_slots[BT_POOL_SIZE];
 static int bt_in_flight;
 static unsigned bt_sent_pkts;
@@ -669,13 +669,54 @@ static void bt_log_stats_locked(double now)
     bt_cb_lat_count = bt_underruns = bt_overflows = 0;
 }
 
+static BtAsyncSlot *bt_acquire_slot_locked(void)
+{
+    if (bt_in_flight >= BT_MAX_IN_FLIGHT) return NULL;
+    for (int i = 0; i < BT_POOL_SIZE; i++) {
+        if (!bt_slots[i].in_use) return &bt_slots[i];
+    }
+    return NULL;
+}
+
+static bool bt_submit_audio_packet_locked(const float pkt_pcm[BT_OPUS_PACKET_SAMPLES], double now)
+{
+    BtAsyncSlot *slot = bt_acquire_slot_locked();
+    if (!slot) {
+        bt_dropped_inflight++;
+        return false;
+    }
+
+    uint8_t two_opus[2 * BT_MAX_OPUS_BYTES];
+    int32_t n0 = hayt_bt_opus_encode_mono(bt_opus, pkt_pcm, two_opus, bt_frame_bytes);
+    int32_t n1 = hayt_bt_opus_encode_mono(bt_opus, pkt_pcm + BT_OPUS_FRAME_SAMPLES, two_opus + bt_frame_bytes, bt_frame_bytes);
+    if (n0 != (int32_t)bt_frame_bytes || n1 != (int32_t)bt_frame_bytes) return false;
+
+    bt_build_report_audio(slot->buf, bt_report_id, bt_report_len,
+                          &bt_seq, &bt_pkt_counter, bt_frame_bytes, two_opus);
+    slot->submit_time = now;
+    slot->in_use = true;
+    bt_in_flight++;
+    bt_sent_pkts++;
+
+    IOReturn r = IOHIDDeviceSetReportWithCallback(
+        bt_pad, kIOHIDReportTypeOutput, (CFIndex)bt_report_id,
+        slot->buf, (CFIndex)bt_report_len, 1.0, bt_async_cb, slot);
+    if (r != kIOReturnSuccess) {
+        slot->submit_time = 0.0;
+        slot->in_use = false;
+        if (bt_in_flight > 0) bt_in_flight--;
+        bt_cb_errors++;
+        return false;
+    }
+    return true;
+}
+
 static void bt_stream_tick(void)
 {
     if (!bt_pad || bt_removed || !bt_routed || !bt_opus) return;
     double now = CACurrentMediaTime();
     if (!bt_jack_clear || now - bt_jack_time > 0.5 || !(bt_force_rate || bt_rate_ok)) {
         bt_was_streaming = false;
-        bt_lead_left = 0;
         bt_next_send_time = 0.0;
         bt_pcm_reset(&bt_pcm);
         bt_rs_reset(&bt_resampler);
@@ -708,44 +749,37 @@ static void bt_stream_tick(void)
 
     if (!bt_hangover_active(drain_active || cue_active || bt_pcm.count > 0, now, &bt_last_active)) {
         bt_was_streaming = false;
-        bt_lead_left = 0;
         bt_next_send_time = 0.0;
         bt_pcm_reset(&bt_pcm);
         bt_rs_reset(&bt_resampler);
         return;
     }
 
-    // Check in-flight capacity and slot availability BEFORE consuming buffered samples.
-    if (bt_in_flight >= BT_MAX_IN_FLIGHT) {
-        bt_dropped_inflight++;
-        return;
-    }
-    BtAsyncSlot *slot = NULL;
-    for (int i = 0; i < BT_POOL_SIZE; i++) {
-        if (!bt_slots[i].in_use) {
-            slot = &bt_slots[i];
-            break;
+    if (!bt_was_streaming) {
+        if (!bt_pcm_ready_to_start(&bt_pcm, cue_active, now)) return;
+        if (bt_in_flight + (int)BT_LEAD_SILENCE_PKTS > BT_MAX_IN_FLIGHT) {
+            bt_dropped_inflight++;
+            return;
         }
-    }
-    if (!slot) {
-        bt_dropped_inflight++;
+        hayt_bt_opus_reset(bt_opus);
+        bt_rs_reset(&bt_resampler);
+        float silence_pcm[BT_OPUS_PACKET_SAMPLES] = {0};
+        for (unsigned k = 0; k < BT_LEAD_SILENCE_PKTS; k++) {
+            if (!bt_submit_audio_packet_locked(silence_pcm, now)) break;
+        }
+        bt_was_streaming = true;
+        bt_next_send_time = now + bt_pace_sec;
         return;
     }
 
-    if (!bt_was_streaming) {
-        if (!bt_pcm_ready_to_start(&bt_pcm, cue_active, now)) return;
-        hayt_bt_opus_reset(bt_opus);
-        bt_rs_reset(&bt_resampler);
-        bt_was_streaming = true;
-        bt_lead_left = BT_LEAD_SILENCE_PKTS;
-        bt_next_send_time = now;
+    // Check in-flight capacity and slot availability BEFORE consuming buffered samples.
+    if (!bt_acquire_slot_locked()) {
+        bt_dropped_inflight++;
+        return;
     }
 
     float pkt_pcm[BT_OPUS_PACKET_SAMPLES];
-    if (bt_lead_left > 0) {
-        bt_lead_left--;
-        memset(pkt_pcm, 0, sizeof(pkt_pcm));
-    } else if (bt_pcm_ready_to_pop(&bt_pcm, true, cue_active, now)) {
+    if (bt_pcm_ready_to_pop(&bt_pcm, true, cue_active, now)) {
         float host_pcm[BT_HOST_PACKET_SAMPLES];
         bt_pcm_pop(&bt_pcm, host_pcm, bt_pcm.count < BT_HOST_PACKET_SAMPLES, &bt_underruns);
         bt_resample_1024_to_960(&bt_resampler, host_pcm, pkt_pcm);
@@ -759,27 +793,7 @@ static void bt_stream_tick(void)
         bt_next_send_time += bt_pace_sec;
     }
 
-    uint8_t two_opus[2 * BT_MAX_OPUS_BYTES];
-    int32_t n0 = hayt_bt_opus_encode_mono(bt_opus, pkt_pcm, two_opus, bt_frame_bytes);
-    int32_t n1 = hayt_bt_opus_encode_mono(bt_opus, pkt_pcm + BT_OPUS_FRAME_SAMPLES, two_opus + bt_frame_bytes, bt_frame_bytes);
-    if (n0 != (int32_t)bt_frame_bytes || n1 != (int32_t)bt_frame_bytes) return;
-
-    bt_build_report_audio(slot->buf, bt_report_id, bt_report_len,
-                          &bt_seq, &bt_pkt_counter, bt_frame_bytes, two_opus);
-    slot->submit_time = now;
-    slot->in_use = true;
-    bt_in_flight++;
-    bt_sent_pkts++;
-
-    IOReturn r = IOHIDDeviceSetReportWithCallback(
-        bt_pad, kIOHIDReportTypeOutput, (CFIndex)bt_report_id,
-        slot->buf, (CFIndex)bt_report_len, 1.0, bt_async_cb, slot);
-    if (r != kIOReturnSuccess) {
-        slot->submit_time = 0.0;
-        slot->in_use = false;
-        if (bt_in_flight > 0) bt_in_flight--;
-        bt_cb_errors++;
-    }
+    bt_submit_audio_packet_locked(pkt_pcm, now);
 }
 
 static bool bt_speaker_open_locked(void)
@@ -816,7 +830,7 @@ static bool bt_speaker_open_locked(void)
 
     bt_removed = bt_routed = bt_jack_clear = bt_was_streaming = bt_rate_ok = false;
     bt_jack_time = bt_rate_window_start = bt_in_hz = bt_last_active = bt_next_send_time = bt_last_stats_time = 0.0;
-    bt_rate_window_count = bt_rate_low_streak = bt_lead_left = 0;
+    bt_rate_window_count = bt_rate_low_streak = 0;
     bt_sent_pkts = bt_dropped_inflight = bt_cb_errors = bt_cb_lat_count = bt_underruns = bt_overflows = 0;
     bt_cb_lat_sum_ms = bt_cb_lat_max_ms = 0.0;
     bt_in_flight = 0;
@@ -874,7 +888,7 @@ static bool bt_speaker_close_locked(void)
         bt_opus = NULL;
     }
     bt_removed = bt_routed = bt_jack_clear = bt_was_streaming = bt_rate_ok = false;
-    bt_rate_low_streak = bt_lead_left = 0;
+    bt_rate_low_streak = 0;
     bt_last_logged_state = 0;
     bt_logged_wait_hz = false;
     bt_in_hz = bt_last_active = bt_next_send_time = bt_last_stats_time = 0.0;
