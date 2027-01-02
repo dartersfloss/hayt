@@ -70,6 +70,7 @@ const RAYS: &[(&str, To)] = &[
     ("bvh_quality", ULTRA),
     ("global_illumination_quality", HIGH),
     ("reflection_quality", ULTRA),
+    ("rt_directional_shadows", HIGH),
     ("rt_dynamic_shadows", On),
     ("rt_lod_light_shadows", On),
 ];
@@ -89,16 +90,18 @@ mod tests {
     fn preset_entries_are_unique_and_gated() {
         assert_eq!(settings(false, true).count(), 0);
         let all: Vec<_> = settings(true, true).map(|s| s.0).collect();
-        assert_eq!(all.len(), 43);
+        assert_eq!(all.len(), 44);
         assert_eq!(
             all.iter().collect::<std::collections::HashSet<_>>().len(),
             all.len()
         );
         assert_eq!(settings(true, false).count(), 38);
+        // High RT directional shadows come with the other RT tiers, and only with rays.
+        assert!(settings(true, true).any(|s| (s.0, s.1) == ("rt_directional_shadows", HIGH)));
+        assert!(settings(true, false).all(|s| s.0 != "rt_directional_shadows"));
         for excluded in [
             "async_compute_enabled",
             "texture_quality",
-            "rt_directional_shadows",
             "tree_tessellation_enabled",
         ] {
             assert!(!all.contains(&excluded), "{excluded}");
