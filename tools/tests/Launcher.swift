@@ -1650,15 +1650,15 @@ struct LauncherTests {
             ramGB: 64, raysEnabled: true, hasHDRDisplay: true, currentVersion: "0.5.1"
         )
         let mainOptIDs = mainOptEntries64.map(\.id)
-        precondition(mainOptIDs.contains("ultra-gi"))
-        precondition(mainOptEntries64.first { $0.id == "ultra-gi" }?.isNew == true)
+        for liveNew in ["ultra-gi", "anisotropy", "mip-bias"] {
+            precondition(mainOptIDs.contains(liveNew), "expected \(liveNew) to be live on main")
+            precondition(mainOptEntries64.first { $0.id == liveNew }?.isNew == true, "expected \(liveNew) to show New in v0.5.1")
+        }
         precondition(mainOptIDs.contains("pro-look"))
         precondition(mainOptIDs.contains("rt-dir-shadows"))
         precondition(mainOptIDs.contains("water-res"))
         precondition(mainOptIDs.contains("hdr10"))
-        // Remaining upcoming PR options stay hidden on main until their Option / choice is merged.
-        precondition(!mainOptIDs.contains("anisotropy"))
-        precondition(!mainOptIDs.contains("mip-bias"))
+        // Remaining upcoming PR option stays hidden on main until its Option / choice is merged.
         precondition(!mainOptIDs.contains("dualsense-smooth"))
         precondition(OptionalFeatureCatalog.latestNewVersion(in: mainOptEntries64) == "0.5.1")
         let mainSig = OptionalFeatureCatalog.spotlightSignature(for: mainOptEntries64)
@@ -1670,18 +1670,19 @@ struct LauncherTests {
         precondition(OptionalFeatureCatalog.latestNewVersion(in: mainOptEntries64_052) == nil)
         precondition(OptionalFeatureCatalog.spotlightSignature(for: mainOptEntries64_052) == "base")
 
-        // Low-RAM (16 GB) & non-HDR & no-rays gating hides 24+/32+ GB, RT, and HDR entries cleanly.
+        // Low-RAM (16 GB) & non-HDR & no-rays gating hides 24+/32+ GB, RT, and HDR entries cleanly,
+        // while keeping un-gated visual polish entries (anisotropy, mip-bias) eligible.
         let mainOptEntries16 = OptionalFeatureCatalog.eligible(
             ramGB: 16, raysEnabled: false, hasHDRDisplay: false, currentVersion: "0.5.1"
         )
+        precondition(mainOptEntries16.contains { $0.id == "anisotropy" })
+        precondition(mainOptEntries16.contains { $0.id == "mip-bias" })
         precondition(!mainOptEntries16.contains {
             $0.id == "ultra-gi" || $0.id == "pro-look" || $0.id == "rt-dir-shadows" || $0.id == "water-res" || $0.id == "hdr10"
         })
 
-        // When remaining upcoming Tier 2 options/choices are present, they auto-surface with "New in v0.5.1" spotlight.
+        // When remaining upcoming Tier 2 option/choice is present, it auto-surfaces with "New in v0.5.1" spotlight.
         let syntheticOptions: [Option] = [
-            Option("ANISOTROPY", "Anisotropic filtering", "16:16×|8:8×|0:Off"),
-            Option("MIP_BIAS", "Texture sharpness (mip bias)", "0.5:Calm (+0.5)|-0.5:Sharp (-0.5)|0:Default"),
             Option("DUALSENSE_NOTCH", "Driving trigger resistance", "smooth:Smooth progressive|1:70% notch|0:Off"),
         ] + allOptions + PadOptions.all
         let newEntries051 = OptionalFeatureCatalog.eligible(
@@ -1708,7 +1709,7 @@ struct LauncherTests {
         precondition(OptionalFeatureCatalog.shouldShowCard(
             entries: mainOptEntries64, needsSetup: false, running: false, settingUp: false,
             hasExe: true, anyCustomized: false, dismissedSignature: "base"
-        ), "card must re-appear automatically when ultra-gi lands as New in v0.5.1")
+        ), "card must re-appear automatically when v0.5.1 Tier 2 features land")
         precondition(!OptionalFeatureCatalog.shouldShowCard(
             entries: mainOptEntries64, needsSetup: false, running: false, settingUp: false,
             hasExe: true, anyCustomized: false, dismissedSignature: mainSig
@@ -1725,17 +1726,23 @@ struct LauncherTests {
         // Single-source-of-truth Settings sync + ZERO experiment pollution.
         var optSettings = Settings(exe: exe.path, folder: temp.path)
         for entry in mainOptEntries64 {
-            let val = entry.option.resolvedControlStyle == .toggle ? "1" : entry.option.choices.last?.0
+            let val = entry.option.resolvedControlStyle == .toggle
+                ? "1"
+                : (entry.spec.requiredChoiceValue ?? entry.option.choices.last(where: { $0.0 != "0" })?.0)
             optSettings.setOptionalFeature(entry.spec, value: val)
             precondition(optSettings.values[entry.option.id] == val)
             precondition(optSettings.isOptionalFeatureCustomized(entry.spec))
         }
         precondition(optSettings.environment["HAYT_PRO_LOOK"] == "1")
         precondition(optSettings.environment["HAYT_HDR"] == "1")
+        precondition(optSettings.environment["HAYT_ANISOTROPY"] == "16")
+        precondition(optSettings.environment["HAYT_MIP_BIAS"] == "0.5")
         precondition(optSettings.environment["HAYT_TITLE_SET"]?.contains("global_illumination_quality=3") == true)
         precondition(optSettings.environment["HAYT_TITLE_SET"]?.contains("rt_directional_shadows=2") == true)
         let activeOptLabels = optSettings.activeOptionalFeatureLabels(from: mainOptEntries64)
         precondition(activeOptLabels.contains("Ultra Global Illumination (3): Ultra (3)"), "missing Ultra GI label: \(activeOptLabels)")
+        precondition(activeOptLabels.contains("8× / 16× Anisotropic filtering: 16×"), "missing Anisotropy label: \(activeOptLabels)")
+        precondition(activeOptLabels.contains("Texture sharpness (mip bias): Calm upscaler (+0.5)"), "missing Mip bias label: \(activeOptLabels)")
         precondition(activeOptLabels.contains("Pro graphics preset"), "missing Pro label: \(activeOptLabels)")
         precondition(activeOptLabels.contains("RT directional shadows: High (2)"), "missing RT shadows choice label: \(activeOptLabels)")
         precondition(activeOptLabels.contains("HDR10 highlights"), "missing HDR10 label: \(activeOptLabels)")
