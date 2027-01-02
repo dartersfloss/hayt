@@ -40,6 +40,7 @@ use super::{Program, Reg, Value};
 
 mod feed;
 pub use feed::{Candidates, Fed, Mask, SCRATCH, fed, feed};
+pub(crate) use feed::{fed_blocks, feed_with_flow};
 use crate::gfx10::{Fields, Operand};
 
 /// One word of the ray a site's first node test is given.
@@ -346,8 +347,21 @@ fn loops(p: &Program, idom: &[usize]) -> Vec<(usize, BTreeSet<usize>)> {
     all
 }
 
-/// The walks of `p`, by their entry (the module notes).
-pub fn sites(p: &Program) -> Vec<Site> {
+/// A raw walk loop found without constructing `Flow` or analyzing ray/results/fields.
+pub(crate) struct RawSite {
+    pub entry: usize,
+    pub blocks: Vec<usize>,
+    pub exits: Vec<usize>,
+    pub tests: Vec<Test>,
+}
+
+/// The walks of `p`, by their entry (loop structure only; no `Flow`).
+pub(crate) fn raw_sites(p: &Program) -> Vec<RawSite> {
+    raw_sites_with_loops(p).0
+}
+
+/// The walks of `p` alongside the natural loops computed to find them.
+pub(crate) fn raw_sites_with_loops(p: &Program) -> (Vec<RawSite>, Vec<(usize, BTreeSet<usize>)>) {
     let mut tests = Vec::new();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
@@ -364,7 +378,7 @@ pub fn sites(p: &Program) -> Vec<Site> {
         }
     }
     if tests.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let idom = dominators(p);
     let loops = loops(p, &idom);
@@ -379,7 +393,6 @@ pub fn sites(p: &Program) -> Vec<Site> {
             })
         })
         .collect();
-    let flow = Flow::of(p);
     let mut out = Vec::new();
     for (k, (head, body)) in loops.iter().enumerate() {
         // A loop inside a site is part of that site's walk.
@@ -393,21 +406,42 @@ pub fn sites(p: &Program) -> Vec<Site> {
         for &b in body {
             exits.extend(p.blocks[b].exit.successors().into_iter().filter(|s| !body.contains(s)));
         }
-        let ray = ray(p, &flow, *head, body, &mine[0]);
-        let (results, leaves, reads) = results(p, &flow, *head, body, &mine, ray.as_ref());
-        out.push(Site {
+        out.push(RawSite {
             entry: *head,
             blocks: body.iter().copied().collect(),
             exits: exits.into_iter().collect(),
             tests: mine,
-            ray,
-            results,
-            leaves,
-            fields: reads.fields,
-            behind: reads.behind,
         });
     }
-    out
+    (out, loops)
+}
+
+/// Builds one full [`Site`] using a precomputed [`Flow`].
+pub(crate) fn build_site(p: &Program, flow: &Flow, raw: &RawSite) -> Site {
+    let body: BTreeSet<usize> = raw.blocks.iter().copied().collect();
+    let ray = ray(p, flow, raw.entry, &body, &raw.tests[0]);
+    let (results, leaves, reads) = results(p, flow, raw.entry, &body, &raw.tests, ray.as_ref());
+    Site {
+        entry: raw.entry,
+        blocks: raw.blocks.clone(),
+        exits: raw.exits.clone(),
+        tests: raw.tests.clone(),
+        ray,
+        results,
+        leaves,
+        fields: reads.fields,
+        behind: reads.behind,
+    }
+}
+
+/// The walks of `p`, by their entry (the module notes).
+pub fn sites(p: &Program) -> Vec<Site> {
+    let raw = raw_sites(p);
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let flow = Flow::of(p);
+    raw.iter().map(|r| build_site(p, &flow, r)).collect()
 }
 
 /// The ray of the node test `t` of the loop `body` with head `head`.
@@ -440,7 +474,7 @@ fn word(p: &Program, flow: &Flow, head: usize, body: &BTreeSet<usize>, v: Value)
         return Word::Before(v);
     }
     // Carried round the loop by the head itself: its value on entry.
-    if let Made::Phi(b, k) = flow.made[&v]
+    if let Some(Made::Phi(b, k)) = flow.made_of(v)
         && b == head
     {
         let block = &p.blocks[head];
@@ -453,12 +487,12 @@ fn word(p: &Program, flow: &Flow, head: usize, body: &BTreeSet<usize>, v: Value)
     // one value.
     let named = |mut x: Value| {
         for _ in 0..16 {
-            let Some(&Made::Inst(b, i)) = flow.made.get(&x) else { break };
+            let Some(Made::Inst(b, i)) = flow.made_of(x) else { break };
             let inst = &p.blocks[b].insts[i];
-            if inst.name() != "v_mov_b32" || !flow.passes[&(b, i)].is_empty() && body.contains(&b) {
+            if inst.name() != "v_mov_b32" || !flow.passes_at(b, i).is_empty() && body.contains(&b) {
                 break;
             }
-            let ops = &flow.operands[&(b, i)];
+            let ops = flow.operands_at(b, i);
             let Some(&(_, from)) = inst.reads.iter().find(|(r, v)| matches!(r, Reg::V(_)) && ops.contains(v)) else { break };
             x = from;
         }
@@ -486,7 +520,7 @@ fn word(p: &Program, flow: &Flow, head: usize, body: &BTreeSet<usize>, v: Value)
             found(named(x));
             continue;
         }
-        match flow.made[&x] {
+        match flow.made_of(x).unwrap() {
             Made::Phi(b, k) => {
                 let block = &p.blocks[b];
                 for (q, &arg) in block.preds.iter().zip(&block.phis[k].args) {
@@ -500,9 +534,9 @@ fn word(p: &Program, flow: &Flow, head: usize, body: &BTreeSet<usize>, v: Value)
             }
             Made::Inst(b, i) => {
                 let inst = &p.blocks[b].insts[i];
-                work.extend(flow.passes[&(b, i)].iter().filter(|(_, into)| *into == x).map(|p| (p.0, true)));
+                work.extend(flow.passes_at(b, i).iter().filter(|(_, into)| *into == x).map(|p| (p.0, true)));
                 if copies(inst.name()) {
-                    let ops = &flow.operands[&(b, i)];
+                    let ops = flow.operands_at(b, i);
                     // (A move of a scalar register too: a ray's word that
                     // is the same in every lane, a light's direction.)
                     let moved = inst.name() == "v_mov_b32";
@@ -537,111 +571,308 @@ enum Made {
 /// names as operands (not the old value of a VGPR it writes, which the lanes
 /// outside EXEC keep: that only passes through), and which values something
 /// uses in the end.
-struct Flow {
-    made: HashMap<Value, Made>,
-    /// By instruction: the values it reads as operands.
-    operands: HashMap<(usize, usize), Vec<Value>>,
-    /// By instruction: the old values that pass through it, each with the
+pub(crate) struct Flow {
+    made: Vec<Option<Made>>,
+    /// Base flat instruction index per block (`len = blocks.len() + 1`).
+    block_inst_base: Vec<usize>,
+    /// Flat CSR by instruction: the values it reads as operands.
+    operands_offsets: Vec<u32>,
+    operands_data: Vec<Value>,
+    /// Flat CSR by instruction: the old values that pass through it, each with the
     /// value it passes into.
-    passes: HashMap<(usize, usize), Vec<(Value, Value)>>,
-    live: BTreeSet<Value>,
+    passes_offsets: Vec<u32>,
+    passes_data: Vec<(Value, Value)>,
+    live: Vec<bool>,
     /// Of them, the values an instruction reads as an operand, itself or
     /// through joins: not those only kept as a register's old value.
-    direct: BTreeSet<Value>,
-    /// By value: the instructions that read it as an operand, and the
-    /// joins it is an argument of.
-    readers: HashMap<Value, Vec<(usize, usize)>>,
-    joined: HashMap<Value, Vec<(usize, usize)>>,
+    direct: Vec<bool>,
+    /// Flat CSR by value: the instructions that read it as an operand.
+    readers_offsets: Vec<u32>,
+    readers_data: Vec<(usize, usize)>,
+    /// Flat CSR by value: the joins it is an argument of.
+    joined_offsets: Vec<u32>,
+    joined_data: Vec<(usize, usize)>,
+    /// Flat CSR by value: `(block, into)` for instructions where it passes through as an old value.
+    pass_readers_offsets: Vec<u32>,
+    pass_readers_data: Vec<(usize, Value)>,
+    /// Pre-indexed `global_load_*` instructions whose EXEC comes from a `flips_exec` instruction.
+    flip_exec_loads: Vec<(usize, usize, Option<Value>)>,
+    max_value: u32,
 }
 
 impl Flow {
-    fn of(p: &Program) -> Flow {
-        let mut made = HashMap::new();
-        let mut operands = HashMap::new();
-        let mut passes = HashMap::new();
-        let mut live = BTreeSet::new();
+    pub(crate) fn of(p: &Program) -> Flow {
+        let mut max_val = 0u32;
+        for &(_, v) in &p.inputs {
+            max_val = max_val.max(v.0);
+        }
+        let mut block_inst_base = Vec::with_capacity(p.blocks.len() + 1);
+        let mut total_insts = 0usize;
+        for block in &p.blocks {
+            block_inst_base.push(total_insts);
+            total_insts += block.insts.len();
+            for phi in &block.phis {
+                max_val = max_val.max(phi.value.0);
+                for &a in &phi.args {
+                    max_val = max_val.max(a.0);
+                }
+            }
+            for inst in &block.insts {
+                for &(_, v) in &inst.writes {
+                    max_val = max_val.max(v.0);
+                }
+                for &(_, v) in &inst.reads {
+                    max_val = max_val.max(v.0);
+                }
+            }
+        }
+        block_inst_base.push(total_insts);
+        let val_cap = max_val as usize + 1;
+        let mut made = vec![None; val_cap];
+        let mut operands_offsets = Vec::with_capacity(total_insts + 1);
+        let mut operands_data = Vec::with_capacity(total_insts * 4);
+        let mut passes_offsets = Vec::with_capacity(total_insts + 1);
+        let mut passes_data = Vec::with_capacity(total_insts);
+        operands_offsets.push(0);
+        passes_offsets.push(0);
+        let mut live = vec![false; val_cap];
+        let mut live_work = Vec::new();
+        let mut pass_reader_counts = vec![0u32; val_cap];
+        let mut reader_counts = vec![0u32; val_cap];
+        let mut joined_counts = vec![0u32; val_cap];
+        let mut feed_counts = vec![0u32; val_cap];
+        let mut global_loads: Vec<(usize, usize)> = Vec::new();
         for (b, block) in p.blocks.iter().enumerate() {
             for (k, phi) in block.phis.iter().enumerate() {
-                made.insert(phi.value, Made::Phi(b, k));
+                made[phi.value.0 as usize] = Some(Made::Phi(b, k));
+                feed_counts[phi.value.0 as usize] += phi.args.len() as u32;
+                for &a in &phi.args {
+                    joined_counts[a.0 as usize] += 1;
+                }
             }
             for (i, inst) in block.insts.iter().enumerate() {
+                if inst.name().starts_with("global_load_") {
+                    global_loads.push((b, i));
+                }
                 for &(_, v) in &inst.writes {
-                    made.insert(v, Made::Inst(b, i));
+                    made[v.0 as usize] = Some(Made::Inst(b, i));
                 }
                 let named = if is_query(inst) {
                     Some(query_ray_vgprs(inst))
                 } else {
                     super::walk::operand_vgprs(inst, p.wave64)
                 };
-                let mut ops = Vec::new();
-                let mut pass = Vec::new();
                 for &(reg, v) in &inst.reads {
                     let old = match (reg, &named) {
                         (Reg::V(r), Some(named)) => !named.contains(&r),
                         _ => false,
                     };
                     match (old, inst.write(reg)) {
-                        (true, Some(into)) => pass.push((v, into)),
-                        _ => ops.push(v),
+                        (true, Some(into)) => {
+                            passes_data.push((v, into));
+                            pass_reader_counts[v.0 as usize] += 1;
+                            feed_counts[into.0 as usize] += 1;
+                        }
+                        _ => {
+                            operands_data.push(v);
+                            reader_counts[v.0 as usize] += 1;
+                            if !live[v.0 as usize] {
+                                live[v.0 as usize] = true;
+                                live_work.push(v);
+                            }
+                        }
                     }
                 }
-                live.extend(ops.iter().copied());
-                operands.insert((b, i), ops);
-                passes.insert((b, i), pass);
+                operands_offsets.push(operands_data.len() as u32);
+                passes_offsets.push(passes_data.len() as u32);
             }
         }
+        // Pre-index global_load_* instructions whose EXEC comes from a flips_exec instruction.
+        let mut flip_exec_loads = Vec::new();
+        for (b, i) in global_loads {
+            if let Some(exec_v) = p.blocks[b].insts[i].read(Reg::S(super::EXEC))
+                && let Some(Made::Inst(fb, fi)) = made.get(exec_v.0 as usize).copied().flatten()
+            {
+                let flip = &p.blocks[fb].insts[fi];
+                if feed::flips_exec(flip).is_some() {
+                    flip_exec_loads.push((b, i, flip.read(Reg::S(super::EXEC))));
+                }
+            }
+        }
+        let prefix = |counts: &[u32]| -> Vec<u32> {
+            let mut off = Vec::with_capacity(counts.len() + 1);
+            let mut acc = 0u32;
+            off.push(0);
+            for &c in counts {
+                acc += c;
+                off.push(acc);
+            }
+            off
+        };
         // A value that only passes into values nothing uses is not used.
-        let mut feeds: HashMap<Value, Vec<Value>> = HashMap::new();
+        // Populate phi-only edges first for `direct`, then append pass edges for `live`.
+        let mut feeds_offsets = prefix(&feed_counts);
+        let mut feeds_data = vec![Value(0); *feeds_offsets.last().unwrap() as usize];
+        let mut phi_end = feeds_offsets[..val_cap].to_vec();
         for block in &p.blocks {
             for phi in &block.phis {
-                for &a in &phi.args {
-                    feeds.entry(phi.value).or_default().push(a);
+                let dst = &mut phi_end[phi.value.0 as usize];
+                let start = *dst as usize;
+                for (j, &a) in phi.args.iter().enumerate() {
+                    feeds_data[start + j] = a;
                 }
+                *dst += phi.args.len() as u32;
             }
         }
         let mut direct = live.clone();
-        let mut work: Vec<Value> = direct.iter().copied().collect();
+        let mut work: Vec<Value> = live_work.clone();
         while let Some(v) = work.pop() {
-            for &from in feeds.get(&v).map_or(&[][..], |f| f) {
-                if direct.insert(from) {
+            let lo = feeds_offsets[v.0 as usize] as usize;
+            let hi = phi_end[v.0 as usize] as usize;
+            for &from in &feeds_data[lo..hi] {
+                let slot = &mut direct[from.0 as usize];
+                if !*slot {
+                    *slot = true;
                     work.push(from);
                 }
             }
         }
-        for pass in passes.values() {
-            for &(from, into) in pass {
-                feeds.entry(into).or_default().push(from);
-            }
+        let mut feed_cursor = phi_end;
+        for &(from, into) in &passes_data {
+            let dst = &mut feed_cursor[into.0 as usize];
+            feeds_data[*dst as usize] = from;
+            *dst += 1;
         }
-        let mut work: Vec<Value> = live.iter().copied().collect();
+        let mut work = live_work;
         while let Some(v) = work.pop() {
-            for &from in feeds.get(&v).map_or(&[][..], |f| f) {
-                if live.insert(from) {
+            let lo = feeds_offsets[v.0 as usize] as usize;
+            let hi = feeds_offsets[v.0 as usize + 1] as usize;
+            for &from in &feeds_data[lo..hi] {
+                let slot = &mut live[from.0 as usize];
+                if !*slot {
+                    *slot = true;
                     work.push(from);
                 }
             }
         }
-        let mut readers: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
-        for (&at, ops) in &operands {
-            for &v in ops {
-                readers.entry(v).or_default().push(at);
+        // Build flat CSR arrays for readers, joined, and pass_readers.
+        let readers_offsets = prefix(&reader_counts);
+        let mut readers_data = vec![(0usize, 0usize); *readers_offsets.last().unwrap() as usize];
+        let mut reader_cursor = readers_offsets[..val_cap].to_vec();
+        let pass_readers_offsets = prefix(&pass_reader_counts);
+        let mut pass_readers_data = vec![(0usize, Value(0)); *pass_readers_offsets.last().unwrap() as usize];
+        let mut pass_reader_cursor = pass_readers_offsets[..val_cap].to_vec();
+        let joined_offsets = prefix(&joined_counts);
+        let mut joined_data = vec![(0usize, 0usize); *joined_offsets.last().unwrap() as usize];
+        let mut joined_cursor = joined_offsets[..val_cap].to_vec();
+        for b in 0..p.blocks.len() {
+            let base = block_inst_base[b];
+            let len = p.blocks[b].insts.len();
+            for i in 0..len {
+                let flat = base + i;
+                let olo = operands_offsets[flat] as usize;
+                let ohi = operands_offsets[flat + 1] as usize;
+                for &v in &operands_data[olo..ohi] {
+                    let dst = &mut reader_cursor[v.0 as usize];
+                    readers_data[*dst as usize] = (b, i);
+                    *dst += 1;
+                }
+                let plo = passes_offsets[flat] as usize;
+                let phi = passes_offsets[flat + 1] as usize;
+                for &(v, into) in &passes_data[plo..phi] {
+                    let dst = &mut pass_reader_cursor[v.0 as usize];
+                    pass_readers_data[*dst as usize] = (b, into);
+                    *dst += 1;
+                }
             }
-        }
-        let mut joined: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
-        for (b, block) in p.blocks.iter().enumerate() {
-            for (k, phi) in block.phis.iter().enumerate() {
+            for (k, phi) in p.blocks[b].phis.iter().enumerate() {
                 for &a in &phi.args {
-                    joined.entry(a).or_default().push((b, k));
+                    let dst = &mut joined_cursor[a.0 as usize];
+                    joined_data[*dst as usize] = (b, k);
+                    *dst += 1;
                 }
             }
         }
-        Flow { made, operands, passes, live, direct, readers, joined }
+        feeds_offsets.clear();
+        Flow {
+            made,
+            block_inst_base,
+            operands_offsets,
+            operands_data,
+            passes_offsets,
+            passes_data,
+            live,
+            direct,
+            readers_offsets,
+            readers_data,
+            joined_offsets,
+            joined_data,
+            pass_readers_offsets,
+            pass_readers_data,
+            flip_exec_loads,
+            max_value: max_val,
+        }
     }
 
+    #[inline]
+    fn made_of(&self, v: Value) -> Option<Made> {
+        self.made.get(v.0 as usize).copied().flatten()
+    }
+
+    #[inline]
     fn block_of(&self, v: Value) -> Option<usize> {
-        self.made.get(&v).map(|m| match *m {
+        self.made_of(v).map(|m| match m {
             Made::Phi(b, _) | Made::Inst(b, _) => b,
         })
+    }
+
+    #[inline]
+    fn operands_at(&self, b: usize, i: usize) -> &[Value] {
+        let flat = self.block_inst_base[b] + i;
+        &self.operands_data[self.operands_offsets[flat] as usize..self.operands_offsets[flat + 1] as usize]
+    }
+
+    #[inline]
+    fn passes_at(&self, b: usize, i: usize) -> &[(Value, Value)] {
+        let flat = self.block_inst_base[b] + i;
+        &self.passes_data[self.passes_offsets[flat] as usize..self.passes_offsets[flat + 1] as usize]
+    }
+
+    #[inline]
+    fn is_live(&self, v: Value) -> bool {
+        self.live.get(v.0 as usize).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn is_direct(&self, v: Value) -> bool {
+        self.direct.get(v.0 as usize).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn readers_of(&self, v: Value) -> &[(usize, usize)] {
+        let idx = v.0 as usize;
+        if idx + 1 >= self.readers_offsets.len() {
+            return &[];
+        }
+        &self.readers_data[self.readers_offsets[idx] as usize..self.readers_offsets[idx + 1] as usize]
+    }
+
+    #[inline]
+    fn joined_of(&self, v: Value) -> &[(usize, usize)] {
+        let idx = v.0 as usize;
+        if idx + 1 >= self.joined_offsets.len() {
+            return &[];
+        }
+        &self.joined_data[self.joined_offsets[idx] as usize..self.joined_offsets[idx + 1] as usize]
+    }
+
+    #[inline]
+    fn pass_readers_of(&self, v: Value) -> &[(usize, Value)] {
+        let idx = v.0 as usize;
+        if idx + 1 >= self.pass_readers_offsets.len() {
+            return &[];
+        }
+        &self.pass_readers_data[self.pass_readers_offsets[idx] as usize..self.pass_readers_offsets[idx + 1] as usize]
     }
 }
 
@@ -674,14 +905,14 @@ fn node_pointers(p: &Program, flow: &Flow, tests: &[Test]) -> (HashMap<Value, Le
             // A walk that takes the top level with the whole wave keeps
             // its node pointer in a scalar and moves it into the test's
             // operand: the scalar is the pointer.
-            if let Some(&Made::Inst(b, i)) = flow.made.get(&v)
+            if let Some(Made::Inst(b, i)) = flow.made_of(v)
                 && p.blocks[b].insts[i].name() == "v_mov_b32"
             {
                 let mov = &p.blocks[b].insts[i];
                 pointers.extend(
                     mov.reads
                         .iter()
-                        .filter(|(r, x)| matches!(r, Reg::S(c) if *c < 104) && flow.operands[&(b, i)].contains(x))
+                        .filter(|(r, x)| matches!(r, Reg::S(c) if *c < 104) && flow.operands_at(b, i).contains(x))
                         .map(|r| (r.1, level)),
                 );
             }
@@ -689,14 +920,14 @@ fn node_pointers(p: &Program, flow: &Flow, tests: &[Test]) -> (HashMap<Value, Le
             // shifted into place, plus the node pointer, which is what a
             // walk keeps of a committed node.
             if t.wide
-                && let Some(&Made::Inst(b, i)) = flow.made.get(&v)
+                && let Some(Made::Inst(b, i)) = flow.made_of(v)
                 && p.blocks[b].insts[i].name() == "v_add_co_u32"
             {
                 let add = &p.blocks[b].insts[i];
                 pointers.extend(
                     add.reads
                         .iter()
-                        .filter(|(r, x)| matches!(r, Reg::V(_)) && flow.operands[&(b, i)].contains(x))
+                        .filter(|(r, x)| matches!(r, Reg::V(_)) && flow.operands_at(b, i).contains(x))
                         .map(|r| (r.1, level)),
                 );
             }
@@ -726,26 +957,46 @@ fn results(
     let mut out: BTreeSet<Value> = BTreeSet::new();
     // Of them, those read as an operand outside (through joins).
     let mut read: BTreeSet<Value> = BTreeSet::new();
-    let inside = |v: Value| flow.block_of(v).is_some_and(|b| body.contains(&b));
-    for (b, block) in p.blocks.iter().enumerate() {
-        if body.contains(&b) {
-            continue;
+    let mut in_body = vec![false; p.blocks.len()];
+    for &b in body {
+        in_body[b] = true;
+    }
+    let mut check_def = |v: Value| {
+        for &(jb, jk) in flow.joined_of(v) {
+            if !in_body[jb] {
+                let pv = p.blocks[jb].phis[jk].value;
+                if flow.is_live(pv) {
+                    out.insert(v);
+                }
+                if flow.is_direct(pv) {
+                    read.insert(v);
+                }
+            }
         }
+        for &(rb, _) in flow.readers_of(v) {
+            if !in_body[rb] {
+                out.insert(v);
+                read.insert(v);
+            }
+        }
+        for &(pb, into) in flow.pass_readers_of(v) {
+            if !in_body[pb] && flow.is_live(into) {
+                out.insert(v);
+            }
+        }
+    };
+    for &b in body {
+        let block = &p.blocks[b];
         for phi in &block.phis {
-            if flow.live.contains(&phi.value) {
-                out.extend(phi.args.iter().copied().filter(|&v| inside(v)));
-            }
-            if flow.direct.contains(&phi.value) {
-                read.extend(phi.args.iter().copied().filter(|&v| inside(v)));
-            }
+            check_def(phi.value);
         }
-        for i in 0..block.insts.len() {
-            out.extend(flow.operands[&(b, i)].iter().copied().filter(|&v| inside(v)));
-            read.extend(flow.operands[&(b, i)].iter().copied().filter(|&v| inside(v)));
-            out.extend(flow.passes[&(b, i)].iter().filter(|(v, into)| inside(*v) && flow.live.contains(into)).map(|p| p.0));
+        for inst in &block.insts {
+            for &(_, v) in &inst.writes {
+                check_def(v);
+            }
         }
     }
-    let reg_of = |v: Value| match flow.made[&v] {
+    let reg_of = |v: Value| match flow.made_of(v).unwrap() {
         Made::Phi(b, k) => p.blocks[b].phis[k].reg,
         Made::Inst(b, i) => p.blocks[b].insts[i].writes.iter().find(|w| w.1 == v).map(|w| w.0).unwrap(),
     };
@@ -796,18 +1047,18 @@ fn results(
                 if kept { weak.insert(Role::Pointer(level)) } else { roles.insert(Role::Pointer(level)) };
                 continue;
             }
-            match flow.made.get(&x) {
+            match flow.made_of(x) {
                 // From before the loop: the value on entry, a miss's.
                 None => {}
-                Some(&Made::Phi(b, _)) | Some(&Made::Inst(b, _)) if !body.contains(&b) => {}
-                Some(&Made::Phi(b, k)) => work.extend(p.blocks[b].phis[k].args.iter().map(|&a| (a, kept, told))),
-                Some(&Made::Inst(b, i)) => {
+                Some(Made::Phi(b, _)) | Some(Made::Inst(b, _)) if !body.contains(&b) => {}
+                Some(Made::Phi(b, k)) => work.extend(p.blocks[b].phis[k].args.iter().map(|&a| (a, kept, told))),
+                Some(Made::Inst(b, i)) => {
                     let inst = &p.blocks[b].insts[i];
-                    work.extend(flow.passes[&(b, i)].iter().filter(|(_, into)| *into == x).map(|p| (p.0, true, told)));
+                    work.extend(flow.passes_at(b, i).iter().filter(|(_, into)| *into == x).map(|p| (p.0, true, told)));
                     if copies(inst.name()) {
                         // Not the lane mask a choice is made by.
                         let mask = inst.name() == "v_cndmask_b32" || inst.name() == "s_cselect_b32";
-                        let ops = &flow.operands[&(b, i)];
+                        let ops = flow.operands_at(b, i);
                         let values = inst.reads.iter().filter(|(r, v)| {
                             ops.contains(v)
                                 && !matches!(r, Reg::S(super::EXEC) | Reg::S(127) | Reg::Scc)
@@ -929,7 +1180,7 @@ fn instance_choice(p: &Program, flow: &Flow, inst: &super::Inst) -> Option<(Valu
         _ => None,
     };
     let Operand::Scalar { code, .. } = valu.src.last()? else { return None };
-    let &Made::Inst(b, i) = flow.made.get(&inst.read(Reg::S(*code))?)? else { return None };
+    let Made::Inst(b, i) = flow.made_of(inst.read(Reg::S(*code))?)? else { return None };
     let cmp = &p.blocks[b].insts[i];
     let Fields::Valu(c) = &cmp.fields else { return None };
     let equal = match cmp.name() {
@@ -947,7 +1198,7 @@ fn instance_choice(p: &Program, flow: &Flow, inst: &super::Inst) -> Option<(Valu
     }
     // The kind: a pointer's low three bits.
     let Operand::Vector { reg, .. } = *kind else { return None };
-    let &Made::Inst(kb, ki) = flow.made.get(&cmp.read(Reg::V(reg))?)? else { return None };
+    let Made::Inst(kb, ki) = flow.made_of(cmp.read(Reg::V(reg))?)? else { return None };
     let and = &p.blocks[kb].insts[ki];
     let Fields::Valu(a) = &and.fields else { return None };
     if and.name() != "v_and_b32" || !a.src.iter().any(|o| constant(o) == Some(7)) {
@@ -986,14 +1237,14 @@ fn computed(
     // The register plus a constant: a count.
     if matches!(inst.name(), "v_add_nc_u32" | "s_add_i32" | "s_add_u32" | "v_add_u32")
         && inst.read(reg).is_some()
-        && flow.operands[&at].iter().filter(|v| flow.made.contains_key(v)).count() <= 2
+        && flow.operands_at(at.0, at.1).iter().filter(|&&v| flow.made_of(v).is_some()).count() <= 2
         && inst.reads.iter().filter(|(r, _)| matches!(r, Reg::V(_))).all(|(r, _)| *r == reg)
     {
         return Role::Count;
     }
     // 0xFE or 0xFF, turned over by a bit: the hit kind.
-    let kinds = |v: Value| match flow.made.get(&v) {
-        Some(&Made::Inst(b, i)) => {
+    let kinds = |v: Value| match flow.made_of(v) {
+        Some(Made::Inst(b, i)) => {
             let pick = &p.blocks[b].insts[i];
             let Fields::Valu(valu) = &pick.fields else { return false };
             let mut ks: Vec<u32> = valu.src.iter().filter_map(constant).collect();
@@ -1001,7 +1252,7 @@ fn computed(
             for o in &valu.src {
                 if let Operand::Vector { reg, .. } = o
                     && let Some(x) = pick.read(Reg::V(*reg))
-                    && let Some(&Made::Inst(mb, mi)) = flow.made.get(&x)
+                    && let Some(Made::Inst(mb, mi)) = flow.made_of(x)
                     && p.blocks[mb].insts[mi].name() == "v_mov_b32"
                     && let Fields::Valu(m) = &p.blocks[mb].insts[mi].fields
                 {
@@ -1012,7 +1263,7 @@ fn computed(
         }
         _ => false,
     };
-    if inst.name() == "v_xor_b32" && flow.operands[&at].iter().any(|&v| kinds(v)) {
+    if inst.name() == "v_xor_b32" && flow.operands_at(at.0, at.1).iter().any(|&v| kinds(v)) {
         return Role::HitKind;
     }
     let mut from = BTreeSet::new();
@@ -1021,7 +1272,7 @@ fn computed(
     // on the triangle path are made from the node's type and so from the
     // box tests' results.
     let mut work: Vec<Value> =
-        inst.reads.iter().filter(|(r, v)| matches!(r, Reg::V(_)) && flow.operands[&at].contains(v)).map(|r| r.1).collect();
+        inst.reads.iter().filter(|(r, v)| matches!(r, Reg::V(_)) && flow.operands_at(at.0, at.1).contains(v)).map(|r| r.1).collect();
     while let Some(x) = work.pop() {
         if !seen.insert(x) || seen.len() > 4096 {
             continue;
@@ -1030,14 +1281,14 @@ fn computed(
             from.insert(k);
             continue;
         }
-        match flow.made.get(&x) {
-            Some(&Made::Inst(b, i)) if body.contains(&b) => {
+        match flow.made_of(x) {
+            Some(Made::Inst(b, i)) if body.contains(&b) => {
                 // Values only: not the masks and flags that guard them.
                 let inst = &p.blocks[b].insts[i];
                 work.extend(
                     inst.reads
                         .iter()
-                        .filter(|(r, v)| matches!(r, Reg::V(_)) && flow.operands[&(b, i)].contains(v))
+                        .filter(|(r, v)| matches!(r, Reg::V(_)) && flow.operands_at(b, i).contains(v))
                         .map(|r| r.1),
                 );
             }
@@ -1046,7 +1297,7 @@ fn computed(
             // reads a triangle's result runs in the lanes that tested a
             // triangle, so where a join brings a test's own result dword
             // that is what it reads.
-            Some(&Made::Phi(b, k)) if body.contains(&b) && b != head => {
+            Some(Made::Phi(b, k)) if body.contains(&b) && b != head => {
                 let args = &p.blocks[b].phis[k].args;
                 if args.iter().any(|a| dwords.contains_key(a)) {
                     work.extend(args.iter().copied().filter(|a| dwords.contains_key(a)));
@@ -1286,9 +1537,9 @@ fn traced(p: &Program, flow: &Flow, site: &Site, pre_at: usize, candidates: bool
         // Back through copies and shifts into place to a scalar load.
         let mut x = v;
         for _ in 0..32 {
-            let &Made::Inst(b, i) = flow.made.get(&x)? else {
+            let Made::Inst(b, i) = flow.made_of(x)? else {
                 // A join: the head's, from before the walk.
-                let &Made::Phi(pb, k) = flow.made.get(&x)? else { return None };
+                let Made::Phi(pb, k) = flow.made_of(x)? else { return None };
                 if pb != head {
                     return None;
                 }
@@ -1349,9 +1600,9 @@ fn traced(p: &Program, flow: &Flow, site: &Site, pre_at: usize, candidates: bool
                 if !seen.insert(x) || seen.len() > 4096 {
                     continue;
                 }
-                match flow.made.get(&x) {
-                    Some(&Made::Phi(b, k)) => work.extend(p.blocks[b].phis[k].args.iter().copied()),
-                    Some(&Made::Inst(b, i)) => {
+                match flow.made_of(x) {
+                    Some(Made::Phi(b, k)) => work.extend(p.blocks[b].phis[k].args.iter().copied()),
+                    Some(Made::Inst(b, i)) => {
                         let inst = &p.blocks[b].insts[i];
                         if inst.name().starts_with("s_load_dwordx") {
                             if !body.contains(&b) {
@@ -1365,7 +1616,7 @@ fn traced(p: &Program, flow: &Flow, site: &Site, pre_at: usize, candidates: bool
                         ) {
                             // Its operands: not the old value of a register it
                             // writes, which an earlier walk's base may be.
-                            let ops = &flow.operands[&(b, i)];
+                            let ops = flow.operands_at(b, i);
                             for (r, v) in &inst.reads {
                                 if !ops.contains(v) || matches!(r, Reg::S(super::EXEC) | Reg::S(127) | Reg::Scc) {
                                     continue;
@@ -1464,12 +1715,10 @@ fn traced(p: &Program, flow: &Flow, site: &Site, pre_at: usize, candidates: bool
                 continue;
             }
             let Some(made) = inst.writes.first().map(|w| w.1) else { continue };
-            let compared = flow.readers.get(&made).is_some_and(|r| {
-                r.iter().any(|&(rb, ri)| {
-                    let cmp = &p.blocks[rb].insts[ri];
-                    let Fields::Valu(c) = &cmp.fields else { return false };
-                    cmp.name() == "v_cmp_eq_u32" && c.src.iter().any(|o| constant(o) == Some(1))
-                })
+            let compared = flow.readers_of(made).iter().any(|&(rb, ri)| {
+                let cmp = &p.blocks[rb].insts[ri];
+                let Fields::Valu(c) = &cmp.fields else { return false };
+                cmp.name() == "v_cmp_eq_u32" && c.src.iter().any(|o| constant(o) == Some(1))
             });
             let _ = i;
             if compared {
@@ -1502,8 +1751,8 @@ fn traced(p: &Program, flow: &Flow, site: &Site, pre_at: usize, candidates: bool
             }
         }
     }
-    let is_t = |v: Value| match flow.made.get(&v) {
-        Some(&Made::Inst(b, i)) if body.contains(&b) => {
+    let is_t = |v: Value| match flow.made_of(v) {
+        Some(Made::Inst(b, i)) if body.contains(&b) => {
             let inst = &p.blocks[b].insts[i];
             inst.name().starts_with("v_mul")
                 && inst.writes.first().is_some_and(|w| computed(p, flow, head, body, &dwords, w.0, (b, i)) == Role::T)
@@ -1622,12 +1871,16 @@ fn traced(p: &Program, flow: &Flow, site: &Site, pre_at: usize, candidates: bool
 /// results are each the extent, a node pointer, a pass count or EXEC as it
 /// was, entered from one block, and whose ways out all go to one place.
 pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static str> {
+    let flow = Flow::of(p);
+    substitute_with_flow(p, site, &flow)
+}
+
+pub(crate) fn substitute_with_flow(p: &Program, site: &Site, flow: &Flow) -> Result<(Program, Query), &'static str> {
     let Some(words) = site.ray.filter(|_| site.ray_known()) else {
         return Err("a walk whose ray is not read");
     };
     let body: BTreeSet<usize> = site.blocks.iter().copied().collect();
     let head = site.entry;
-    let flow = Flow::of(p);
     let mut outside = p.blocks[head].preds.iter().enumerate().filter(|(_, q)| !body.contains(q));
     let (Some((pre_at, &pre)), None) = (outside.next(), outside.next()) else {
         return Err("a walk entered from more than one block");
@@ -1671,11 +1924,11 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
     }
     // What stands for each of the loop's values outside it.
     let role_of: HashMap<Reg, Role> = site.results.iter().copied().collect();
-    let reg_of = |v: Value| match flow.made[&v] {
+    let reg_of = |v: Value| match flow.made_of(v).unwrap() {
         Made::Phi(b, k) => p.blocks[b].phis[k].reg,
         Made::Inst(b, i) => p.blocks[b].insts[i].writes.iter().find(|w| w.1 == v).map(|w| w.0).unwrap(),
     };
-    let mut next = flow.made.keys().map(|v| v.0).chain(p.inputs.iter().map(|i| i.1.0)).max().unwrap_or(0) + 1;
+    let mut next = flow.max_value + 1;
     let mut results: Vec<Out> = Vec::new();
     let mut why = None;
     let mut differ = false;
@@ -1871,7 +2124,7 @@ fn mask_register(p: &Program, flow: &Flow, body: &BTreeSet<usize>) -> Option<Reg
             };
             for o in src {
                 let Operand::Scalar { code, .. } = o else { continue };
-                let Some(&Made::Inst(sb, si)) = and.read(Reg::S(*code)).and_then(|v| flow.made.get(&v)) else { continue };
+                let Some(Made::Inst(sb, si)) = and.read(Reg::S(*code)).and_then(|v| flow.made_of(v)) else { continue };
                 let shift = &p.blocks[sb].insts[si];
                 let Fields::Sop { src, .. } = &shift.fields else { continue };
                 if shift.name() != "s_lshl_b32" || src.get(1).and_then(constant) != Some(24) {
@@ -1904,15 +2157,13 @@ fn flags_register(p: &Program, flow: &Flow, head: usize, body: &BTreeSet<usize>)
                 continue;
             }
             let Some(made) = bfe.writes.first().map(|w| w.1) else { continue };
-            let clamped = flow.readers.get(&made).is_some_and(|r| {
-                r.iter().any(|&(rb, ri)| {
-                    if !body.contains(&rb) {
-                        return false;
-                    }
-                    let max = &p.blocks[rb].insts[ri];
-                    let Fields::Valu(m) = &max.fields else { return false };
-                    max.name() == "v_max_i32" && m.src.iter().any(|o| constant(o) == Some(u32::MAX))
-                })
+            let clamped = flow.readers_of(made).iter().any(|&(rb, ri)| {
+                if !body.contains(&rb) {
+                    return false;
+                }
+                let max = &p.blocks[rb].insts[ri];
+                let Fields::Valu(m) = &max.fields else { return false };
+                max.name() == "v_max_i32" && m.src.iter().any(|o| constant(o) == Some(u32::MAX))
             });
             if !clamped {
                 continue;
@@ -1971,8 +2222,8 @@ fn flags_register(p: &Program, flow: &Flow, head: usize, body: &BTreeSet<usize>)
 /// of a load of four inside the loop, as which bits of `x` decide it; a
 /// choice whose compare is of anything else is not a mask test.
 fn instance_masks(p: &Program, flow: &Flow, body: &BTreeSet<usize>) -> Vec<u8> {
-    let inst_of = |v: Value| match flow.made.get(&v) {
-        Some(&Made::Inst(b, i)) if body.contains(&b) => Some(&p.blocks[b].insts[i]),
+    let inst_of = |v: Value| match flow.made_of(v) {
+        Some(Made::Inst(b, i)) if body.contains(&b) => Some(&p.blocks[b].insts[i]),
         _ => None,
     };
     let mut found = BTreeSet::new();
@@ -1994,8 +2245,8 @@ fn instance_masks(p: &Program, flow: &Flow, body: &BTreeSet<usize>) -> Vec<u8> {
             let fixed = |o: &Operand| {
                 constant(o).or_else(|| {
                     let Operand::Scalar { code, .. } = o else { return None };
-                    let made = inst_of(cmp.read(Reg::S(*code))?).or_else(|| match flow.made.get(&cmp.read(Reg::S(*code))?) {
-                        Some(&Made::Inst(b, i)) => Some(&p.blocks[b].insts[i]),
+                    let made = inst_of(cmp.read(Reg::S(*code))?).or_else(|| match flow.made_of(cmp.read(Reg::S(*code))?) {
+                        Some(Made::Inst(b, i)) => Some(&p.blocks[b].insts[i]),
                         _ => None,
                     })?;
                     let Fields::Sop { src, .. } = &made.fields else { return None };
@@ -2043,7 +2294,7 @@ fn instance_masks(p: &Program, flow: &Flow, body: &BTreeSet<usize>) -> Vec<u8> {
                 x = from;
             }
             // From the first dword of a load of four inside the loop.
-            let from_node = flow.made.get(&x).is_some_and(|m| match *m {
+            let from_node = flow.made_of(x).is_some_and(|m| match m {
                 Made::Inst(lb, li) => {
                     let load = &p.blocks[lb].insts[li];
                     body.contains(&lb) && load.name() == "s_load_dwordx4" && load.writes.first().is_some_and(|w| w.1 == x)
@@ -2084,12 +2335,12 @@ fn instance_masks(p: &Program, flow: &Flow, body: &BTreeSet<usize>) -> Vec<u8> {
             if !seen.insert(y) || seen.len() > 64 {
                 continue;
             }
-            match flow.made.get(&y) {
-                Some(&Made::Inst(lb, li)) if body.contains(&lb) => {
+            match flow.made_of(y) {
+                Some(Made::Inst(lb, li)) if body.contains(&lb) => {
                     let load = &p.blocks[lb].insts[li];
                     from_node |= load.name() == "global_load_dwordx4" && load.writes.first().is_some_and(|w| w.1 == y);
                 }
-                Some(&Made::Phi(pb, k)) if body.contains(&pb) => work.extend(p.blocks[pb].phis[k].args.iter().copied()),
+                Some(Made::Phi(pb, k)) if body.contains(&pb) => work.extend(p.blocks[pb].phis[k].args.iter().copied()),
                 _ => {}
             }
         }
@@ -2199,7 +2450,7 @@ fn held(inst: &super::Inst, o: &Operand) -> Option<Held> {
 
 /// Whether `v` counts the loop's passes: the register plus 1.
 fn counts(p: &Program, flow: &Flow, body: &BTreeSet<usize>, v: Value) -> bool {
-    let Some(&Made::Inst(b, i)) = flow.made.get(&v) else { return false };
+    let Some(Made::Inst(b, i)) = flow.made_of(v) else { return false };
     let inst = &p.blocks[b].insts[i];
     let src = match &inst.fields {
         Fields::Sop { src, .. } => src,
@@ -2222,7 +2473,7 @@ fn fold(p: &Program, flow: &Flow, head: usize, body: &BTreeSet<usize>, v: Value,
     if depth > 12 {
         return None;
     }
-    let &Made::Inst(b, i) = flow.made.get(&v)? else { return None };
+    let Made::Inst(b, i) = flow.made_of(v)? else { return None };
     if !body.contains(&b) {
         return None;
     }
@@ -2255,7 +2506,7 @@ fn flag(p: &Program, flow: &Flow, head: usize, body: &BTreeSet<usize>, v: Value,
     if depth > 12 {
         return None;
     }
-    let &Made::Inst(b, i) = flow.made.get(&v)? else { return None };
+    let Made::Inst(b, i) = flow.made_of(v)? else { return None };
     if !body.contains(&b) {
         return None;
     }
@@ -2277,9 +2528,9 @@ fn flag(p: &Program, flow: &Flow, head: usize, body: &BTreeSet<usize>, v: Value,
         (Held::Register(x), Held::Constant(k)) => *k >= CAP && counts(p, flow, body, *x),
         // A cap the program loads before the walk (the title's is 0xFFFF).
         (Held::Register(x), Held::Register(k)) => {
-            let before = match flow.made.get(k) {
+            let before = match flow.made_of(*k) {
                 None => true,
-                Some(&Made::Phi(b, _)) | Some(&Made::Inst(b, _)) => !body.contains(&b),
+                Some(Made::Phi(b, _)) | Some(Made::Inst(b, _)) => !body.contains(&b),
             };
             before && counts(p, flow, body, *x)
         }
@@ -2410,7 +2661,7 @@ fn node_reads(
         if let Some(&level) = left.get(&v) {
             return Abs::Ptr(level);
         }
-        if let (Some(others), Some(&Made::Inst(b, i))) = (memo.others, flow.made.get(&v))
+        if let (Some(others), Some(Made::Inst(b, i))) = (memo.others, flow.made_of(v))
             && let inst = &p.blocks[b].insts[i]
             && inst.read(Reg::S(super::EXEC)) == Some(others)
             && let Some(old) =
@@ -2426,10 +2677,10 @@ fn node_reads(
             return Abs::Base;
         }
         memo.made.insert(v, Abs::Base);
-        let made = match flow.made.get(&v) {
+        let made = match flow.made_of(v) {
             // A join: the one thing it brings that is not a base or 0 (the
             // other ways into it are a miss's).
-            Some(&Made::Phi(b, k)) if !body.contains(&b) => {
+            Some(Made::Phi(b, k)) if !body.contains(&b) => {
                 let mut told: Vec<Abs> = Vec::new();
                 for &a in &p.blocks[b].phis[k].args {
                     let x = eval(p, flow, body, left, memo, a, depth + 1);
@@ -2447,7 +2698,7 @@ fn node_reads(
                 if told.len() == 1 { told.remove(0) } else { Abs::Base }
             }
             // The bottom level's address: the dword at the instance's +60.
-            Some(&Made::Inst(b, i)) if !body.contains(&b) && p.blocks[b].insts[i].name() == "global_load_dword" => {
+            Some(Made::Inst(b, i)) if !body.contains(&b) && p.blocks[b].insts[i].name() == "global_load_dword" => {
                 let inst = &p.blocks[b].insts[i];
                 let at = match &inst.fields {
                     Fields::Flat { addr: Some(Operand::Vector { reg, .. }), saddr, offset, .. }
@@ -2465,7 +2716,7 @@ fn node_reads(
             // (Also in the walk's lost code where the instruction is scalar
             // arithmetic: a walk of two node tests makes the instance
             // node's address there, for the whole wave.)
-            Some(&Made::Inst(b, i)) if !body.contains(&b) || scalar_address(p.blocks[b].insts[i].name()) => {
+            Some(Made::Inst(b, i)) if !body.contains(&b) || scalar_address(p.blocks[b].insts[i].name()) => {
                 let inst = &p.blocks[b].insts[i];
                 let src: &[Operand] = match &inst.fields {
                     Fields::Valu(valu) => &valu.src,
@@ -2534,7 +2785,7 @@ fn node_reads(
                 if !blank || !matches!(inst.fields, Fields::Valu(_)) {
                     made
                 } else {
-                    match flow.passes[&(b, i)].iter().find(|(_, into)| *into == v) {
+                    match flow.passes_at(b, i).iter().find(|(_, into)| *into == v) {
                         Some(&(old, _)) => {
                             let was = eval(p, flow, body, left, memo, old, depth + 1);
                             if of_node(&was) { was } else { made }
@@ -2547,7 +2798,7 @@ fn node_reads(
         };
         #[cfg(test)]
         if std::env::var("EVAL_DEBUG").is_ok()
-            && let Some(&Made::Inst(b, i)) = flow.made.get(&v)
+            && let Some(Made::Inst(b, i)) = flow.made_of(v)
         {
             let inst = &p.blocks[b].insts[i];
             eprintln!("eval {:#x} {} -> {:?}", inst.machine.offset, inst.name(), made);
@@ -2603,21 +2854,21 @@ fn node_reads(
         if derived.len() > 4096 {
             return None;
         }
-        for &(b, k) in flow.joined.get(&v).map_or(&[][..], |j| j) {
+        for &(b, k) in flow.joined_of(v) {
             let phi = &p.blocks[b].phis[k];
-            if !body.contains(&b) && flow.live.contains(&phi.value) && derived.insert(phi.value) {
+            if !body.contains(&b) && flow.is_live(phi.value) && derived.insert(phi.value) {
                 soft.insert(phi.value);
                 work.push(phi.value);
             }
         }
-        for &(b, i) in flow.readers.get(&v).map_or(&[][..], |r| r) {
+        for &(b, i) in flow.readers_of(v) {
             if body.contains(&b) {
                 // In the walk's lost code, only on through the scalar
                 // arithmetic an address is made by.
                 let inst = &p.blocks[b].insts[i];
                 if scalar_address(inst.name()) {
                     for w in &inst.writes {
-                        if matches!(w.0, Reg::S(c) if c < 104) && flow.live.contains(&w.1) && derived.insert(w.1) {
+                        if matches!(w.0, Reg::S(c) if c < 104) && flow.is_live(w.1) && derived.insert(w.1) {
                             work.push(w.1);
                         }
                     }
@@ -2629,9 +2880,9 @@ fn node_reads(
             // Kept as the old value of a register the instruction writes in
             // its own lanes: what it writes is still the pointer's in the
             // others.
-            if !flow.operands[&(b, i)].contains(&v) {
-                for &(old, into) in &flow.passes[&(b, i)] {
-                    if old == v && flow.live.contains(&into) && derived.insert(into) {
+            if !flow.operands_at(b, i).contains(&v) {
+                for &(old, into) in flow.passes_at(b, i) {
+                    if old == v && flow.is_live(into) && derived.insert(into) {
                         soft.insert(into);
                         work.push(into);
                     }
@@ -2685,7 +2936,7 @@ fn node_reads(
                     | "s_or_b32"
             ) {
                 for w in &inst.writes {
-                    if flow.live.contains(&w.1) && matches!(w.0, Reg::V(_) | Reg::S(0..=103)) && derived.insert(w.1) {
+                    if flow.is_live(w.1) && matches!(w.0, Reg::V(_) | Reg::S(0..=103)) && derived.insert(w.1) {
                         if soft.contains(&v) {
                             soft.insert(w.1);
                         }
@@ -2711,23 +2962,17 @@ fn node_reads(
         }
     }
     let mut behind = Vec::new();
-    for (b, block) in p.blocks.iter().enumerate().filter(|(b, _)| !body.contains(b)) {
-        for (i, inst) in block.insts.iter().enumerate() {
-            if !inst.name().starts_with("global_load_") || fields.contains_key(&inst.machine.offset) {
-                continue;
-            }
-            let Some(&Made::Inst(fb, fi)) = p.blocks[b].insts[i].read(Reg::S(super::EXEC)).and_then(|v| flow.made.get(&v))
-            else {
-                continue;
-            };
-            let flip = &p.blocks[fb].insts[fi];
-            if feed::flips_exec(flip).is_none() {
-                continue;
-            }
-            let mut memo = Memo { others: flip.read(Reg::S(super::EXEC)), ..Memo::default() };
-            if let Some(field) = field_of(inst, &mut memo).filter(|_| memo.passed) {
-                behind.push((inst.machine.offset, field));
-            }
+    for &(b, i, others) in &flow.flip_exec_loads {
+        if body.contains(&b) {
+            continue;
+        }
+        let inst = &p.blocks[b].insts[i];
+        if fields.contains_key(&inst.machine.offset) {
+            continue;
+        }
+        let mut memo = Memo { others, ..Memo::default() };
+        if let Some(field) = field_of(inst, &mut memo).filter(|_| memo.passed) {
+            behind.push((inst.machine.offset, field));
         }
     }
     Some(NodeReads { fields: fields.into_iter().collect(), behind })
@@ -2766,10 +3011,10 @@ mod tests {
             thread_counts: false,
         };
         let flow = Flow::of(&p);
-        assert!(flow.passes[&(0, 0)].contains(&(Value(1), Value(2))));
-        assert!(!flow.operands[&(0, 0)].contains(&Value(1)));
-        assert!(flow.operands[&(0, 0)].contains(&Value(3)));
-        assert!(!flow.passes[&(0, 0)].contains(&(Value(3), Value(4))));
+        assert!(flow.passes_at(0, 0).contains(&(Value(1), Value(2))));
+        assert!(!flow.operands_at(0, 0).contains(&Value(1)));
+        assert!(flow.operands_at(0, 0).contains(&Value(3)));
+        assert!(!flow.passes_at(0, 0).contains(&(Value(3), Value(4))));
     }
 
     #[test]

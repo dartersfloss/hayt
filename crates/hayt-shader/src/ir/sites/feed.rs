@@ -172,7 +172,11 @@ pub(super) fn flips_exec(inst: &Inst) -> Option<u8> {
 /// Whether the walk `site` is one for [`feed`] and not [`super::substitute`]:
 /// it has code of the program's own, or chooses by the face it met.
 pub fn fed(p: &Program, site: &Site) -> bool {
-    site.blocks.iter().any(|&b| {
+    fed_blocks(p, &site.blocks)
+}
+
+pub(crate) fn fed_blocks(p: &Program, blocks: &[usize]) -> bool {
+    blocks.iter().any(|&b| {
         p.blocks[b].insts.iter().any(|inst| match &inst.fields {
             Fields::Image { .. } => !super::is_test(inst.name()),
             Fields::Buffer { .. } => true,
@@ -208,11 +212,11 @@ fn pointer_level(
             levels.insert(if level == Level::Either { told.unwrap_or(level) } else { level });
             continue;
         }
-        match flow.made.get(&x) {
+        match flow.made_of(x) {
             None => {}
-            Some(&Made::Phi(b, _)) | Some(&Made::Inst(b, _)) if !body.contains(&b) => {}
-            Some(&Made::Phi(b, k)) => work.extend(p.blocks[b].phis[k].args.iter().map(|&a| (a, told))),
-            Some(&Made::Inst(b, i)) => {
+            Some(Made::Phi(b, _)) | Some(Made::Inst(b, _)) if !body.contains(&b) => {}
+            Some(Made::Phi(b, k)) => work.extend(p.blocks[b].phis[k].args.iter().map(|&a| (a, told))),
+            Some(Made::Inst(b, i)) => {
                 let inst = &p.blocks[b].insts[i];
                 if !copies(inst.name()) {
                     #[cfg(test)]
@@ -224,7 +228,7 @@ fn pointer_level(
                 // Not the register's old value, which only the lanes the
                 // copy did not run in keep.
                 let choice = instance_choice(p, flow, inst);
-                let ops = &flow.operands[&(b, i)];
+                let ops = flow.operands_at(b, i);
                 for (r, y) in &inst.reads {
                     let mask = matches!(r, Reg::S(_)) && inst.name() == "v_cndmask_b32" && is_mask(inst, *r);
                     if !ops.contains(y) || matches!(r, Reg::S(EXEC) | Reg::S(127) | Reg::Scc) || mask {
@@ -298,7 +302,16 @@ struct Shape {
     dropped: BTreeSet<usize>,
 }
 
+#[cfg(test)]
 fn shape(p: &Program, site: &Site) -> Result<Shape, &'static str> {
+    shape_with_loops(p, site, None)
+}
+
+fn shape_with_loops(
+    p: &Program,
+    site: &Site,
+    all_loops: Option<&[(usize, BTreeSet<usize>)]>,
+) -> Result<Shape, &'static str> {
     let outer: BTreeSet<usize> = site.blocks.iter().copied().collect();
     let Some(&test) = site.tests.last() else { return Err("a walk with no node test") };
     if site.tests.len() > 2 {
@@ -309,11 +322,20 @@ fn shape(p: &Program, site: &Site) -> Result<Shape, &'static str> {
     let (head, body) = if site.tests.len() == 1 {
         (site.entry, outer.clone())
     } else {
-        let idom = super::dominators(p);
-        let inner = super::loops(p, &idom)
-            .into_iter()
-            .filter(|(h, b)| *h != site.entry && b.contains(&test.block) && b.is_subset(&outer))
-            .min_by_key(|(_, b)| b.len());
+        let inner = match all_loops {
+            Some(loops) => loops
+                .iter()
+                .filter(|(h, b)| *h != site.entry && b.contains(&test.block) && b.is_subset(&outer))
+                .min_by_key(|(_, b)| b.len())
+                .cloned(),
+            None => {
+                let idom = super::dominators(p);
+                super::loops(p, &idom)
+                    .into_iter()
+                    .filter(|(h, b)| *h != site.entry && b.contains(&test.block) && b.is_subset(&outer))
+                    .min_by_key(|(_, b)| b.len())
+            }
+        };
         let Some(inner) = inner else { return Err("a walk of two node tests with no loop of the lanes") };
         inner
     };
@@ -476,17 +498,39 @@ fn shape(p: &Program, site: &Site) -> Result<Shape, &'static str> {
 /// reads is not read: that walk is taken too, or the program is left as
 /// it is.
 pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), &'static str> {
+    let flow = Flow::of(p);
+    let idom = super::dominators(p);
+    let all_loops = super::loops(p, &idom);
+    let raw_all: Vec<super::RawSite> = all
+        .iter()
+        .map(|s| super::RawSite {
+            entry: s.entry,
+            blocks: s.blocks.clone(),
+            exits: s.exits.clone(),
+            tests: s.tests.clone(),
+        })
+        .collect();
+    feed_with_flow(p, site, &raw_all, &all_loops, &flow)
+}
+
+pub(crate) fn feed_with_flow(
+    p: &Program,
+    site: &Site,
+    all: &[super::RawSite],
+    all_loops: &[(usize, BTreeSet<usize>)],
+    flow: &Flow,
+) -> Result<(Program, Query), &'static str> {
     let Some(words) = site.ray.filter(|_| site.ray_known()) else {
         return Err("a walk whose ray is not read");
     };
     let body: BTreeSet<usize> = site.blocks.iter().copied().collect();
     let head = site.entry;
-    let flow = Flow::of(p);
     let mut outside = p.blocks[head].preds.iter().enumerate().filter(|(_, q)| !body.contains(q));
     let (Some((pre_at, _)), None) = (outside.next(), outside.next()) else {
         return Err("a walk entered from more than one block");
     };
-    let Shape { test, back, latch, kept, walking, state, has_state, gate, at, kind, join, first, region, place, dropped } = shape(p, site)?;
+    let Shape { test, back, latch, kept, walking, state, has_state, gate, at, kind, join, first, region, place, dropped } =
+        shape_with_loops(p, site, Some(all_loops))?;
     // What is lost: the loop's blocks but the triangle code, less the
     // instructions kept of them.
     let gone: BTreeSet<usize> = body.difference(&region).copied().collect();
@@ -520,21 +564,55 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
             }
         }
     }
-    // The lost instructions a value is made by, through the joins.
-    let makers = |v: Value| -> Vec<(usize, usize)> {
+    // Over-approximate values reachable from any lost instruction write via phi edges.
+    let val_cap = flow.max_value as usize + 1;
+    let mut maybe_from_lost = vec![false; val_cap];
+    let mut lost_reachable: Vec<Value> = Vec::new();
+    for &b in &gone {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            if !pieces.contains(&(b, i)) {
+                for &(_, wv) in &inst.writes {
+                    let slot = &mut maybe_from_lost[wv.0 as usize];
+                    if !*slot {
+                        *slot = true;
+                        lost_reachable.push(wv);
+                    }
+                }
+            }
+        }
+    }
+    let mut bfs = 0usize;
+    while bfs < lost_reachable.len() {
+        let x = lost_reachable[bfs];
+        bfs += 1;
+        for &(jb, jk) in flow.joined_of(x) {
+            let pv = p.blocks[jb].phis[jk].value;
+            let slot = &mut maybe_from_lost[pv.0 as usize];
+            if !*slot {
+                *slot = true;
+                lost_reachable.push(pv);
+            }
+        }
+    }
+    // The lost instructions a value is made by, through the joins (memoized).
+    let mut makers_cache: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+    let compute_makers = |v: Value| -> Vec<(usize, usize)> {
         let mut found = Vec::new();
         let mut seen = BTreeSet::new();
         let mut work = vec![v];
         while let Some(x) = work.pop() {
+            if !maybe_from_lost.get(x.0 as usize).copied().unwrap_or(false) {
+                continue;
+            }
             if !seen.insert(x) || seen.len() > 4096 {
                 continue;
             }
-            match flow.made.get(&x) {
-                Some(&Made::Phi(b, k)) => {
+            match flow.made_of(x) {
+                Some(Made::Phi(b, k)) => {
                     let block = &p.blocks[b];
                     for (&pred, &arg) in block.preds.iter().zip(&block.phis[k].args) {
                         if let Some(&b_if) = dead_bypass.get(&(b, pred))
-                            && let Some(&Made::Phi(fb, fk)) = flow.made.get(&arg)
+                            && let Some(Made::Phi(fb, fk)) = flow.made_of(arg)
                             && fb == pred
                         {
                             let fblock = &p.blocks[pred];
@@ -548,7 +626,7 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
                         }
                     }
                 }
-                Some(&Made::Inst(b, i)) if lost(b, i) => found.push((b, i)),
+                Some(Made::Inst(b, i)) if lost(b, i) => found.push((b, i)),
                 _ => {}
             }
         }
@@ -556,8 +634,31 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
     };
     let mut foreign: BTreeSet<usize> = BTreeSet::new();
     for other in all.iter().filter(|o| o.entry != site.entry) {
-        let theirs = if fed(p, other) { shape(p, other).map(|s| s.region).unwrap_or_default() } else { BTreeSet::new() };
+        let theirs = if fed_blocks(p, &other.blocks) {
+            let tmp = Site {
+                entry: other.entry,
+                blocks: other.blocks.clone(),
+                exits: other.exits.clone(),
+                tests: other.tests.clone(),
+                ray: None,
+                results: Vec::new(),
+                leaves: Vec::new(),
+                fields: Vec::new(),
+                behind: Vec::new(),
+            };
+            shape_with_loops(p, &tmp, Some(all_loops)).map(|s| s.region).unwrap_or_default()
+        } else {
+            BTreeSet::new()
+        };
         foreign.extend(other.blocks.iter().copied().filter(|b| !theirs.contains(b) && !body.contains(b)));
+    }
+    let mut in_body = vec![false; p.blocks.len()];
+    for &b in &body {
+        in_body[b] = true;
+    }
+    let mut in_foreign = vec![false; p.blocks.len()];
+    for &b in &foreign {
+        in_foreign[b] = true;
     }
     // An instruction of the triangle code that only keeps the walk's lost
     // state going (the next node's pointer): what it writes nothing kept
@@ -577,13 +678,13 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
             if seen.len() > 512 {
                 return false;
             }
-            for &(rb, ri) in flow.readers.get(&x).map_or(&[][..], |r| r) {
+            for &(rb, ri) in flow.readers_of(x) {
                 let kept = region.contains(&rb) || pieces.contains(&(rb, ri));
-                if (rb, ri) != (b, i) && kept && !idle.contains(&(rb, ri)) && flow.operands[&(rb, ri)].contains(&x) {
+                if (rb, ri) != (b, i) && kept && !idle.contains(&(rb, ri)) && flow.operands_at(rb, ri).contains(&x) {
                     return false;
                 }
             }
-            for &(pb, k) in flow.joined.get(&x).map_or(&[][..], |j| j) {
+            for &(pb, k) in flow.joined_of(x) {
                 if body.contains(&pb) {
                     work.push(p.blocks[pb].phis[k].value);
                 }
@@ -591,7 +692,7 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
         }
         true
     };
-    let pointers = node_pointers(p, &flow, &site.tests).0;
+    let pointers = node_pointers(p, flow, &site.tests).0;
     let test_inst = &p.blocks[test.block].insts[test.inst];
     let Fields::Image { data: Operand::Vector { reg: data, .. }, addr, .. } = &test_inst.fields else {
         return Err("a node test that is not an image instruction");
@@ -650,10 +751,14 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
             }
             // The old value of a register the instruction writes is not an
             // operand: nothing is computed from it.
-            if !flow.operands[&(b, i)].contains(&v) {
+            if !flow.operands_at(b, i).contains(&v) {
                 continue;
             }
-            let from = makers(v);
+            let from = if maybe_from_lost.get(v.0 as usize).copied().unwrap_or(false) {
+                makers_cache.entry(v).or_insert_with(|| compute_makers(v)).as_slice()
+            } else {
+                &[]
+            };
             if from.is_empty() {
                 continue;
             }
@@ -708,7 +813,7 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
                 let load = &p.blocks[mb].insts[mi];
                 let Fields::Flat { addr: Some(Operand::Vector { reg: a, .. }), .. } = &load.fields else { return false };
                 load.name() == "global_load_dword"
-                    && load.read(Reg::V(*a)).and_then(|x| flow.made.get(&x)).is_some_and(|m| match *m {
+                    && load.read(Reg::V(*a)).and_then(|x| flow.made_of(x)).is_some_and(|m| match m {
                         Made::Inst(ab, ai) => {
                             let or = &p.blocks[ab].insts[ai];
                             let Fields::Valu(valu) = &or.fields else { return false };
@@ -755,9 +860,14 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
     // The scalar register `v` is a copy of, where every lost instruction
     // that makes it is `v_mov_b32 v, s` of one scalar that the loop only
     // counts in (`s_add_i32 s, s, 1`).
-    let counter = |v: Value| -> Option<Reg> {
+    let counter = |v: Value, makers_cache: &mut HashMap<Value, Vec<(usize, usize)>>| -> Option<Reg> {
         let mut from = BTreeSet::new();
-        for (mb, mi) in makers(v) {
+        let ms = if maybe_from_lost.get(v.0 as usize).copied().unwrap_or(false) {
+            makers_cache.entry(v).or_insert_with(|| compute_makers(v)).as_slice()
+        } else {
+            &[]
+        };
+        for &(mb, mi) in ms {
             let inst = &p.blocks[mb].insts[mi];
             let Fields::Valu(valu) = &inst.fields else { return None };
             match (inst.name(), valu.src.first()) {
@@ -775,24 +885,60 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
         });
         counts.then_some(scalar)
     };
-    for (b, block) in p.blocks.iter().enumerate() {
-        if body.contains(&b) || foreign.contains(&b) {
-            continue;
+    let mut is_candidate = maybe_from_lost.clone();
+    let mut candidate_vals: Vec<Value> = lost_reachable.clone();
+    for &pv in pointers.keys() {
+        let slot = &mut is_candidate[pv.0 as usize];
+        if !*slot {
+            *slot = true;
+            candidate_vals.push(pv);
         }
-        let operands = &flow.operands;
-        let reads = block
-            .insts
-            .iter()
-            .enumerate()
-            .flat_map(|(i, inst)| inst.reads.iter().filter(move |r| operands[&(b, i)].contains(&r.1)).copied());
-        for (reg, v) in reads {
+    }
+    for &b in &body {
+        for phi in &p.blocks[b].phis {
+            let slot = &mut is_candidate[phi.value.0 as usize];
+            if !*slot {
+                *slot = true;
+                candidate_vals.push(phi.value);
+            }
+        }
+        for inst in &p.blocks[b].insts {
+            for &(_, wv) in &inst.writes {
+                let slot = &mut is_candidate[wv.0 as usize];
+                if !*slot {
+                    *slot = true;
+                    candidate_vals.push(wv);
+                }
+            }
+        }
+    }
+    let mut outside_sites: Vec<(usize, usize)> = Vec::new();
+    for &v in &candidate_vals {
+        for &(rb, ri) in flow.readers_of(v) {
+            if !in_body[rb] && !in_foreign[rb] {
+                outside_sites.push((rb, ri));
+            }
+        }
+    }
+    outside_sites.sort_unstable();
+    outside_sites.dedup();
+    for (b, i) in outside_sites {
+        let block = &p.blocks[b];
+        let inst = &block.insts[i];
+        let ops = flow.operands_at(b, i);
+        for &(reg, v) in &inst.reads {
+            if !is_candidate.get(v.0 as usize).copied().unwrap_or(false) || !ops.contains(&v) {
+                continue;
+            }
             if matches!(reg, Reg::S(EXEC) | Reg::S(127) | Reg::Scc) {
                 continue;
             }
+            let has_makers = maybe_from_lost.get(v.0 as usize).copied().unwrap_or(false)
+                && !makers_cache.entry(v).or_insert_with(|| compute_makers(v)).is_empty();
             // A pointer the walk's own code committed, or the walk's.
             if let Some(l) = level(v) {
                 left.insert(v, l);
-                if !makers(v).is_empty() {
+                if has_makers {
                     match reg {
                         Reg::S(_) => {
                             scalar_pointers.insert(reg);
@@ -804,7 +950,7 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
                 }
                 continue;
             }
-            if makers(v).is_empty() {
+            if !has_makers {
                 continue;
             }
             if fed.contains_key(&reg) {
@@ -825,8 +971,8 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
                 // in: the count, which the code after tests against the
                 // walk's cap. A query's walk makes no passes: the scalar's
                 // value on entry.
-                Some(_) if counter(v).is_some() => {
-                    copied.insert(reg, counter(v).unwrap());
+                Some(_) if let Some(scalar) = counter(v, &mut makers_cache) => {
+                    copied.insert(reg, scalar);
                 }
                 // Anything else is the lost code's scratch (its stack,
                 // the node it was at, its state): nothing a program's
@@ -835,8 +981,9 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
                 Some(_) => {
                     #[cfg(test)]
                     if std::env::var("SCRATCH_DEBUG").is_ok() {
+                        let ms = makers_cache.entry(v).or_insert_with(|| compute_makers(v));
                         let from: Vec<String> =
-                            makers(v).iter().map(|&(mb, mi)| format!("{:#x}:{}", p.blocks[mb].insts[mi].machine.offset, p.blocks[mb].insts[mi].name())).collect();
+                            ms.iter().map(|&(mb, mi)| format!("{:#x}:{}", p.blocks[mb].insts[mi].machine.offset, p.blocks[mb].insts[mi].name())).collect();
                         eprintln!("scratch {:#x}: {:?} read in block {:#x}, made at {}", p.blocks[head].offset, reg, block.offset, from.join(","));
                     }
                 }
@@ -854,13 +1001,18 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
     }
     // And the pointers the loop leaves that a join after it takes (a walk
     // some lanes skip: the code after reads the join).
-    for (b, block) in p.blocks.iter().enumerate() {
-        if body.contains(&b) || foreign.contains(&b) {
-            continue;
+    for &b in &body {
+        for phi in &p.blocks[b].phis {
+            let a = phi.value;
+            if flow.joined_of(a).iter().any(|&(jb, _)| !in_body[jb] && !in_foreign[jb])
+                && let Some(l) = level(a)
+            {
+                left.insert(a, l);
+            }
         }
-        for phi in &block.phis {
-            for &a in &phi.args {
-                if flow.block_of(a).is_some_and(|ab| body.contains(&ab))
+        for inst in &p.blocks[b].insts {
+            for &(_, a) in &inst.writes {
+                if flow.joined_of(a).iter().any(|&(jb, _)| !in_body[jb] && !in_foreign[jb])
                     && let Some(l) = level(a)
                 {
                     left.insert(a, l);
@@ -872,18 +1024,23 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
         return Err(why);
     }
     let apart: BTreeSet<usize> = gone.union(&foreign).copied().collect();
-    let Some(super::NodeReads { fields: loads, behind }) = node_reads(p, &flow, &apart, &left, true) else {
+    let Some(super::NodeReads { fields: loads, behind }) = node_reads(p, flow, &apart, &left, true) else {
         #[cfg(test)]
         if std::env::var("SITES_DEBUG").is_ok() {
             eprintln!("  ^ in the walk at {:#x}", p.blocks[head].offset);
         }
         return Err("a walk whose code does something with a node pointer that is not explained");
     };
+    let region_offsets: std::collections::HashSet<usize> = region
+        .iter()
+        .flat_map(|&b| p.blocks[b].insts.iter().map(|i| i.machine.offset))
+        .collect();
     let block_of = |offset: usize| p.blocks.iter().position(|block| block.insts.iter().any(|i| i.machine.offset == offset));
+    let in_region_off = |offset: usize| region_offsets.contains(&offset) && block_of(offset).is_some_and(|b| region.contains(&b));
     let (candidate, committed): (Vec<_>, Vec<_>) =
-        loads.into_iter().partition(|(offset, _)| block_of(*offset).is_some_and(|b| region.contains(&b)));
+        loads.into_iter().partition(|(offset, _)| in_region_off(*offset));
     let (behind_candidate, behind_committed): (Vec<_>, Vec<_>) =
-        behind.into_iter().partition(|(offset, _)| block_of(*offset).is_some_and(|b| region.contains(&b)));
+        behind.into_iter().partition(|(offset, _)| in_region_off(*offset));
     // What the query is traced with.
     // The latch. Its state is the triangle code's own where that writes it
     // and nothing lost writes it after (a walk that ends a lane at its
@@ -907,16 +1064,21 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
     for (i, inst) in p.blocks[latch].insts.iter().enumerate() {
         let Fields::Valu(valu) = &inst.fields else { continue };
         for &(reg, v) in &inst.reads {
-            if !matches!(reg, Reg::V(_)) || reg == state.0 || !flow.operands[&(latch, i)].contains(&v) {
+            if !matches!(reg, Reg::V(_)) || reg == state.0 || !flow.operands_at(latch, i).contains(&v) {
                 continue;
             }
             // (What the latch makes itself is its own.)
-            if matches!(flow.made.get(&v), Some(&Made::Inst(b, _)) if b == latch) {
+            if matches!(flow.made_of(v), Some(Made::Inst(b, _)) if b == latch) {
                 continue;
             }
             let next = inst.name() == "v_cmp_gt_i32" && valu.src.first().and_then(super::constant) == Some(1);
-            let counted = makers(v).iter().all(|&(mb, _)| body.contains(&mb))
-                && makers(v).iter().all(|&(mb, mi)| super::counts(p, &flow, &body, p.blocks[mb].insts[mi].writes[0].1));
+            let ms = if maybe_from_lost.get(v.0 as usize).copied().unwrap_or(false) {
+                makers_cache.entry(v).or_insert_with(|| compute_makers(v)).as_slice()
+            } else {
+                &[]
+            };
+            let counted = ms.iter().all(|&(mb, _)| body.contains(&mb))
+                && ms.iter().all(|&(mb, mi)| super::counts(p, flow, &body, p.blocks[mb].insts[mi].writes[0].1));
             if next {
                 more.insert(reg);
             } else if !counted || region.iter().any(|&b| p.blocks[b].insts.iter().any(|x| x.write(reg).is_some())) {
@@ -942,12 +1104,12 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
             if x == want {
                 return true;
             }
-            let Some(&Made::Inst(b, i)) = flow.made.get(&x) else { break };
+            let Some(Made::Inst(b, i)) = flow.made_of(x) else { break };
             let inst = &p.blocks[b].insts[i];
             if inst.name() != "v_mov_b32" {
                 break;
             }
-            let ops = &flow.operands[&(b, i)];
+            let ops = flow.operands_at(b, i);
             let Some(&(_, from)) = inst.reads.iter().find(|(r, v)| matches!(r, Reg::V(_)) && ops.contains(v)) else { break };
             x = from;
         }
@@ -966,10 +1128,10 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
         }
         // A word the loop moves into the test's register each pass, from a
         // register nothing in the loop writes: that register holds it.
-        let from = match flow.made.get(&read) {
-            Some(&Made::Inst(b, i)) if p.blocks[b].insts[i].name() == "v_mov_b32" => {
+        let from = match flow.made_of(read) {
+            Some(Made::Inst(b, i)) if p.blocks[b].insts[i].name() == "v_mov_b32" => {
                 let inst = &p.blocks[b].insts[i];
-                let ops = &flow.operands[&(b, i)];
+                let ops = flow.operands_at(b, i);
                 inst.reads.iter().find(|(r, v)| ops.contains(v) && matches!(r, Reg::V(_) | Reg::S(0..=103))).copied()
             }
             _ => None,
@@ -1075,22 +1237,59 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
     // EXEC as the walk found it stays there.
     // (Nothing kept inside the loop names it, and no code after reads
     // what the lost code left in it.)
-    let read_kept = |code: u8| {
-        p.blocks.iter().enumerate().any(|(b, block)| {
-            block.insts.iter().enumerate().any(|(i, inst)| {
-                let inside = region.contains(&b) || pieces.contains(&(b, i));
-                let after = !body.contains(&b) && !foreign.contains(&b);
-                (0..dwords).any(|k| {
-                    let reg = Reg::S(code + k);
-                    inside && (inst.read(reg).is_some() || inst.write(reg).is_some())
-                        || after && inst.read(reg).is_some_and(|v| !makers(v).is_empty())
-                })
-            })
-        })
-    };
-    let written_lost = |code: u8| {
-        gone.iter().any(|&b| p.blocks[b].insts.iter().enumerate().any(|(i, inst)| lost(b, i) && inst.write(Reg::S(code)).is_some()))
-    };
+    let mut scalar_used_kept = [false; 128];
+    for &b in &region {
+        for inst in &p.blocks[b].insts {
+            for &(r, _) in inst.reads.iter().chain(&inst.writes) {
+                if let Reg::S(c) = r && (c as usize) < 128 {
+                    scalar_used_kept[c as usize] = true;
+                }
+            }
+        }
+    }
+    for &(b, i) in &pieces {
+        let inst = &p.blocks[b].insts[i];
+        for &(r, _) in inst.reads.iter().chain(&inst.writes) {
+            if let Reg::S(c) = r && (c as usize) < 128 {
+                scalar_used_kept[c as usize] = true;
+            }
+        }
+    }
+    for &v in &lost_reachable {
+        let mut checked = false;
+        let mut has_makers = false;
+        for &(rb, ri) in flow.readers_of(v) {
+            if in_body[rb] || in_foreign[rb] {
+                continue;
+            }
+            if !checked {
+                checked = true;
+                has_makers = !makers_cache.entry(v).or_insert_with(|| compute_makers(v)).is_empty();
+            }
+            if !has_makers {
+                break;
+            }
+            for &(r, rv) in &p.blocks[rb].insts[ri].reads {
+                if rv == v && let Reg::S(c) = r && (c as usize) < 128 {
+                    scalar_used_kept[c as usize] = true;
+                }
+            }
+        }
+    }
+    let mut scalar_written_lost = [false; 128];
+    for &b in &gone {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            if !pieces.contains(&(b, i)) {
+                for &(r, _) in &inst.writes {
+                    if let Reg::S(c) = r && (c as usize) < 128 {
+                        scalar_written_lost[c as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    let read_kept = |code: u8| (0..dwords).any(|k| scalar_used_kept[(code + k) as usize]);
+    let written_lost = |code: u8| scalar_written_lost[code as usize];
     let spare = (0..100u8).step_by(usize::from(dwords)).find(|&c| {
         c != kept && c != walking && written_lost(c) && !read_kept(c) && !fixed.iter().any(|f| f.0 == Reg::S(c)) && !scalar_pointers.contains(&Reg::S(c))
     });
