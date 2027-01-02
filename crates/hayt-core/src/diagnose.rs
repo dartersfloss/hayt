@@ -2043,17 +2043,34 @@ pub fn analyze_session(
         });
     } else if let Some(exc) = &log_summary.guest_crash_exception
         && exc.eq_ignore_ascii_case("0x80000003")
-        && log_summary
-            .guest_crash_site
-            .as_deref()
-            .is_some_and(|site| site.to_ascii_lowercase().ends_with("+0x2473e88"))
+        && let Some((finding_id, finding_title, finding_detail, finding_rule)) =
+            log_summary.guest_crash_site.as_deref().and_then(|site| {
+                let s = site.to_ascii_lowercase();
+                if s.ends_with("+0x2473e88") {
+                    Some((
+                        "render-target-page-pool-overflow",
+                        "Render-target 64 KiB page pool overflow (0x80000003 at +0x2473e88)",
+                        "This frame's render targets exceeded the title's 64 KiB page pool (common at high output or internal resolution with Pro graphics, full-resolution reflections, or HDR). Lower the upscaler quality mode or output resolution.",
+                        "log:rt-page-pool-overflow",
+                    ))
+                } else if s.ends_with("+0x2219650") {
+                    Some((
+                        "render-target-heap-overflow",
+                        "Render-target heap overflow (0x80000003 at +0x2219650)",
+                        "A render target exceeded the title's render-target heap (common when combining Pro graphics, higher ray-tracing tiers, or high output resolution). Lower the upscaler quality mode, output resolution, or Pro graphics.",
+                        "log:rt-heap-overflow",
+                    ))
+                } else {
+                    None
+                }
+            })
     {
         findings.push(DiagnosisFinding {
-            id: "render-target-page-pool-overflow".to_owned(),
+            id: finding_id.to_owned(),
             severity: FindingSeverity::Critical,
-            title: "Render-target 64 KiB page pool overflow (0x80000003 at +0x2473e88)".to_owned(),
-            detail: "This frame's render targets exceeded the title's 64 KiB page pool (common at high output or internal resolution with Pro graphics, full-resolution reflections, or HDR). Lower the upscaler quality mode or output resolution.".to_owned(),
-            rule: "log:rt-page-pool-overflow".to_owned(),
+            title: finding_title.to_owned(),
+            detail: finding_detail.to_owned(),
+            rule: finding_rule.to_owned(),
         });
         let up_mode = resolved.get("HAYT_UPSCALER_MODE").trim().to_ascii_lowercase();
         let output = resolved.get("HAYT_OUTPUT").trim().to_ascii_lowercase();
@@ -4694,6 +4711,39 @@ mod tests {
                 .map(String::as_str),
             Some("balanced")
         );
+        assert!(report.candidates[0].pinpointed);
+    }
+
+    #[test]
+    fn pinpoints_rt_heap_overflow_at_2219650() {
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_UPSCALER_MODE".to_owned(), "quality".to_owned());
+        env.insert("HAYT_PRO_LOOK".to_owned(), "1".to_owned());
+        env.insert("HAYT_OUTPUT".to_owned(), "2560x1440".to_owned());
+        let resolved = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            explicit_env: env,
+            ..Default::default()
+        });
+        let log = "Hayt: unhandled exception 0x80000003 at title.dll+0x2219650\n";
+        let report = analyze_session(
+            log,
+            None,
+            Some(3),
+            &resolved,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(report.confidence, TriageConfidence::Pinpointed);
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.id == "render-target-heap-overflow" && f.rule == "log:rt-heap-overflow"));
+        assert!(!report.findings.iter().any(|f| f.id == "guest-crash-exception"));
+        assert!(!report.findings.iter().any(|f| f.id == "unclassified-failure"));
+        assert_eq!(report.candidates[0].id, "page-pool-lower-upscaler-mode");
         assert!(report.candidates[0].pinpointed);
     }
 

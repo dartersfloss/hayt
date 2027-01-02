@@ -413,6 +413,12 @@ struct LauncherTests {
             gfx.environment["HAYT_TITLE_SET"] == "global_illumination_quality=2,reflection_quality=1,rt_directional_shadows=2,sharpen_intensity=0.5,water_reflection_res_x=1024,water_reflection_res_y=512",
             "unexpected merged HAYT_TITLE_SET: \(gfx.environment["HAYT_TITLE_SET"] ?? "nil")"
         )
+        var giUltra = Settings(exe: exe.path, folder: temp.path)
+        giUltra.values["HAYT_TITLE_FIELD_global_illumination_quality"] = "3"
+        precondition(
+            giUltra.environment["HAYT_TITLE_SET"] == "global_illumination_quality=3",
+            "unexpected Ultra GI HAYT_TITLE_SET: \(giUltra.environment["HAYT_TITLE_SET"] ?? "nil")"
+        )
 
         // 8. Pro graphics live on Graphics; curated Advanced switches all carry explanations and emit cleanly
         precondition(proGraphics.count == 2, "expected 2 pro graphics switches, got \(proGraphics.count)")

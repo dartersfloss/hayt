@@ -1737,14 +1737,21 @@ impl ResolvedConfig {
 
         // 6. Pro graphics preset or raised title quality tiers
         let pro_look = self.get_bool("HAYT_PRO_LOOK");
+        let fields = parse_title_set_map(self.get("HAYT_TITLE_SET"));
+        let gi_ultra = fields
+            .get("global_illumination_quality")
+            .is_some_and(|v| v == "3");
         if pro_look {
-            push_item("quality_tiers", "Pro graphics preset", 700, 1100);
+            if gi_ultra {
+                push_item("quality_tiers", "Pro graphics preset + Ultra GI", 900, 1350);
+            } else {
+                push_item("quality_tiers", "Pro graphics preset", 700, 1100);
+            }
         } else {
-            let fields = parse_title_set_map(self.get("HAYT_TITLE_SET"));
             let high_quality = fields.get("reflection_quality").is_some_and(|v| v == "2")
                 || fields
                     .get("global_illumination_quality")
-                    .is_some_and(|v| v == "2")
+                    .is_some_and(|v| matches!(v.as_str(), "2" | "3"))
                 || fields
                     .get("rt_directional_shadows")
                     .is_some_and(|v| v == "2")
@@ -5379,10 +5386,34 @@ mod tests {
         assert!(m_pro4k24.overflow_mb > 0);
 
         let pro4k64 = resolve(&ResolveInput {
-            host: host64,
+            host: host64.clone(),
             profile_file: Some(test_profile("seriesx-4k-pro-rt", "series-x", "3840x2160", "1", true, true)),
             ..Default::default()
         });
+        // Ultra GI raises the memory estimate both alone and on top of Pro graphics.
+        let mut gi_env = BTreeMap::new();
+        gi_env.insert("HAYT_TITLE_SET".to_owned(), "global_illumination_quality=3".to_owned());
+        let base_no_pro = resolve(&ResolveInput {
+            host: host64.clone(),
+            profile_file: Some(test_profile("sx-1440-rt", "series-x", "2560x1440", "1", true, false)),
+            ..Default::default()
+        });
+        let gi_no_pro = resolve(&ResolveInput {
+            host: host64.clone(),
+            profile_file: Some(test_profile("sx-1440-rt", "series-x", "2560x1440", "1", true, false)),
+            explicit_env: gi_env.clone(),
+            ..Default::default()
+        });
+        assert!(gi_no_pro.memory_estimate().low_mb > base_no_pro.memory_estimate().low_mb);
+        assert!(gi_no_pro.memory_estimate().high_mb > base_no_pro.memory_estimate().high_mb);
+        let pro_gi_ultra = resolve(&ResolveInput {
+            host: host64,
+            profile_file: Some(test_profile("seriesx-4k-pro-rt", "series-x", "3840x2160", "1", true, true)),
+            explicit_env: gi_env,
+            ..Default::default()
+        });
+        assert!(pro_gi_ultra.memory_estimate().low_mb > pro4k64.memory_estimate().low_mb);
+        assert!(pro_gi_ultra.memory_estimate().high_mb > pro4k64.memory_estimate().high_mb);
         let m_pro4k64 = pro4k64.memory_estimate();
         assert_eq!(m_pro4k64.status, FitStatus::Comfortable);
         assert!(m_pro4k64.low_mb <= m_pro4k64.high_mb);
