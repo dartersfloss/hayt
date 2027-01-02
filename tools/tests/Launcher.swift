@@ -1336,12 +1336,43 @@ struct LauncherTests {
         let m4_old_os = ExperimentCatalog.eligible(gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 15, raysEnabled: true)
         precondition(m4_old_os == [.noFence], "macOS <26 must omit Metal 4 rtLane: \(m4_old_os)")
 
+        // Hardware gating for v0.5.1 Help Improve Hayt additions (fgAuto, fgExtrap, fsr4LiteRg)
+        let m5_air_60hz = ExperimentCatalog.eligible(
+            gpuFamily: 10, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false,
+            maxDisplayHz: 60, redstoneActive: true, fsrInstalled: true, fsrReducedGrid: true
+        )
+        precondition(m5_air_60hz == [.noFence, .fgExtrap, .firstLevel], "60 Hz M5 Air must include fgExtrap and omit fgAuto & fsr4LiteRg: \(m5_air_60hz)")
+        let m4_studio_120hz = ExperimentCatalog.eligible(
+            gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 27, raysEnabled: true,
+            maxDisplayHz: 120, redstoneActive: true, fsrInstalled: true, fsrReducedGrid: true
+        )
+        precondition(m4_studio_120hz == [.noFence, .rtLane, .fgAuto, .fgExtrap], "120 Hz M4 Studio with Redstone must include fgAuto + fgExtrap and omit fsr4LiteRg: \(m4_studio_120hz)")
+        let m4_120hz_no_rs = ExperimentCatalog.eligible(
+            gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 27, raysEnabled: true,
+            maxDisplayHz: 120, redstoneActive: false, fsrInstalled: true, fsrReducedGrid: true
+        )
+        precondition(m4_120hz_no_rs == [.noFence, .rtLane], "Redstone inactive must omit fgAuto & fgExtrap: \(m4_120hz_no_rs)")
+        let m1_fsr_rg = ExperimentCatalog.eligible(
+            gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false,
+            maxDisplayHz: 60, redstoneActive: false, fsrInstalled: true, fsrReducedGrid: true
+        )
+        precondition(m1_fsr_rg.contains(.fsr4LiteRg) && !m1_fsr_rg.contains(.fgAuto) && !m1_fsr_rg.contains(.fgExtrap), "M1 with FSR4 RG must include fsr4LiteRg only: \(m1_fsr_rg)")
+        let m1_fsr_no_rg = ExperimentCatalog.eligible(
+            gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false,
+            maxDisplayHz: 60, redstoneActive: false, fsrInstalled: true, fsrReducedGrid: false
+        )
+        precondition(!m1_fsr_no_rg.contains(.fsr4LiteRg), "M1 without reduced-grid FSR4 must omit fsr4LiteRg: \(m1_fsr_no_rg)")
+
         precondition(ExperimentCatalog.shouldShowCard(eligible: m1_16, needsSetup: false, running: false, settingUp: false, hasExe: true, anyActive: false, dismissed: false))
         precondition(!ExperimentCatalog.shouldShowCard(eligible: m1_16, needsSetup: false, running: false, settingUp: false, hasExe: true, anyActive: false, dismissed: true))
         precondition(ExperimentCatalog.shouldShowCard(eligible: m1_16, needsSetup: false, running: false, settingUp: false, hasExe: true, anyActive: true, dismissed: true), "active experiments must stay visible even if invite was dismissed")
+        precondition(ExperimentCatalog.shouldShowCard(eligible: [], needsSetup: false, running: false, settingUp: false, hasExe: true, anyActive: false, dismissed: true, pgoActiveOrBusy: true), "active PGO tuning must keep card visible even when dismissed")
         precondition(!ExperimentCatalog.shouldShowCard(eligible: m1_16, needsSetup: true, running: false, settingUp: false, hasExe: true, anyActive: true, dismissed: false))
         precondition(!ExperimentCatalog.shouldShowCard(eligible: [], needsSetup: false, running: false, settingUp: false, hasExe: true, anyActive: false, dismissed: false))
 
+        let savedFsrDefault = Settings.fsrDefaultOnChip
+        defer { Settings.fsrDefaultOnChip = savedFsrDefault }
+        Settings.fsrDefaultOnChip = false
         var expSet = Settings(exe: exe.path, folder: temp.path)
         precondition(!expSet.anyExperimentActive && expSet.activeExperimentTags.isEmpty)
         for exp in ExperimentID.allCases {
@@ -1350,6 +1381,9 @@ struct LauncherTests {
         }
         precondition(expSet.anyExperimentActive)
         precondition(expSet.environment["HAYT_MTL4_RT_LANE"] == "1")
+        precondition(expSet.environment["HAYT_FG_EXTRAPOLATE"] == "1")
+        precondition(expSet.environment["HAYT_FG_MULTIPLIER"] == nil, "fgExtrap enabled after fgAuto must mutually exclude fgAuto")
+        precondition(expSet.environment["HAYT_FSR4"] == "412" && expSet.environment["HAYT_FSR4_MODE"] == "lite-rg")
         precondition(expSet.environment["HAYT_FIRST_LEVEL"] == "1")
         precondition(expSet.environment["HAYT_METAL_RECT_VERTEX"] == "1")
         precondition(expSet.environment["HAYT_METAL_BOUNDS"] == "nobounds_compute")
@@ -1363,29 +1397,73 @@ struct LauncherTests {
         precondition(expSet.environment["HAYT_METAL_TARGET_EVICT_ANY"] == "1")
         precondition(expSet.environment["HAYT_NOFENCE"] == "1")
         precondition(expSet.environment["HAYT_METAL_MESH_PULL"] == "all")
+
+        // Mutual exclusion & preservation of non-experiment user values
+        expSet.setExperiment(.fgAuto, enabled: true)
+        precondition(expSet.isFgAutoEnabled && !expSet.isFgExtrapEnabled && expSet.environment["HAYT_FG_MULTIPLIER"] == "auto" && expSet.environment["HAYT_FG_EXTRAPOLATE"] == nil)
+        expSet.setExperiment(.fgExtrap, enabled: true)
+        precondition(expSet.isFgExtrapEnabled && !expSet.isFgAutoEnabled && expSet.environment["HAYT_FG_EXTRAPOLATE"] == "1" && expSet.environment["HAYT_FG_MULTIPLIER"] == nil)
+        expSet.values["HAYT_FG_MULTIPLIER"] = "3"
+        expSet.setExperiment(.fgAuto, enabled: false)
+        precondition(expSet.values["HAYT_FG_MULTIPLIER"] == "3", "turning off fgAuto must not clobber explicit 3x multiplier")
+        expSet.values.removeValue(forKey: "HAYT_FG_MULTIPLIER")
+        expSet.values[upscaler.id] = "spatial"
+        expSet.setExperiment(.fsr4LiteRg, enabled: false)
+        precondition(expSet.values[upscaler.id] == "spatial", "turning off fsr4LiteRg must not clobber explicit spatial upscaler")
+        expSet.values.removeValue(forKey: upscaler.id)
+
         expSet.disableAllExperiments()
         precondition(!expSet.anyExperimentActive && expSet.activeExperimentTags.isEmpty)
         let expOffEnv = expSet.environment
-        for k in ["HAYT_MTL4_RT_LANE", "HAYT_FIRST_LEVEL", "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_BOUNDS", "HAYT_METAL_NULL_GUARD", "HAYT_NATIVE_F16", "HAYT_AGX_FAST_VALU", "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "HAYT_MTL4_CLAMP_BARRIER", "HAYT_METAL_NATIVE_LOD_BIAS", "HAYT_DIRECT_TEXTURES", "HAYT_METAL_TARGET_EVICT_ANY", "HAYT_NOFENCE", "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
+        for k in ["HAYT_MTL4_RT_LANE", "HAYT_FG_MULTIPLIER", "HAYT_FG_EXTRAPOLATE", "HAYT_FSR4", "HAYT_FSR4_MODE", "HAYT_FIRST_LEVEL", "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_BOUNDS", "HAYT_METAL_NULL_GUARD", "HAYT_NATIVE_F16", "HAYT_AGX_FAST_VALU", "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "HAYT_MTL4_CLAMP_BARRIER", "HAYT_METAL_NATIVE_LOD_BIAS", "HAYT_DIRECT_TEXTURES", "HAYT_METAL_TARGET_EVICT_ANY", "HAYT_NOFENCE", "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
             precondition(expOffEnv[k] == nil, "experiment key \(k) leaked after disableAllExperiments()")
         }
 
+        // Default M3/M4 FSR 4 chip default must never trip isFsr4LiteRgEnabled when upscaler value is unset.
+        Settings.fsrDefaultOnChip = true
+        let defaultM4Set = Settings(exe: exe.path, folder: temp.path)
+        precondition(!defaultM4Set.isFsr4LiteRgEnabled && !defaultM4Set.anyExperimentActive, "chip default FSR4 must not mark fsr4LiteRg active")
+        Settings.fsrDefaultOnChip = false
+
         // Shader pre-warm tagging & 1-click "Try all recommended" sizing
         precondition(ExperimentID.allCases.filter(\.requiresShaderPrewarm) == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence])
-        precondition(ExperimentID.allCases.filter { !$0.requiresShaderPrewarm } == [.directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane, .directTextures, .targetEvictAny, .firstLevel])
+        precondition(ExperimentID.allCases.filter { !$0.requiresShaderPrewarm } == [.directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane, .fgAuto, .fgExtrap, .fsr4LiteRg, .directTextures, .targetEvictAny, .firstLevel])
         var recM1 = Settings(exe: exe.path, folder: temp.path)
-        recM1.enableRecommendedExperiments(from: m1_16, ramGB: 16)
+        recM1.enableRecommendedExperiments(from: m1_fsr_rg, ramGB: 16)
         precondition(recM1.meshPullStep == .lowRAM, "16 GB M1 recommended must pick 256M ring")
         precondition(recM1.boundsTestStep == .compute && recM1.noFenceStep == .fog, "recommended batch must stay conservative on compute-only bounds and fog nofence")
         precondition(recM1.isRectVertexEnabled && recM1.isNoBoundsComputeEnabled && recM1.isNativeF16ValuEnabled && recM1.isDirectIndirectComputeEnabled && recM1.isClampBarrierEnabled && recM1.isNativeLodBiasEnabled && recM1.isNoFenceEnabled && recM1.isDirectTexturesEnabled && recM1.isTargetEvictAnyEnabled)
-        precondition(!recM1.isFirstLevelEnabled, "recommended batch must leave optional pop-in firstLevel off")
+        precondition(!recM1.isFirstLevelEnabled && !recM1.isFsr4LiteRgEnabled, "recommended batch must leave optional pop-in firstLevel and fsr4LiteRg off")
         var recM2 = Settings(exe: exe.path, folder: temp.path)
         recM2.enableRecommendedExperiments(from: m2_36, ramGB: 36)
         precondition(recM2.meshPullStep == .full, "36 GB M2 recommended must pick Full ring")
         precondition(!recM2.isDirectTexturesEnabled && !recM2.isTargetEvictAnyEnabled)
         var recM4 = Settings(exe: exe.path, folder: temp.path)
-        recM4.enableRecommendedExperiments(from: m4_64_rt, ramGB: 64)
-        precondition(recM4.isNoFenceEnabled && recM4.isRtLaneEnabled && !recM4.isMeshPullEnabled && !recM4.isRectVertexEnabled && !recM4.isNativeF16ValuEnabled)
+        recM4.enableRecommendedExperiments(from: m4_studio_120hz, ramGB: 64)
+        precondition(recM4.isNoFenceEnabled && recM4.isRtLaneEnabled && !recM4.isFgAutoEnabled && !recM4.isFgExtrapEnabled && !recM4.isMeshPullEnabled && !recM4.isRectVertexEnabled && !recM4.isNativeF16ValuEnabled, "recommended batch must exclude fgAuto and fgExtrap")
+
+        // 28b. PGO progress line parser, status JSON parser, and Play-gating invariants
+        let prog = PgoProgressLine.parse("HAYT_PGO_PROGRESS pct=65 step=3/4 label=Building tuned Metal bridge")
+        precondition(prog == PgoProgressLine(pct: 65, step: "3/4", label: "Building tuned Metal bridge"))
+        precondition(abs((prog?.fraction ?? 0) - 0.65) < 0.0001)
+        precondition(PgoProgressLine.parse("regular log line") == nil)
+
+        func pgoJson(_ state: String, available: Bool = true, guest: Bool = false) -> Data {
+            Data("""
+            {"state":"\(state)","available":\(available),"missing_tools":[],"git_head":"abc123","version":"0.5.0","saved_head":"abc123","saved_version":"0.5.0","recorded_profiles":{"guest":\(guest),"bridge":false,"native":true},"recorded_count":\(guest ? 2 : 1),"started_at":100,"completed_at":0}
+            """.utf8)
+        }
+        precondition(Settings.parsePgoStatusOutput(exitCode: 0, stdout: pgoJson("idle"), stderr: Data()) == .idle)
+        precondition(Settings.parsePgoStatusOutput(exitCode: 0, stdout: pgoJson("idle", available: false), stderr: Data()) == .unavailable)
+        let recState = Settings.parsePgoStatusOutput(exitCode: 0, stdout: pgoJson("recording"), stderr: Data())
+        precondition(recState == .recording && !recState.isBuilding && recState.keepsCardVisible, "recording must NOT gate Play")
+        let readyState = Settings.parsePgoStatusOutput(exitCode: 0, stdout: pgoJson("ready_to_finish", guest: true), stderr: Data())
+        precondition(readyState == .readyToFinish(profiles: PgoRecordedProfiles(guest: true, bridge: false, native: true)) && !readyState.isBuilding)
+        precondition(Settings.parsePgoStatusOutput(exitCode: 0, stdout: pgoJson("optimized"), stderr: Data()) == .optimized)
+        precondition(Settings.parsePgoStatusOutput(exitCode: 0, stdout: pgoJson("stale"), stderr: Data()) == .stale)
+        precondition(PgoTuningState.buildingTrain(label: "Building", fraction: 0.4).isBuilding)
+        precondition(PgoTuningState.buildingOptimized(label: "Building", fraction: 0.6).isBuilding)
+        precondition(PgoTuningState.reverting(label: "Rebuilding", fraction: 0.5).isBuilding)
 
         // bypassExperiments: true strips active experiments from Process without mutating Settings.
         let bypassProc = recM4.process(root: repo, bypassExperiments: true)

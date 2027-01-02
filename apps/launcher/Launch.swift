@@ -723,6 +723,9 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
     case nativeLodBias = "native-lod-bias"
     case noFence = "nofence"
     case rtLane = "rt-lane"
+    case fgAuto = "fg-auto"
+    case fgExtrap = "fg-extrap"
+    case fsr4LiteRg = "fsr4-lite-rg"
     case directTextures = "direct-textures"
     case targetEvictAny = "target-evict-any"
     case firstLevel = "first-level"
@@ -740,6 +743,9 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .nativeLodBias: "Native texture sharpness math"
         case .noFence: "Faster fog & lighting"
         case .rtLane: "Parallel ray-tracing updates"
+        case .fgAuto: "Adaptive display-Hz frame gen"
+        case .fgExtrap: "Low-latency frame extrapolation"
+        case .fsr4LiteRg: "FSR 4 Lite (reduced grid)"
         case .directTextures: "Direct texture memory"
         case .targetEvictAny: "Free idle render targets"
         case .firstLevel: "Lower memory spikes"
@@ -752,6 +758,9 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .rectVertex, .directIndirectCompute, .clampBarrier, .nativeLodBias: "Lighter GPU load"
         case .noFence: "Faster lighting"
         case .rtLane: "Smoother RT"
+        case .fgAuto: "Smoother pacing"
+        case .fgExtrap: "Lower input lag"
+        case .fsr4LiteRg: "Sharper upscaling"
         case .directTextures, .targetEvictAny, .firstLevel: "Saves RAM"
         }
     }
@@ -759,7 +768,16 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
     var requiresShaderPrewarm: Bool {
         switch self {
         case .meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence: true
-        case .directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane, .directTextures, .targetEvictAny, .firstLevel: false
+        case .directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane,
+             .fgAuto, .fgExtrap, .fsr4LiteRg,
+             .directTextures, .targetEvictAny, .firstLevel: false
+        }
+    }
+
+    var isRecommendedForBulk: Bool {
+        switch self {
+        case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg: false
+        default: true
         }
     }
 
@@ -774,6 +792,9 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .nativeLodBias: "HAYT_METAL_NATIVE_LOD_BIAS=1"
         case .noFence: "HAYT_NOFENCE=1 or all"
         case .rtLane: "HAYT_MTL4_RT_LANE=1"
+        case .fgAuto: "HAYT_FG_MULTIPLIER=auto"
+        case .fgExtrap: "HAYT_FG_EXTRAPOLATE=1"
+        case .fsr4LiteRg: "HAYT_UPSCALER=temporal + HAYT_FSR4=412 + HAYT_FSR4_MODE=lite-rg"
         case .directTextures: "HAYT_DIRECT_TEXTURES=1"
         case .targetEvictAny: "HAYT_METAL_TARGET_EVICT_ANY=1"
         case .firstLevel: "HAYT_FIRST_LEVEL=1"
@@ -800,6 +821,12 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
             "Lets fog and light-beam shaders (or all compute shaders) read textures faster without extra GPU waits."
         case .rtLane:
             "Updates ray-tracing scene data in the background while frames draw."
+        case .fgAuto:
+            "Matches AMD Redstone frame generation (2×–4×) to your high-refresh display automatically. Mutually exclusive with frame extrapolation."
+        case .fgExtrap:
+            "Generates 2× frames ahead with lower input delay instead of waiting for the next frame. Mutually exclusive with adaptive display-Hz FG."
+        case .fsr4LiteRg:
+            "Tests AMD FSR 4 Lite reduced-grid upscaling on M1/M2 instead of MetalFX temporal so we can measure real-world FPS and stability."
         case .directTextures:
             "Reads textures directly from game memory instead of duplicating them in Metal (default on 16–24 GB M5)."
         case .targetEvictAny:
@@ -818,7 +845,11 @@ enum ExperimentCatalog {
         fallbackApple7Or8: Bool,
         ramGB: Int,
         macosMajor: Int,
-        raysEnabled: Bool
+        raysEnabled: Bool,
+        maxDisplayHz: Int = 60,
+        redstoneActive: Bool = false,
+        fsrInstalled: Bool = false,
+        fsrReducedGrid: Bool = false
     ) -> [ExperimentID] {
         let isApple7Or8: Bool
         let isApple9Plus: Bool
@@ -849,6 +880,15 @@ enum ExperimentCatalog {
         if isApple9Plus && macosMajor >= 26 && raysEnabled {
             list.append(.rtLane)
         }
+        if macosMajor >= 26 && redstoneActive && maxDisplayHz >= 100 {
+            list.append(.fgAuto)
+        }
+        if isApple9Plus && macosMajor >= 26 && redstoneActive {
+            list.append(.fgExtrap)
+        }
+        if isApple7Or8 && fsrInstalled && fsrReducedGrid {
+            list.append(.fsr4LiteRg)
+        }
         if isApple7To9 && ramGB > 0 && ramGB <= 24 {
             list.append(.directTextures)
             list.append(.targetEvictAny)
@@ -866,10 +906,136 @@ enum ExperimentCatalog {
         settingUp: Bool,
         hasExe: Bool,
         anyActive: Bool,
-        dismissed: Bool
+        dismissed: Bool,
+        pgoActiveOrBusy: Bool = false
     ) -> Bool {
-        guard !eligible.isEmpty, !needsSetup, !running, !settingUp, hasExe else { return false }
-        return anyActive || !dismissed
+        guard (!eligible.isEmpty || pgoActiveOrBusy), !needsSetup, !running, !settingUp, hasExe else { return false }
+        return anyActive || pgoActiveOrBusy || !dismissed
+    }
+}
+
+/// Recorded profile coverage reported by `tools/macos/pgo-build.sh status --json`.
+struct PgoRecordedProfiles: Codable, Equatable {
+    var guest: Bool
+    var bridge: Bool
+    var native: Bool
+}
+
+/// Structured JSON payload returned by `tools/macos/pgo-build.sh status --json`.
+struct PgoStatusReport: Codable, Equatable {
+    var state: String
+    var available: Bool
+    var missing_tools: [String]
+    var git_head: String
+    var version: String
+    var saved_head: String
+    var saved_version: String
+    var recorded_profiles: PgoRecordedProfiles
+    var recorded_count: Int
+    var started_at: Int
+    var completed_at: Int
+}
+
+/// Parsed line from `HAYT_PGO_PROGRESS pct=<0..100> step=<k>/<n> label=<text>`.
+struct PgoProgressLine: Equatable {
+    var pct: Int
+    var step: String
+    var label: String
+
+    var fraction: Double {
+        Double(min(100, max(0, pct))) / 100.0
+    }
+
+    static func parse(_ rawLine: String) -> PgoProgressLine? {
+        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard line.hasPrefix("HAYT_PGO_PROGRESS ") else { return nil }
+        let rest = String(line.dropFirst("HAYT_PGO_PROGRESS ".count))
+        guard let labelRange = rest.range(of: " label=") else { return nil }
+        let head = rest[..<labelRange.lowerBound]
+        let label = String(rest[labelRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+        var pct: Int?
+        var step = ""
+        for token in head.split(separator: " ") {
+            if token.hasPrefix("pct="), let v = Int(token.dropFirst(4)) {
+                pct = min(100, max(0, v))
+            } else if token.hasPrefix("step=") {
+                step = String(token.dropFirst(5))
+            }
+        }
+        guard let pct else { return nil }
+        return PgoProgressLine(pct: pct, step: step, label: label)
+    }
+}
+
+/// Launcher UI state machine for local Engine Speed Tuning (PGO + ThinLTO).
+enum PgoTuningState: Equatable {
+    case unavailable
+    case idle
+    case stale
+    case buildingTrain(label: String, fraction: Double)
+    case recording
+    case readyToFinish(profiles: PgoRecordedProfiles)
+    case buildingOptimized(label: String, fraction: Double)
+    case optimized
+    case reverting(label: String, fraction: Double)
+    case failed(message: String, canRevert: Bool)
+
+    /// True ONLY while actively compiling/rebuilding binaries (gates Play to prevent file races).
+    /// Explicitly false during `.recording` and `.readyToFinish` so Play stays unlocked between Step 1 & Step 2.
+    var isBuilding: Bool {
+        switch self {
+        case .buildingTrain, .buildingOptimized, .reverting: true
+        default: false
+        }
+    }
+
+    var keepsCardVisible: Bool {
+        switch self {
+        case .buildingTrain, .recording, .readyToFinish, .buildingOptimized, .reverting, .failed: true
+        default: false
+        }
+    }
+
+    var progressFraction: Double? {
+        switch self {
+        case .buildingTrain(_, let f), .buildingOptimized(_, let f), .reverting(_, let f):
+            min(1.0, max(0.0, f))
+        default:
+            nil
+        }
+    }
+
+    var progressLabel: String? {
+        switch self {
+        case .buildingTrain(let l, _), .buildingOptimized(let l, _), .reverting(let l, _):
+            l
+        default:
+            nil
+        }
+    }
+
+    var stickyBarTitle: String? {
+        switch self {
+        case .buildingTrain(_, let f):
+            "Tuning engine · Step 1/2 (\(Int((f * 100).rounded()))%)"
+        case .buildingOptimized(_, let f):
+            "Finishing engine tuning · Step 2/2 (\(Int((f * 100).rounded()))%)"
+        case .reverting(_, let f):
+            "Restoring standard build (\(Int((f * 100).rounded()))%)"
+        default:
+            nil
+        }
+    }
+
+    var stickyBarSubtitle: String? {
+        switch self {
+        case .buildingTrain(let l, _), .buildingOptimized(let l, _):
+            "\(l) · Play unlocks automatically when done"
+        case .reverting(let l, _):
+            "\(l) · Play unlocks automatically when done"
+        default:
+            nil
+        }
     }
 }
 
@@ -1554,6 +1720,74 @@ struct Settings: Codable {
         extra.removeValue(forKey: "HAYT_FIRST_LEVEL")
     }
 
+    var isFgAutoEnabled: Bool {
+        let raw = (values["HAYT_FG_MULTIPLIER"] ?? extra["HAYT_FG_MULTIPLIER"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return raw == "auto"
+    }
+
+    mutating func setFgAutoTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_FG_MULTIPLIER"] = "auto"
+            extra.removeValue(forKey: "HAYT_FG_MULTIPLIER")
+            // Mutually exclusive with low-latency frame extrapolation (which forces 2× GPU).
+            setFgExtrapTestEnabled(false)
+        } else {
+            if values["HAYT_FG_MULTIPLIER"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto" {
+                values.removeValue(forKey: "HAYT_FG_MULTIPLIER")
+            }
+            if extra["HAYT_FG_MULTIPLIER"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto" {
+                extra.removeValue(forKey: "HAYT_FG_MULTIPLIER")
+            }
+        }
+    }
+
+    var isFgExtrapEnabled: Bool {
+        let raw = (values["HAYT_FG_EXTRAPOLATE"] ?? extra["HAYT_FG_EXTRAPOLATE"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return ["1", "on", "true", "yes"].contains(raw)
+    }
+
+    mutating func setFgExtrapTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_FG_EXTRAPOLATE"] = "1"
+            extra.removeValue(forKey: "HAYT_FG_EXTRAPOLATE")
+            // Mutually exclusive with adaptive display-Hz FG multiplier.
+            setFgAutoTestEnabled(false)
+        } else {
+            values.removeValue(forKey: "HAYT_FG_EXTRAPOLATE")
+            extra.removeValue(forKey: "HAYT_FG_EXTRAPOLATE")
+        }
+    }
+
+    var isFsr4LiteRgEnabled: Bool {
+        if values[upscaler.id] == "fsr4-lite-rg" {
+            return true
+        }
+        let fsrRaw = (extra["HAYT_FSR4"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let modeRaw = (extra["HAYT_FSR4_MODE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return (fsrRaw == "1" || fsrRaw == "412") && modeRaw == "lite-rg"
+    }
+
+    mutating func setFsr4LiteRgTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values[upscaler.id] = "fsr4-lite-rg"
+            extra.removeValue(forKey: "HAYT_FSR4")
+            extra.removeValue(forKey: "HAYT_FSR4_MODE")
+        } else {
+            if values[upscaler.id] == "fsr4-lite-rg" {
+                values.removeValue(forKey: upscaler.id)
+            }
+            let modeRaw = (extra["HAYT_FSR4_MODE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if modeRaw == "lite-rg" {
+                extra.removeValue(forKey: "HAYT_FSR4_MODE")
+                extra.removeValue(forKey: "HAYT_FSR4")
+            }
+        }
+    }
+
     func effectiveRaysEnabled(effective: EffectiveConfig?) -> Bool {
         let raw = (values["RAYS"] ?? effective?.env["HAYT_RAYS"] ?? "0")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1572,6 +1806,9 @@ struct Settings: Codable {
         case .nativeLodBias: isNativeLodBiasEnabled
         case .noFence: isNoFenceEnabled
         case .rtLane: isRtLaneEnabled
+        case .fgAuto: isFgAutoEnabled
+        case .fgExtrap: isFgExtrapEnabled
+        case .fsr4LiteRg: isFsr4LiteRgEnabled
         case .directTextures: isDirectTexturesEnabled
         case .targetEvictAny: isTargetEvictAnyEnabled
         case .firstLevel: isFirstLevelEnabled
@@ -1606,6 +1843,9 @@ struct Settings: Codable {
         if isNativeLodBiasEnabled { tags.append("native-lod-bias") }
         if let nfStep = noFenceStep { tags.append(nfStep.tag) }
         if isRtLaneEnabled { tags.append("rt-lane") }
+        if isFgAutoEnabled { tags.append("fg-auto") }
+        if isFgExtrapEnabled { tags.append("fg-extrap") }
+        if isFsr4LiteRgEnabled { tags.append("fsr4-lite-rg") }
         if isDirectTexturesEnabled { tags.append("direct-textures") }
         if isTargetEvictAnyEnabled { tags.append("target-evict-any") }
         if isFirstLevelEnabled { tags.append("first-level") }
@@ -1623,6 +1863,9 @@ struct Settings: Codable {
         case .nativeLodBias: setNativeLodBiasTestEnabled(enabled)
         case .noFence: setNoFenceTestEnabled(enabled)
         case .rtLane: setRtLaneTestEnabled(enabled)
+        case .fgAuto: setFgAutoTestEnabled(enabled)
+        case .fgExtrap: setFgExtrapTestEnabled(enabled)
+        case .fsr4LiteRg: setFsr4LiteRgTestEnabled(enabled)
         case .directTextures: setDirectTexturesTestEnabled(enabled)
         case .targetEvictAny: setTargetEvictAnyTestEnabled(enabled)
         case .firstLevel: setFirstLevelTestEnabled(enabled)
@@ -1638,7 +1881,7 @@ struct Settings: Codable {
                  .clampBarrier, .nativeLodBias, .noFence, .rtLane,
                  .directTextures, .targetEvictAny:
                 setExperiment(exp, enabled: true)
-            case .firstLevel:
+            case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg:
                 break
             }
         }
@@ -2958,6 +3201,74 @@ sys.exit(1)
             return (false, nil, errMsg.isEmpty ? "Cleanup failed (exit \(exitCode))." : errMsg)
         }
         return (true, nil, "Cleanup finished.")
+    }
+
+    static func pgoScript(root: URL) -> URL {
+        root.appendingPathComponent("tools/macos/pgo-build.sh")
+    }
+
+    static func pgoProcess(root: URL, action: String) -> Process {
+        let p = Process()
+        p.currentDirectoryURL = root
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = [pgoScript(root: root).path, action]
+        var env = baseEnvironment
+        env["HAYT_PGO_ROOT"] = root.path
+        p.environment = env
+        return p
+    }
+
+    static func probePgoStatus(root: URL) -> PgoTuningState {
+        let script = pgoScript(root: root)
+        let cargo = root.appendingPathComponent("Cargo.toml")
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: script.path), fm.fileExists(atPath: cargo.path) else {
+            return .unavailable
+        }
+        let p = Process()
+        let out = Pipe()
+        let err = Pipe()
+        p.currentDirectoryURL = root
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = [script.path, "status", "--json"]
+        var env = baseEnvironment
+        env["HAYT_PGO_ROOT"] = root.path
+        p.environment = env
+        p.standardOutput = out
+        p.standardError = err
+        do { try p.run() } catch { return .unavailable }
+        let outData = out.fileHandleForReading.readDataToEndOfFile()
+        let errData = err.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return parsePgoStatusOutput(exitCode: p.terminationStatus, stdout: outData, stderr: errData)
+    }
+
+    static func parsePgoStatusOutput(exitCode: Int32, stdout: Data, stderr: Data) -> PgoTuningState {
+        guard exitCode == 0,
+              let report = try? JSONDecoder().decode(PgoStatusReport.self, from: stdout) else {
+            let errMsg = String(decoding: stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if exitCode != 0 && !errMsg.isEmpty {
+                return .failed(message: errMsg, canRevert: false)
+            }
+            return .unavailable
+        }
+        guard report.available else { return .unavailable }
+        switch report.state {
+        case "idle":
+            return .idle
+        case "stale":
+            return .stale
+        case "recording":
+            return .recording
+        case "ready_to_finish":
+            return .readyToFinish(profiles: report.recorded_profiles)
+        case "optimized":
+            return .optimized
+        case "building_train", "building_optimized":
+            return .failed(message: "Previous tuning build was interrupted. Try again or restore the standard build.", canRevert: true)
+        default:
+            return .idle
+        }
     }
 
     static func runStorageCleanup(root: URL, includeWineRuntime: Bool) -> (ok: Bool, report: StorageCleanupReport?, message: String) {

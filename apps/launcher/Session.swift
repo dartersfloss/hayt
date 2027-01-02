@@ -366,6 +366,7 @@ final class Session: ObservableObject {
     @Published var prewarmHasEarlyPipelines = false
     @Published var prewarmModeLabel = "Shaders & Metal IR"
     @Published var launchAfterPrewarm = false
+    @Published var pgoState: PgoTuningState = .unavailable
     @Published var dmg: URL?
     @Published var arm64Dmg: URL?
     @Published var arm64Loader: URL?
@@ -387,6 +388,11 @@ final class Session: ObservableObject {
     private var activePrewarmFingerprint: String?
     private var prewarmLogTail = ""
     private var prewarmLineBuffer = ""
+    private var pgoTask: Process?
+    private var pgoCancelTimer: Timer?
+    private var pgoGeneration = 0
+    private var pgoLineBuffer = ""
+    private var pgoLogTail = ""
 
     private var metalWatchSubmittedDefaultsKey: String {
         profile.isolated ? "\(profile.key).metalWatchSubmittedKey" : "metalWatchSubmittedKey"
@@ -436,9 +442,15 @@ final class Session: ObservableObject {
             fallbackApple7Or8: Settings.isApple7Or8,
             ramGB: ramGB,
             macosMajor: macosMajor,
-            raysEnabled: settings.effectiveRaysEnabled(effective: effectiveConfig)
+            raysEnabled: settings.effectiveRaysEnabled(effective: effectiveConfig),
+            maxDisplayHz: Displays.maxDisplayHz,
+            redstoneActive: settings.isRedstoneActive(redstoneInstalled: redstoneInstalled),
+            fsrInstalled: fsrInstalled,
+            fsrReducedGrid: fsrReducedGrid
         )
     }
+
+    var isPgoBuilding: Bool { pgoState.isBuilding }
 
     var showsExperimentCard: Bool {
         ExperimentCatalog.shouldShowCard(
@@ -448,7 +460,8 @@ final class Session: ObservableObject {
             settingUp: settingUp,
             hasExe: !settings.exe.isEmpty,
             anyActive: settings.anyExperimentActive,
-            dismissed: experimentCardDismissed
+            dismissed: experimentCardDismissed,
+            pgoActiveOrBusy: pgoState.keepsCardVisible
         )
     }
 
@@ -996,6 +1009,7 @@ final class Session: ObservableObject {
         refreshEffectiveConfig(immediate: true)
         refreshWorkarounds()
         refreshPastSessions()
+        refreshPgoStatus()
         installSigtermHandler()
     }
 
@@ -1206,6 +1220,9 @@ final class Session: ObservableObject {
         sigtermSource = nil
         flushSettingsSave()
         cancelBackgroundPrewarm()
+        if isPgoBuilding {
+            cancelPgoTask()
+        }
         memoryRefreshTimer?.invalidate()
         memoryRefreshTimer = nil
         if temporary, !running, let log { try? fm.removeItem(at: log) }
@@ -1508,8 +1525,143 @@ final class Session: ObservableObject {
         }
     }
 
+    func refreshPgoStatus() {
+        guard !isPgoBuilding else { return }
+        let targetRoot = root
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let next = Settings.probePgoStatus(root: targetRoot)
+            DispatchQueue.main.async {
+                guard let self, !self.isPgoBuilding else { return }
+                self.pgoState = next
+            }
+        }
+    }
+
+    func startPgoTrain() {
+        runPgoAction("train", initialState: .buildingTrain(label: "Checking developer tools", fraction: 0.03))
+    }
+
+    func startPgoFinish() {
+        runPgoAction("finish", initialState: .buildingOptimized(label: "Combining recorded session data", fraction: 0.05))
+    }
+
+    func startPgoRevert() {
+        runPgoAction("revert", initialState: .reverting(label: "Rebuilding standard runtime", fraction: 0.05))
+    }
+
+    func cancelPgoTask() {
+        pgoCancelTimer?.invalidate()
+        pgoCancelTimer = nil
+        pgoGeneration += 1
+        if let p = pgoTask {
+            pgoTask = nil
+            if p.isRunning {
+                let rootPid = p.processIdentifier
+                DispatchQueue.global(qos: .userInitiated).async {
+                    Self.terminateProcessTree(rootPid: rootPid)
+                    if p.isRunning {
+                        p.terminate()
+                    }
+                    Thread.sleep(forTimeInterval: 0.4)
+                    if p.isRunning {
+                        _ = Darwin.kill(rootPid, SIGKILL)
+                    }
+                }
+            }
+        }
+        pgoState = .idle
+        refreshPgoStatus()
+    }
+
+    private func runPgoAction(_ action: String, initialState: PgoTuningState) {
+        guard !running && !settingUp && !isPgoBuilding else { return }
+        cancelBackgroundPrewarm()
+        pgoGeneration += 1
+        let gen = pgoGeneration
+        pgoLineBuffer = ""
+        pgoLogTail = ""
+        pgoState = initialState
+        let p = Settings.pgoProcess(root: root, action: action)
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        p.standardInput = FileHandle.nullDevice
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty else { return }
+            let chunk = String(decoding: data, as: UTF8.self)
+            DispatchQueue.main.async {
+                guard let self, self.pgoGeneration == gen else { return }
+                self.consumePgoChunk(chunk, action: action)
+            }
+        }
+        p.terminationHandler = { [weak self] proc in
+            pipe.fileHandleForReading.readabilityHandler = nil
+            DispatchQueue.main.async {
+                guard let self, self.pgoGeneration == gen else { return }
+                self.pgoTask = nil
+                self.pgoCancelTimer?.invalidate()
+                self.pgoCancelTimer = nil
+                if !self.pgoLineBuffer.isEmpty {
+                    self.consumePgoLine(self.pgoLineBuffer, action: action)
+                    self.pgoLineBuffer = ""
+                }
+                if proc.terminationStatus == 0 {
+                    self.pgoState = .idle
+                    self.refreshInstallState(invalidateCache: true)
+                    self.refreshPgoStatus()
+                } else {
+                    let msg = self.lastMeaningfulPgoLine() ?? "Engine tuning failed (exit \(proc.terminationStatus))."
+                    self.pgoState = .failed(message: msg, canRevert: action != "revert")
+                }
+            }
+        }
+        do {
+            try p.run()
+            pgoTask = p
+        } catch {
+            pgoState = .failed(message: error.localizedDescription, canRevert: false)
+        }
+    }
+
+    private func consumePgoChunk(_ chunk: String, action: String) {
+        pgoLogTail.append(chunk)
+        if pgoLogTail.count > 4000 {
+            pgoLogTail = String(pgoLogTail.suffix(4000))
+        }
+        pgoLineBuffer.append(chunk)
+        while let range = pgoLineBuffer.rangeOfCharacter(from: .newlines) {
+            let line = String(pgoLineBuffer[..<range.lowerBound])
+            pgoLineBuffer.removeSubrange(..<range.upperBound)
+            consumePgoLine(line, action: action)
+        }
+    }
+
+    private func consumePgoLine(_ line: String, action: String) {
+        guard let prog = PgoProgressLine.parse(line) else { return }
+        switch action {
+        case "train":
+            pgoState = .buildingTrain(label: prog.label, fraction: prog.fraction)
+        case "finish":
+            pgoState = .buildingOptimized(label: prog.label, fraction: prog.fraction)
+        case "revert":
+            pgoState = .reverting(label: prog.label, fraction: prog.fraction)
+        default:
+            break
+        }
+    }
+
+    private func lastMeaningfulPgoLine() -> String? {
+        for raw in pgoLogTail.split(whereSeparator: \.isNewline).reversed() {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("HAYT_PGO_PROGRESS ") { continue }
+            return line
+        }
+        return nil
+    }
+
     func start(prepareRecent: Bool = false, prewarmMode: String? = nil, benchmarkMode: Bool = false) {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
         if needsSetup { error = "Missing components. See System for setup instructions."; return }
         if mastUpgradeBlocksPlay {
@@ -1536,7 +1688,7 @@ final class Session: ObservableObject {
     }
 
     func startBaselineComparison() {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
         if needsSetup { error = "Missing components. See System for setup instructions."; return }
         if mastUpgradeBlocksPlay {
@@ -1560,7 +1712,7 @@ final class Session: ObservableObject {
     }
 
     func startTroubleshoot(options: TroubleshootLaunchOptions, candidate: TroubleshootCandidateDTO? = nil) {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
         if needsSetup { error = "Missing components. See System for setup instructions."; return }
         let switchingAwayFromMast = options.runtimeOverride != nil && options.runtimeOverride != "mast"
@@ -1593,20 +1745,20 @@ final class Session: ObservableObject {
     }
 
     func setup() {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         let kind: SetupKind = activeTranslator == "mast" ? .mast : .arm64
         run(Settings.setupProcess(root: root, dmg: dmg), setup: true, setupKind: kind)
     }
 
     /// Automatic Mast Framework + bridge + runtime installer (Play / System page).
     func installMast() {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         run(Settings.mastSetupProcess(root: root), setup: true, setupKind: .mast)
     }
 
     /// Fast stock Mast.app upgrade (`--upgrade-mast-only`) for existing users on Mast < 1.0.40.
     func upgradeMast() {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         run(Settings.mastUpgradeProcess(root: root), setup: true, setupKind: .mast)
     }
 
@@ -1655,25 +1807,29 @@ final class Session: ObservableObject {
 
     /// The optional FSR 4 upscaler, from the System page. Its log is kept in bench-logs like setup's.
     func installFSR() {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         run(Settings.fsrProcess(root: root), setup: true, setupKind: .fsr)
     }
 
     /// The optional AMD Redstone ML frame generation installer, from the System page.
     func installRedstone() {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         run(Settings.redstoneProcess(root: root), setup: true, setupKind: .redstone)
     }
 
     /// The optional Native ARM64 Wine runtime, from the System page. Its log is kept in bench-logs like setup's.
     func installARM64() {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         run(Settings.arm64SetupProcess(root: root, dmg: arm64Dmg ?? dmg, signedLoader: arm64Loader, profile: arm64Profile), setup: true, setupKind: .arm64)
     }
 
     private func run(_ p: Process, setup: Bool, setupKind: SetupKind? = nil, benchmarkMode: Bool = false, isGameplaySession: Bool = false) {
         cancelBackgroundPrewarm()
         cleanUp()
+        if isGameplaySession && pgoState == .recording {
+            try? fm.createDirectory(atPath: "/tmp/hayt-pgo/bridge", withIntermediateDirectories: true)
+            try? fm.createDirectory(atPath: "/tmp/hayt-pgo/native", withIntermediateDirectories: true)
+        }
         do {
             temporary = !setup && !settings.keepLog
             let dir = temporary ? fm.temporaryDirectory : logs
@@ -1805,6 +1961,7 @@ final class Session: ObservableObject {
                     self.setupKind = nil
                     self.setupProgress = nil
                     self.refreshWorkarounds()
+                    self.refreshPgoStatus()
                     self.refreshInstallState(invalidateCache: true) { [weak self] in
                         guard let self else { return }
                         if setup && proc.terminationStatus == 0 {

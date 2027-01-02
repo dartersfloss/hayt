@@ -1636,6 +1636,39 @@ pub fn analyze_session(
             names.push("Lower memory spikes");
             rollbacks.insert("HAYT_FIRST_LEVEL".to_owned(), "0".to_owned());
         }
+        if is_opt_in("HAYT_FG_MULTIPLIER")
+            && resolved
+                .get("HAYT_FG_MULTIPLIER")
+                .trim()
+                .eq_ignore_ascii_case("auto")
+        {
+            names.push("Adaptive display-Hz frame gen");
+            rollbacks.insert("HAYT_FG_MULTIPLIER".to_owned(), "2".to_owned());
+        }
+        if is_opt_in("HAYT_FG_EXTRAPOLATE")
+            && matches!(
+                resolved
+                    .get("HAYT_FG_EXTRAPOLATE")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        {
+            names.push("Low-latency frame extrapolation");
+            rollbacks.insert("HAYT_FG_EXTRAPOLATE".to_owned(), "0".to_owned());
+        }
+        if resolved.host.gpu_family <= 8
+            && is_opt_in("HAYT_FSR4")
+            && matches!(resolved.get("HAYT_FSR4").trim(), "1" | "412")
+            && resolved
+                .get("HAYT_FSR4_MODE")
+                .trim()
+                .eq_ignore_ascii_case("lite-rg")
+        {
+            names.push("FSR 4 Lite (reduced grid)");
+            rollbacks.insert("HAYT_FSR4".to_owned(), "0".to_owned());
+        }
         (names, rollbacks, rebuilds)
     };
     let mesh_pull_active = active_exp_rollbacks.contains_key("HAYT_METAL_MESH_PULL");
@@ -5050,5 +5083,82 @@ mod tests {
         });
         let a10_def_rep = analyze_session(fault_log, None, Some(0), &a10_def, &sample_health(), &WorkaroundsFile::default(), None, None);
         assert!(!a10_def_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+    }
+
+    #[test]
+    fn fg_auto_fg_extrap_and_apple7_fsr4_lite_rg_roll_back_without_shader_rebuild() {
+        let fault_log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple9/64g/macos27/arm64-mast\n\
+            metal frame summary frame=100 fps=22.0 gpu_ms=40.0 gpu_errors=1 worst_ms=60 hitches=0 skipped=0\n";
+
+        // 1. Adaptive display-Hz FG + Extrapolation opt-ins roll back cleanly without shader rebuild.
+        let mut fg_env = BTreeMap::new();
+        fg_env.insert("HAYT_FG_MULTIPLIER".to_owned(), "auto".to_owned());
+        fg_env.insert("HAYT_FG_EXTRAPOLATE".to_owned(), "1".to_owned());
+        let fg_res = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            explicit_env: fg_env,
+            ..Default::default()
+        });
+        let fg_rep = analyze_session(
+            fault_log,
+            None,
+            Some(0),
+            &fg_res,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(fg_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        let top = &fg_rep.candidates[0];
+        assert_eq!(top.id, "disable-active-experiments");
+        assert!(!top.rebuilds_shaders);
+        assert_eq!(top.env_overrides.get("HAYT_FG_MULTIPLIER").map(String::as_str), Some("2"));
+        assert_eq!(top.env_overrides.get("HAYT_FG_EXTRAPOLATE").map(String::as_str), Some("0"));
+
+        // 2. Apple 7 opt-in FSR 4 Lite reduced-grid rolls back HAYT_FSR4=0 without shader rebuild.
+        let mut a7_fsr = BTreeMap::new();
+        a7_fsr.insert("HAYT_FSR4".to_owned(), "412".to_owned());
+        a7_fsr.insert("HAYT_FSR4_MODE".to_owned(), "lite-rg".to_owned());
+        let mut a7_host = sample_host(7, 16, WineRuntime::Arm64Mast);
+        a7_host.fsr4_installed = true;
+        let a7_res = resolve(&ResolveInput {
+            host: a7_host,
+            explicit_env: a7_fsr,
+            ..Default::default()
+        });
+        let a7_rep = analyze_session(
+            fault_log,
+            None,
+            Some(0),
+            &a7_res,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(a7_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        assert!(!a7_rep.candidates[0].rebuilds_shaders);
+        assert_eq!(a7_rep.candidates[0].env_overrides.get("HAYT_FSR4").map(String::as_str), Some("0"));
+
+        // 3. Apple 9 default FSR 4 Lite reduced-grid must NOT trigger Apple 7-8 opt-in rollback.
+        let mut a9_host = sample_host(9, 64, WineRuntime::Arm64Mast);
+        a9_host.fsr4_installed = true;
+        let a9_res = resolve(&ResolveInput {
+            host: a9_host,
+            ..Default::default()
+        });
+        let a9_rep = analyze_session(
+            fault_log,
+            None,
+            Some(0),
+            &a9_res,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(!a9_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
     }
 }

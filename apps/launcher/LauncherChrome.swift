@@ -1777,12 +1777,14 @@ struct StickyLaunchBar: View {
         let fsrBlocked = !s.running && !s.needsSetup && !mastBlocked && s.fsrUpdateBlocksPlay
         let updateBlocked = mastBlocked || fsrBlocked
         let memBlocked = !s.running && !s.needsSetup && !updateBlocked && !s.settings.exe.isEmpty && s.isMemoryHardBlocked
+        let pgoBlocked = !s.running && !s.settingUp && !s.needsSetup && s.isPgoBuilding
         let setupBlocked = s.needsSetup && !s.settingUp && isOnPlayPage && !s.setupPrerequisitesReady
-        let gated = !s.running && !s.needsSetup && !updateBlocked && !s.settings.exe.isEmpty && !memBlocked && s.prewarmState.showsStatusCard
+        let gated = !s.running && !s.needsSetup && !updateBlocked && !s.settings.exe.isEmpty && !memBlocked && !pgoBlocked && s.prewarmState.showsStatusCard
         let cancelQueued = gated && s.launchAfterPrewarm
-        let showSplitMenu = !s.needsSetup && !s.settingUp
-        let muted = memBlocked || (gated && !cancelQueued) || setupBlocked
+        let showSplitMenu = !s.needsSetup && !s.settingUp && !pgoBlocked
+        let muted = memBlocked || pgoBlocked || (gated && !cancelQueued) || setupBlocked
         let statusColor: Color = s.running ? spice
+            : pgoBlocked ? spiceGlow
             : (s.needsSetup || updateBlocked) ? .orange
             : s.settings.exe.isEmpty ? .secondary
             : memBlocked ? coralAlert
@@ -1791,6 +1793,7 @@ struct StickyLaunchBar: View {
         let statusLabel: String = {
             if s.settingUp { return "Setting up Hayt…" }
             if s.running { return s.status }
+            if pgoBlocked { return s.pgoState.stickyBarTitle ?? "Tuning engine…" }
             if s.needsSetup { return "Setup needed" }
             if mastBlocked { return "Mast \(Settings.recommendedMastVersion) update required" }
             if fsrBlocked { return "FSR 4 v5.3 update required" }
@@ -1828,6 +1831,9 @@ struct StickyLaunchBar: View {
             if s.running && s.launchPhase.isPreparing {
                 return s.launchPhase.detail
             }
+            if pgoBlocked {
+                return s.pgoState.stickyBarSubtitle ?? "Play unlocks automatically when rebuild finishes"
+            }
             if s.needsSetup {
                 return "Complete one-time setup to configure and launch"
             }
@@ -1852,9 +1858,14 @@ struct StickyLaunchBar: View {
             }
             return s.settings.recipeSummary(effective: s.effectiveConfig, fsrInstalled: s.fsrInstalled, redstoneInstalled: s.redstoneInstalled)
         }()
+        let isPgoReverting: Bool = {
+            if case .reverting = s.pgoState { return true }
+            return false
+        }()
         let buttonTitle: String = s.settingUp
             ? "View log"
             : s.running ? "View logs"
+            : pgoBlocked ? (isPgoReverting ? "Restoring…" : "Tuning…")
             : s.needsSetup ? s.setupActionTitle
             : mastBlocked ? "Upgrade Mast"
             : fsrBlocked ? "Update FSR 4"
@@ -1865,6 +1876,7 @@ struct StickyLaunchBar: View {
         let buttonIcon: String = s.settingUp
             ? "text.alignleft"
             : s.running ? "waveform"
+            : pgoBlocked ? "wrench.and.screwdriver.fill"
             : (s.needsSetup || updateBlocked) ? "arrow.down.circle.fill"
             : s.settings.exe.isEmpty ? "folder.fill"
             : memBlocked ? "exclamationmark.octagon.fill"
@@ -1915,7 +1927,13 @@ struct StickyLaunchBar: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                if s.running && !s.settingUp && s.launchPhase.isPreparing {
+                if pgoBlocked, let frac = s.pgoState.progressFraction {
+                    ProgressView(value: frac)
+                        .progressViewStyle(.linear)
+                        .tint(spice)
+                        .frame(maxWidth: 260)
+                        .padding(.top, 2)
+                } else if s.running && !s.settingUp && s.launchPhase.isPreparing {
                     if let frac = s.launchPhase.progressFraction {
                         ProgressView(value: frac)
                             .progressViewStyle(.linear)
@@ -1932,7 +1950,12 @@ struct StickyLaunchBar: View {
                 }
             }
             Spacer()
-            if !s.running && !s.settingUp && !s.needsSetup && !s.settings.exe.isEmpty && !updateBlocked && !memBlocked {
+            if pgoBlocked {
+                Button("Cancel") {
+                    s.cancelPgoTask()
+                }
+                .buttonStyle(ControlButton())
+            } else if !s.running && !s.settingUp && !s.needsSetup && !s.settings.exe.isEmpty && !updateBlocked && !memBlocked {
                 switch s.prewarmState {
                 case .coldPending:
                     Button("Prepare now") {
@@ -1955,7 +1978,7 @@ struct StickyLaunchBar: View {
                     EmptyView()
                 }
             }
-            let primaryDisabled = memBlocked || setupBlocked
+            let primaryDisabled = memBlocked || setupBlocked || pgoBlocked
             let anyHovered = (hoveredPrimary && !primaryDisabled) || hoveredMenu
             HStack(spacing: 0) {
                 Button(action: onPrimaryAction) {
@@ -1978,7 +2001,11 @@ struct StickyLaunchBar: View {
                 .disabled(primaryDisabled)
                 .onHover { hoveredPrimary = $0 }
                 .pointerStyle(.link)
-                .help(cancelQueued ? "Cancel automatic launch once shader prep finishes." : "")
+                .help(
+                    pgoBlocked
+                        ? "Play is paused while Hayt rebuilds its engine files."
+                        : (cancelQueued ? "Cancel automatic launch once shader prep finishes." : "")
+                )
 
                 if showSplitMenu {
                     Rectangle()

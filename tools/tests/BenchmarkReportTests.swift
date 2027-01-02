@@ -598,6 +598,29 @@ struct BenchmarkReportTests {
         precondition(track3Report.noFenceShaders == 3, "expected 3 nofence shaders")
         precondition(track3Report.activeExperimentTags == ["mesh-pull full", "nofence-all", "bounds-all"], "unexpected track3 tags: \(track3Report.activeExperimentTags)")
         precondition(track3Report.markdown.contains("one_enc=1, ahead=1"), "expected ahead=1 in markdown: \(track3Report.markdown)")
+
+        // 14c. FG Auto, FG Extrap, and M1/M2 FSR 4 Lite RG tags flow into report markdown
+        let fgExpLog = [
+            "hayt-run: profile=default intent=11111111 effective=22222222 | console=series-x out=2560x1440 up=fsr4/58% rays=1 fg=redstone hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=HAYT_FG_MULTIPLIER=auto fallbacks=0 warnings=0",
+            "hayt_metal: shader cache /Users/tester/cache (compiler=metal4, 40 shards read)",
+            summaryLine(sec: 10, fps: 30.0, frameMs: 33.3, gpuMs: 28.0),
+            summaryLine(sec: 15, fps: 30.0, frameMs: 33.3, gpuMs: 28.1),
+            summaryLine(sec: 20, fps: 30.0, frameMs: 33.3, gpuMs: 28.2),
+            summaryLine(sec: 25, fps: 30.0, frameMs: 33.3, gpuMs: 28.0),
+        ].joined(separator: "\n")
+        let fgExpParsed = BenchmarkReport.parse(
+            logText: fgExpLog,
+            telemetry: sampleTelemetry(),
+            hardware: m1Hardware,
+            build: sampleBuild(),
+            benchmarkModeLaunch: false,
+            launchedExperiments: ["fg-auto", "fg-extrap", "fsr4-lite-rg"]
+        )
+        guard case .ready(let fgExpReport) = fgExpParsed else {
+            fatalError("expected .ready fgExp report, got \(fgExpParsed)")
+        }
+        precondition(fgExpReport.activeExperimentTags == ["fg-auto", "fg-extrap", "fsr4-lite-rg"], "unexpected fgExp tags: \(fgExpReport.activeExperimentTags)")
+        precondition(fgExpReport.markdown.contains("- **Active Experiments:** fg-auto, fg-extrap, fsr4-lite-rg"))
         precondition(track3Report.markdown.contains("nofence-all (3 shaders)"), "expected nofence-all shader count in markdown: \(track3Report.markdown)")
 
         // 15. Matching baseline store, deltas, 30-cap detection, mismatch rejection, and feedback prefill

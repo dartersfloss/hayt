@@ -93,6 +93,7 @@ struct Launcher: View {
     @ViewState private var confirmPlayMastUpgrade = false
     @ViewState private var confirmPlayFSR = false
     @ViewState private var confirmPlayRedstone = false
+    @ViewState private var showPgoHowItWorks = false
     @AppStorage("dismissedBaseUpgradesV1") private var dismissedBaseUpgrades = false
     @ViewState private var showLaunchActions = false
     @ViewState private var pendingGraphicsCustomScroll = false
@@ -679,6 +680,189 @@ struct Launcher: View {
         .padding(.top, 18).padding(.horizontal, 32).padding(.bottom, 12)
     }
 
+    private var pgoTuningSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("Tune engine speed for your Mac")
+                    .font(.subheadline.weight(.semibold))
+                switch s.pgoState {
+                case .optimized:
+                    TestMetaTag(text: "Tuned for this Mac", tint: ibad)
+                case .readyToFinish:
+                    TestMetaTag(text: "Recording captured", tint: ibad)
+                case .recording:
+                    TestMetaTag(text: "Recording active", tint: spiceGlow)
+                case .buildingTrain, .buildingOptimized, .reverting:
+                    TestMetaTag(text: "Rebuilding…", tint: spiceGlow)
+                case .idle, .stale, .failed, .unavailable:
+                    TestMetaTag(text: "Smoother frames", tint: spiceGlow)
+                    TestMetaTag(text: "2-step rebuild", tint: spiceGlow)
+                }
+                Spacer()
+            }
+            Text("Watches one short play session (~2 min) to learn which parts of Hayt work hardest, then rebuilds Hayt to run smoother with fewer frame spikes.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            switch s.pgoState {
+            case .idle:
+                HStack(spacing: 10) {
+                    Button("Start tuning (~3 min)") {
+                        s.startPgoTrain()
+                    }
+                    .buttonStyle(CompactSecondary())
+                    .disabled(s.running || s.settingUp)
+                    LauncherDisclosureButton(
+                        title: "How it works",
+                        isExpanded: $showPgoHowItWorks
+                    )
+                }
+            case .stale:
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Hayt was updated since your last tune — run tuning again to refresh.")
+                        .font(.caption)
+                        .foregroundStyle(spiceGlow)
+                    HStack(spacing: 10) {
+                        Button("Start tuning (~3 min)") {
+                            s.startPgoTrain()
+                        }
+                        .buttonStyle(CompactSecondary())
+                        .disabled(s.running || s.settingUp)
+                        LauncherDisclosureButton(
+                            title: "How it works",
+                            isExpanded: $showPgoHowItWorks
+                        )
+                    }
+                }
+            case .buildingTrain(let label, let frac),
+                 .buildingOptimized(let label, let frac),
+                 .reverting(let label, let frac):
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        ProgressView(value: frac)
+                            .progressViewStyle(.linear)
+                            .tint(spice)
+                        Text("\(Int((frac * 100).rounded()))%")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(spiceGlow)
+                        Button("Cancel") {
+                            s.cancelPgoTask()
+                        }
+                        .buttonStyle(CompactSecondary())
+                    }
+                    Text("\(label) · Play is paused until this rebuild finishes.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            case .recording:
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Recorder active — press Play and play normally for ~2 minutes in-world, then quit so Hayt can finish tuning.")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.88))
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 10) {
+                        Button("Revert to standard") {
+                            s.startPgoRevert()
+                        }
+                        .buttonStyle(CompactSecondary())
+                        .disabled(s.running || s.settingUp)
+                        Button("Check again") {
+                            s.refreshPgoStatus()
+                        }
+                        .buttonStyle(LauncherLink(.utility))
+                        LauncherDisclosureButton(
+                            title: "How it works",
+                            isExpanded: $showPgoHowItWorks
+                        )
+                    }
+                }
+            case .readyToFinish:
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Session data recorded! Click Finish tuning to rebuild Hayt for smoother frames and clean up the temporary recording files.")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.88))
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 10) {
+                        Button("Finish tuning (~3 min)") {
+                            s.startPgoFinish()
+                        }
+                        .buttonStyle(CompactPrimary(accent: .spice))
+                        .disabled(s.running || s.settingUp)
+                        Button("Revert to standard") {
+                            s.startPgoRevert()
+                        }
+                        .buttonStyle(CompactSecondary())
+                        .disabled(s.running || s.settingUp)
+                        LauncherDisclosureButton(
+                            title: "How it works",
+                            isExpanded: $showPgoHowItWorks
+                        )
+                    }
+                }
+            case .optimized:
+                HStack(spacing: 10) {
+                    Button("Revert to standard") {
+                        s.startPgoRevert()
+                    }
+                    .buttonStyle(CompactSecondary())
+                    .disabled(s.running || s.settingUp)
+                    Button("Re-tune") {
+                        s.startPgoTrain()
+                    }
+                    .buttonStyle(LauncherLink(.utility))
+                    .disabled(s.running || s.settingUp)
+                    LauncherDisclosureButton(
+                        title: "How it works",
+                        isExpanded: $showPgoHowItWorks
+                    )
+                }
+            case .failed(let message, let canRevert):
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(coralAlert)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 10) {
+                        Button("Try again") {
+                            s.startPgoTrain()
+                        }
+                        .buttonStyle(CompactSecondary())
+                        .disabled(s.running || s.settingUp)
+                        if canRevert {
+                            Button("Revert to standard") {
+                                s.startPgoRevert()
+                            }
+                            .buttonStyle(LauncherLink(.subtle))
+                            .disabled(s.running || s.settingUp)
+                        }
+                        LauncherDisclosureButton(
+                            title: "How it works",
+                            isExpanded: $showPgoHowItWorks
+                        )
+                    }
+                }
+            case .unavailable:
+                EmptyView()
+            }
+
+            if showPgoHowItWorks {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("1. Step 1 — Record (~3 min): Hayt builds a temporary recording version of itself.")
+                    Text("2. Play normally (~2 min): Press Play and move around in the world for a couple of minutes, then quit.")
+                    Text("3. Step 2 — Rebuild (~3 min): Come back here and click Finish tuning. Hayt rebuilds itself tuned for your Mac and cleans up the recording files automatically.")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .help("Profile-Guided Optimization (PGO) + ThinLTO for hayt-rt.exe, Metal bridge, and Mast native bridge (tools/macos/pgo-build.sh)")
+    }
+
     func triggerPrimaryAction() {
         if s.running { navigate(to: .session) }
         else if s.needsSetup {
@@ -693,6 +877,7 @@ struct Launcher: View {
         else if s.settings.exe.isEmpty { s.choose("exe") }
         else if let issue = s.settings.problem(root: root) { s.error = issue }
         else if s.isMemoryHardBlocked { return }
+        else if s.isPgoBuilding { return }
         else if s.prewarmState.blocksDirectLaunch {
             if s.launchAfterPrewarm {
                 s.cancelLaunchAfterPrewarm()
@@ -1447,7 +1632,7 @@ struct Launcher: View {
                                         s.disableAllExperiments()
                                     }
                                     .buttonStyle(ControlButton())
-                                } else {
+                                } else if eligible.contains(where: \.isRecommendedForBulk) {
                                     Button("Try all recommended") {
                                         s.enableRecommendedExperiments()
                                     }
@@ -1602,12 +1787,17 @@ struct Launcher: View {
                                         Label("Benchmark (FG Off)", systemImage: "stopwatch")
                                     }
                                     .buttonStyle(SecondaryCapsule())
-                                    .disabled(memBlocked || gated)
+                                    .disabled(memBlocked || gated || s.isPgoBuilding)
                                     Text("Play normally or run a benchmark — afterward, submit a text-only log to GitHub so winning tests can become defaults.")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
+                            }
+
+                            if s.pgoState != .unavailable {
+                                Divider().opacity(0.30)
+                                pgoTuningSection
                             }
                         }
                         }

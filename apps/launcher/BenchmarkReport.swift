@@ -457,6 +457,15 @@ struct BenchmarkReport: Codable, Equatable {
         if noBoundsComputeActive { appendUnique("bounds-gfx") }
         if noFenceShaders != nil { appendUnique(noFenceAll ? "nofence-all" : "nofence") }
         if let rt = rtLaneMode { appendUnique(rt == "2" ? "rt-lane-wide" : "rt-lane") }
+        if let overrides = manifest?.overrides {
+            let tokens = overrides.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            if tokens.contains(where: { $0.lowercased() == "hayt_fg_multiplier=auto" }) {
+                appendUnique("fg-auto")
+            }
+            if tokens.contains(where: { ["hayt_fg_extrapolate=1", "hayt_fg_extrapolate=on", "hayt_fg_extrapolate=true"].contains($0.lowercased()) }) {
+                appendUnique("fg-extrap")
+            }
+        }
         for tag in launchedExperiments {
             if tag.hasPrefix("mesh-pull ") && meshPull != nil { continue }
             if (tag == "nofence" || tag == "nofence-all") && noFenceShaders != nil { continue }
