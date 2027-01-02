@@ -1816,7 +1816,7 @@ struct Launcher: View {
                             HStack(spacing: 8) {
                                 Label("New & Optional Features", systemImage: "sparkles.rectangle.stack")
                                     .font(.headline)
-                                    .foregroundStyle(ibad)
+                                    .foregroundStyle(spiceGlow)
                                 if let ver = newVersion {
                                     TelemetryChip(text: "New in v\(ver)", tint: ibad)
                                 }
