@@ -1356,6 +1356,16 @@ static BOOL present_mtl4_body_impl(
                                 rs_fg_plan.sure_took = 0.0;
                             }
                             int ask_many = plan_many(&rs_fg_plan, job->called_s);
+                            static int rs_fallback_logged = 0;
+                            const char *fallback_why = NULL;
+                            if (rs_fg_plan.most > 1 && ask_many <= 1) {
+                                if (!rs_fallback_logged) {
+                                    fallback_why = plan_why(&rs_fg_plan, job->called_s);
+                                    if (fallback_why) rs_fallback_logged = 1;
+                                }
+                            } else if (ask_many > 1) {
+                                rs_fallback_logged = 0;
+                            }
                             disp_plan_pair = (FGPair){ .many = ask_many };
                             int planned = plan_pair(&rs_fg_plan, &disp_plan_pair, job->called_s, job->held_s, 0, rs_pair_reset);
                             if (planned && disp_plan_pair.row) {
@@ -1381,6 +1391,9 @@ static BOOL present_mtl4_body_impl(
                                 disp_real_at = 0.0;
                             }
                             os_unfair_lock_unlock(&rs_fg_plan_lock);
+                            if (fallback_why) {
+                                fprintf(stderr, "hayt_metal: Redstone FG multi-frame fallback to 2x: %s\n", fallback_why);
+                            }
                             disp_use_row = YES;
                             rs_row_attempted = YES;
                         }
@@ -2715,10 +2728,23 @@ static BOOL present_mtl4_body_impl(
                     const char *why = plan_why(&rs_fg_plan, job->called_s);
                     int known_now = rs_fg_plan.known;
                     int missed_now = rs_fg_plan.missed;
+                    double obs_now = rs_fg_plan.obs_least;
+                    double nom_now = rs_fg_plan.least;
+                    int vrr_rst_now = rs_fg_plan.vrr_resets;
                     os_unfair_lock_unlock(&rs_fg_plan_lock);
-                    fprintf(stderr, "hayt_metal: Redstone paced FG (5 s): mult=%dx avg_made=%.2f dropped_late=%llu reals=%llu known=%d missed=%d%s%s%s\n",
+                    char cad_buf[64] = "";
+                    if (obs_now > 0.0 || vrr_rst_now > 0) {
+                        if (obs_now > 0.0 && vrr_rst_now > 0)
+                            snprintf(cad_buf, sizeof cad_buf, " obs_hz=%.1f vrr_rst=%d", 1.0 / obs_now, vrr_rst_now);
+                        else if (obs_now > 0.0)
+                            snprintf(cad_buf, sizeof cad_buf, " obs_hz=%.1f", 1.0 / obs_now);
+                        else
+                            snprintf(cad_buf, sizeof cad_buf, " vrr_rst=%d", vrr_rst_now);
+                    }
+                    (void)nom_now;
+                    fprintf(stderr, "hayt_metal: Redstone paced FG (5 s): mult=%dx avg_made=%.2f dropped_late=%llu reals=%llu known=%d missed=%d%s%s%s%s\n",
                             mult_cfg, avg_made, (unsigned long long)dropped_delta, (unsigned long long)rs_row_reals,
-                            known_now, missed_now, sk_buf,
+                            known_now, missed_now, cad_buf, sk_buf,
                             why ? " note=" : "", why ?: "");
                 } else {
                     atomic_store_explicit(&rs_stat_slot_drop, 0, memory_order_relaxed);
@@ -2739,9 +2765,36 @@ static BOOL present_mtl4_body_impl(
                                ^{ fg_note_shown_kind(HUD_FG_REDSTONE); },
                                ^(const FGPair *done_p) {
                                    if (!rf && done_p->shown_real > 0.0) {
+                                       static double rs_obs_logged = 0.0;
+                                       double log_nom = 0.0, log_obs = 0.0;
+                                       int log_kind = 0;
                                        os_unfair_lock_lock(&rs_fg_plan_lock);
                                        plan_shown(&rs_fg_plan, done_p);
+                                       double cur_obs = rs_fg_plan.obs_least;
+                                       if (cur_obs > 0.0 && rs_obs_logged <= 0.0) {
+                                           log_nom = rs_fg_plan.least;
+                                           log_obs = cur_obs;
+                                           log_kind = 1;
+                                           rs_obs_logged = cur_obs;
+                                       } else if (cur_obs > 0.0 && fabs(cur_obs - rs_obs_logged) > 0.0005) {
+                                           log_nom = rs_fg_plan.least;
+                                           log_obs = cur_obs;
+                                           log_kind = 1;
+                                           rs_obs_logged = cur_obs;
+                                       } else if (cur_obs <= 0.0 && rs_obs_logged > 0.0) {
+                                           log_nom = rs_fg_plan.least;
+                                           log_obs = rs_obs_logged;
+                                           log_kind = 2;
+                                           rs_obs_logged = 0.0;
+                                       }
                                        os_unfair_lock_unlock(&rs_fg_plan_lock);
+                                       if (log_kind == 1 && log_nom > 0.0 && log_obs > 0.0) {
+                                           fprintf(stderr, "hayt_metal: Redstone FG cadence adapted: nominal=%.1f Hz -> observed=%.1f Hz\n",
+                                                   1.0 / log_nom, 1.0 / log_obs);
+                                       } else if (log_kind == 2 && log_nom > 0.0 && log_obs > 0.0) {
+                                           fprintf(stderr, "hayt_metal: Redstone FG cadence restored: observed=%.1f Hz -> nominal=%.1f Hz\n",
+                                                   1.0 / log_obs, 1.0 / log_nom);
+                                       }
                                    }
                                });
             });
