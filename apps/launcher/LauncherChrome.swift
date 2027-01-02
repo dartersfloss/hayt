@@ -1656,7 +1656,7 @@ struct OptionRow: View {
             let runtimeDisabled = opt.id == wineRuntime.id && (
                 (value == "arm64-crossarch" && (!s.arm64Installed || !s.arm64CrossArch || s.arm64LegacyLoader))
                 || (value == "arm64-fex" && !s.arm64Installed)
-                || (value == "arm64-mast" && !mastOk))
+                || (["arm64-mast", "arm64-mast-arm64ec"].contains(value) && !mastOk))
             let redstoneDisabled = opt.id == "HAYT_METALFX_FG" && value == "redstone" && !s.redstoneInstalled
             let itemDisabled = (opt.id == "HAYT_OUTPUT" && !s.settings.supportsOutput(value, effective: s.effectiveConfig))
                 || (!fsr && value.hasPrefix("fsr4-"))

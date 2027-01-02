@@ -154,7 +154,8 @@ pub fn run(
         check_startup_archive(&title_dir.join(hayt_game::tables::startup_archive(None).0))?;
     }
     if hayt_core::under_mast() {
-        println!("mast host      native arm64 (Mast)");
+        let guest = if cfg!(target_arch = "arm64ec") { "ARM64EC" } else { "x86-64" };
+        println!("mast host      native arm64 (Mast, {guest} guest)");
     } else if hayt_core::native_arm64_wine() {
         println!(
             "wine host      native arm64 ({})",
