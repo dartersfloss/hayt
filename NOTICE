@@ -171,6 +171,10 @@ Ported from the fork https://github.com/MarvinCdr/WinMac_M1_M2, commit
 0fc7fd6 ("Update to WinMac v0.1.20 with the M1/M2 changes"); WinMac and that
 fork are GPL-3.0-or-later. See LICENSE.
 
+- crates/hayt-gpu/src/alias_layout.rs: render targets of the alias pool
+  share memory only where nine tenths of the smaller one is shared, a rule
+  adapted from ZverDVD_M1_Max (GPL-3.0-or-later), changed for Hayt.
+
 Included third-party material
 -----------------------------
 - crates/hayt-shader/src/gfx10/opcodes.rs: opcode table derived from Mesa

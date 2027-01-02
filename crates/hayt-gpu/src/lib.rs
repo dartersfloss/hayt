@@ -138,6 +138,10 @@ mod native_format_reads;
 // over it; plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod native_write_dests;
+// mac: which of the alias pool's render targets share memory; plain std, so
+// its tests run everywhere.
+#[cfg(any(windows, test))]
+mod alias_layout;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod metal;
 #[cfg(any(windows, test))]

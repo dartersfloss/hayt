@@ -14,11 +14,13 @@
 //! [`gone`]: the title's objects at addresses in it), the physical pages
 //! under each from `hayt_hle` ([`mapped_pages_from`]), and the packing
 //! ([`pack`]): largest first, each at the lowest offset where everything it
-//! would overlap shares a page with it. Two members the title does not have
-//! share a page never overlap, however far apart their passes are, so the
-//! title's own rule is enough: it takes a resource into use with a discard
-//! or a clear, and what a resource holds is undefined once another on its
-//! pages was written.
+//! would overlap has nine tenths of the smaller one's bytes in common with
+//! it ([`crate::alias_layout::Common::allows`]). Two members the title does not have share pages
+//! never overlap, however far apart their passes are. One page in common is
+//! not enough: two targets that only meet at their ends may both be in use,
+//! and here they would get one start and write over each other whole. The
+//! title takes a resource into use with a discard or a clear, and what a
+//! resource holds is undefined once another on its pages was written.
 //!
 //! **On Metal:** the heap is not a D3D12 heap holding D3D12 resources but a
 //! Metal placement heap and a member a texture made at an offset in it
@@ -85,9 +87,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use super::{Handle, TextureArgs};
+use crate::alias_layout::{PAGE, pack, sharing};
 use crate::resource::ResourceDesc;
-
-const PAGE: usize = 64 << 10;
 
 /// How the title reserves its alias pool: `XMemVirtualAlloc(0, size, MEM_RESERVE | 64 KiB pages, 0x23,
 /// 0x2404)`, the only one of its 23 calls with these three.
@@ -534,7 +535,9 @@ fn lay_out(
     let (shares, any) = sharing(&spans, &pages);
     let with_pages: Vec<usize> = (0..spans.len()).filter(|&i| any[i]).collect();
     let ones: Vec<(u64, u64)> = with_pages.iter().map(|&i| sized[i]).collect();
-    let (offsets, top) = pack(&ones, |a, b| shares[with_pages[a]][with_pages[b]]);
+    let bytes = |k: usize| spans[with_pages[k]].1 - spans[with_pages[k]].0;
+    let (offsets, top) =
+        pack(&ones, |a, b| shares[with_pages[a]][with_pages[b]].allows(bytes(a).min(bytes(b))));
     let reused = had.filter(|h| top != 0 && h.size >= top);
     let again = reused.is_some();
     let heap = match reused {
@@ -564,7 +567,8 @@ fn lay_out(
     LAST[2].store(top, Relaxed);
     tracing::info!(
         "metal alias pool: {:#x}+{} MiB, placement {placement}, laid out: {} render targets of {} textures made in it, {} \
-         MiB as a texture each, {} MiB packed, overlapping only where the title has them share a page; in {} of {} MiB",
+         MiB as a texture each, {} MiB packed, overlapping only where the title has them share nine tenths of the \
+         smaller one; in {} of {} MiB",
         range.0,
         (range.1 - range.0) >> 20,
         ones.len(),
@@ -587,59 +591,6 @@ fn lay_out(
 /// of this one.
 pub(crate) fn stale(placement: u64) -> bool {
     placement != placements()
-}
-
-/// The packing: `ones` (size, alignment), largest
-/// first (ties by index), each at the lowest offset (0, or the end of one
-/// placed, on its alignment) where everything placed that it would overlap
-/// shares a page with it (`shares`). The offsets and the top.
-pub(crate) fn pack(ones: &[(u64, u64)], shares: impl Fn(usize, usize) -> bool) -> (Vec<u64>, u64) {
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].0), i));
-    let mut placed: Vec<(u64, u64, usize)> = Vec::new();
-    let mut ends: Vec<u64> = vec![0];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let (size, alignment) = (ones[i].0, ones[i].1.max(1));
-        let at = ends
-            .iter()
-            .map(|&end| end.next_multiple_of(alignment))
-            .find(|&at| placed.iter().all(|&(from, to, j)| to <= at || from >= at + size || shares(i, j)))
-            .unwrap_or(0);
-        offsets[i] = at;
-        placed.push((at, at + size, i));
-        if let Err(spot) = ends.binary_search(&(at + size)) {
-            ends.insert(spot, at + size);
-        }
-    }
-    (offsets, placed.iter().map(|p| p.1).max().unwrap_or(0))
-}
-
-/// Which pairs of `spans` (start, end, in title memory) share a physical
-/// page, given the `pages` mapped there in address order: a matrix, and for
-/// each span whether any page lies under it.
-fn sharing(spans: &[(usize, usize)], pages: &[(usize, [usize; 2])]) -> (Vec<Vec<bool>>, Vec<bool>) {
-    let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
-    let mut any = vec![false; spans.len()];
-    for (i, &(from, to)) in spans.iter().enumerate() {
-        let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
-        for p in pages[first..].iter().take_while(|p| p.0 < to) {
-            let there = by_page.entry(p.1).or_default();
-            if there.last() != Some(&i) {
-                there.push(i);
-            }
-            any[i] = true;
-        }
-    }
-    let mut shares = vec![vec![false; spans.len()]; spans.len()];
-    for there in by_page.values() {
-        for &i in there {
-            for &j in there {
-                shares[i][j] = i != j;
-            }
-        }
-    }
-    (shares, any)
 }
 
 fn census_on() -> bool {
@@ -796,7 +747,11 @@ fn census(s: &mut State, frame: u64, placement: u64) {
         // Targets with pages under them are what would be placed.
         let placeable: Vec<usize> = (0..ones.len()).filter(|&i| ones[i].target && any[i]).collect();
         let sized: Vec<(u64, u64)> = placeable.iter().map(|&i| (ones[i].size, ones[i].align.max(PAGE as u64))).collect();
-        let (_, top) = pack(&sized, |a, b| shares[placeable[a]][placeable[b]]);
+        let (_, top) = pack(&sized, |a, b| {
+            let sa = ones[placeable[a]].end - ones[placeable[a]].address;
+            let sb = ones[placeable[b]].end - ones[placeable[b]].address;
+            shares[placeable[a]][placeable[b]].allows(sa.min(sb))
+        });
         let own: u64 = sized.iter().map(|o| o.0).sum();
         let title: u64 = placeable.iter().map(|&i| (ones[i].end - ones[i].address) as u64).sum();
         let sum_of = |pick: &dyn Fn(&One, bool) -> bool| -> (usize, u64) {
@@ -808,7 +763,7 @@ fn census(s: &mut State, frame: u64, placement: u64) {
         let msaa = sum_of(&|o, a| o.target && a && o.desc.sample_count > 1);
         let depth = sum_of(&|o, a| o.target && a && o.desc.flags & 2 != 0);
         let big = sum_of(&|o, a| o.target && a && o.size > 64 << 20);
-        let partners = placeable.iter().filter(|&&i| placeable.iter().any(|&j| shares[i][j])).count();
+        let partners = placeable.iter().filter(|&&i| placeable.iter().any(|&j| shares[i][j].page)).count();
         // What changed since the last line of this placement.
         let addresses: Vec<usize> = ones.iter().map(|o| o.address).collect();
         let pages_sum = pages.iter().fold(0u64, |h, p| {
@@ -872,7 +827,7 @@ fn census(s: &mut State, frame: u64, placement: u64) {
                 o.desc.format,
                 o.desc.sample_count,
                 o.desc.flags,
-                placeable.iter().filter(|&&j| shares[i][j]).count(),
+                placeable.iter().filter(|&&j| shares[i][j].page).count(),
             );
         }
     }
@@ -881,47 +836,6 @@ fn census(s: &mut State, frame: u64, placement: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_sharers_of_a_page_overlap_and_the_largest_goes_first() {
-        // 0 and 1 share a page, 2 shares none: 1 lies over 0's start, 2 behind 0.
-        let ones = [(300u64, 100u64), (100, 100), (200, 100)];
-        let (offsets, top) = pack(&ones, |a, b| (a.min(b), a.max(b)) == (0, 1));
-        assert_eq!(offsets, vec![0, 0, 300]);
-        assert_eq!(top, 500);
-        // Nothing shares: one after another, each on its alignment.
-        let ones = [(150u64, 100u64), (100, 100), (64, 64)];
-        let (offsets, top) = pack(&ones, |_, _| false);
-        assert_eq!(offsets, vec![0, 200, 320]);
-        assert_eq!(top, 384);
-        // All share: all at 0.
-        let (offsets, top) = pack(&ones, |a, b| a != b);
-        assert_eq!(offsets, vec![0, 0, 0]);
-        assert_eq!(top, 150);
-    }
-
-    #[test]
-    fn one_that_shares_with_one_of_two_neighbours_does_not_lie_over_the_other() {
-        // 0 and 1 are apart and fill 0..200 and 200..400; 2 shares with 1 only: it goes over 1, not over 0.
-        let ones = [(200u64, 1u64), (200, 1), (150, 1)];
-        let (offsets, top) = pack(&ones, |a, b| (a.min(b), a.max(b)) == (1, 2));
-        assert_eq!(offsets, vec![0, 200, 200]);
-        assert_eq!(top, 400);
-    }
-
-    #[test]
-    fn spans_share_where_one_physical_page_lies_under_both() {
-        // Three address pages; the first and the third show physical page 7, the second page 8.
-        let pages = [(0x10000, [1, 7]), (0x20000, [1, 8]), (0x30000, [1, 7])];
-        let spans = [(0x10000, 0x18000), (0x20000, 0x30000), (0x30000, 0x38000), (0x50000, 0x60000)];
-        let (shares, any) = sharing(&spans, &pages);
-        assert!(shares[0][2] && shares[2][0]);
-        assert!(!shares[0][1] && !shares[1][2] && !shares[0][0]);
-        assert_eq!(any, vec![true, true, true, false]);
-        // A span that starts inside a page has that page under it.
-        let (_, any) = sharing(&[(0x18000, 0x19000)], &pages);
-        assert_eq!(any, vec![true]);
-    }
 
     #[test]
     fn the_pool_is_the_reservation_with_its_three_arguments() {
