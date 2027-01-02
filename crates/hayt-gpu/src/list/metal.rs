@@ -832,6 +832,9 @@ pub(crate) struct Recording {
     /// eligible for the pipeline's `rect_vertex` variant; `bind_draw_rects`
     /// leaves it `true` only when that variant was actually bound.
     rect_draw: bool,
+    /// `HAYT_WHOLE_SCREEN=1`: set before a draw of one strip of four vertices,
+    /// which the startup movies are ([`crate::video_fill`]).
+    movie_strip: bool,
 }
 
 impl Default for Recording {
@@ -898,6 +901,7 @@ impl Default for Recording {
             discarded_subres: Vec::new(),
             active_occlusion: None,
             rect_draw: false,
+            movie_strip: false,
         }
     }
 }
@@ -2640,6 +2644,27 @@ impl Recording {
         p.wire_overlay().is_some() && crate::metal::wire_overlay::alone(&self.viewports)
     }
 
+    /// Where a startup movie goes, if `p` draws one on all of a plain target ([`crate::video_fill`]).
+    fn movie_region(&self, p: &crate::pipeline::metal::MetalPipeline) -> Option<crate::video_fill::Region> {
+        let [(vs, _), (ps, Visibility::Pixel)] = p.stages.as_slice() else { return None };
+        if !crate::video_fill::movie_program(&vs.hash, &ps.hash) {
+            return None;
+        }
+        let (&[Some(color)], Some(depth)) = (self.colors.as_slice(), &self.depth) else { return None };
+        let (at, target, size, slices, _) = attachment(&color, false)?;
+        let (_, _, depth_size, ..) = attachment(depth, true)?;
+        if target.samples != 1 || slices != 1 || at.level != 0 || at.slice != 0 {
+            return None;
+        }
+        let (w, h) = smallest(size, depth_size);
+        let region = crate::video_fill::fill([w, h], &self.viewports, &self.scissors);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(w, h, viewports = ?self.viewports, scissors = ?self.scissors, ?region, "metal: startup movie in its own shape");
+        });
+        region
+    }
+
     /// Records the draw's state and arguments; when `expand` is `Some((rects, first))`,
     /// expands per-vertex input-layout rectangle buffers (`p.rect_inputs`) into shared
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
@@ -2652,6 +2677,7 @@ impl Recording {
         expand: Option<(u32, u32)>,
         pullable: bool,
     ) -> Option<(&'static crate::pipeline::metal::MetalPipeline, bool)> {
+        let strip = std::mem::take(&mut self.movie_strip);
         let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute && p.hair_share != Some(0.0))?;
         let mut pull = if pullable && expand.is_none() { self.pull_variant(p) } else { None };
         self.pending_twin_uses.clear();
@@ -2711,6 +2737,7 @@ impl Recording {
             self.stage_args = stages;
             return None;
         }
+        let movie = if strip { self.movie_region(p) } else { None };
         // If render-target format retargeting selects a different PSO, fall back
         // to the original mesh pipeline for this draw.
         if pull.is_some() && p.handle_for(&self.pass_formats) != p.handle {
@@ -2787,13 +2814,21 @@ impl Recording {
             s.raster(r.cull, r.winding, r.fill, r.bias, r.clip);
             self.pass_raster = Some(rkey);
         }
-        if self.pass_vp_dirty && !self.viewports.is_empty() {
-            s.viewports(&self.viewports);
-            self.pass_vp_dirty = false;
-        }
-        if self.pass_sc_dirty && !self.scissors.is_empty() {
-            s.scissors(&self.scissors);
-            self.pass_sc_dirty = false;
+        if let Some((viewport, scissor)) = movie {
+            s.viewports(&[viewport]);
+            s.scissors(&[scissor]);
+            // The title's own again at the next draw, in this pass too.
+            self.pass_vp_dirty = true;
+            self.pass_sc_dirty = true;
+        } else {
+            if self.pass_vp_dirty && !self.viewports.is_empty() {
+                s.viewports(&self.viewports);
+                self.pass_vp_dirty = false;
+            }
+            if self.pass_sc_dirty && !self.scissors.is_empty() {
+                s.scissors(&self.scissors);
+                self.pass_sc_dirty = false;
+            }
         }
         if self.pass_blend_dirty {
             s.blend_color(self.blend);
@@ -3135,6 +3170,8 @@ fn smallest(a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
 /// The console's rectangle lists: three corners each, the fourth added by
 /// the pipeline's geometry program.
 const RECTANGLE_LIST: u32 = 17;
+/// D3D12's triangle strips.
+const TRIANGLE_STRIP: u32 = 5;
 
 /// `D3D_PRIMITIVE_TOPOLOGY` as `MTLPrimitiveType`. The console's triangle
 /// fans, line loops, quads and quad strips are drawn as triangle lists, as
@@ -3644,6 +3681,9 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             return;
         };
         r.rect_draw = geometry.is_some() && first.is_multiple_of(3) && r.rectangles_by_vertices();
+        r.movie_strip = r.topology == TRIANGLE_STRIP
+            && (vertices, instances, first, first_instance) == (4, 1, 0, 0)
+            && hayt_core::platform::whole_screen();
         let bound = r.bind_draw();
         if std::mem::take(&mut r.rect_draw) {
             if bound.is_some() && vertices >= 3 && instances > 0 {

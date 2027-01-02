@@ -21,6 +21,11 @@ enum Displays {
         NSScreen.screens.contains { $0.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0 }
     }
 
+    /// True when one of the connected screens goes around a camera, as on a MacBook with a notch.
+    static var aroundCamera: Bool {
+        NSScreen.screens.contains { $0.safeAreaInsets.top > 0 }
+    }
+
     /// Highest refresh rate (Hz) reported across connected displays.
     static var maxDisplayHz: Int {
         NSScreen.screens.map(\.maximumFramesPerSecond).max() ?? 60

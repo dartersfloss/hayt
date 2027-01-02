@@ -113,6 +113,10 @@ pub mod frame;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod hair_rows;
+// `HAYT_WHOLE_SCREEN`: the startup movies fill the output in their own shape.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod video_fill;
 // mac: the lamps with new shadows follow the GPU's time (`HAYT_LAMP_SHADOWS`); plain std, so its tests run everywhere.
 pub mod lamps;
 // mac: frames begin later to reduce controller delay (`HAYT_FRAME_LEAD`).

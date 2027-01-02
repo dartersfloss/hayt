@@ -180,6 +180,7 @@ static void disp_update_mast_level_main(NSWindow *w)
         disp_mast_raised = 0;
         disp_mast_level_window = nil;
     }
+    whole_back_main(w, whole_screen() && g_mast_host && disp_bars_wanted && !native);
 }
 
 static void disp_watch_active_main(void)

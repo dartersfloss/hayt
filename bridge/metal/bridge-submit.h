@@ -825,6 +825,7 @@ static NTSTATUS submit(void *p)
                 break;
             case K_SPATIAL_UPSCALE: {
                 if (len != 11) { ok = 0; break; }
+                atomic_store_explicit(&whole_world, 1, memory_order_relaxed);
                 id<MTLTexture> src_tex = OBJ(o[0]);
                 id<MTLTexture> dst_tex = OBJ(o[1]);
                 if (!src_tex || !dst_tex) { ok = 0; break; }
@@ -855,6 +856,7 @@ static NTSTATUS submit(void *p)
             }
             case K_TEMPORAL_UPSCALE: {
                 if (len != 16) { ok = 0; break; }
+                atomic_store_explicit(&whole_world, 1, memory_order_relaxed);
                 if (fg_pass_capture_enabled()) {
                     fg_temporal_seen = 1;
                     fg_snap_from_pass = 0;

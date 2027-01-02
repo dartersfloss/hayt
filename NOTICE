@@ -24,6 +24,13 @@ Adapted code
   adapted from munder6's WinMac contribution
   (https://github.com/sahib453/WinMac/pull/457, GPL-3.0-or-later), changed
   for Hayt's Metal 4 queues, handoff gate, and surface lifecycle.
+- bridge/metal/whole-screen.h, crates/hayt-gpu/src/metal/world.rs and
+  crates/hayt-gpu/src/video_fill.rs: the whole MacBook screen
+  (`HAYT_WHOLE_SCREEN`) with the title's interface below the camera and the
+  startup movies in their own shape, adapted from samuelk111's contributions
+  (https://github.com/sahib453/WinMac/pull/951 and
+  https://github.com/TheHandsomeShr3k/HybridMac/pull/207, GPL-3.0-or-later),
+  changed for Hayt's display modes, Mast and presenters.
 - apps/hayt/src/camera_turn.rs: keeping full camera turn in motion vectors
   during fast camera pans, adapted from kali113's `ab/camera-turn` branch
   and WinMac PR #752 (GPL-3.0-or-later), adding the `HAYT_CAMERA_TURN`
@@ -148,6 +155,10 @@ Adapted code
   water reflections at the title's own size, adapted from WinMac
   (https://github.com/sahib453/WinMac, commits 0fce8718 and 812f4a96,
   GPL-3.0-or-later), changed for Hayt.
+- crates/hayt-ultrawide/src/patches.rs (`ui_cave`) with its test: an
+  interface matrix is scaled in both directions or not at all, adapted from
+  WinMac (https://github.com/sahib453/WinMac, commit 9134d6bd by yegormi,
+  GPL-3.0-or-later).
 
 HybridMac credit, changes of 30 December 2026 (GPL-3.0-or-later, version 3, section 7 b)
 ----------------------------------------------------------------------------------------

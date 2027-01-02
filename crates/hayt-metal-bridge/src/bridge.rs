@@ -430,6 +430,8 @@ pub struct LayerArgs {
 #[derive(Default)]
 pub struct PresentArgs {
     pub frame: u64,
+    /// Bit 0: look at the window's size again. Bit 1, with `HAYT_WHOLE_SCREEN=1`:
+    /// the title has drawn its world.
     pub refit: u64,
     /// A texture handle to show, or 0 for the placeholder clear.
     pub texture: u64,

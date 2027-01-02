@@ -125,6 +125,7 @@ for test_script in \
     tools/tests/matmul-dispatch.sh \
     tools/tests/game-app.sh \
     tools/tests/picture-viewport.sh \
+    tools/tests/whole-screen.sh \
     tools/tests/indirect-scratch.sh \
     tools/tests/rt-overlap.sh \
     tools/tests/rt-index-batch.sh \

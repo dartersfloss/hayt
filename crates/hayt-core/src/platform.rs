@@ -59,6 +59,13 @@ pub fn under_mast() -> bool {
     })
 }
 
+/// `HAYT_WHOLE_SCREEN=1`: borderless takes all of a MacBook's display, the
+/// strip beside its camera included (`bridge/metal/whole-screen.h`).
+pub fn whole_screen() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HAYT_WHOLE_SCREEN").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Whether this process is running under Wine (`ntdll.dll` exports `wine_get_version`)
 /// or Mast Framework (so macOS Metal-layer code paths stay active).
 /// Cached once so hot paths do not contend on Wine's loader lock.

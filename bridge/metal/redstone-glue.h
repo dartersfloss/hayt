@@ -276,7 +276,7 @@ bool makes(uint64_t w, uint64_t h, uint64_t in_w, uint64_t in_h)
     const bool shown = (w == 1920 && h == 1080) || (w == 2560 && h == 1440) || (w == 3840 && h == 2160)
         || (w == 1280 && h == 720) || (w == 1664 && h == 936)
         || (w == 1728 && h == 1080) || (w == 2304 && h == 1440) || (w == 2560 && h == 1600)
-        || (w == 3440 && h == 1440);
+        || (w == 3440 && h == 1440) || (w == 1920 && h == 1248) || (w == 2560 && h == 1664);
     return shown && in_w <= w && in_h <= h && 3 * in_w >= w && 3 * in_h >= h;
 }
 
@@ -491,7 +491,7 @@ extern "C" int redstone_ready(MTLPixelFormat format, uint64_t w, uint64_t h, uin
     if (!makes(w, h, in_w, in_h)) {
         char no[256];
         snprintf(no, sizeof no,
-                 "AMD Redstone supports 1280x720, 1664x936, 1728x1080, 1920x1080, 2304x1440, 2560x1440, 2560x1600, 3440x1440, and 3840x2160 from 1/3x render size up, not %ux%u out of %ux%u",
+                 "AMD Redstone supports 1280x720, 1664x936, 1728x1080, 1920x1080, 1920x1248, 2304x1440, 2560x1440, 2560x1600, 2560x1664, 3440x1440, and 3840x2160 from 1/3x render size up, not %ux%u out of %ux%u",
                  unsigned(w), unsigned(h), unsigned(in_w), unsigned(in_h));
         say(why, room, no);
         return -1;

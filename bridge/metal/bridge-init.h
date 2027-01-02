@@ -173,6 +173,7 @@ static CGFloat window_scale(void)
 #include "fg-presenter.h"
 static void disp_presenter_surface_main(void);
 
+#include "whole-screen.h"
 static CGSize hud_window_points;
 #if defined(__aarch64__)
 static void sync_arm64_metal_view(void *mv_ptr);
@@ -225,6 +226,7 @@ static CGSize fit_layer_main(void)
         fg_present_invalidate_surface();
         layer.drawableSize = pixels;
     }
+    whole_look(disp_window_for_layer_main(), (__bridge NSView *)metal_view, points, pixels);
     disp_presenter_surface_main();
     return layer.drawableSize;
 }

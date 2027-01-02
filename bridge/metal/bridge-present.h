@@ -113,7 +113,7 @@ static void draw_panels(id<MTLRenderCommandEncoder> encoder, MTLViewport viewpor
         memset(&u, 0, sizeof u);
         u64 place = i < PANELS ? pplace[i] : 1;
         u.rect[0] = place == 1 ? inset : floorf((tw - w) * 0.5f);
-        u.rect[1] = place == 0 ? floorf((th - h) * 0.5f) : inset;
+        u.rect[1] = place == 0 ? floorf((th - h) * 0.5f) : whole_panel_top(place, inset, viewport);
         u.rect[2] = w;
         u.rect[3] = h;
         u.inv_target[0] = tw > 0.0f ? 1.0f / tw : 0.0f;
@@ -376,11 +376,12 @@ static BOOL picture_fit_enabled(void)
 
 // Fit the picture to the drawable keeping its own shape, so this also works in Wine's borderless fullscreen. The
 // shape is the presented texture's (`pw` x `ph`): a 16:10 or ultrawide output (HAYT_OUTPUT=1920x1200) fills a
-// screen of its shape instead of being squeezed into 16:9. 0 for either: 16:9.
+// screen of its shape instead of being squeezed into 16:9, and the whole of a MacBook's (whole-screen.h). 0 for either: 16:9.
 static MTLViewport picture_viewport(NSUInteger width, NSUInteger height, BOOL fit, NSUInteger pw, NSUInteger ph)
 {
     if (!pw || !ph) { pw = 16; ph = 9; }
     double w = width, h = height;
+    if (whole_covers(width, height, pw, ph)) return (MTLViewport){ 0, 0, w, h, 0, 1 };
     if (fit && (double)width * ph > (double)height * pw) w = fmax(1, floor(h * pw / ph));
     if (fit && (double)width * ph < (double)height * pw) h = fmax(1, floor(w * ph / pw));
     return (MTLViewport){ floor((width - w) / 2), floor((height - h) / 2), w, h, 0, 1 };
@@ -701,7 +702,9 @@ static NTSTATUS present(void *p)
         static dispatch_once_t prewarm_once;
         dispatch_once(&prewarm_once, ^{ discord_rpc_start(); mfx_prewarm(); });
         u64 start = now_ns();
-        if (a->refit | atomic_exchange(&refit_now, 0)) fit_layer();
+        // Its bits: look at the window's size, and the title has drawn its world (crates/hayt-gpu/src/metal/world.rs).
+        if (a->refit & 2) atomic_store_explicit(&whole_world, 1, memory_order_relaxed);
+        if ((a->refit & 1) | atomic_exchange(&refit_now, 0)) fit_layer();
         u64 asked = now_ns();
         mfx_fg_init();
         int want_fg = (((mfx_fg_enabled && mfx_fg_ok) || mfx_redstone_enabled) && a->texture
@@ -1054,7 +1057,8 @@ static NTSTATUS present(void *p)
                                 if (a->overlay && overlay_pipeline) {
                                     [ienc setRenderPipelineState:overlay_pipeline];
                                     [ienc setFragmentTexture:OBJ(a->overlay) atIndex:0];
-                                    [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                                    whole_interface(iviewport, ^(MTLViewport view, MTLScissorRect cut) { [ienc setViewport:view]; [ienc setScissorRect:cut]; },
+                                                    ^{ [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; });
                                 }
                                 if (fps_overlay_enabled() && fps_hud_pipeline && fg_hud_saved && fg_hud_tex) {
                                     fit_fps_hud_rect(&fg_hud_last, fg_hud_tex, itarget.width, iviewport.width, iviewport.height);
@@ -1419,7 +1423,8 @@ static NTSTATUS present(void *p)
                                 if (a->overlay && overlay_pipeline) {
                                     [ienc setRenderPipelineState:overlay_pipeline];
                                     [ienc setFragmentTexture:OBJ(a->overlay) atIndex:0];
-                                    [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                                    whole_interface(iviewport, ^(MTLViewport view, MTLScissorRect cut) { [ienc setViewport:view]; [ienc setScissorRect:cut]; },
+                                                    ^{ [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; });
                                 }
                                 // The frame-rate overlay as the last real frame had it (its samples are the real frames').
                                 if (fps_overlay_enabled() && fps_hud_pipeline && fg_hud_saved && fg_hud_tex) {
@@ -1575,7 +1580,8 @@ static NTSTATUS present(void *p)
             if (a->overlay && overlay_pipeline) {
                 [encoder setRenderPipelineState:overlay_pipeline];
                 [encoder setFragmentTexture:OBJ(a->overlay) atIndex:0];
-                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                whole_interface(viewport, ^(MTLViewport view, MTLScissorRect cut) { [encoder setViewport:view]; [encoder setScissorRect:cut]; },
+                                ^{ [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; });
             }
         }
         if (fps_overlay_enabled() && fps_hud_pipeline) {

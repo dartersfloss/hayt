@@ -6,7 +6,8 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/hayt-viewport.XXXXXX")"
 trap 'rm -f "$tmp/check.m" "$tmp/check"; rmdir "$tmp"' EXIT
 
 {
-    printf '%s\n' '#import <Metal/Metal.h>' '#include <assert.h>' '#include <math.h>'
+    printf '%s\n' '#import <AppKit/AppKit.h>' '#import <Metal/Metal.h>' '#include <assert.h>' '#include <math.h>' \
+        '#include "whole-screen.h"'
     # The Objective-C source is embedded in the bridge's build script.
     sed -n '/^static BOOL picture_fit_enabled(/,/^}/p; /^static MTLViewport picture_viewport(/,/^}/p' "$root/bridge/metal/bridge-present.h"
     cat <<'OBJC'
@@ -25,8 +26,32 @@ static void check(NSUInteger width, NSUInteger height, BOOL fit, MTLViewport exp
     check_shape(width, height, fit, 0, 0, expected);
 }
 
+// HAYT_WHOLE_SCREEN=1: a picture of a MacBook panel's shape, the strip beside the camera included, reaches every edge.
+static void check_whole(BOOL on)
+{
+    static const struct { NSUInteger w, h; } panels[] = {
+        {2560, 1664}, {2880, 1864}, {3024, 1964}, {3456, 2234}, // Air 13", Air 15", Pro 14", Pro 16"
+        {1470, 956}, {1710, 1107}, {1512, 982}, {1728, 1117},   // the same in points
+        {3024, 1962}, {1512, 981},                              // one point less, as under Mast
+    };
+    for (size_t i = 0; i < sizeof panels / sizeof panels[0]; i++) {
+        const NSUInteger w = panels[i].w, h = panels[i].h;
+        const MTLViewport all = {0, 0, w, h, 0, 1}, got = picture_viewport(w, h, YES, 1920, 1248);
+        assert(picture_viewport(w, h, YES, 2560, 1664).originX == got.originX);
+        if (on) check_shape(w, h, YES, 1920, 1248, all);
+        else assert(w * 1248 == h * 1920 || got.width < w || got.height < h);
+        assert(picture_viewport(w, h, YES, 1920, 1200).height < h); // 16:10 and 16:9 keep their shape
+        assert(picture_viewport(w, h, YES, 1920, 1080).height < h);
+    }
+    check_shape(1920, 1080, YES, 1920, 1248, (MTLViewport){129, 0, 1661, 1080, 0, 1}); // and 20:13 does on another screen
+}
+
 int main(void)
 {
+    const char *switched = getenv("HAYT_WHOLE_SCREEN");
+    const BOOL whole = switched && !strcmp(switched, "1");
+    check_whole(whole);
+    if (whole) return 0; // what follows is without it
     const char *key = "HAYT_METAL_ASPECT_16_9";
     unsetenv(key);
     check(3024, 1898, picture_fit_enabled(), (MTLViewport){0, 98, 3024, 1701, 0, 1});
@@ -76,6 +101,8 @@ int main(void)
 OBJC
 } > "$tmp/check.m"
 
-/usr/bin/clang -Wall -Wextra -Werror "$tmp/check.m" -o "$tmp/check"
-"$tmp/check"
+/usr/bin/clang -Wall -Wextra -Werror -isystem "$root/bridge/metal" "$tmp/check.m" -framework AppKit -o "$tmp/check"
+env -u HAYT_WHOLE_SCREEN "$tmp/check"
+HAYT_WHOLE_SCREEN=0 "$tmp/check"
+HAYT_WHOLE_SCREEN=1 "$tmp/check"
 echo "Metal picture viewport tests passed"

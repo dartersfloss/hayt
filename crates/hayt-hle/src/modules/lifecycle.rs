@@ -581,6 +581,22 @@ fn display_host() -> display_mode::Host {
     }
 }
 
+/// The menu bar and the Dock, as borderless wants them.
+static BARS: Mutex<display_mode::Bars> = Mutex::new(display_mode::Bars::new());
+
+/// Passes on what [`BARS`] owes; whether the bridge could not take it yet.
+fn settle_bars() -> bool {
+    BARS.lock().unwrap_or_else(|e| e.into_inner()).settle(|hide| {
+        // Without the Metal bridge nobody ever takes it.
+        hayt_metal_bridge::metal_display(None, Some(hide)).is_some() || !hayt_metal_bridge::metal_on()
+    })
+}
+
+fn ask_bars(hide: bool) {
+    BARS.lock().unwrap_or_else(|e| e.into_inner()).ask(hide);
+    settle_bars();
+}
+
 /// The display mode's steps until one has to wait; on the stand-in's
 /// thread.
 fn run_display(hwnd: HWND) {
@@ -591,6 +607,14 @@ fn run_display(hwnd: HWND) {
         unsafe { wm::SetTimer(hwnd, DISPLAY_WATCH_TIMER, display_target::WATCH_MS, None) };
         tracing::info!("display: following the preferred display ({})", display_target::preference().token());
     }
+    static CAME: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let since = CAME.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let opening = display_mode::opening_ms(since, hayt_core::platform::whole_screen(), hayt_core::platform::under_mast());
+    if opening > 0 {
+        // SAFETY: our window, on its thread.
+        unsafe { wm::SetTimer(hwnd, DISPLAY_TIMER, opening, None) };
+        return;
+    }
     for _ in 0..4 {
         let host = display_host();
         let (step, change) = display_mode::with(|c| (c.next(host, milliseconds()), c.take_change()));
@@ -599,6 +623,7 @@ fn run_display(hwnd: HWND) {
             crate::settings::display_mode_changed(mode);
         }
         let wait = match step {
+            display_mode::Step::Idle if settle_bars() => display_mode::POLL_MS,
             display_mode::Step::Idle => return,
             display_mode::Step::Borderless => {
                 enter_borderless(hwnd);
@@ -665,7 +690,7 @@ fn enter_borderless(hwnd: HWND) {
         }
         cover(hwnd, style as u32, ex_style as u32);
     }
-    hayt_metal_bridge::metal_display(None, Some(true));
+    ask_bars(true);
 }
 
 /// The borderless window on its monitor's whole area (again after a
@@ -685,6 +710,8 @@ fn cover(hwnd: HWND, style: u32, ex_style: u32) {
         tracing::warn!("display: no monitor for the window; it stays as it is");
         return;
     };
+    use hayt_core::platform::{under_mast, whole_screen};
+    let height = display_mode::cover_height(area.bottom - area.top, whole_screen(), under_mast());
     // SAFETY: our window, on its thread.
     unsafe {
         wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, display_mode::borderless_style(style) as isize);
@@ -695,17 +722,17 @@ fn cover(hwnd: HWND, style: u32, ex_style: u32) {
             area.left,
             area.top,
             area.right - area.left,
-            area.bottom - area.top,
+            height,
             wm::SWP_FRAMECHANGED | wm::SWP_NOOWNERZORDER,
         );
     }
-    tracing::info!(left = area.left, top = area.top, right = area.right, bottom = area.bottom, "display: borderless over the monitor");
+    tracing::info!(left = area.left, top = area.top, right = area.right, bottom = area.top + height, "display: borderless over the monitor");
 }
 
 /// Puts the windowed style and placement back.
 fn restore_windowed(hwnd: HWND) {
     let saved = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
-    hayt_metal_bridge::metal_display(None, Some(false));
+    ask_bars(false);
     let Some((style, ex_style, placement)) = saved else {
         tracing::warn!("display: no windowed placement kept; the window stays as it is");
         return;

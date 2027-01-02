@@ -674,6 +674,9 @@ pub fn mast_framework_allows_external_bridges(fw: &Path) -> bool {
 
 pub const MAST_ARM64EC_MIN_VERSION: &str = "1.1.0";
 
+/// The output sizes in the shape of a whole MacBook screen (20:13), the strip beside the camera included.
+pub const WHOLE_SCREEN_OUTPUTS: [&str; 2] = ["1920x1248", "2560x1664"];
+
 pub fn mast_arm64ec_supported(version: &str) -> bool {
     parse_numeric_version(version).is_some() && !version_is_newer(MAST_ARM64EC_MIN_VERSION, version)
 }
@@ -1466,6 +1469,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_PREFERRED_DISPLAY_NAME", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DISPLAY_FOLLOW", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DISPLAY_KEEP_OTHER_BARS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WHOLE_SCREEN", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WINDOW_RESIZABLE", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
     // Active switches read in hayt-gpu::mac_switches (defaults stay in mac_switches.rs).
     SettingSpec { key: "HAYT_ALIAS_PHYSICAL", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -3033,6 +3037,20 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             .get(key)
             .is_none_or(|e| !matches!(e.source, ValueSource::ExplicitEnv))
     };
+
+    // The output sizes in the shape of a whole MacBook screen bring the switch for it, and it starts in borderless:
+    // macOS's own full screen ends below the camera. What is set for either itself stays.
+    let whole_size = entries.get("HAYT_OUTPUT").is_some_and(|e| WHOLE_SCREEN_OUTPUTS.contains(&e.value.trim()));
+    if whole_size && entries.get("HAYT_WHOLE_SCREEN").is_none_or(|e| matches!(e.source, ValueSource::CompiledDefault)) {
+        set(&mut entries, "HAYT_WHOLE_SCREEN", "1", ValueSource::HardwarePolicy("whole-screen-output"));
+    }
+    if entries.get("HAYT_WHOLE_SCREEN").is_some_and(|e| e.value.trim() == "1")
+        && entries.get("HAYT_DISPLAY_MODE").is_none_or(|e| e.value.trim().is_empty())
+    {
+        for (key, value) in [("HAYT_DISPLAY_MODE", "borderless"), ("HAYT_DISPLAY_MODE_EXPLICIT", "1")] {
+            set(&mut entries, key, value, ValueSource::HardwarePolicy("whole-screen"));
+        }
+    }
 
     // Mark explicit display-mode and preferred-display choices so they take precedence over settings.ini.
     if entries.get("HAYT_DISPLAY_MODE").is_some_and(|e| {
@@ -5103,6 +5121,27 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         assert!(!mast_framework_allows_external_bridges(&base));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_whole_macbook_screen_starts_borderless() {
+        let of = |vars: &[(&str, &str)]| {
+            let explicit_env = vars.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect();
+            let r = resolve(&ResolveInput { explicit_env, ..Default::default() });
+            ["HAYT_WHOLE_SCREEN", "HAYT_DISPLAY_MODE", "HAYT_DISPLAY_MODE_EXPLICIT"].map(|k| r.get(k).to_owned())
+        };
+        let (on, off) = (["1", "borderless", "1"], ["0", "", ""]);
+        assert_eq!(of(&[]), off);
+        for size in WHOLE_SCREEN_OUTPUTS {
+            assert_eq!(of(&[("HAYT_OUTPUT", size)]), on, "{size}");
+            assert_eq!(of(&[("HAYT_OUTPUT", size), ("HAYT_WHOLE_SCREEN", "0")]), off, "{size}: the switch itself goes first");
+        }
+        for size in ["1920x1080", "1920x1200", "1728x1080", "2560x1600", "3840x2160"] {
+            assert_eq!(of(&[("HAYT_OUTPUT", size)]), off, "{size}");
+        }
+        assert_eq!(of(&[("HAYT_WHOLE_SCREEN", "1")]), on);
+        // A display mode asked for stays.
+        assert_eq!(of(&[("HAYT_WHOLE_SCREEN", "1"), ("HAYT_DISPLAY_MODE", "native")]), ["1", "native", "1"]);
     }
 
     #[test]

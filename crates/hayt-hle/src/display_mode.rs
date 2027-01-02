@@ -154,6 +154,27 @@ pub fn borderless_ex_style(ex_style: u32) -> u32 {
     ex_style & !EX_FRAME
 }
 
+/// How high a borderless window on a display `height` high is. Mast puts a
+/// window that reaches the display's last row in macOS's own full screen,
+/// which ends below a MacBook's camera. So for all of the display (`whole`,
+/// `HAYT_WHOLE_SCREEN=1`) it is one row less there, and the bridge lays a
+/// black window behind it (`bridge/metal/whole-screen.h`).
+pub fn cover_height(height: i32, whole: bool, mast: bool) -> i32 {
+    if whole && mast { height - 1 } else { height }
+}
+
+/// How long a window for the whole display has to be there first under Mast.
+/// One that covers the display while macOS still opens it (about 0.3 s) is
+/// taken for full screen for a moment only, and then Game Mode stays off for
+/// as long as the title runs.
+const OPENING_MS: u64 = 1_000;
+
+/// How long the display mode still waits, `since` milliseconds after the
+/// window came.
+pub fn opening_ms(since: u64, whole: bool, mast: bool) -> u32 {
+    if whole && mast { OPENING_MS.saturating_sub(since) as u32 } else { 0 }
+}
+
 /// `style` as `winemac.drv` needs it to offer macOS's full screen: resizable
 /// (`WS_THICKFRAME`), with a zoom button. Only a window with a title bar
 /// gets it; a popup stays as it is.
@@ -351,6 +372,34 @@ impl Controller {
     }
 }
 
+/// What borderless asked of the menu bar and the Dock (`true`: hide them) and
+/// nobody has taken yet. The title's window may be borderless before the
+/// bridge has its Metal layer, and the bridge takes nothing before that.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Bars {
+    owed: Option<bool>,
+}
+
+impl Bars {
+    pub const fn new() -> Self {
+        Self { owed: None }
+    }
+
+    /// The last word counts.
+    pub fn ask(&mut self, hide: bool) {
+        self.owed = Some(hide);
+    }
+
+    /// Passes on what is owed; `send` says whether it was taken. Answers
+    /// whether something is still owed.
+    pub fn settle(&mut self, send: impl FnOnce(bool) -> bool) -> bool {
+        if self.owed.is_some_and(send) {
+            self.owed = None;
+        }
+        self.owed.is_some()
+    }
+}
+
 static CONTROLLER: Mutex<Option<Controller>> = Mutex::new(None);
 /// The fullscreen mode used last, for the toggle key.
 static PREFERRED: AtomicU8 = AtomicU8::new(Mode::Borderless as u8);
@@ -441,6 +490,38 @@ mod tests {
 
     const KNOWN: Host = Host { known: true, native: false, busy: false, capable: true };
     const NATIVE: Host = Host { native: true, ..KNOWN };
+
+    #[test]
+    fn only_the_whole_screen_under_mast_leaves_a_row() {
+        assert_eq!(cover_height(982, true, true), 981);
+        assert_eq!(cover_height(982, true, false), 982, "Wine covers the display as it is");
+        assert_eq!(cover_height(982, false, true), 982, "borderless without the switch is unchanged");
+        assert_eq!(cover_height(982, false, false), 982);
+    }
+
+    #[test]
+    fn only_the_whole_screen_under_mast_waits_for_the_window_to_open() {
+        assert_eq!(opening_ms(0, true, true), 1_000);
+        assert_eq!(opening_ms(700, true, true), 300);
+        assert_eq!(opening_ms(1_000, true, true), 0);
+        assert_eq!(opening_ms(60_000, true, true), 0);
+        assert_eq!(opening_ms(0, true, false), 0);
+        assert_eq!(opening_ms(0, false, true), 0);
+    }
+
+    #[test]
+    fn the_bars_are_asked_for_until_the_bridge_takes_it() {
+        let mut bars = Bars::new();
+        assert!(!bars.settle(|_| panic!("nothing was asked")));
+        bars.ask(true);
+        assert!(bars.settle(|_| false), "no layer yet");
+        assert!(!bars.settle(|hide| hide), "taken, and to hide them");
+        assert!(!bars.settle(|_| panic!("sent once only")));
+        bars.ask(true);
+        assert!(bars.settle(|_| false));
+        bars.ask(false);
+        assert!(!bars.settle(|hide| !hide), "windowed again before the layer came");
+    }
 
     #[test]
     fn launch_mode_defaults_to_native_and_honors_explicit_values() {

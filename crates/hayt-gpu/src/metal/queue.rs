@@ -548,6 +548,7 @@ enum SubmitJob {
         texture: Option<Arc<super::texture::MetalTexture>>,
         pq: bool,
         overlay: Option<Arc<super::texture::MetalTexture>>,
+        draws: u64,
     },
     Sync(Arc<(Mutex<bool>, Condvar)>),
 }
@@ -742,6 +743,9 @@ pub(crate) fn present(
     pq: bool,
     overlay: Option<Arc<super::texture::MetalTexture>>,
 ) {
+    // Here, before any wait: on the submit worker the next frame's draws would be in it too, and the frame that is
+    // presented without the worker would seem to have few (`super::world`).
+    let draws = crate::list::title_draws();
     // mac: the auto-exposure's step (`HAYT_EXPOSURE_REALTIME`).
     crate::exposure_rate::presented();
     // `HAYT_WIRE_OVERLAY`: coverage no upscale used this frame goes, unless work held behind a wait may
@@ -762,7 +766,7 @@ pub(crate) fn present(
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
         let t0 = std::time::Instant::now();
-        m.present(frame, size, tex_h, pq, ov_h);
+        m.present(frame, size, tex_h, pq, ov_h, draws);
         crate::advisor::record_frame(frame, t0.elapsed().as_secs_f64() * 1000.0);
         return;
     }
@@ -783,7 +787,7 @@ pub(crate) fn present(
         }
         *pending += 1;
     }
-    enqueue_submit(SubmitJob::Present { frame, size, texture, pq, overlay });
+    enqueue_submit(SubmitJob::Present { frame, size, texture, pq, overlay, draws });
 }
 
 /// One-shot full-resolution texture readback for photo mode PNG export. `pq`:
@@ -1791,13 +1795,13 @@ fn workers() {
                             });
                         }
                     }
-                    SubmitJob::Present { frame, size, texture, pq, overlay } => {
+                    SubmitJob::Present { frame, size, texture, pq, overlay, draws } => {
                         note_present_on_submit(frame);
                         capture_photo_if_pending(m, texture.as_deref(), pq);
                         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
                         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
                         let t0 = std::time::Instant::now();
-                        m.present(frame, size, tex_h, pq, ov_h);
+                        m.present(frame, size, tex_h, pq, ov_h, draws);
                         crate::advisor::record_frame(frame, t0.elapsed().as_secs_f64() * 1000.0);
                         drop(texture);
                         drop(overlay);

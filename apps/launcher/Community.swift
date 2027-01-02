@@ -500,7 +500,8 @@ private struct ConfigFiles: View {
         }
         let name = option.choices.first { $0.0 == value }?.1 ?? value
         if option.id == "HAYT_OUTPUT" {
-            return configText(name, name.replacingOccurrences(of: "(16:10, fills a MacBook screen)", with: "（16:10，铺满 MacBook 屏幕）"))
+            return configText(name, name.replacingOccurrences(of: "(16:10, fills a MacBook screen)", with: "（16:10，铺满 MacBook 屏幕）")
+                .replacingOccurrences(of: "(whole MacBook screen)", with: "（整个 MacBook 屏幕）"))
         }
         return configText(name, ["FSR 4 Lite + pixel fix": "FSR 4 Lite + 像素修正", "FSR 4.1.1 full model": "FSR 4.1.1 完整模型",
                                  "FSR 4.1.1 full, exact math": "FSR 4.1.1 完整模型（精确）", "FSR 4.1.1 full, lossy": "FSR 4.1.1 完整模型（有损）",
