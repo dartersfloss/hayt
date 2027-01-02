@@ -518,6 +518,12 @@ struct BenchmarkReport: Codable, Equatable {
             if tokens.contains(where: { ["hayt_fg_extrapolate=1", "hayt_fg_extrapolate=on", "hayt_fg_extrapolate=true"].contains($0.lowercased()) }) {
                 appendUnique("fg-extrap")
             }
+            if tokens.contains(where: { ["hayt_weather_fix=1", "hayt_weather_fix=on", "hayt_weather_fix=true", "hayt_weather_fix=yes"].contains($0.lowercased()) }) {
+                appendUnique("weather-fix")
+            }
+            if tokens.contains(where: { ["hayt_rain_fix=1", "hayt_rain_fix=on", "hayt_rain_fix=true", "hayt_rain_fix=yes"].contains($0.lowercased()) }) {
+                appendUnique("rain-fix")
+            }
         }
         if let resolved = FrameGenMode.resolveRedstoneTokens(from: manifest?.fg, hint: redstoneModeHint) {
             if resolved.mode == "auto" { appendUnique("fg-auto") }

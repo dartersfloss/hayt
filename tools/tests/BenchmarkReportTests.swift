@@ -1078,6 +1078,21 @@ struct BenchmarkReportTests {
         precondition(!decodedLegacy.isWorldDensityReduced)
         precondition(decodedLegacy.redstoneModeHint == nil)
 
+        // Weather & rain fix manifest overrides surface as active experiment tags
+        let wrLog = """
+        hayt-run: profile=default intent=a1 effective=b2 | console=series-x out=2560x1440 up=fsr4/balanced rays=1 fg=0 hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=HAYT_WEATHER_FIX=1,HAYT_RAIN_FIX=1 fallbacks=0 warnings=0
+        \(summaryLine(sec: 10, fps: 35.0, frameMs: 28.5, gpuMs: 26.0))
+        \(cpuLine(sec: 10, p99Ms: 32.0, over100Ms: 0))
+        \(summaryLine(sec: 15, fps: 36.0, frameMs: 27.8, gpuMs: 25.5))
+        \(cpuLine(sec: 15, p99Ms: 31.0, over100Ms: 0))
+        """
+        guard case .ready(let wrRep) = BenchmarkReport.parse(
+            logText: wrLog, telemetry: sampleTelemetry(), hardware: sampleHardware(), build: sampleBuild(), benchmarkModeLaunch: false
+        ) else { fatalError("expected ready weather/rain report") }
+        precondition(wrRep.activeExperimentTags.contains("weather-fix"), "missing weather-fix tag: \(wrRep.activeExperimentTags)")
+        precondition(wrRep.activeExperimentTags.contains("rain-fix"), "missing rain-fix tag: \(wrRep.activeExperimentTags)")
+        precondition(wrRep.hasActiveExperiments)
+
         print("BenchmarkReport tests passed")
     }
 }

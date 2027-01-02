@@ -1314,17 +1314,17 @@ struct LauncherTests {
         // 28. Unified hardware-gated Help Improve Hayt catalog & zero-leak incremental toggles
         let m1_16 = ExperimentCatalog.eligible(gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false)
         precondition(
-            m1_16 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .clampBarrier, .nativeLodBias, .noFence, .directTextures, .targetEvictAny, .firstLevel],
+            m1_16 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .clampBarrier, .nativeLodBias, .noFence, .directTextures, .targetEvictAny, .firstLevel, .weatherRainFix],
             "unexpected M1 16 GB experiments: \(m1_16)"
         )
         let m1_16_pre26 = ExperimentCatalog.eligible(gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 15, raysEnabled: false)
         precondition(
-            m1_16_pre26 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .noFence, .directTextures, .targetEvictAny, .firstLevel],
+            m1_16_pre26 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .noFence, .directTextures, .targetEvictAny, .firstLevel, .weatherRainFix],
             "macOS <26 M1 must omit Metal 4 clampBarrier/nativeLodBias: \(m1_16_pre26)"
         )
         let m2_36 = ExperimentCatalog.eligible(gpuFamily: 8, fallbackApple7Or8: false, ramGB: 36, macosMajor: 27, raysEnabled: false)
         precondition(
-            m2_36 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .clampBarrier, .nativeLodBias, .noFence, .m1m2Rays],
+            m2_36 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .clampBarrier, .nativeLodBias, .noFence, .m1m2Rays, .weatherRainFix],
             "36 GB M2 on macOS 26+ must include m1m2Rays and omit <=24GB tests: \(m2_36)"
         )
         let m2_24 = ExperimentCatalog.eligible(gpuFamily: 8, fallbackApple7Or8: false, ramGB: 24, macosMajor: 26, raysEnabled: false)
@@ -1333,34 +1333,34 @@ struct LauncherTests {
         precondition(!m2_32_pre26.contains(.m1m2Rays), "macOS <26 M2 must omit m1m2Rays: \(m2_32_pre26)")
         precondition(!m1_16.contains(.m1m2Rays), "16 GB M1 must omit m1m2Rays: \(m1_16)")
         let m4_64_rt = ExperimentCatalog.eligible(gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 27, raysEnabled: true)
-        precondition(m4_64_rt == [.noFence, .rtLane], "M4 64 GB RT must never show Apple 7-8 or <=24GB experiments: \(m4_64_rt)")
+        precondition(m4_64_rt == [.noFence, .rtLane, .weatherRainFix], "M4 64 GB RT must never show Apple 7-8 or <=24GB experiments: \(m4_64_rt)")
         let m4_24_rt = ExperimentCatalog.eligible(gpuFamily: 9, fallbackApple7Or8: false, ramGB: 24, macosMajor: 27, raysEnabled: true)
-        precondition(m4_24_rt == [.noFence, .rtLane, .directTextures, .targetEvictAny, .firstLevel], "M4 24 GB RT mismatch: \(m4_24_rt)")
+        precondition(m4_24_rt == [.noFence, .rtLane, .directTextures, .targetEvictAny, .firstLevel, .weatherRainFix], "M4 24 GB RT mismatch: \(m4_24_rt)")
         let m4_16_nort = ExperimentCatalog.eligible(gpuFamily: 9, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false)
-        precondition(m4_16_nort == [.noFence, .directTextures, .targetEvictAny, .firstLevel], "M4 16 GB No-RT must omit rtLane: \(m4_16_nort)")
+        precondition(m4_16_nort == [.noFence, .directTextures, .targetEvictAny, .firstLevel, .weatherRainFix], "M4 16 GB No-RT must omit rtLane: \(m4_16_nort)")
         let m5_16_nort = ExperimentCatalog.eligible(gpuFamily: 10, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false)
-        precondition(m5_16_nort == [.noFence, .firstLevel], "M5 16 GB must not show M5 defaults directTextures/targetEvictAny: \(m5_16_nort)")
+        precondition(m5_16_nort == [.noFence, .firstLevel, .weatherRainFix], "M5 16 GB must not show M5 defaults directTextures/targetEvictAny: \(m5_16_nort)")
         let m5_24_rt = ExperimentCatalog.eligible(gpuFamily: 10, fallbackApple7Or8: false, ramGB: 24, macosMajor: 27, raysEnabled: true)
-        precondition(m5_24_rt == [.noFence, .rtLane, .firstLevel], "M5 24 GB RT mismatch: \(m5_24_rt)")
+        precondition(m5_24_rt == [.noFence, .rtLane, .firstLevel, .weatherRainFix], "M5 24 GB RT mismatch: \(m5_24_rt)")
         let m4_old_os = ExperimentCatalog.eligible(gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 15, raysEnabled: true)
-        precondition(m4_old_os == [.noFence], "macOS <26 must omit Metal 4 rtLane: \(m4_old_os)")
+        precondition(m4_old_os == [.noFence, .weatherRainFix], "macOS <26 must omit Metal 4 rtLane: \(m4_old_os)")
 
         // Hardware gating for v0.5.1 Help Improve Hayt additions (fgAuto, fgExtrap, fsr4LiteRg)
         let m5_air_60hz = ExperimentCatalog.eligible(
             gpuFamily: 10, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false,
             maxDisplayHz: 60, redstoneActive: true, fsrInstalled: true, fsrReducedGrid: true
         )
-        precondition(m5_air_60hz == [.noFence, .fgExtrap, .firstLevel], "60 Hz M5 Air must include fgExtrap and omit fgAuto & fsr4LiteRg: \(m5_air_60hz)")
+        precondition(m5_air_60hz == [.noFence, .fgExtrap, .firstLevel, .weatherRainFix], "60 Hz M5 Air must include fgExtrap and omit fgAuto & fsr4LiteRg: \(m5_air_60hz)")
         let m4_studio_120hz = ExperimentCatalog.eligible(
             gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 27, raysEnabled: true,
             maxDisplayHz: 120, redstoneActive: true, fsrInstalled: true, fsrReducedGrid: true
         )
-        precondition(m4_studio_120hz == [.noFence, .rtLane, .fgAuto, .fgExtrap], "120 Hz M4 Studio with Redstone must include fgAuto + fgExtrap and omit fsr4LiteRg: \(m4_studio_120hz)")
+        precondition(m4_studio_120hz == [.noFence, .rtLane, .fgAuto, .fgExtrap, .weatherRainFix], "120 Hz M4 Studio with Redstone must include fgAuto + fgExtrap and omit fsr4LiteRg: \(m4_studio_120hz)")
         let m4_120hz_no_rs = ExperimentCatalog.eligible(
             gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 27, raysEnabled: true,
             maxDisplayHz: 120, redstoneActive: false, fsrInstalled: true, fsrReducedGrid: true
         )
-        precondition(m4_120hz_no_rs == [.noFence, .rtLane], "Redstone inactive must omit fgAuto & fgExtrap: \(m4_120hz_no_rs)")
+        precondition(m4_120hz_no_rs == [.noFence, .rtLane, .weatherRainFix], "Redstone inactive must omit fgAuto & fgExtrap: \(m4_120hz_no_rs)")
         let m1_fsr_rg = ExperimentCatalog.eligible(
             gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false,
             maxDisplayHz: 60, redstoneActive: false, fsrInstalled: true, fsrReducedGrid: true
@@ -1430,7 +1430,7 @@ struct LauncherTests {
         expSet.disableAllExperiments()
         precondition(!expSet.anyExperimentActive && expSet.activeExperimentTags.isEmpty)
         let expOffEnv = expSet.environment
-        for k in ["HAYT_MTL4_RT_LANE", "HAYT_MTL4_RT_M3", "HAYT_FG_MULTIPLIER", "HAYT_FG_EXTRAPOLATE", "HAYT_FSR4", "HAYT_FSR4_MODE", "HAYT_FIRST_LEVEL", "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_BOUNDS", "HAYT_METAL_NULL_GUARD", "HAYT_NATIVE_F16", "HAYT_AGX_FAST_VALU", "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "HAYT_MTL4_CLAMP_BARRIER", "HAYT_METAL_NATIVE_LOD_BIAS", "HAYT_DIRECT_TEXTURES", "HAYT_METAL_TARGET_EVICT_ANY", "HAYT_NOFENCE", "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
+        for k in ["HAYT_MTL4_RT_LANE", "HAYT_MTL4_RT_M3", "HAYT_FG_MULTIPLIER", "HAYT_FG_EXTRAPOLATE", "HAYT_FSR4", "HAYT_FSR4_MODE", "HAYT_FIRST_LEVEL", "HAYT_WEATHER_FIX", "HAYT_RAIN_FIX", "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_BOUNDS", "HAYT_METAL_NULL_GUARD", "HAYT_NATIVE_F16", "HAYT_AGX_FAST_VALU", "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "HAYT_MTL4_CLAMP_BARRIER", "HAYT_METAL_NATIVE_LOD_BIAS", "HAYT_DIRECT_TEXTURES", "HAYT_METAL_TARGET_EVICT_ANY", "HAYT_NOFENCE", "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
             precondition(expOffEnv[k] == nil, "experiment key \(k) leaked after disableAllExperiments()")
         }
         var raysOnlySet = Settings(exe: exe.path, folder: temp.path)
@@ -1445,7 +1445,7 @@ struct LauncherTests {
 
         // Shader pre-warm tagging & 1-click "Try all recommended" sizing
         precondition(ExperimentID.allCases.filter(\.requiresShaderPrewarm) == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence, .m1m2Rays])
-        precondition(ExperimentID.allCases.filter { !$0.requiresShaderPrewarm } == [.directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane, .fgAuto, .fgExtrap, .fsr4LiteRg, .directTextures, .targetEvictAny, .firstLevel])
+        precondition(ExperimentID.allCases.filter { !$0.requiresShaderPrewarm } == [.directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane, .fgAuto, .fgExtrap, .fsr4LiteRg, .directTextures, .targetEvictAny, .firstLevel, .weatherRainFix])
         var recM1 = Settings(exe: exe.path, folder: temp.path)
         recM1.enableRecommendedExperiments(from: m1_fsr_rg, ramGB: 16)
         precondition(recM1.meshPullStep == .lowRAM, "16 GB M1 recommended must pick 256M ring")
@@ -1577,6 +1577,31 @@ struct LauncherTests {
         precondition(PreparePipelinesPrompt.timeEstimate(ramGB: 64, baseWarm: true) == "~3–4 min once")
         precondition(PreparePipelinesPrompt.timeEstimate(ramGB: 64, baseWarm: false) == "~8–9 min once")
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull + PreflightFix + ExperimentCard + StorageCleanup + DualSenseDefaults + PreparePipelinesPrompt)")
+        // 32. Help Improve Hayt: Dynamic weather & free-roam rain fix (Tier 1 cross-family)
+        for fam in [7, 8, 9, 10] {
+            let elig = ExperimentCatalog.eligible(gpuFamily: fam, fallbackApple7Or8: fam <= 8, ramGB: 16, macosMajor: 27, raysEnabled: false)
+            precondition(elig.contains(.weatherRainFix), "weatherRainFix should be eligible on Apple \(fam)")
+        }
+        precondition(!ExperimentID.weatherRainFix.requiresShaderPrewarm)
+        precondition(!ExperimentID.weatherRainFix.isRecommendedForBulk)
+        var wrSettings = Settings(exe: exe.path, folder: temp.path)
+        precondition(!wrSettings.isExperimentActive(.weatherRainFix))
+        wrSettings.enableRecommendedExperiments(
+            from: ExperimentCatalog.eligible(gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 27, raysEnabled: true),
+            ramGB: 64
+        )
+        precondition(!wrSettings.isExperimentActive(.weatherRainFix), "weatherRainFix must stay excluded from bulk recommended")
+        wrSettings.setExperiment(.weatherRainFix, enabled: true)
+        precondition(wrSettings.isExperimentActive(.weatherRainFix))
+        precondition(wrSettings.environment["HAYT_WEATHER_FIX"] == "1")
+        precondition(wrSettings.environment["HAYT_RAIN_FIX"] == "1")
+        precondition(wrSettings.activeExperimentTags.contains("weather-fix"))
+        precondition(wrSettings.activeExperimentTags.contains("rain-fix"))
+        wrSettings.disableAllExperiments()
+        precondition(!wrSettings.isExperimentActive(.weatherRainFix))
+        precondition(wrSettings.environment["HAYT_WEATHER_FIX"] == nil)
+        precondition(wrSettings.environment["HAYT_RAIN_FIX"] == nil)
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull + PreflightFix + ExperimentCard + StorageCleanup + DualSenseDefaults + PreparePipelinesPrompt + WeatherRainFix)")
     }
 }

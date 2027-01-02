@@ -41,7 +41,7 @@ struct Option: Identifiable {
         case "HAYT_PROFILE": "Default (Auto for this Mac)"
         case "HAYT_FPS_CAP": "Game default (30 native)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
-        case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES", "HAYT_NOFENCE", "HAYT_MTL4_RT_LANE": "Off (default)"
+        case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES", "HAYT_NOFENCE", "HAYT_MTL4_RT_LANE", "HAYT_WEATHER_FIX", "HAYT_RAIN_FIX": "Off (default)"
         case "HAYT_FG_EXTRAPOLATE": "Off (default)"
         case "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_MESH_PULL": "Off (default)"
         case "HAYT_DIRECT_TEXTURES", "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS", "HAYT_METAL_BOUNDS": "Automatic (default)"
@@ -736,6 +736,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
     case directTextures = "direct-textures"
     case targetEvictAny = "target-evict-any"
     case firstLevel = "first-level"
+    case weatherRainFix = "weather-rain-fix"
 
     var id: String { rawValue }
 
@@ -757,6 +758,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .directTextures: "Direct texture memory"
         case .targetEvictAny: "Free idle render targets"
         case .firstLevel: "Lower memory spikes"
+        case .weatherRainFix: "Dynamic weather & free-roam rain"
         }
     }
 
@@ -771,6 +773,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .fgExtrap: "Lower input lag"
         case .fsr4LiteRg: "Sharper upscaling"
         case .directTextures, .targetEvictAny, .firstLevel: "Saves RAM"
+        case .weatherRainFix: "Gameplay fix"
         }
     }
 
@@ -779,13 +782,13 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence, .m1m2Rays: true
         case .directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane,
              .fgAuto, .fgExtrap, .fsr4LiteRg,
-             .directTextures, .targetEvictAny, .firstLevel: false
+             .directTextures, .targetEvictAny, .firstLevel, .weatherRainFix: false
         }
     }
 
     var isRecommendedForBulk: Bool {
         switch self {
-        case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays: false
+        case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays, .weatherRainFix: false
         default: true
         }
     }
@@ -808,6 +811,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .directTextures: "HAYT_DIRECT_TEXTURES=1"
         case .targetEvictAny: "HAYT_METAL_TARGET_EVICT_ANY=1"
         case .firstLevel: "HAYT_FIRST_LEVEL=1"
+        case .weatherRainFix: "HAYT_WEATHER_FIX=1 + HAYT_RAIN_FIX=1"
         }
     }
 
@@ -845,6 +849,8 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
             "Releases unused render targets across cutscenes and new areas to curb RAM pile-up (default on M5)."
         case .firstLevel:
             "Delays full-resolution textures until viewed to cut RAM spikes during fast travel (may cause brief pop-in)."
+        case .weatherRainFix:
+            "Restores dynamic weather progression and free-roam rain without rebuilding shaders. Test across free-roam and missions so we can verify stability before enabling by default."
         }
     }
 }
@@ -911,6 +917,7 @@ enum ExperimentCatalog {
         if ramGB > 0 && ramGB <= 24 {
             list.append(.firstLevel)
         }
+        list.append(.weatherRainFix)
         return list
     }
 
@@ -1826,6 +1833,38 @@ struct Settings: Codable {
         }
     }
 
+    var isWeatherFixEnabled: Bool {
+        let raw = (values["HAYT_WEATHER_FIX"] ?? extra["HAYT_WEATHER_FIX"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return ["1", "on", "true", "yes"].contains(raw)
+    }
+
+    var isRainFixEnabled: Bool {
+        let raw = (values["HAYT_RAIN_FIX"] ?? extra["HAYT_RAIN_FIX"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return ["1", "on", "true", "yes"].contains(raw)
+    }
+
+    var isWeatherRainFixEnabled: Bool {
+        isWeatherFixEnabled || isRainFixEnabled
+    }
+
+    mutating func setWeatherRainFixTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_WEATHER_FIX"] = "1"
+            values["HAYT_RAIN_FIX"] = "1"
+            extra.removeValue(forKey: "HAYT_WEATHER_FIX")
+            extra.removeValue(forKey: "HAYT_RAIN_FIX")
+        } else {
+            values.removeValue(forKey: "HAYT_WEATHER_FIX")
+            values.removeValue(forKey: "HAYT_RAIN_FIX")
+            extra.removeValue(forKey: "HAYT_WEATHER_FIX")
+            extra.removeValue(forKey: "HAYT_RAIN_FIX")
+        }
+    }
+
     func effectiveRaysEnabled(effective: EffectiveConfig?) -> Bool {
         let raw = (values["RAYS"] ?? effective?.env["HAYT_RAYS"] ?? "0")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1851,6 +1890,7 @@ struct Settings: Codable {
         case .directTextures: isDirectTexturesEnabled
         case .targetEvictAny: isTargetEvictAnyEnabled
         case .firstLevel: isFirstLevelEnabled
+        case .weatherRainFix: isWeatherRainFixEnabled
         }
     }
 
@@ -1889,6 +1929,8 @@ struct Settings: Codable {
         if isDirectTexturesEnabled { tags.append("direct-textures") }
         if isTargetEvictAnyEnabled { tags.append("target-evict-any") }
         if isFirstLevelEnabled { tags.append("first-level") }
+        if isWeatherFixEnabled { tags.append("weather-fix") }
+        if isRainFixEnabled { tags.append("rain-fix") }
         return tags
     }
 
@@ -1910,6 +1952,7 @@ struct Settings: Codable {
         case .directTextures: setDirectTexturesTestEnabled(enabled)
         case .targetEvictAny: setTargetEvictAnyTestEnabled(enabled)
         case .firstLevel: setFirstLevelTestEnabled(enabled)
+        case .weatherRainFix: setWeatherRainFixTestEnabled(enabled)
         }
     }
 
@@ -1922,7 +1965,7 @@ struct Settings: Codable {
                  .clampBarrier, .nativeLodBias, .noFence, .rtLane,
                  .directTextures, .targetEvictAny:
                 setExperiment(exp, enabled: true)
-            case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays:
+            case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays, .weatherRainFix:
                 break
             }
         }
