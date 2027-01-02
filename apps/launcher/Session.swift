@@ -381,6 +381,7 @@ final class Session: ObservableObject {
     private var prewarmTask: Process?
     private var prewarmTimer: Timer?
     private var prewarmCancelTimer: Timer?
+    private var sigtermSource: DispatchSourceSignal?
     private var prewarmGeneration = 0
     private var lastPrewarmFingerprint: String?
     private var activePrewarmFingerprint: String?
@@ -995,6 +996,18 @@ final class Session: ObservableObject {
         refreshEffectiveConfig(immediate: true)
         refreshWorkarounds()
         refreshPastSessions()
+        installSigtermHandler()
+    }
+
+    private func installSigtermHandler() {
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { [weak self] in
+            self?.cleanUp()
+            Darwin.exit(0)
+        }
+        source.resume()
+        sigtermSource = source
     }
 
     struct PendingSaveImport: Identifiable {
@@ -1189,6 +1202,8 @@ final class Session: ObservableObject {
     }
 
     func cleanUp() {
+        sigtermSource?.cancel()
+        sigtermSource = nil
         flushSettingsSave()
         cancelBackgroundPrewarm()
         memoryRefreshTimer?.invalidate()
@@ -1485,14 +1500,10 @@ final class Session: ObservableObject {
         if let p = prewarmTask {
             prewarmTask = nil
             if p.isRunning {
-                let pkill = Process()
-                pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-                pkill.arguments = ["-TERM", "-P", String(p.processIdentifier)]
-                pkill.standardOutput = FileHandle.nullDevice
-                pkill.standardError = FileHandle.nullDevice
-                try? pkill.run()
-                pkill.waitUntilExit()
-                p.terminate()
+                Self.terminateProcessTree(rootPid: p.processIdentifier)
+                if p.isRunning {
+                    p.terminate()
+                }
             }
         }
     }

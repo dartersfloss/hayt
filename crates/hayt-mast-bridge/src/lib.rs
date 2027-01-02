@@ -165,7 +165,6 @@ unsafe fn guest_slice_mut<'a>(ptr: u64, len: u64) -> Option<&'a mut [u8]> {
 /// # Safety
 /// `args` must point to a valid `#[repr(C)]` struct matching `code`.
 pub unsafe extern "C" fn hayt_native_call(code: u32, args: *mut c_void) -> i32 {
-    #[allow(unexpected_cfgs)]
     #[cfg(hayt_pgo_gen)]
     {
         static PGO_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

@@ -951,24 +951,24 @@ struct QuickPerformanceBar: View {
                     HaytDropdown(
                         items: [DropdownChoice(nil, "Paused (< 60 FPS)")],
                         selection: nil,
-                        width: 138,
+                        width: 176,
                         separatorAfterFirst: false,
                         accessibilityLabel: "Frame generation"
                     ) { _ in }
-                    .frame(width: 138)
+                    .frame(width: 176)
                     .disabled(true)
                     .help("Frame generation pauses automatically below 60 FPS.")
                 } else {
                     HaytDropdown(
                         items: fgChoices,
                         selection: s.settings.values["HAYT_METALFX_FG"],
-                        width: 138,
+                        width: 176,
                         separatorAfterFirst: true,
                         accessibilityLabel: "Frame generation"
                     ) { selection in
                         s.settings.values["HAYT_METALFX_FG"] = selection
                     }
-                    .frame(width: 138)
+                    .frame(width: 176)
                     .disabled(s.running)
                     .help("Choose AMD Redstone, MetalFX, or Off. Pauses automatically when FPS cap is below 60.")
                 }
@@ -983,13 +983,13 @@ struct QuickPerformanceBar: View {
             HaytDropdown(
                 items: capChoices,
                 selection: s.settings.values["HAYT_FPS_CAP"],
-                width: 108,
+                width: 134,
                 separatorAfterFirst: true,
                 accessibilityLabel: "Frame-rate limit"
             ) { selection in
                 s.settings.values["HAYT_FPS_CAP"] = selection
             }
-            .frame(width: 108)
+            .frame(width: 134)
             .disabled(s.running)
             .help("Caps your frame rate for steadier pacing. Game default keeps 30 FPS native; Uncapped unlocks up to 240 FPS.")
         }
