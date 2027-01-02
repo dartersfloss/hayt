@@ -954,6 +954,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_MTL4_RT_M3_LEAN", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TARGET_EVICT_ANY", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WIRE_OVERLAY", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WIRE_OVERLAY_STEADY_2X2", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_GOVERNOR", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_BUF_HEAP_MB", category: SettingCategory::HardwarePolicy, default_value: "256", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TEX_HEAP_MB", category: SettingCategory::HardwarePolicy, default_value: "32", affects_shader_cache: false },
@@ -1161,6 +1162,10 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_GLASS_SMOOTH", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WIRE_OVERLAY_ONCE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WIRE_OVERLAY_SPREAD", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WIRE_OVERLAY_SMOOTH", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WIRE_OVERLAY_KNEE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WIRE_OVERLAY_EDGE", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WIRE_OVERLAY_GUARD", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HDR_SHADOWS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HDR_SLIDERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NO_DEPTH_WRITE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -2481,6 +2486,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_AGX_FAST_VALU", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_METAL_RT_TOP_REFIT", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_FSR4_KERNELS", "port", ValueSource::HardwarePolicy("apple7-8-fsr4"));
+        set(&mut entries, "HAYT_WIRE_OVERLAY_STEADY_2X2", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
     } else if h.gpu_family == 9 {
         set(&mut entries, "HAYT_NATIVE_ATOMICS", "1", ValueSource::HardwarePolicy("apple9-atomics"));
         set(&mut entries, "HAYT_HAIR_ORDER", "0", ValueSource::HardwarePolicy("apple9-atomics"));
@@ -2495,6 +2501,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         // #551: Apple-10-only defaults remain off on Apple family 9 unless profile/user opts in
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "0", ValueSource::HardwarePolicy("apple9-guard"));
         set(&mut entries, "HAYT_WIRE_OVERLAY", "0", ValueSource::HardwarePolicy("apple9-guard"));
+        set(&mut entries, "HAYT_WIRE_OVERLAY_STEADY_2X2", "1", ValueSource::HardwarePolicy("apple9-wire-steady"));
     } else {
         // Apple family 10+ (M5+)
         set(&mut entries, "HAYT_NATIVE_ATOMICS", "1", ValueSource::HardwarePolicy("apple10-atomics"));
@@ -2510,6 +2517,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple10-native-lod-bias"));
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "1", ValueSource::HardwarePolicy("apple10-evict"));
         set(&mut entries, "HAYT_WIRE_OVERLAY", "1", ValueSource::HardwarePolicy("apple10-wires"));
+        set(&mut entries, "HAYT_WIRE_OVERLAY_STEADY_2X2", "1", ValueSource::HardwarePolicy("apple10-wire-steady"));
     }
 
     if h.ram_gb <= 18 {
@@ -3912,6 +3920,7 @@ mod tests {
                             );
                             assert_eq!(resolved.get("HAYT_METAL_TARGET_EVICT_ANY"), "0");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY"), "0");
+                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_STEADY_2X2"), "1");
                         }
                         // Invariant 5: Apple 10 gets Apple-10-proven defaults
                         if gpu_family >= 10 {
@@ -3924,6 +3933,7 @@ mod tests {
                             );
                             assert_eq!(resolved.get("HAYT_METALFX_FG_SPACING"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_PRESENT_FILTER"), "metalfx");
+                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_STEADY_2X2"), "1");
                         }
                         // Invariant 6: <=24 GB Macs get governor + lean/spilled shaders; <=16 GB also gets tight heap caps
                         if ram_gb <= 24 {

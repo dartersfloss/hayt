@@ -3648,7 +3648,11 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
                 None => {
                     let emit = |s: &mut crate::metal::Stream| s.draw(kind, first, vertices, instances, first_instance);
-                    if !r.capture_wire(p, &emit) {
+                    let guarded = crate::metal::wire_overlay::guard_on() && (vertices > 65_536 || instances > 256);
+                    if guarded {
+                        crate::metal::wire_overlay::note_guarded();
+                        emit(&mut r.current.stream);
+                    } else if !r.capture_wire(p, &emit) {
                         emit(&mut r.current.stream);
                     }
                 }
@@ -3688,7 +3692,11 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                         s.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
                         s.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
                     };
-                    if !r.capture_wire(p, &emit) {
+                    let guarded = crate::metal::wire_overlay::guard_on() && (indices > 131_072 || instances > 256);
+                    if guarded {
+                        crate::metal::wire_overlay::note_guarded();
+                        emit(&mut r.current.stream);
+                    } else if !r.capture_wire(p, &emit) {
                         emit(&mut r.current.stream);
                     }
                 }
@@ -5671,7 +5679,11 @@ impl Recording {
         };
         emit(&mut self.current.stream);
         if geometry.is_none() && !pulled {
-            self.capture_wire(p, &emit);
+            if crate::metal::wire_overlay::guard_on() && offset > 0 && max > 64 {
+                crate::metal::wire_overlay::note_guarded();
+            } else {
+                self.capture_wire(p, &emit);
+            }
         }
         true
     }
