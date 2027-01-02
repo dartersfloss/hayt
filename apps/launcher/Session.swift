@@ -21,6 +21,7 @@ struct InstallState: Equatable, Sendable {
     let arm64Installed: Bool
     let arm64CrossArch: Bool
     let arm64LegacyLoader: Bool
+    let arm64ECGuestBuilt: Bool
     let hasArm64MetalSo: Bool
     let fsrInstalled: Bool
     let fsrNeedsUpdate: Bool
@@ -40,7 +41,7 @@ struct InstallState: Equatable, Sendable {
         let mastInstalled = Settings.mastInstalled(root: root)
         let mastExternalBridgesOK = Settings.mastSupportsExternalBridges(root: root)
         let mastBridgesInstalled = Settings.mastBridgesInstalled(root: root)
-        let mastInstalledVersion = mastInstalled ? Settings.stockMastAppVersion(root: root) : nil
+        let mastInstalledVersion = mastInstalled ? Settings.stockMastAppVersion(root: root, includeOverrides: true) : nil
         let mastNeedsUpgrade = mastInstalled && Settings.mastNeedsUpgrade(root: root)
         let arm64Installed = Settings.arm64Installed(root: root)
         let arm64CrossArch = Settings.arm64CrossArchInstalled(root: root)
@@ -51,11 +52,7 @@ struct InstallState: Equatable, Sendable {
         let fsrReducedGrid = Settings.fsrReducedGrid(root: root)
         let redstoneInstalled = Settings.redstoneInstalled()
         let inApplications = Settings.isLinkedInApplications(root: root)
-        let preferredTranslator: String = {
-            if mastExternalBridgesOK { return "mast" }
-            if arm64Installed { return (arm64CrossArch && !arm64LegacyLoader) ? "crossarch" : "fex" }
-            return "mast"
-        }()
+        let preferredTranslator = Settings.preferredDefaultTranslator(root: root)
         return InstallState(
             hasSource: hasSource,
             hasCli: hasCli,
@@ -67,6 +64,7 @@ struct InstallState: Equatable, Sendable {
             arm64Installed: arm64Installed,
             arm64CrossArch: arm64CrossArch,
             arm64LegacyLoader: arm64LegacyLoader,
+            arm64ECGuestBuilt: fm.fileExists(atPath: root.appendingPathComponent("target/arm64ec-pc-windows-msvc/release/hayt-rt.exe").path),
             hasArm64MetalSo: hasArm64MetalSo,
             fsrInstalled: fsrInstalled,
             fsrNeedsUpdate: fsrNeedsUpdate,
@@ -115,13 +113,12 @@ final class Session: ObservableObject {
     private var memoryRefreshTimer: Timer?
 
     var activeTranslator: String {
-        switch settings.values[wineRuntime.id] {
-        case "arm64-mast": return "mast"
-        case "arm64-crossarch": return "crossarch"
-        case "arm64-fex": return "fex"
-        default: return installState.preferredTranslator
-        }
+        settings.arm64Translator ?? installState.preferredTranslator
     }
+
+    var mastArm64EC: Bool { activeTranslator == "mast-arm64ec" }
+    var usesMast: Bool { activeTranslator == "mast" || mastArm64EC }
+    var arm64ECGuestBuilt: Bool { installState.arm64ECGuestBuilt }
 
     private func scheduleSettingsSave() {
         saveWorkItem?.cancel()
@@ -358,6 +355,10 @@ final class Session: ObservableObject {
     private var dismissedPastLogPaths: [String] = []
     @Published var acknowledgedShaderHashes: [String] = []
     @Published var experimentCardDismissed = false
+    @Published var dismissedOptionalFeaturesSignature = ""
+    @Published var lastRunOptionalFeatures: [String] = []
+    @Published var optionalFeatureFeedbackDismissed = false
+    @Published var optionalFeatureFeedbackReported = false
     @Published var preparedAllPipelinesFingerprints: [String] = []
     @Published var preparePipelinesHintDismissed = false
     @Published var prewarmState: PrewarmGateState = .idle
@@ -416,6 +417,10 @@ final class Session: ObservableObject {
 
     private var experimentCardDismissedDefaultsKey: String {
         profile.isolated ? "\(profile.key).experimentCardDismissed" : "hayt.experimentCardDismissed"
+    }
+
+    private var optionalFeaturesDismissedDefaultsKey: String {
+        profile.isolated ? "\(profile.key).optionalFeaturesDismissedSignature" : "hayt.optionalFeaturesDismissedSignature"
     }
 
     private var preparedAllPipelinesDefaultsKey: String {
@@ -498,6 +503,78 @@ final class Session: ObservableObject {
     func dismissExperimentCard() {
         experimentCardDismissed = true
         defaults.set(true, forKey: experimentCardDismissedDefaultsKey)
+    }
+
+    var currentAppVersion: String? {
+        let v = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+            .flatMap { $0.isEmpty ? nil : $0 }
+        return v ?? (buildMeta.appVersion == "dev" ? nil : buildMeta.appVersion)
+    }
+
+    var eligibleOptionalFeatures: [ResolvedOptionalFeature] {
+        let ramGB = effectiveConfig?.host.ram_gb ?? Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024))
+        return OptionalFeatureCatalog.eligible(
+            ramGB: ramGB,
+            raysEnabled: settings.effectiveRaysEnabled(effective: effectiveConfig),
+            hasHDRDisplay: hasHDRDisplay,
+            currentVersion: currentAppVersion
+        )
+    }
+
+    var optionalFeaturesActiveCount: Int {
+        eligibleOptionalFeatures.filter { settings.isOptionalFeatureCustomized($0.spec) }.count
+    }
+
+    var showsOptionalFeaturePostRunBar: Bool {
+        !running && !needsSetup && !settingUp && !lastRunOptionalFeatures.isEmpty && !optionalFeatureFeedbackDismissed
+    }
+
+    var showsOptionalFeaturesCard: Bool {
+        let entries = eligibleOptionalFeatures
+        return OptionalFeatureCatalog.shouldShowCard(
+            entries: entries,
+            needsSetup: needsSetup,
+            running: running,
+            settingUp: settingUp,
+            hasExe: !settings.exe.isEmpty,
+            anyCustomized: optionalFeaturesActiveCount > 0,
+            hasPostRunFeedback: showsOptionalFeaturePostRunBar,
+            dismissedSignature: dismissedOptionalFeaturesSignature
+        )
+    }
+
+    func optionalFeatureIssueURL() -> URL? {
+        if let report = readyBenchmarkReport, !report.activeOptionalFeatures.isEmpty {
+            return report.optionalFeatureIssueURL()
+        }
+        return BenchmarkReport.optionalFeatureIssueURL(
+            features: lastRunOptionalFeatures,
+            hardware: BenchmarkHardware.current(),
+            build: buildMeta,
+            report: readyBenchmarkReport
+        )
+    }
+
+    func dismissOptionalFeatureFeedback() {
+        optionalFeatureFeedbackDismissed = true
+    }
+
+    func markOptionalFeatureFeedbackReported() {
+        optionalFeatureFeedbackReported = true
+    }
+
+    func setOptionalFeature(_ spec: OptionalFeatureSpec, value: String?) {
+        settings.setOptionalFeature(spec, value: value)
+    }
+
+    func resetOptionalFeatures() {
+        settings.resetOptionalFeatures(in: eligibleOptionalFeatures)
+    }
+
+    func dismissOptionalFeaturesCard() {
+        let sig = OptionalFeatureCatalog.spotlightSignature(for: eligibleOptionalFeatures)
+        dismissedOptionalFeaturesSignature = sig
+        defaults.set(sig, forKey: optionalFeaturesDismissedDefaultsKey)
     }
 
     var hasPreparedAllPipelinesForCurrentConfig: Bool {
@@ -995,6 +1072,7 @@ final class Session: ObservableObject {
         dismissedPastLogPaths = defaults.stringArray(forKey: "hayt.dismissedPastLogPaths") ?? []
         acknowledgedShaderHashes = defaults.stringArray(forKey: profile.isolated ? "\(profile.key).acknowledgedShaderHashes" : "hayt.acknowledgedShaderHashes") ?? []
         experimentCardDismissed = defaults.bool(forKey: experimentCardDismissedDefaultsKey)
+        dismissedOptionalFeaturesSignature = defaults.string(forKey: optionalFeaturesDismissedDefaultsKey) ?? ""
         preparedAllPipelinesFingerprints = defaults.stringArray(forKey: preparedAllPipelinesDefaultsKey) ?? []
         preparePipelinesHintDismissed = defaults.bool(forKey: preparePipelinesDismissedDefaultsKey)
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -1104,14 +1182,16 @@ final class Session: ObservableObject {
     }
 
     var checks: [(String, Bool)] {
-        if activeTranslator == "mast" {
-            return [
+        if usesMast {
+            var checks = [
                 ("Hayt source folder", installState.hasSource),
                 ("Hayt runtime CLI", installState.hasCli),
                 ("Mast Framework", installState.mastInstalled),
                 ("Compatible Mast version (\(Settings.recommendedMastVersion)+)", installState.mastExternalBridgesOK),
                 ("Hayt Metal graphics support", installState.mastBridgesInstalled),
             ]
+            if mastArm64EC { checks.append(("ARM64EC guest", arm64ECGuestBuilt)) }
+            return checks
         }
         return [
             ("Hayt source folder", installState.hasSource),
@@ -1126,8 +1206,27 @@ final class Session: ObservableObject {
     var mastBridgesInstalled: Bool { installState.mastBridgesInstalled }
     var mastInstalledVersion: String? { installState.mastInstalledVersion }
     var mastNeedsUpgrade: Bool { installState.mastNeedsUpgrade }
-    var mastUpgradeBlocksPlay: Bool { activeTranslator == "mast" && installState.mastNeedsUpgrade }
-    var mastReady: Bool { installState.mastReady && !installState.mastNeedsUpgrade }
+    /// Whether upgrading Mast to the recommended release will default to the ARM64EC guest.
+    var willUseMastArm64EC: Bool {
+        mastArm64EC || (settings.arm64Translator == nil && Settings.arm64Supported)
+    }
+
+    /// True only when upgrading Mast.app alone leaves the active guest ready to play.
+    var mastFastUpgradeOnly: Bool {
+        (!willUseMastArm64EC || arm64ECGuestBuilt)
+            && mastInstalled && mastExternalBridgesOK && mastBridgesInstalled && mastNeedsUpgrade
+    }
+
+    var mastUpgradeBlocksPlay: Bool {
+        guard usesMast else { return false }
+        if installState.mastNeedsUpgrade { return true }
+        if mastArm64EC && mastInstalled {
+            guard let version = mastInstalledVersion else { return true }
+            return !Settings.mastSupportsArm64EC(version)
+        }
+        return false
+    }
+    var mastReady: Bool { installState.mastReady && !mastUpgradeBlocksPlay && (!mastArm64EC || arm64ECGuestBuilt) }
     var arm64Installed: Bool { installState.arm64Installed }
     var arm64CrossArch: Bool { installState.arm64CrossArch }
     var arm64LegacyLoader: Bool { installState.arm64LegacyLoader }
@@ -1716,7 +1815,7 @@ final class Session: ObservableObject {
         guard !running && !isPgoBuilding else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
         if needsSetup { error = "Missing components. See System for setup instructions."; return }
-        let switchingAwayFromMast = options.runtimeOverride != nil && options.runtimeOverride != "mast"
+        let switchingAwayFromMast = options.runtimeOverride.map { !["mast", "mast-arm64ec", "arm64-mast", "arm64-mast-arm64ec"].contains($0) } ?? false
         if mastUpgradeBlocksPlay && !switchingAwayFromMast {
             error = "Mast \(Settings.recommendedMastVersion) or newer is required. Upgrade Mast before playing."
             return
@@ -1747,20 +1846,25 @@ final class Session: ObservableObject {
 
     func setup() {
         guard !running && !isPgoBuilding else { return }
-        let kind: SetupKind = activeTranslator == "mast" ? .mast : .arm64
-        run(Settings.setupProcess(root: root, dmg: dmg), setup: true, setupKind: kind)
+        if usesMast { installMast(); return }
+        run(Settings.setupProcess(root: root, dmg: dmg), setup: true, setupKind: .arm64)
     }
 
     /// Automatic Mast Framework + bridge + runtime installer (Play / System page).
     func installMast() {
         guard !running && !isPgoBuilding else { return }
-        run(Settings.mastSetupProcess(root: root), setup: true, setupKind: .mast)
+        run(Settings.mastSetupProcess(root: root, arm64ec: mastArm64EC), setup: true, setupKind: .mast)
     }
 
-    /// Fast stock Mast.app upgrade (`--upgrade-mast-only`) for existing users on Mast < 1.0.40.
+    /// Upgrades stock Mast.app in one pass: fast `--upgrade-mast-only` when the
+    /// active guest is already built, otherwise `./setup.sh --mast-arm64ec`.
     func upgradeMast() {
         guard !running && !isPgoBuilding else { return }
-        run(Settings.mastUpgradeProcess(root: root), setup: true, setupKind: .mast)
+        if willUseMastArm64EC && !arm64ECGuestBuilt {
+            run(Settings.mastSetupProcess(root: root, arm64ec: true), setup: true, setupKind: .mast)
+        } else {
+            run(Settings.mastUpgradeProcess(root: root), setup: true, setupKind: .mast)
+        }
     }
 
     var fsrInstalled: Bool { installState.fsrInstalled }
@@ -1839,7 +1943,7 @@ final class Session: ObservableObject {
             try Data().write(to: file, options: .withoutOverwriting)
             log = file
             if setup {
-                let kind = setupKind ?? (activeTranslator == "mast" ? .mast : .arm64)
+                let kind = setupKind ?? (usesMast ? .mast : .arm64)
                 self.setupKind = kind
                 self.setupProgress = SetupProgress.parse(kind: kind, output: "")
                 self.setupJustCompleted = false
@@ -1854,6 +1958,9 @@ final class Session: ObservableObject {
                 currentSessionExperimentReported = false
                 currentSessionExperimentFeedback = nil
                 currentSessionMetalWatchSubmitted = false
+                lastRunOptionalFeatures = []
+                optionalFeatureFeedbackDismissed = false
+                optionalFeatureFeedbackReported = false
                 lastDiagnosis = nil
                 lastSessionExitCode = nil
                 diagnosisDismissed = false
@@ -1863,6 +1970,9 @@ final class Session: ObservableObject {
             }
             let wasSnapArmed = isGameplaySession && snapArmed
             let wasBaselineComparison = isGameplaySession && baselineComparisonActive
+            let launchedOptional = (isGameplaySession && !wasBaselineComparison)
+                ? settings.activeOptionalFeatureLabels(from: eligibleOptionalFeatures)
+                : []
             liveBenchmark = nil
             benchmarkModeActive = benchmarkMode
             telemetrySampler = nil
@@ -1896,8 +2006,10 @@ final class Session: ObservableObject {
                             hardware: BenchmarkHardware.current(),
                             build: detectedBuild,
                             benchmarkModeLaunch: self.benchmarkModeActive,
-                            launchedExperiments: wasBaselineComparison ? [] : self.settings.activeExperimentTags
+                            launchedExperiments: wasBaselineComparison ? [] : self.settings.activeExperimentTags,
+                            launchedOptionalFeatures: launchedOptional
                         )
+                        self.lastRunOptionalFeatures = launchedOptional
                         if case .ready(let report) = parsed {
                             SessionHistoryStore.record(
                                 report: report,

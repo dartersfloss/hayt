@@ -1077,6 +1077,66 @@ struct BenchmarkReportTests {
         let decodedLegacy = try! JSONDecoder().decode(BenchmarkReport.self, from: legacyData)
         precondition(!decodedLegacy.isWorldDensityReduced)
         precondition(decodedLegacy.redstoneModeHint == nil)
+        precondition(decodedLegacy.activeOptionalFeatures.isEmpty)
+
+        // Tier 2 Optional Feature post-run feedback URL stays completely separate from [Experiment Test]
+        let optFeatLog = [
+            "hayt-run: profile=default intent=a1 effective=b2 | console=series-x out=2560x1440 up=fsr4/balanced rays=1 fg=0 hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=1 fallbacks=0 warnings=0",
+            "hayt_metal: shader cache /Users/tester/cache (compiler=metal4, 48 shards read)",
+            summaryLine(sec: 10, fps: 30.0, frameMs: 33.3, gpuMs: 26.5),
+            cpuLine(sec: 10, p99Ms: 35.0, over100Ms: 0),
+            summaryLine(sec: 15, fps: 30.0, frameMs: 33.3, gpuMs: 26.4),
+            cpuLine(sec: 15, p99Ms: 34.5, over100Ms: 0),
+        ].joined(separator: "\n")
+        guard case .ready(let optRep) = BenchmarkReport.parse(
+            logText: optFeatLog,
+            telemetry: sampleTelemetry(),
+            hardware: sampleHardware(),
+            build: sampleBuild(),
+            benchmarkModeLaunch: false,
+            launchedExperiments: [],
+            launchedOptionalFeatures: ["Pro graphics preset", "RT directional shadows: High (2)"]
+        ) else { fatalError("expected ready optional feature report") }
+        precondition(!optRep.hasActiveExperiments, "Tier 2 optional features must never mark hasActiveExperiments")
+        precondition(optRep.activeExperimentTags.isEmpty)
+        precondition(optRep.activeOptionalFeatures == ["Pro graphics preset", "RT directional shadows: High (2)"])
+        guard let optURL = optRep.optionalFeatureIssueURL() else {
+            fatalError("expected valid optionalFeatureIssueURL")
+        }
+        let optItems = URLComponents(url: optURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func oq(_ name: String) -> String? { optItems.first(where: { $0.name == name })?.value }
+        precondition(oq("labels") == "optional-feature")
+        precondition(oq("title")?.hasPrefix("[Optional Feature]") == true, "unexpected title: \(oq("title") ?? "")")
+        precondition(oq("title")?.contains("Pro graphics preset, RT directional shadows: High (2)") == true)
+        precondition(oq("body")?.contains("<!-- hayt-optional-feature-card: apple9 -->") == true)
+        precondition(oq("body")?.contains("Submitted from:** Hayt.app New & Optional Features") == true)
+        precondition(oq("body")?.contains("/Users/") == false, "user path leaked in optional feature issue body")
+        // Early-exit fallback (report == nil) still produces a valid sanitized issue URL
+        guard let shortOptURL = BenchmarkReport.optionalFeatureIssueURL(
+            features: ["Ultra Global Illumination (3)"],
+            hardware: sampleHardware(),
+            build: sampleBuild(),
+            report: nil
+        ) else { fatalError("expected valid short-run optionalFeatureIssueURL") }
+        let shortOptItems = URLComponents(url: shortOptURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        precondition(shortOptItems.first(where: { $0.name == "title" })?.value?.contains("[Optional Feature]") == true)
+        precondition(shortOptItems.first(where: { $0.name == "body" })?.value?.contains("Ultra Global Illumination (3)") == true)
+        precondition(BenchmarkReport.optionalFeatureIssueURL(features: [], hardware: sampleHardware(), build: sampleBuild()) == nil)
+
+        // Weather & rain fix manifest overrides surface as active experiment tags
+        let wrLog = """
+        hayt-run: profile=default intent=a1 effective=b2 | console=series-x out=2560x1440 up=fsr4/balanced rays=1 fg=0 hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=HAYT_WEATHER_FIX=1,HAYT_RAIN_FIX=1 fallbacks=0 warnings=0
+        \(summaryLine(sec: 10, fps: 35.0, frameMs: 28.5, gpuMs: 26.0))
+        \(cpuLine(sec: 10, p99Ms: 32.0, over100Ms: 0))
+        \(summaryLine(sec: 15, fps: 36.0, frameMs: 27.8, gpuMs: 25.5))
+        \(cpuLine(sec: 15, p99Ms: 31.0, over100Ms: 0))
+        """
+        guard case .ready(let wrRep) = BenchmarkReport.parse(
+            logText: wrLog, telemetry: sampleTelemetry(), hardware: sampleHardware(), build: sampleBuild(), benchmarkModeLaunch: false
+        ) else { fatalError("expected ready weather/rain report") }
+        precondition(wrRep.activeExperimentTags.contains("weather-fix"), "missing weather-fix tag: \(wrRep.activeExperimentTags)")
+        precondition(wrRep.activeExperimentTags.contains("rain-fix"), "missing rain-fix tag: \(wrRep.activeExperimentTags)")
+        precondition(wrRep.hasActiveExperiments)
 
         // Lossy RT compression manifest override surfaces as active experiment tag
         let lossyLog = """

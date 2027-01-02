@@ -31,7 +31,9 @@ use hayt_core::diagnose::{
 use hayt_core::ensure_outside_repo;
 use hayt_core::run_config::{
     HostCaps, ResolveInput, ResolvedConfig, SafeMode, WineRuntime, collect_process_env,
-    list_profiles, load_profile, parse_settings_ini, registry_spec, resolve,
+    find_mast_framework, list_profiles, load_profile, mast_cli_bin, mast_arm64ec_supported,
+    mast_version_for_framework, parse_numeric_version, parse_settings_ini, registry_spec, resolve,
+    version_is_newer,
     wine_loader_sdk_major, wine_loader_supports_crossarch,
 };
 
@@ -49,7 +51,7 @@ struct Cli {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum TopCommand {
-    /// Launch a title under Native ARM64 Wine using a declarative profile & hardware policy.
+    /// Launch a title under Mast or Native ARM64 Wine using a declarative profile & hardware policy.
     Run {
         /// Path to the title executable (macOS path or Wine Z:\ path).
         exe: PathBuf,
@@ -80,7 +82,7 @@ enum TopCommand {
         /// HDR10 toggle: on or off.
         #[arg(long)]
         hdr: Option<String>,
-        /// Runtime / translator: crossarch, fex, or mast.
+        /// Runtime / translator: mast (x86-64), mast-arm64ec (default on Mast 1.1.0+), crossarch, or fex.
         #[arg(long)]
         runtime: Option<String>,
         /// Launch through a macOS app bundle to trigger macOS Game Mode (HAYT_APP=1).
@@ -95,7 +97,7 @@ enum TopCommand {
         /// Fail on unknown variables or config conflicts.
         #[arg(long)]
         strict: bool,
-        /// Print the resolved manifest and command without executing Wine.
+        /// Print the resolved manifest and command without executing the runtime.
         #[arg(long)]
         dry_run: bool,
         /// Skip automatic Cargo runtime and Metal bridge rebuilds.
@@ -198,7 +200,7 @@ enum TopCommand {
         /// Worker thread count forwarded to `hayt-rt translate --jobs`.
         #[arg(long)]
         jobs: Option<usize>,
-        /// Runtime / translator: crossarch, fex, or mast.
+        /// Runtime / translator: mast (x86-64), mast-arm64ec (default on Mast 1.1.0+), crossarch, or fex.
         #[arg(long)]
         runtime: Option<String>,
         /// Simulate a host (e.g. gpu=apple10,ram=16,runtime=mast).
@@ -232,6 +234,9 @@ enum TopCommand {
 
     /// Check Apple Silicon host, ARM64 Wine, SDK, Metal bridge, Low Power Mode, and Chromium contention.
     Doctor {
+        /// Inspect the selected runtime and guest target.
+        #[arg(long)]
+        runtime: Option<String>,
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
@@ -596,6 +601,10 @@ fn resolve_cli_config_with(
     for (k, v) in cli_overrides {
         explicit_env.insert(k, v);
     }
+    if host_sets_runtime {
+        // An explicit --runtime / simulated host also wins in the forwarded environment.
+        explicit_env.remove("HAYT_ARM64_TRANSLATOR");
+    }
     if !profile_name.is_empty() {
         explicit_env
             .entry("HAYT_PROFILE".to_owned())
@@ -647,7 +656,7 @@ fn find_arm64ec_sdk(repo_root: &Path) -> Option<PathBuf> {
         .find(|p| p.join("crt/lib/arm64ec/msvcrt.lib").is_file())
 }
 
-const RECOMMENDED_MAST_VERSION: &str = "1.0.40";
+const RECOMMENDED_MAST_VERSION: &str = hayt_core::run_config::MAST_ARM64EC_MIN_VERSION;
 
 fn recommended_mast_version(repo_root: &Path) -> String {
     let script = repo_root.join("tools/macos/install-mast.sh");
@@ -663,144 +672,6 @@ fn recommended_mast_version(repo_root: &Path) -> String {
         }
     }
     RECOMMENDED_MAST_VERSION.to_owned()
-}
-
-fn parse_numeric_version(raw: &str) -> Option<Vec<u32>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut parts = Vec::new();
-    for seg in trimmed.split('.') {
-        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        parts.push(seg.parse::<u32>().ok()?);
-    }
-    Some(parts)
-}
-
-fn version_is_newer(candidate: &str, current: &str) -> bool {
-    let Some(cand) = parse_numeric_version(candidate) else {
-        return false;
-    };
-    let Some(curr) = parse_numeric_version(current) else {
-        return true;
-    };
-    let max_len = cand.len().max(curr.len());
-    for i in 0..max_len {
-        let a = cand.get(i).copied().unwrap_or(0);
-        let b = curr.get(i).copied().unwrap_or(0);
-        if a != b {
-            return a > b;
-        }
-    }
-    false
-}
-
-fn plist_short_version(plist: &Path) -> Option<String> {
-    if !plist.is_file() {
-        return None;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = Command::new("/usr/libexec/PlistBuddy")
-            .args(["-c", "Print :CFBundleShortVersionString"])
-            .arg(plist)
-            .output()
-            && out.status.success()
-        {
-            let v = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if !v.is_empty() {
-                return Some(v);
-            }
-        }
-    }
-    let text = std::fs::read_to_string(plist).ok()?;
-    let key_idx = text.find("<key>CFBundleShortVersionString</key>")?;
-    let rest = &text[key_idx + "<key>CFBundleShortVersionString</key>".len()..];
-    let s_idx = rest.find("<string>")?;
-    let after = &rest[s_idx + "<string>".len()..];
-    let e_idx = after.find("</string>")?;
-    let v = after[..e_idx].trim();
-    (!v.is_empty()).then(|| v.to_owned())
-}
-
-fn mast_version_for_framework(fw: &Path) -> Option<String> {
-    for anc in fw.ancestors() {
-        if anc.extension().and_then(|e| e.to_str()) == Some("app")
-            && let Some(v) = plist_short_version(&anc.join("Contents/Info.plist"))
-        {
-            return Some(v);
-        }
-    }
-    plist_short_version(&fw.join("Resources/Info.plist"))
-        .or_else(|| plist_short_version(&fw.join("Versions/Current/Resources/Info.plist")))
-}
-
-fn select_newest_mast_framework(candidates: &[PathBuf]) -> Option<PathBuf> {
-    let mut best: Option<(PathBuf, Option<String>)> = None;
-    for cand in candidates {
-        if !mast_cli_bin(cand).is_file() {
-            continue;
-        }
-        let ver = mast_version_for_framework(cand);
-        match &best {
-            None => best = Some((cand.clone(), ver)),
-            Some((_, best_ver)) => {
-                let newer = match (ver.as_deref(), best_ver.as_deref()) {
-                    (Some(v), Some(b)) => version_is_newer(v, b),
-                    (Some(v), None) => parse_numeric_version(v).is_some(),
-                    _ => false,
-                };
-                if newer {
-                    best = Some((cand.clone(), ver));
-                }
-            }
-        }
-    }
-    best.map(|(p, _)| p)
-}
-
-fn find_mast_framework(repo_root: &Path) -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("HAYT_MAST_DIR")
-        && !explicit.trim().is_empty()
-    {
-        let p = PathBuf::from(explicit.trim());
-        if mast_cli_bin(&p).is_file() {
-            return Some(p);
-        }
-        let nested = p.join("Contents/Frameworks/mast.framework");
-        if mast_cli_bin(&nested).is_file() {
-            return Some(nested);
-        }
-        let nested_fw = p.join("mast.framework");
-        if mast_cli_bin(&nested_fw).is_file() {
-            return Some(nested_fw);
-        }
-    }
-    let local = repo_root.join("target/mast/mast.framework");
-    if mast_cli_bin(&local).is_file() {
-        return Some(local);
-    }
-    let home = std::env::var("HOME").unwrap_or_default();
-    let app_candidates = [
-        PathBuf::from("/Applications/Mast.app/Contents/Frameworks/mast.framework"),
-        PathBuf::from(&home).join("Applications/Mast.app/Contents/Frameworks/mast.framework"),
-    ];
-    if let Some(best) = select_newest_mast_framework(&app_candidates) {
-        return Some(best);
-    }
-    let sys_fw = PathBuf::from("/Library/Frameworks/mast.framework");
-    mast_cli_bin(&sys_fw).is_file().then_some(sys_fw)
-}
-
-fn mast_cli_bin(fw: &Path) -> PathBuf {
-    let current = fw.join("Versions/Current/Helpers/mast");
-    if current.is_file() {
-        return current;
-    }
-    fw.join("Helpers/mast")
 }
 
 fn mast_allows_external_bridges(repo_root: &Path, mast_fw: &Path) -> bool {
@@ -828,6 +699,19 @@ fn stock_mast_upgrade_needed(repo_root: &Path, mast_fw: &Path) -> Option<String>
     parse_numeric_version(&ver)?;
     let wanted = recommended_mast_version(repo_root);
     version_is_newer(&wanted, &ver).then_some(ver)
+}
+
+fn require_mast_arm64ec(repo_root: &Path) -> Result<()> {
+    let installed = find_mast_framework(repo_root)
+        .as_deref()
+        .and_then(mast_version_for_framework);
+    if installed.as_deref().is_some_and(mast_arm64ec_supported) {
+        return Ok(());
+    }
+    let installed = installed.as_deref().unwrap_or("unknown");
+    bail!(
+        "Mast ARM64EC requires Mast {RECOMMENDED_MAST_VERSION}+ (found {installed}); run `hayt install mast` to upgrade or select --runtime mast for x86-64"
+    );
 }
 
 fn default_host_cache_dir() -> Option<PathBuf> {
@@ -1048,6 +932,9 @@ fn find_mast_container_dir(
 }
 
 fn mast_containers_root() -> Option<PathBuf> {
+    if let Some(root) = std::env::var_os("MAST_CONTAINERS").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(root));
+    }
     let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
     Some(PathBuf::from(home).join("Library/Application Support/Mast/Containers"))
 }
@@ -1098,12 +985,14 @@ fn find_mast_container_dir_in(
     if !mast_bin.is_file() {
         return None;
     }
-    if let Some(exe) = rt_exe.filter(|p| p.is_file())
-        && let Ok(container) =
-            inspect_mast_container_dir(&mast_bin, exe, allow_bootstrap, containers_root)
-    {
-        // A successful inspect can also confirm this executable has no container yet.
-        return container;
+    if let Some(exe) = rt_exe {
+        // Both architectures use hayt-rt.exe. A basename cannot identify the selected drive.
+        if !exe.is_file() {
+            return None;
+        }
+        return inspect_mast_container_dir(&mast_bin, exe, allow_bootstrap, containers_root)
+            .ok()
+            .flatten();
     }
     let out = Command::new(&mast_bin).arg("containers").output().ok()?;
     if !out.status.success() {
@@ -1416,7 +1305,7 @@ fn configure_mast_native_prewarm_cache(
     check: bool,
     no_build: bool,
 ) -> Result<Option<&'static str>> {
-    if resolved.host.runtime != WineRuntime::Arm64Mast {
+    if !resolved.host.runtime.is_mast() {
         return Ok(None);
     }
     let cache = resolved.get("HAYT_CACHE_DIR");
@@ -1451,22 +1340,11 @@ fn configure_mast_native_prewarm_cache(
         }
         bail!("Mast framework not found while resolving prewarm cache {cache}");
     };
-    let rt_exe = repo_root.join("target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe");
+    let rt_exe = guest_exe_path(repo_root, resolved.host.runtime);
     if !check && !no_build && !rt_exe.is_file() {
-        ensure_x86_64_runtime(repo_root, &rt_exe)?;
+        ensure_guest_runtime(repo_root, resolved.host.runtime, &rt_exe)?;
     }
-    let container = if is_default {
-        find_mast_container_dir(&fw, Some(&rt_exe), !check)
-    } else if rt_exe.is_file()
-        && let Some(containers_root) = mast_containers_root()
-    {
-        // A named cache belongs to this guest, so require its inspected container ID.
-        inspect_mast_container_dir(&mast_cli_bin(&fw), &rt_exe, !check, &containers_root)
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
+    let container = find_mast_container_dir(&fw, Some(&rt_exe), !check);
     let Some(container) = container else {
         if check {
             return Ok(Some("mast-cache-not-initialized"));
@@ -1535,6 +1413,9 @@ fn run_native_prewarm(
             dylib.display(),
         );
         return Ok(ExitCode::SUCCESS);
+    }
+    if resolved.host.runtime == WineRuntime::Arm64MastEc {
+        require_mast_arm64ec(repo_root)?;
     }
     if check {
         if !host_rt.is_file() {
@@ -1616,28 +1497,34 @@ fn run_native_prewarm(
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
-fn ensure_x86_64_runtime(repo_root: &Path, rt_exe: &Path) -> Result<()> {
+fn guest_exe_path(repo_root: &Path, runtime: WineRuntime) -> PathBuf {
+    repo_root.join("target").join(runtime.guest_target()).join("release/hayt-rt.exe")
+}
+
+fn ensure_guest_runtime(repo_root: &Path, runtime: WineRuntime, rt_exe: &Path) -> Result<()> {
     if !runtime_needs_rebuild(repo_root, rt_exe) {
         return Ok(());
     }
-    eprintln!("hayt: building x86_64 runtime for Mast -> {}", rt_exe.display());
-    let status = Command::new("cargo")
-        .args([
-            "build",
-            "--release",
-            "--target",
-            "x86_64-pc-windows-gnullvm",
-            "-p",
-            "hayt-runtime",
-        ])
+    let target = runtime.guest_target();
+    let mut cargo = Command::new("cargo");
+    if runtime != WineRuntime::Arm64Mast {
+        let setup = if runtime.is_mast() { "--mast-arm64ec" } else { "--wine" };
+        let mingw = find_llvm_mingw(repo_root).with_context(|| {
+            format!("llvm-mingw missing. Run ./setup.sh {setup} or set HAYT_LLVM_MINGW")
+        })?;
+        let sdk = find_arm64ec_sdk(repo_root).with_context(|| {
+            format!("ARM64EC SDK missing. Run ./setup.sh {setup} or set HAYT_ARM64EC_SDK")
+        })?;
+        cargo.env("HAYT_LLVM_MINGW", mingw).env("HAYT_ARM64EC_SDK", sdk);
+    }
+    eprintln!("hayt: building {target} runtime -> {}", rt_exe.display());
+    let status = cargo
+        .args(["build", "--release", "--target", target, "-p", "hayt-runtime"])
         .current_dir(repo_root)
         .status()
-        .context("building x86_64-pc-windows-gnullvm hayt-rt.exe (run `rustup target add x86_64-pc-windows-gnullvm` if missing)")?;
+        .with_context(|| format!("building {target} hayt-rt.exe"))?;
     if !status.success() || !rt_exe.is_file() {
-        bail!(
-            "failed to build x86_64 runtime at {} (ensure `rustup target add x86_64-pc-windows-gnullvm` is installed)",
-            rt_exe.display()
-        );
+        bail!("failed to build {} (check `rustup target add {target}`)", rt_exe.display());
     }
     Ok(())
 }
@@ -1777,7 +1664,7 @@ fn find_wine_prefix(repo_root: &Path, runtime: WineRuntime) -> PathBuf {
         return PathBuf::from(pfx);
     }
     let suffix = match runtime {
-        WineRuntime::Arm64CrossArch | WineRuntime::Arm64Mast => "wineprefix-arm64-play-crossarch",
+        WineRuntime::Arm64CrossArch | WineRuntime::Arm64Mast | WineRuntime::Arm64MastEc => "wineprefix-arm64-play-crossarch",
         WineRuntime::Arm64Fex => "wineprefix-arm64-play",
     };
     let home = std::env::var("HOME").unwrap_or_default();
@@ -1990,35 +1877,6 @@ fn ensure_metal_bridge(
     let status = cmd.status().context("building ARM64 Metal bridge")?;
     if !status.success() {
         bail!("ARM64 Metal bridge build failed (exit {:?})", status.code());
-    }
-    Ok(())
-}
-
-fn ensure_arm64ec_runtime(repo_root: &Path, rt_exe: &Path) -> Result<()> {
-    if !runtime_needs_rebuild(repo_root, rt_exe) {
-        return Ok(());
-    }
-    let mingw = find_llvm_mingw(repo_root)
-        .context("llvm-mingw not found to build hayt-rt.exe; run ./setup.sh or set HAYT_LLVM_MINGW")?;
-    let sdk = find_arm64ec_sdk(repo_root)
-        .context("ARM64EC SDK not found to build hayt-rt.exe; run ./setup.sh or set HAYT_ARM64EC_SDK")?;
-    eprintln!("hayt: building ARM64EC runtime -> {}", rt_exe.display());
-    let status = Command::new("cargo")
-        .args([
-            "build",
-            "--release",
-            "--target",
-            "arm64ec-pc-windows-msvc",
-            "-p",
-            "hayt-runtime",
-        ])
-        .current_dir(repo_root)
-        .env("HAYT_LLVM_MINGW", &mingw)
-        .env("HAYT_ARM64EC_SDK", &sdk)
-        .status()
-        .context("building arm64ec hayt-rt.exe")?;
-    if !status.success() || !rt_exe.is_file() {
-        bail!("failed to build ARM64EC runtime at {}", rt_exe.display());
     }
     Ok(())
 }
@@ -2442,8 +2300,11 @@ fn prepare_saves_folder(repo_root: &Path, resolved: &ResolvedConfig) -> SavesSyn
     parse_saves_sync_output(&out.stdout, &out.stderr)
 }
 
-fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
-    let host = HostCaps::detect(repo_root, None);
+fn run_doctor(repo_root: &Path, runtime: Option<&str>, as_json: bool) -> Result<()> {
+    let mut host = HostCaps::detect(repo_root, None);
+    if let Some(value) = runtime {
+        host.runtime = WineRuntime::parse(value)?;
+    }
     let wine = find_arm64_wine(repo_root);
     let wine_dir = wine.as_deref().and_then(Path::parent).and_then(Path::parent);
     let arm64_wine_loader_sdk = wine_dir.and_then(wine_loader_sdk_major);
@@ -2456,8 +2317,8 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
     let mast = find_mast_framework(repo_root);
     let sdk = find_arm64ec_sdk(repo_root);
     let mingw = find_llvm_mingw(repo_root);
-    let rt_exe = repo_root.join("target/arm64ec-pc-windows-msvc/release/hayt-rt.exe");
-    let x64_rt_exe = repo_root.join("target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe");
+    let rt_exe = guest_exe_path(repo_root, WineRuntime::Arm64MastEc);
+    let x64_rt_exe = guest_exe_path(repo_root, WineRuntime::Arm64Mast);
     let bridge_so = repo_root.join("target/metal-arm64/aarch64-unix/hayt_metal.so");
     let bridge_dll = repo_root.join("target/metal-arm64/aarch64-windows/hayt_metal.dll");
     let mast_plug = repo_root.join("target/metal-arm64/mast-bridges/hayt-metal/libhayt_metal_mast.dylib");
@@ -2484,7 +2345,7 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
             None => "null".to_owned(),
         };
         println!(
-            "{{\n  \"host\": \"{}\",\n  \"gpu_family\": {},\n  \"chip_tier\": \"{}\",\n  \"fanless\": {},\n  \"ram_gb\": {},\n  \"macos_major\": {},\n  \"runtime\": \"{}\",\n  \"arm64_wine\": {},\n  \"arm64_wine_loader_sdk\": {},\n  \"crossarch_compatible\": {},\n  \"mast_framework\": {},\n  \"mast_external_bridges_ok\": {},\n  \"mast_version\": {},\n  \"mast_needs_upgrade\": {},\n  \"arm64ec_sdk\": {},\n  \"arm64ec_runtime\": {},\n  \"x86_64_runtime\": {},\n  \"llvm_mingw\": {},\n  \"bridge_so\": {},\n  \"bridge_dll\": {},\n  \"mast_bridge\": {},\n  \"mast_native_bridge\": {},\n  \"fsr4_installed\": {},\n  \"redstone_installed\": {},\n  \"low_power_mode\": {},\n  \"chromium_gpu_helpers\": {}\n}}",
+            "{{\n  \"host\": \"{}\",\n  \"gpu_family\": {},\n  \"chip_tier\": \"{}\",\n  \"fanless\": {},\n  \"ram_gb\": {},\n  \"macos_major\": {},\n  \"runtime\": \"{}\",\n  \"guest_target\": \"{}\",\n  \"arm64_wine\": {},\n  \"arm64_wine_loader_sdk\": {},\n  \"crossarch_compatible\": {},\n  \"mast_framework\": {},\n  \"mast_external_bridges_ok\": {},\n  \"mast_version\": {},\n  \"mast_needs_upgrade\": {},\n  \"arm64ec_sdk\": {},\n  \"arm64ec_runtime\": {},\n  \"x86_64_runtime\": {},\n  \"llvm_mingw\": {},\n  \"bridge_so\": {},\n  \"bridge_dll\": {},\n  \"mast_bridge\": {},\n  \"mast_native_bridge\": {},\n  \"fsr4_installed\": {},\n  \"redstone_installed\": {},\n  \"low_power_mode\": {},\n  \"chromium_gpu_helpers\": {}\n}}",
             host.summary(),
             host.gpu_family,
             host.chip_tier.as_str(),
@@ -2492,6 +2353,7 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
             host.ram_gb,
             host.macos_major,
             host.runtime.as_str(),
+            host.runtime.guest_target(),
             wine.is_some(),
             sdk_json,
             crossarch_compatible,
@@ -2520,7 +2382,16 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
     } else {
         "MISSING (run ./setup.sh --wine)"
     };
+    let missing_sdk_note = if host.runtime == WineRuntime::Arm64MastEc {
+        "missing (build with ./setup.sh --mast-arm64ec)"
+    } else {
+        missing_wine_note
+    };
     println!("Hayt Doctor");
+    println!("  guest target:    {}", host.runtime.guest_target());
+    if host.runtime == WineRuntime::Arm64MastEc {
+        println!("  Mast ARM64EC:    requires Mast {RECOMMENDED_MAST_VERSION}+ (use --runtime mast for x86-64)");
+    }
     println!("  host:            {}", host.summary());
     println!(
         "  arm64 wine:      {}",
@@ -2573,14 +2444,14 @@ fn run_doctor(repo_root: &Path, as_json: bool) -> Result<()> {
         "  arm64ec sdk:     {}",
         sdk.as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| missing_wine_note.to_owned())
+            .unwrap_or_else(|| missing_sdk_note.to_owned())
     );
     println!(
         "  llvm-mingw:      {}",
         mingw
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| missing_wine_note.to_owned())
+            .unwrap_or_else(|| missing_sdk_note.to_owned())
     );
     println!(
         "  shaders:         Direct-AIR 2.7 (built-in, no MSC required)"
@@ -3776,7 +3647,7 @@ fn main() -> Result<ExitCode> {
                 return Ok(ExitCode::from(2));
             }
             if !dry_run
-                && resolved.host.runtime == WineRuntime::Arm64Mast
+                && resolved.host.runtime.is_mast()
                 && let Some(mast_fw) = find_mast_framework(&repo_root)
                 && let Some(old_ver) = stock_mast_upgrade_needed(&repo_root, &mast_fw)
                 && std::env::var("HAYT_ALLOW_OLD_MAST").as_deref() != Ok("1")
@@ -3785,6 +3656,9 @@ fn main() -> Result<ExitCode> {
                 bail!(
                     "installed Mast.app (v{old_ver}) is older than {wanted}; run `./target/release/hayt install mast` to upgrade (or set HAYT_ALLOW_OLD_MAST=1 to override)"
                 );
+            }
+            if !dry_run && resolved.host.runtime == WineRuntime::Arm64MastEc {
+                require_mast_arm64ec(&repo_root)?;
             }
             if let Some((pw_mode, exit_after)) = parse_run_prewarm_action(resolved.get("HAYT_PREWARM")) {
                 if !dry_run && pw_mode == "auto" {
@@ -3812,10 +3686,9 @@ fn main() -> Result<ExitCode> {
             if !dry_run {
                 ensure_redstone_neural_ready(&repo_root, &resolved);
             }
-            if resolved.host.runtime == WineRuntime::Arm64Mast {
+            if resolved.host.runtime.is_mast() {
                 let mast_fw = find_mast_framework(&repo_root);
-                let rt_exe =
-                    repo_root.join("target/x86_64-pc-windows-gnullvm/release/hayt-rt.exe");
+                let rt_exe = guest_exe_path(&repo_root, resolved.host.runtime);
                 let bridge_override = std::env::var("BRIDGE_DIR").ok();
                 let (bridge_dir, is_fsr4) =
                     select_bridge_dir(&repo_root, &resolved, bridge_override.as_deref());
@@ -3827,45 +3700,6 @@ fn main() -> Result<ExitCode> {
                     c.starts_with('/').then(|| c.to_owned())
                 };
                 let mut guest_env = mast_guest_env(&resolved, std::env::vars());
-                for key in [
-                    "HAYT_TITLE_PROFILE",
-                    "HAYT_MODS_DIR",
-                    "HAYT_SHADERS_DIR",
-                    "HAYT_SHADER_REPLACE_DIR",
-                ] {
-                    let Some(raw) = guest_env.get(key).cloned() else {
-                        continue;
-                    };
-                    if !raw.trim().starts_with('/') {
-                        continue;
-                    }
-                    if let Some(mapped) = rewrite_mast_posix_path(&raw, game_dir) {
-                        guest_env.insert(key.to_owned(), mapped);
-                    } else if key == "HAYT_TITLE_PROFILE"
-                        && !dry_run
-                        && Path::new(raw.trim()).is_file()
-                        && let Some(fw) = mast_fw.as_deref()
-                        && let Some(container) = find_mast_container_dir(fw, Some(&rt_exe), false)
-                    {
-                        let hayt_dir = container.join("hayt");
-                        if std::fs::create_dir_all(&hayt_dir).is_ok()
-                            && std::fs::copy(raw.trim(), hayt_dir.join("title-profile.toml")).is_ok()
-                        {
-                            guest_env.insert(
-                                key.to_owned(),
-                                r"C:\hayt\title-profile.toml".to_owned(),
-                            );
-                            continue;
-                        }
-                        eprintln!(
-                            "hayt: warning: {key}={raw} is a host path outside the game folder; Mast's guest only accesses E:\\ and C:\\"
-                        );
-                    } else {
-                        eprintln!(
-                            "hayt: warning: {key}={raw} is a host path outside the game folder; Mast's guest only accesses E:\\ and C:\\"
-                        );
-                    }
-                }
                 let metal_cache_dir = explicit_cache
                     .as_deref()
                     .map(PathBuf::from)
@@ -3940,14 +3774,51 @@ fn main() -> Result<ExitCode> {
                 if !no_build {
                     ensure_metal_bridge(&repo_root, &bridge_dir, is_fsr4, false)?;
                     ensure_mast_native_bridge(&repo_root, &bridge_dir)?;
-                    ensure_x86_64_runtime(&repo_root, &rt_exe)?;
+                    ensure_guest_runtime(&repo_root, resolved.host.runtime, &rt_exe)?;
                 } else if !rt_exe.is_file() {
                     bail!(
-                        "x86_64 runtime missing at {} (omit --no-build or run `cargo build --release --target x86_64-pc-windows-gnullvm -p hayt-runtime`)",
-                        rt_exe.display()
+                        "runtime missing at {} (omit --no-build or run `cargo build --release --target {} -p hayt-runtime`)",
+                        rt_exe.display(), resolved.host.runtime.guest_target()
                     );
                 }
                 let mast_container = find_mast_container_dir(&mast_fw, Some(&rt_exe), true);
+                for key in [
+                    "HAYT_TITLE_PROFILE",
+                    "HAYT_MODS_DIR",
+                    "HAYT_SHADERS_DIR",
+                    "HAYT_SHADER_REPLACE_DIR",
+                ] {
+                    let Some(raw) = guest_env.get(key).cloned() else {
+                        continue;
+                    };
+                    if !raw.trim().starts_with('/') {
+                        continue;
+                    }
+                    if let Some(mapped) = rewrite_mast_posix_path(&raw, game_dir) {
+                        guest_env.insert(key.to_owned(), mapped);
+                    } else if key == "HAYT_TITLE_PROFILE"
+                        && Path::new(raw.trim()).is_file()
+                        && let Some(container) = &mast_container
+                    {
+                        let hayt_dir = container.join("hayt");
+                        if std::fs::create_dir_all(&hayt_dir).is_ok()
+                            && std::fs::copy(raw.trim(), hayt_dir.join("title-profile.toml")).is_ok()
+                        {
+                            guest_env.insert(
+                                key.to_owned(),
+                                r"C:\hayt\title-profile.toml".to_owned(),
+                            );
+                            continue;
+                        }
+                        eprintln!(
+                            "hayt: warning: {key}={raw} is a host path outside the game folder; Mast's guest only accesses E:\\ and C:\\"
+                        );
+                    } else {
+                        eprintln!(
+                            "hayt: warning: {key}={raw} is a host path outside the game folder; Mast's guest only accesses E:\\ and C:\\"
+                        );
+                    }
+                }
                 let mut extra_header_lines = Vec::new();
                 if let Some(container) = &mast_container {
                     let saves_in =
@@ -4047,7 +3918,7 @@ fn main() -> Result<ExitCode> {
             }
             let prefix = find_wine_prefix(&repo_root, resolved.host.runtime);
             let wine = find_arm64_wine(&repo_root);
-            let rt_exe = repo_root.join("target/arm64ec-pc-windows-msvc/release/hayt-rt.exe");
+            let rt_exe = guest_exe_path(&repo_root, resolved.host.runtime);
             let bridge_override = std::env::var("BRIDGE_DIR").ok();
             let (bridge_dir, is_fsr4) =
                 select_bridge_dir(&repo_root, &resolved, bridge_override.as_deref());
@@ -4095,7 +3966,7 @@ fn main() -> Result<ExitCode> {
             }
             if !no_build {
                 ensure_metal_bridge(&repo_root, &bridge_dir, is_fsr4, true)?;
-                ensure_arm64ec_runtime(&repo_root, &rt_exe)?;
+                ensure_guest_runtime(&repo_root, resolved.host.runtime, &rt_exe)?;
             } else if !rt_exe.is_file() {
                 bail!(
                     "ARM64EC runtime missing at {} (omit --no-build or run ./setup.sh)",
@@ -4301,8 +4172,8 @@ fn main() -> Result<ExitCode> {
                 .with_context(|| format!("running {}", script.display()))?;
             Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
         }
-        TopCommand::Doctor { json } => {
-            run_doctor(&repo_root, json)?;
+        TopCommand::Doctor { runtime, json } => {
+            run_doctor(&repo_root, runtime.as_deref(), json)?;
             Ok(ExitCode::SUCCESS)
         }
         TopCommand::Diagnose {
@@ -4727,7 +4598,7 @@ mod tests {
         ));
 
         let parsed_doc = Cli::try_parse_from(["hayt", "doctor", "--json"]).unwrap();
-        assert!(matches!(parsed_doc.command, TopCommand::Doctor { json: true }));
+        assert!(matches!(parsed_doc.command, TopCommand::Doctor { json: true, .. }));
     }
 
     #[test]
@@ -4798,6 +4669,8 @@ mod tests {
             std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
             fw
         };
+        use hayt_core::run_config::select_newest_mast_framework;
+
         let old_fw = make_app("SystemMast.app", "1.0.3");
         let new_fw = make_app("UserMast.app", "1.0.40");
         assert_eq!(
@@ -4828,7 +4701,7 @@ mod tests {
             fw
         };
         let old_fw = make_app("OldMast.app", Some("1.0.3"));
-        let new_fw = make_app("NewMast.app", Some("1.0.40"));
+        let new_fw = make_app("NewMast.app", Some("1.1.0"));
         let dev_ver_fw = make_app("DevMast.app", Some("dev"));
         let local_fw = make_app("repo/target/mast/LocalMast.app", Some("1.0.3"));
 
@@ -4844,13 +4717,13 @@ mod tests {
         std::fs::create_dir_all(fake_repo.join("tools/macos")).unwrap();
         std::fs::write(
             fake_repo.join("tools/macos/install-mast.sh"),
-            "#!/bin/zsh\nMAST_VERSION=\"1.0.45\"\n",
+            "#!/bin/zsh\nMAST_VERSION=\"1.1.1\"\n",
         )
         .unwrap();
-        assert_eq!(recommended_mast_version(&fake_repo), "1.0.45");
+        assert_eq!(recommended_mast_version(&fake_repo), "1.1.1");
         assert_eq!(
             stock_mast_upgrade_needed(&fake_repo, &new_fw).as_deref(),
-            Some("1.0.40")
+            Some("1.1.0")
         );
 
         let cli = Cli::try_parse_from(["hayt", "install", "mast", "--dry-run"]).unwrap();
@@ -5116,6 +4989,11 @@ exit 1\n";
             find_mast_container_dir_in(&fw, None, false, &containers_root),
             Some(first)
         );
+        let ec = guest_exe_path(tmp.path(), WineRuntime::Arm64MastEc);
+        assert_eq!(find_mast_container_dir_in(&fw, Some(&ec), false, &containers_root), None);
+        std::fs::create_dir_all(ec.parent().unwrap()).unwrap();
+        std::fs::write(&ec, b"fixture").unwrap();
+        assert_eq!(find_mast_container_dir_in(&fw, Some(&ec), false, &containers_root), None);
     }
 
     #[test]

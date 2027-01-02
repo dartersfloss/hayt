@@ -132,7 +132,21 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    atomic_fetch_max_explicit(&wires.groups, n / 64u + 1u, memory_order_relaxed);\n"
     "}\n"
     "struct P { uint2 size; float gain; float k; packed_float3 color; uint reversed; float2 shift; float2 scale;\n"
-    "    depth2d<float, access::read> depth; float2 look; float dark; float pad; };\n"
+    "    depth2d<float, access::read> depth; float2 look; float dark; float knee; uint edge; uint pad; };\n"
+    "static inline float scene_depth_at(constant P &a, uint2 p) {\n"
+    "    int2 hi = int2(int(a.depth.get_width()) - 1, int(a.depth.get_height()) - 1);\n"
+    "    if (a.edge != 0u) {\n"
+    "        uint2 sp = uint2(clamp(int2(floor((float2(p) + a.look + 0.5f) * a.scale)), int2(0), hi));\n"
+    "        return a.depth.read(sp);\n"
+    "    }\n"
+    "    int2 base = int2(floor((float2(p) + a.look + 0.5f) * a.scale - 0.5f));\n"
+    "    float scene = a.reversed ? 0.0f : 1.0f;\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "        float d = a.depth.read(uint2(clamp(base + int2(i & 1, i >> 1), int2(0), hi)));\n"
+    "        scene = a.reversed ? max(scene, d) : min(scene, d);\n"
+    "    }\n"
+    "    return scene;\n"
+    "}\n"
     "static inline float covered(texture2d<half, access::read> cov, texture2d<float, access::read> wire,\n"
     "    constant P &a, uint2 p, thread float *out_z) {\n"
     "    float2 q = float2(p) + a.shift, f = fract(q);\n"
@@ -147,24 +161,30 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    }\n"
     "    c = saturate(c * a.gain);\n"
     "    if (c <= 0.0f) return 0.0f;\n"
-    "    int2 base = int2(floor((float2(p) + a.look + 0.5f) * a.scale - 0.5f));\n"
-    "    int2 hi = int2(int(a.depth.get_width()) - 1, int(a.depth.get_height()) - 1);\n"
-    "    float scene = a.reversed ? 0.0f : 1.0f;\n"
-    "    for (int i = 0; i < 4; i++) {\n"
-    "        float d = a.depth.read(uint2(clamp(base + int2(i & 1, i >> 1), int2(0), hi)));\n"
-    "        scene = a.reversed ? max(scene, d) : min(scene, d);\n"
-    "    }\n"
+    "    float scene = scene_depth_at(a, p);\n"
     "    if (a.reversed ? near * a.k < scene : 1.0f - near > scene + a.k) return 0.0f;\n"
     "    if (out_z) *out_z = a.reversed ? near : (1.0f - near);\n"
     "    return c;\n"
     "}\n"
-    "static inline float3 blend_wire(float3 v, float3 target, float dark, float c) {\n"
+    "static inline float covered_steady(float v, texture2d<float, access::read> wire,\n"
+    "    constant P &a, uint2 p, thread float *out_z) {\n"
+    "    float c = saturate(v * a.gain);\n"
+    "    if (c <= 0.0f) return 0.0f;\n"
+    "    float near = max(0.0f, wire.read(p).r);\n"
+    "    float scene = scene_depth_at(a, p);\n"
+    "    if (a.reversed ? near * a.k < scene : 1.0f - near > scene + a.k) return 0.0f;\n"
+    "    if (out_z) *out_z = a.reversed ? near : (1.0f - near);\n"
+    "    return c;\n"
+    "}\n"
+    "static inline float3 blend_wire(float3 v, float3 target, float dark, float knee, float c) {\n"
+    "    float k = max(knee, 1.0f);\n"
     "    float3 vt = max(v, float3(0.0f));\n"
     "    float3 d = min(v, dark > 0.0f ? min(target, vt * dark) : target);\n"
-    "    float3 tv = vt / (1.0f + vt);\n"
-    "    float3 td = max(d, float3(0.0f)) / (1.0f + max(d, float3(0.0f)));\n"
+    "    float3 dm = max(d, float3(0.0f));\n"
+    "    float3 tv = vt / (k + vt);\n"
+    "    float3 td = dm / (k + dm);\n"
     "    float3 tm = mix(tv, min(tv, td), c);\n"
-    "    return min(v, tm / max(1.0f - tm, 1e-4f));\n"
+    "    return min(v, k * tm / max(1.0f - tm, 1e-4f));\n"
     "}\n"
     "static inline float3 unpack_rgb9e5(uint v) {\n"
     "    float s = exp2(float(int(v >> 27u)) - 24.0f);\n"
@@ -190,7 +210,7 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    float c = covered(cov, wire, a, p, nullptr);\n"
     "    if (c <= 0.0f) return;\n"
     "    float4 v = dst.read(p);\n"
-    "    v.rgb = blend_wire(v.rgb, float3(a.color), a.dark, c);\n"
+    "    v.rgb = blend_wire(v.rgb, float3(a.color), a.dark, a.knee, c);\n"
     "    dst.write(v, p);\n"
     "}\n"
     "kernel void wire_resolve_listed(texture2d<half, access::read> cov [[texture(0)]],\n"
@@ -203,7 +223,7 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    if (c <= 0.0f) return;\n"
     "    list_wire(wires, p, z);\n"
     "    float4 v = dst.read(p);\n"
-    "    v.rgb = blend_wire(v.rgb, float3(a.color), a.dark, c);\n"
+    "    v.rgb = blend_wire(v.rgb, float3(a.color), a.dark, a.knee, c);\n"
     "    dst.write(v, p);\n"
     "}\n"
     "kernel void wire_resolve_rgb9e5(texture2d<half, access::read> cov [[texture(0)]],\n"
@@ -214,7 +234,7 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    float c = covered(cov, wire, a, p, nullptr);\n"
     "    if (c <= 0.0f) return;\n"
     "    float3 v = unpack_rgb9e5(dst.read(p).r);\n"
-    "    v = blend_wire(v, float3(a.color), a.dark, c);\n"
+    "    v = blend_wire(v, float3(a.color), a.dark, a.knee, c);\n"
     "    dst.write(uint4(pack_rgb9e5(v), 0u, 0u, 0u), p);\n"
     "}\n"
     "kernel void wire_resolve_rgb9e5_listed(texture2d<half, access::read> cov [[texture(0)]],\n"
@@ -227,11 +247,103 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    if (c <= 0.0f) return;\n"
     "    list_wire(wires, p, z);\n"
     "    float3 v = unpack_rgb9e5(dst.read(p).r);\n"
-    "    v = blend_wire(v, float3(a.color), a.dark, c);\n"
+    "    v = blend_wire(v, float3(a.color), a.dark, a.knee, c);\n"
     "    dst.write(uint4(pack_rgb9e5(v), 0u, 0u, 0u), p);\n"
+    "}\n"
+    "kernel void wire_resolve_steady(texture2d<half, access::sample> cov [[texture(0)]],\n"
+    "    texture2d<float, access::read_write> dst [[texture(1)]],\n"
+    "    texture2d<float, access::read> wire [[texture(2)]], constant P &a [[buffer(0)]],\n"
+    "    uint2 gid [[thread_position_in_grid]]) {\n"
+    "    uint2 q0 = gid * 2u;\n"
+    "    if (any(q0 >= a.size)) return;\n"
+    "    constexpr sampler gs(coord::pixel, address::clamp_to_edge, filter::nearest);\n"
+    "    half4 cv = cov.gather(gs, float2(q0) + 1.0f);\n"
+    "    if (!any(cv > 0.0h)) return;\n"
+    "    const uint2 offs[4] = { uint2(0u, 0u), uint2(1u, 0u), uint2(0u, 1u), uint2(1u, 1u) };\n"
+    "    const half vals[4] = { cv.w, cv.z, cv.x, cv.y };\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "        uint2 p = q0 + offs[i];\n"
+    "        float fv = float(vals[i]);\n"
+    "        if (any(p >= a.size) || !(fv > 0.0f)) continue;\n"
+    "        float c = covered_steady(fv, wire, a, p, nullptr);\n"
+    "        if (c <= 0.0f) continue;\n"
+    "        float4 v = dst.read(p);\n"
+    "        v.rgb = blend_wire(v.rgb, float3(a.color), a.dark, a.knee, c);\n"
+    "        dst.write(v, p);\n"
+    "    }\n"
+    "}\n"
+    "kernel void wire_resolve_listed_steady(texture2d<half, access::sample> cov [[texture(0)]],\n"
+    "    texture2d<float, access::read_write> dst [[texture(1)]],\n"
+    "    texture2d<float, access::read> wire [[texture(2)]], constant P &a [[buffer(0)]],\n"
+    "    device Wires &wires [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {\n"
+    "    uint2 q0 = gid * 2u;\n"
+    "    if (any(q0 >= a.size)) return;\n"
+    "    constexpr sampler gs(coord::pixel, address::clamp_to_edge, filter::nearest);\n"
+    "    half4 cv = cov.gather(gs, float2(q0) + 1.0f);\n"
+    "    if (!any(cv > 0.0h)) return;\n"
+    "    const uint2 offs[4] = { uint2(0u, 0u), uint2(1u, 0u), uint2(0u, 1u), uint2(1u, 1u) };\n"
+    "    const half vals[4] = { cv.w, cv.z, cv.x, cv.y };\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "        uint2 p = q0 + offs[i];\n"
+    "        float fv = float(vals[i]);\n"
+    "        if (any(p >= a.size) || !(fv > 0.0f)) continue;\n"
+    "        float z = 0.0f;\n"
+    "        float c = covered_steady(fv, wire, a, p, &z);\n"
+    "        if (c <= 0.0f) continue;\n"
+    "        list_wire(wires, p, z);\n"
+    "        float4 v = dst.read(p);\n"
+    "        v.rgb = blend_wire(v.rgb, float3(a.color), a.dark, a.knee, c);\n"
+    "        dst.write(v, p);\n"
+    "    }\n"
+    "}\n"
+    "kernel void wire_resolve_rgb9e5_steady(texture2d<half, access::sample> cov [[texture(0)]],\n"
+    "    texture2d<uint, access::read_write> dst [[texture(1)]],\n"
+    "    texture2d<float, access::read> wire [[texture(2)]], constant P &a [[buffer(0)]],\n"
+    "    uint2 gid [[thread_position_in_grid]]) {\n"
+    "    uint2 q0 = gid * 2u;\n"
+    "    if (any(q0 >= a.size)) return;\n"
+    "    constexpr sampler gs(coord::pixel, address::clamp_to_edge, filter::nearest);\n"
+    "    half4 cv = cov.gather(gs, float2(q0) + 1.0f);\n"
+    "    if (!any(cv > 0.0h)) return;\n"
+    "    const uint2 offs[4] = { uint2(0u, 0u), uint2(1u, 0u), uint2(0u, 1u), uint2(1u, 1u) };\n"
+    "    const half vals[4] = { cv.w, cv.z, cv.x, cv.y };\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "        uint2 p = q0 + offs[i];\n"
+    "        float fv = float(vals[i]);\n"
+    "        if (any(p >= a.size) || !(fv > 0.0f)) continue;\n"
+    "        float c = covered_steady(fv, wire, a, p, nullptr);\n"
+    "        if (c <= 0.0f) continue;\n"
+    "        float3 v = unpack_rgb9e5(dst.read(p).r);\n"
+    "        v = blend_wire(v, float3(a.color), a.dark, a.knee, c);\n"
+    "        dst.write(uint4(pack_rgb9e5(v), 0u, 0u, 0u), p);\n"
+    "    }\n"
+    "}\n"
+    "kernel void wire_resolve_rgb9e5_listed_steady(texture2d<half, access::sample> cov [[texture(0)]],\n"
+    "    texture2d<uint, access::read_write> dst [[texture(1)]],\n"
+    "    texture2d<float, access::read> wire [[texture(2)]], constant P &a [[buffer(0)]],\n"
+    "    device Wires &wires [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {\n"
+    "    uint2 q0 = gid * 2u;\n"
+    "    if (any(q0 >= a.size)) return;\n"
+    "    constexpr sampler gs(coord::pixel, address::clamp_to_edge, filter::nearest);\n"
+    "    half4 cv = cov.gather(gs, float2(q0) + 1.0f);\n"
+    "    if (!any(cv > 0.0h)) return;\n"
+    "    const uint2 offs[4] = { uint2(0u, 0u), uint2(1u, 0u), uint2(0u, 1u), uint2(1u, 1u) };\n"
+    "    const half vals[4] = { cv.w, cv.z, cv.x, cv.y };\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "        uint2 p = q0 + offs[i];\n"
+    "        float fv = float(vals[i]);\n"
+    "        if (any(p >= a.size) || !(fv > 0.0f)) continue;\n"
+    "        float z = 0.0f;\n"
+    "        float c = covered_steady(fv, wire, a, p, &z);\n"
+    "        if (c <= 0.0f) continue;\n"
+    "        list_wire(wires, p, z);\n"
+    "        float3 v = unpack_rgb9e5(dst.read(p).r);\n"
+    "        v = blend_wire(v, float3(a.color), a.dark, a.knee, c);\n"
+    "        dst.write(uint4(pack_rgb9e5(v), 0u, 0u, 0u), p);\n"
+    "    }\n"
     "}\n";
 
-struct wire_resolve_params { uint32_t size[2]; float gain, k; float color[3]; uint32_t reversed; float shift[2], scale[2]; u64 depth; float look[2]; float dark, pad; };
+struct wire_resolve_params { uint32_t size[2]; float gain, k; float color[3]; uint32_t reversed; float shift[2], scale[2]; u64 depth; float look[2]; float dark, knee; uint32_t edge, pad; };
 
 // From K_WIRE_RESOLVE's operands `o`: coverage, wire depth and output textures, width | height << 32,
 // gain | k, red | green, blue | reversed, shift, scale (float bits), the scene depth's resource id, look.
@@ -246,25 +358,54 @@ static struct wire_resolve_params wire_resolve_args(const u64 *o)
     // `HAYT_WIRE_OVERLAY_DARK=<0..1>` (0.2): a wire is at most this part as bright as what is behind it. The wire colour alone is
     // no darker than a sky at dawn or by night, and the wires were gone there. 0: the wire colour alone, as before.
     static float dark = -1.0f;
+    static float knee = -1.0f;
+    static uint32_t edge = 2u;
     if (dark < 0.0f) {
         const char *e = getenv("HAYT_WIRE_OVERLAY_DARK");
         float v = e && e[0] ? strtof(e, NULL) : 0.2f;
         dark = v >= 0.0f && v <= 1.0f ? v : 0.2f;
     }
+    if (knee < 0.0f) {
+        const char *e = getenv("HAYT_WIRE_OVERLAY_KNEE");
+        if (e && e[0]) {
+            float v = strtof(e, NULL);
+            knee = v >= 1.0f && isfinite(v) ? v : 1.0f;
+        } else {
+            const char *h = getenv("HAYT_HDR");
+            int hdr_on = h && (!strcmp(h, "1") || !strcasecmp(h, "true") || !strcasecmp(h, "on"));
+            knee = hdr_on ? 4.0f : 1.0f;
+        }
+    }
+    if (edge == 2u) {
+        const char *e = getenv("HAYT_WIRE_OVERLAY_EDGE");
+        edge = (e && !strcmp(e, "0")) ? 0u : 1u;
+    }
     wp.dark = dark;
+    wp.knee = knee;
+    wp.edge = edge;
     return wp;
 }
 
-enum { WIRES_BEGIN = 4 };
+enum { WIRES_BEGIN = 4, WIRES_STEADY_BASE = 5 };
 static id<MTLComputePipelineState> wire_resolve_program(int which)
 {
-    static id<MTLComputePipelineState> pipelines[5];
+    static id<MTLComputePipelineState> pipelines[9];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:@(WIRE_RESOLVE_SOURCE) options:nil error:&e];
-        NSString *names[5] = { @"wire_resolve", @"wire_resolve_rgb9e5", @"wire_resolve_listed", @"wire_resolve_rgb9e5_listed", @"wires_begin" };
-        for (int i = 0; i < 5; i++) {
+        NSString *names[9] = {
+            @"wire_resolve",
+            @"wire_resolve_rgb9e5",
+            @"wire_resolve_listed",
+            @"wire_resolve_rgb9e5_listed",
+            @"wires_begin",
+            @"wire_resolve_steady",
+            @"wire_resolve_rgb9e5_steady",
+            @"wire_resolve_listed_steady",
+            @"wire_resolve_rgb9e5_listed_steady",
+        };
+        for (int i = 0; i < 9; i++) {
             id<MTLFunction> f = [lib newFunctionWithName:names[i]];
             if (f) pipelines[i] = [device newComputePipelineStateWithFunction:f error:&e];
             if (!pipelines[i]) fprintf(stderr, "hayt_metal: wire overlay resolve (%s): %s\n",
@@ -274,14 +415,54 @@ static id<MTLComputePipelineState> wire_resolve_program(int which)
     return pipelines[which];
 }
 
+static int wire_resolve_steady_2x2_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("HAYT_WIRE_OVERLAY_STEADY_2X2");
+        if (e && e[0]) {
+            on = (strcmp(e, "0") != 0 && strcasecmp(e, "false") != 0 && strcasecmp(e, "off") != 0) ? 1 : 0;
+        } else {
+            on = (device && [device supportsFamily:MTLGPUFamilyApple9]) ? 1 : 0;
+        }
+    }
+    return on;
+}
+
+static inline int wire_resolve_use_steady(const struct wire_resolve_params *wp)
+{
+    return wire_resolve_steady_2x2_enabled() && wp->shift[0] == 0.0f && wp->shift[1] == 0.0f;
+}
+
 static id<MTLComputePipelineState> wire_resolve_pipeline_of(int packed, int listed)
 {
     return wire_resolve_program((packed ? 1 : 0) | (listed ? 2 : 0));
 }
 
+static id<MTLComputePipelineState> wire_resolve_steady_pipeline_of(int packed, int listed)
+{
+    return wire_resolve_program(WIRES_STEADY_BASE + ((packed ? 1 : 0) | (listed ? 2 : 0)));
+}
+
 static id<MTLComputePipelineState> wire_resolve_pipeline(int packed)
 {
     return wire_resolve_pipeline_of(packed, 0);
+}
+
+static inline void wire_resolve_dispatch_size(id<MTLComputePipelineState> pipeline, const struct wire_resolve_params *wp,
+                                              int steady, MTLSize *groups, MTLSize *threads)
+{
+    if (steady) {
+        NSUInteger hw = (wp->size[0] + 1u) / 2u;
+        NSUInteger hh = (wp->size[1] + 1u) / 2u;
+        NSUInteger tw = (pipeline.maxTotalThreadsPerThreadgroup >= 256) ? 16 : 8;
+        NSUInteger th = tw;
+        *threads = MTLSizeMake(tw, th, 1);
+        *groups = MTLSizeMake((hw + tw - 1) / tw, (hh + th - 1) / th, 1);
+    } else {
+        *threads = MTLSizeMake(8, 8, 1);
+        *groups = MTLSizeMake((wp->size[0] + 7u) / 8u, (wp->size[1] + 7u) / 8u, 1);
+    }
 }
 
 // Encodes K_WIRE_RESOLVE's operands `o` on `compute`; 1 when dispatched.
@@ -291,7 +472,15 @@ static int wire_resolve_listed(id<MTLComputeCommandEncoder> compute, id<MTLTextu
 {
     if (!cov || !wire || !dst) return 0;
     id<MTLComputePipelineState> begin = wires ? wire_resolve_program(WIRES_BEGIN) : nil;
-    id<MTLComputePipelineState> pipeline = wire_resolve_pipeline_of(dst.pixelFormat == MTLPixelFormatR32Uint, begin != nil);
+    struct wire_resolve_params wp = wire_resolve_args(o);
+    int packed = (dst.pixelFormat == MTLPixelFormatR32Uint);
+    int listed = (begin != nil);
+    int steady = wire_resolve_use_steady(&wp);
+    id<MTLComputePipelineState> pipeline = steady ? wire_resolve_steady_pipeline_of(packed, listed) : nil;
+    if (!pipeline) {
+        steady = 0;
+        pipeline = wire_resolve_pipeline_of(packed, listed);
+    }
     if (!pipeline) return 0;
     if (begin) {
         [compute setComputePipelineState:begin];
@@ -299,15 +488,15 @@ static int wire_resolve_listed(id<MTLComputeCommandEncoder> compute, id<MTLTextu
         [compute dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
-    struct wire_resolve_params wp = wire_resolve_args(o);
     [compute setComputePipelineState:pipeline];
     [compute setTexture:cov atIndex:0];
     [compute setTexture:dst atIndex:1];
     [compute setTexture:wire atIndex:2];
     [compute setBytes:&wp length:sizeof(wp) atIndex:0];
     if (begin) [compute setBuffer:wires offset:0 atIndex:1];
-    [compute dispatchThreadgroups:MTLSizeMake((wp.size[0] + 7) / 8, (wp.size[1] + 7) / 8, 1)
-            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    MTLSize groups, threads;
+    wire_resolve_dispatch_size(pipeline, &wp, steady, &groups, &threads);
+    [compute dispatchThreadgroups:groups threadsPerThreadgroup:threads];
     [compute memoryBarrierWithScope:begin ? (MTLBarrierScopeTextures | MTLBarrierScopeBuffers) : MTLBarrierScopeTextures];
     return 1;
 }

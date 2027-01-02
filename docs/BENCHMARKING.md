@@ -12,7 +12,7 @@ Hayt ships **zero** third-party benchmark binaries, mod DLLs, track coordinates,
 ## Subcommands
 
 ```bash
-# Run a benchmark track under Hayt (`--runtime`: arm64-crossarch, arm64-fex, or arm64-mast)
+# Runtime choices include arm64-crossarch, arm64-fex, arm64-mast and arm64-mast-arm64ec.
 hayt bench run --repo . --game /path/to/title.exe --bench-dir /path/to/pack --track <track.toml>
 hayt bench run --runtime arm64-mast --repo . --game /path/to/title.exe --bench-dir /path/to/pack --track <track.toml>
 

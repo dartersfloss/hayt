@@ -576,7 +576,9 @@ static const char *hud_runtime_badge_for_env(int mast_host, const char *mast_env
     if (mast_host) return "";
     if (mast_env && strcmp(mast_env, "1") == 0) return "";
     if (tr && *tr) {
-        if (strcasecmp(tr, "mast") == 0 || strcasecmp(tr, "arm64-mast") == 0) return "";
+        if (strcasecmp(tr, "mast") == 0 || strcasecmp(tr, "arm64-mast") == 0
+            || strcasecmp(tr, "mast-arm64ec") == 0 || strcasecmp(tr, "arm64-mast-arm64ec") == 0)
+            return "";
         if (strcasecmp(tr, "fex") == 0 || strcasecmp(tr, "arm64-fex") == 0) return "FEX";
         if (strcasecmp(tr, "crossarch") == 0 || strcasecmp(tr, "arm64-crossarch") == 0 || strcasecmp(tr, "arm64") == 0)
             return "CROSSARCH";

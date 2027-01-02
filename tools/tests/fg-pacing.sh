@@ -340,6 +340,177 @@ static void run_adaptive_scenario(double least, double fine, double native_fps, 
     printf("fg-pacing: %s -> avg_made=%.2f max_made=%d ok\n", label, avg, max_made);
 }
 
+static void run_low_power_mismatch_scenario(void)
+{
+    // ProMotion 120 Hz nominal (least=8.33ms, fine=4.17ms) starting at 120 Hz, dropping into Low Power Mode
+    // (60 Hz / 16.67ms panel steps), then restoring back to 120 Hz. Verifies obs_least adapts cleanly to 60 Hz,
+    // stays smooth at 2x, and recovers back to 120 Hz / 4x via the periodic re-probe.
+    const double nom_least = 1.0 / 120.0, nom_fine = 1.0 / 240.0, dt = 1.0 / 30.0;
+    FGPlan s = { .least = nom_least, .fine = nom_fine, .own = 1, .any = 1, .most = 3 };
+    double t = 10.0;
+    int adapted_60 = 0, restored_120 = 0;
+    int phase_60_mades = 0, phase_60_n = 0;
+    int phase_120_mades = 0, phase_120_n = 0;
+    double last_shown = 10.0;
+
+    for (int i = 0; i < 760; i++) {
+        const double panel_step = (i >= 60 && i < 320) ? (1.0 / 60.0) : nom_least;
+        int ask = plan_many(&s, t);
+        FGPair p = { .many = ask };
+        int planned = plan_pair(&s, &p, t, 0.0, 0, i == 0);
+        p.given = t + 0.001;
+        p.begun = t + 0.002;
+        p.ready = t + 0.006;
+        plan_done(&s, &p);
+
+        if (planned && p.row) {
+            double prev_t = fmax(last_shown + panel_step, p.ready + 0.002);
+            for (int k = 0; k < p.n; k++) {
+                p.got[k] = p.ready;
+                double w = ceil(fmax(p.at[k], prev_t) / panel_step - 1e-6) * panel_step;
+                p.was[k] = w;
+                prev_t = w + panel_step;
+            }
+            p.got[PLAN_MOST] = p.ready;
+            double wr = ceil(fmax(p.real, prev_t) / panel_step - 1e-6) * panel_step;
+            p.shown_real = wr;
+            p.shown_made = p.n ? p.was[0] : wr;
+            if (i >= 160 && i < 320) { phase_60_mades += p.n; phase_60_n++; }
+            if (i >= 640) { phase_120_mades += p.n; phase_120_n++; }
+        } else if (planned) {
+            p.got[0] = p.ready;
+            p.got[1] = p.ready;
+            double wm = ceil(fmax(p.made, fmax(last_shown + panel_step, p.ready + 0.002)) / panel_step - 1e-6) * panel_step;
+            double wr = ceil(fmax(p.real, wm + panel_step) / panel_step - 1e-6) * panel_step;
+            p.shown_made = wm;
+            p.shown_real = wr;
+            if (i >= 160 && i < 320) { phase_60_mades += 1; phase_60_n++; }
+            if (i >= 640) { phase_120_mades += 1; phase_120_n++; }
+        } else {
+            p.shown_made = p.ready + 0.002;
+            p.shown_real = ceil(fmax(last_shown + panel_step, p.ready + 0.002) / panel_step - 1e-6) * panel_step;
+            if (i >= 160 && i < 320) { phase_60_mades += (ask > 0 ? 1 : 0); phase_60_n++; }
+            if (i >= 640) { phase_120_mades += (ask > 0 ? 1 : 0); phase_120_n++; }
+        }
+        last_shown = p.shown_real;
+        plan_shown(&s, &p);
+        if (i >= 60 && i < 320 && s.obs_least > 0.015 && s.obs_least < 0.0185) adapted_60 = 1;
+        if (i >= 600 && s.obs_least == 0.0 && s.many >= 2) restored_120 = 1;
+        t += dt;
+    }
+
+    assert(adapted_60);
+    assert(restored_120);
+    assert(phase_60_n > 0 && phase_120_n > 0);
+    double avg_60 = (double)phase_60_mades / (double)phase_60_n;
+    double avg_120 = (double)phase_120_mades / (double)phase_120_n;
+    assert(avg_60 >= 0.8 && avg_60 <= 1.25);
+    assert(avg_120 >= 2.0);
+    printf("fg-pacing: LPM 120Hz->60Hz->120Hz mismatch -> avg_60=%.2f avg_120=%.2f ok\n", avg_60, avg_120);
+}
+
+static void run_external_vrr_step_mismatch_scenario(void)
+{
+    // External VRR display reporting 120 Hz nominal (least=8.33ms, fine=0.0) while enforcing 100 Hz (10 ms) minimum spacing.
+    // Requesting 4x at 30 fps (8.33 ms spacing) hits the 10 ms panel floor; obs_least adapts and settles at 3x.
+    const double nom_least = 1.0 / 120.0, actual_step = 1.0 / 100.0, dt = 1.0 / 30.0;
+    FGPlan s = { .least = nom_least, .fine = 0.0, .own = 1, .any = 1, .most = 3 };
+    double t = 10.0, last_shown = 10.0;
+    int adapted = 0, sum_made = 0, measured = 0;
+
+    for (int i = 0; i < 240; i++) {
+        int ask = plan_many(&s, t);
+        FGPair p = { .many = ask };
+        int planned = plan_pair(&s, &p, t, 0.0, 0, i == 0);
+        p.given = t + 0.001;
+        p.begun = t + 0.002;
+        p.ready = t + 0.005;
+        plan_done(&s, &p);
+
+        if (planned && p.row) {
+            double prev_t = fmax(last_shown + actual_step, p.ready + 0.001);
+            for (int k = 0; k < p.n; k++) {
+                p.got[k] = p.ready;
+                double w = fmax(p.at[k], prev_t);
+                p.was[k] = w;
+                prev_t = w + actual_step;
+            }
+            p.got[PLAN_MOST] = p.ready;
+            p.shown_real = fmax(p.real, prev_t);
+            p.shown_made = p.n ? p.was[0] : p.shown_real;
+            if (i >= 140) { sum_made += p.n; measured++; }
+        } else if (planned) {
+            p.got[0] = p.ready;
+            p.got[1] = p.ready;
+            p.shown_made = fmax(p.made, fmax(last_shown + actual_step, p.ready + 0.001));
+            p.shown_real = fmax(p.real, p.shown_made + actual_step);
+            if (i >= 140) { sum_made += 1; measured++; }
+        } else {
+            p.shown_made = p.ready + 0.001;
+            p.shown_real = fmax(last_shown + actual_step, p.ready + 0.002);
+        }
+        last_shown = p.shown_real;
+        plan_shown(&s, &p);
+        if (s.obs_least > 0.0096 && s.obs_least < 0.0110) adapted = 1;
+        t += dt;
+    }
+
+    assert(adapted && measured > 0);
+    double avg = (double)sum_made / (double)measured;
+    assert(avg >= 1.9);
+    printf("fg-pacing: external VRR 120Hz->100Hz mismatch -> obs_hz=%.1f avg_made=%.2f ok\n", 1.0 / s.obs_least, avg);
+}
+
+static void run_vrr_late_spike_scenario(int adaptive, double fps, int most, const char *label)
+{
+    const double least = 1.0 / 120.0, dt = 1.0 / fps;
+    FGPlan s = { .least = least, .fine = 0.0, .own = 1, .any = 1, .most = most, .adaptive = adaptive };
+    double t = 10.0;
+    int sum_post = 0, n_post = 0, known_after_spike = 0;
+
+    for (int i = 0; i < 200; i++) {
+        int ask = plan_many(&s, t);
+        FGPair p = { .many = ask };
+        int planned = plan_pair(&s, &p, t, 0.0, 0, i == 0);
+        p.given = t + 0.001;
+        p.begun = t + 0.002;
+        p.ready = t + 0.008;
+        plan_done(&s, &p);
+
+        const double spike = (i == 120) ? 0.010 : 0.0;
+        if (planned && p.row) {
+            for (int k = 0; k < p.n; k++) {
+                p.got[k] = p.ready;
+                p.was[k] = p.at[k];
+            }
+            p.got[PLAN_MOST] = p.ready;
+            p.shown_real = p.real + spike;
+            p.shown_made = p.n ? p.was[0] : p.shown_real;
+            if (i >= 122) { sum_post += p.n; n_post++; }
+        } else if (planned) {
+            p.got[0] = p.ready;
+            p.got[1] = p.ready;
+            p.shown_made = p.made;
+            p.shown_real = p.real + spike;
+            if (i >= 122) { sum_post += 1; n_post++; }
+        } else {
+            p.shown_made = p.ready + 0.001;
+            p.shown_real = p.ready + 0.004 + spike;
+        }
+        plan_shown(&s, &p);
+        if (i == 120) known_after_spike = s.known;
+        t += dt;
+    }
+
+    assert(s.vrr_resets > 0);
+    assert(known_after_spike >= PLAN_KNOWN);
+    assert(n_post > 0);
+    double avg_post = (double)sum_post / (double)n_post;
+    assert(avg_post >= 1.6);
+    printf("fg-pacing: %s -> vrr_resets=%d known_after=%d avg_post=%.2f ok\n",
+           label, s.vrr_resets, known_after_spike, avg_post);
+}
+
 int main(void)
 {
     // 60 Hz fixed: 30 fps (2x), 35 fps (2x row-of-one fractional-t), 40 fps (no multi-frame pileup).
@@ -377,6 +548,12 @@ int main(void)
     run_adaptive_scenario(1.0 / 144.0, 0.0,         40.0, 2.00, 2.95, "adaptive 144Hz VRR @ 40fps");
     run_adaptive_scenario(1.0 / 60.0,  1.0 / 60.0,  25.0, 0.95, 1.45, "adaptive 60Hz fixed @ 25fps");
     run_adaptive_scenario(1.0 / 60.0,  1.0 / 60.0,  35.0, 0.50, 1.05, "adaptive 60Hz fixed @ 35fps");
+
+    // Observed display cadence adaptation and VRR late-frame phase re-anchoring.
+    run_low_power_mismatch_scenario();
+    run_external_vrr_step_mismatch_scenario();
+    run_vrr_late_spike_scenario(0, 30.0, 3, "VRR late spike 120Hz @ 30fps 4x");
+    run_vrr_late_spike_scenario(1, 37.0, 3, "VRR late spike 120Hz @ 37fps auto");
     puts("fg-pacing: PASS");
     return 0;
 }

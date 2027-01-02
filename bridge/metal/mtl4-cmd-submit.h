@@ -3843,10 +3843,17 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 id<MTLTexture> dst_tex = o[2] ? OBJ(o[2]) : nil;
                 id<MTLBuffer> wbuf = mfx_redstone_enabled ? rs_ensure_wires() : nil;
                 id<MTLComputePipelineState> wbegin = wbuf ? wire_resolve_program(WIRES_BEGIN) : nil;
-                id<MTLComputePipelineState> wp_pipe = dst_tex
-                    ? wire_resolve_pipeline_of(dst_tex.pixelFormat == MTLPixelFormatR32Uint, wbegin != nil) : nil;
-                if (!cov_tex || !wire_tex || !wp_pipe) break;
                 struct wire_resolve_params wp = wire_resolve_args(o);
+                int wpacked = dst_tex ? (dst_tex.pixelFormat == MTLPixelFormatR32Uint) : 0;
+                int wlisted = (wbegin != nil);
+                int wsteady = wire_resolve_use_steady(&wp);
+                id<MTLComputePipelineState> wp_pipe = (dst_tex && wsteady)
+                    ? wire_resolve_steady_pipeline_of(wpacked, wlisted) : nil;
+                if (!wp_pipe && dst_tex) {
+                    wsteady = 0;
+                    wp_pipe = wire_resolve_pipeline_of(wpacked, wlisted);
+                }
+                if (!cov_tex || !wire_tex || !wp_pipe) break;
                 M4_PREP_DISPATCH();
                 if (!ok) break;
                 if (compute_dirty) {
@@ -3876,8 +3883,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     if (!cb_retain) cb_retain = [NSMutableArray new];
                     [cb_retain addObject:wbuf];
                 }
-                [ce4 dispatchThreadgroups:MTLSizeMake((wp.size[0] + 7) / 8, (wp.size[1] + 7) / 8, 1)
-                    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                MTLSize wgroups, wthreads;
+                wire_resolve_dispatch_size(wp_pipe, &wp, wsteady, &wgroups, &wthreads);
+                [ce4 dispatchThreadgroups:wgroups threadsPerThreadgroup:wthreads];
                 [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
                              visibilityOptions:MTL4VisibilityOptionDevice];
                 ce4_stages_dirty |= MTLStageDispatch;
