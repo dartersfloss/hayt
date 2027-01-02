@@ -376,11 +376,12 @@ static BOOL picture_fit_enabled(void)
 
 // Fit the picture to the drawable keeping its own shape, so this also works in Wine's borderless fullscreen. The
 // shape is the presented texture's (`pw` x `ph`): a 16:10 or ultrawide output (HAYT_OUTPUT=1920x1200) fills a
-// screen of its shape instead of being squeezed into 16:9. 0 for either: 16:9.
+// screen of its shape instead of being squeezed into 16:9, and the whole of a MacBook's (whole-screen.h). 0 for either: 16:9.
 static MTLViewport picture_viewport(NSUInteger width, NSUInteger height, BOOL fit, NSUInteger pw, NSUInteger ph)
 {
     if (!pw || !ph) { pw = 16; ph = 9; }
     double w = width, h = height;
+    if (whole_covers(width, height, pw, ph)) return (MTLViewport){ 0, 0, w, h, 0, 1 };
     if (fit && (double)width * ph > (double)height * pw) w = fmax(1, floor(h * pw / ph));
     if (fit && (double)width * ph < (double)height * pw) h = fmax(1, floor(w * ph / pw));
     return (MTLViewport){ floor((width - w) / 2), floor((height - h) / 2), w, h, 0, 1 };

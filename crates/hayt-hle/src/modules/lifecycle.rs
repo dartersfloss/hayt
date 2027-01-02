@@ -685,6 +685,8 @@ fn cover(hwnd: HWND, style: u32, ex_style: u32) {
         tracing::warn!("display: no monitor for the window; it stays as it is");
         return;
     };
+    use hayt_core::platform::{under_mast, whole_screen};
+    let height = display_mode::cover_height(area.bottom - area.top, whole_screen(), under_mast());
     // SAFETY: our window, on its thread.
     unsafe {
         wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, display_mode::borderless_style(style) as isize);
@@ -695,11 +697,11 @@ fn cover(hwnd: HWND, style: u32, ex_style: u32) {
             area.left,
             area.top,
             area.right - area.left,
-            area.bottom - area.top,
+            height,
             wm::SWP_FRAMECHANGED | wm::SWP_NOOWNERZORDER,
         );
     }
-    tracing::info!(left = area.left, top = area.top, right = area.right, bottom = area.bottom, "display: borderless over the monitor");
+    tracing::info!(left = area.left, top = area.top, right = area.right, bottom = area.top + height, "display: borderless over the monitor");
 }
 
 /// Puts the windowed style and placement back.

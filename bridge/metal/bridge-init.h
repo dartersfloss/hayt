@@ -173,6 +173,7 @@ static CGFloat window_scale(void)
 #include "fg-presenter.h"
 static void disp_presenter_surface_main(void);
 
+#include "whole-screen.h"
 static CGSize hud_window_points;
 #if defined(__aarch64__)
 static void sync_arm64_metal_view(void *mv_ptr);

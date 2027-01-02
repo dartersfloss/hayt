@@ -154,6 +154,15 @@ pub fn borderless_ex_style(ex_style: u32) -> u32 {
     ex_style & !EX_FRAME
 }
 
+/// How high a borderless window on a display `height` high is. Mast puts a
+/// window that reaches the display's last row in macOS's own full screen,
+/// which ends below a MacBook's camera. So for all of the display (`whole`,
+/// `HAYT_WHOLE_SCREEN=1`) it is one row less there, and the bridge lays a
+/// black window behind it (`bridge/metal/whole-screen.h`).
+pub fn cover_height(height: i32, whole: bool, mast: bool) -> i32 {
+    if whole && mast { height - 1 } else { height }
+}
+
 /// `style` as `winemac.drv` needs it to offer macOS's full screen: resizable
 /// (`WS_THICKFRAME`), with a zoom button. Only a window with a title bar
 /// gets it; a popup stays as it is.
@@ -441,6 +450,14 @@ mod tests {
 
     const KNOWN: Host = Host { known: true, native: false, busy: false, capable: true };
     const NATIVE: Host = Host { native: true, ..KNOWN };
+
+    #[test]
+    fn only_the_whole_screen_under_mast_leaves_a_row() {
+        assert_eq!(cover_height(982, true, true), 981);
+        assert_eq!(cover_height(982, true, false), 982, "Wine covers the display as it is");
+        assert_eq!(cover_height(982, false, true), 982, "borderless without the switch is unchanged");
+        assert_eq!(cover_height(982, false, false), 982);
+    }
 
     #[test]
     fn launch_mode_defaults_to_native_and_honors_explicit_values() {
