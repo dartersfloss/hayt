@@ -25,7 +25,7 @@ use std::rc::Rc;
 mod own_lanes;
 
 use super::{EmitInput, HostShader, Options, emit_form, walk::Form};
-use crate::ir::sites::{Query, fed, feed, sites, substitute};
+use crate::ir::sites::{Flow, Query, build_site, fed_blocks, feed_with_flow, raw_sites, raw_sites_with_loops, substitute_with_flow};
 use crate::native::HwStage;
 use crate::{RootType, io, resource, structure};
 
@@ -190,9 +190,14 @@ pub(crate) fn take_all(p: &crate::ir::Program) -> Option<(crate::ir::Program, Ve
     // First the walks whose own code of a candidate stays (`feed`): each
     // numbers the program's values again, which a query taken whole names.
     loop {
-        let all = sites(&p);
-        let Some(site) = all.iter().rev().find(|site| fed(&p, site)) else { break };
-        match feed(&p, site, &all) {
+        let (raw_all, all_loops) = raw_sites_with_loops(&p);
+        let Some(raw) = raw_all.iter().rev().find(|raw| fed_blocks(&p, &raw.blocks)) else {
+            break;
+        };
+        let flow = Flow::of(&p);
+        let site = build_site(&p, &flow, raw);
+        let res = feed_with_flow(&p, &site, &raw_all, &all_loops, &flow);
+        match res {
             Ok((next, query)) => {
                 p = next;
                 queries.push(query);
@@ -204,14 +209,16 @@ pub(crate) fn take_all(p: &crate::ir::Program) -> Option<(crate::ir::Program, Ve
         }
     }
     loop {
-        let all = sites(&p);
-        if all.is_empty() {
+        let raw_all = raw_sites(&p);
+        if raw_all.is_empty() {
             break;
         }
+        let flow = Flow::of(&p);
         let mut taken = None;
         let mut why = None;
-        for site in all.iter().rev() {
-            match substitute(&p, site) {
+        for raw in raw_all.iter().rev() {
+            let site = build_site(&p, &flow, raw);
+            match substitute_with_flow(&p, &site, &flow) {
                 Ok(t) => {
                     taken = Some(t);
                     break;
