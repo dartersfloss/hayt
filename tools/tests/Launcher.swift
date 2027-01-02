@@ -1582,6 +1582,82 @@ struct LauncherTests {
         precondition(PreparePipelinesPrompt.timeEstimate(ramGB: 64, baseWarm: true) == "~3–4 min once")
         precondition(PreparePipelinesPrompt.timeEstimate(ramGB: 64, baseWarm: false) == "~8–9 min once")
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull + PreflightFix + ExperimentCard + StorageCleanup + DualSenseDefaults + PreparePipelinesPrompt)")
+        // 32. Tier 2 New & Optional Features card: dynamic lookup, Settings sync, zero experiment pollution, release spotlight
+        let mainOptEntries64 = OptionalFeatureCatalog.eligible(
+            ramGB: 64, raysEnabled: true, hasHDRDisplay: true, currentVersion: "0.5.0"
+        )
+        let mainOptIDs = mainOptEntries64.map(\.id)
+        precondition(mainOptIDs.contains("pro-look"))
+        precondition(mainOptIDs.contains("rt-dir-shadows"))
+        precondition(mainOptIDs.contains("water-res"))
+        precondition(mainOptIDs.contains("hdr10"))
+        // Upcoming PR options stay hidden on main until their Option / choice is merged.
+        precondition(!mainOptIDs.contains("ultra-gi"))
+        precondition(!mainOptIDs.contains("anisotropy"))
+        precondition(!mainOptIDs.contains("mip-bias"))
+        precondition(!mainOptIDs.contains("dualsense-smooth"))
+        precondition(OptionalFeatureCatalog.latestNewVersion(in: mainOptEntries64) == nil)
+        precondition(OptionalFeatureCatalog.spotlightSignature(for: mainOptEntries64) == "base")
+
+        // Low-RAM (16 GB) & non-HDR & no-rays gating hides 24+/32+ GB, RT, and HDR entries cleanly.
+        let mainOptEntries16 = OptionalFeatureCatalog.eligible(
+            ramGB: 16, raysEnabled: false, hasHDRDisplay: false, currentVersion: "0.5.0"
+        )
+        precondition(!mainOptEntries16.contains { $0.id == "pro-look" || $0.id == "rt-dir-shadows" || $0.id == "water-res" || $0.id == "hdr10" })
+
+        // When upcoming Tier 2 options/choices are present, they auto-surface with "New in v0.5.1" spotlight.
+        let syntheticOptions: [Option] = [
+            Option("TITLE_FIELD_global_illumination_quality", "Global illumination", "1:Console default (1)|2:High (2)|3:Ultra (3)"),
+            Option("ANISOTROPY", "Anisotropic filtering", "16:16×|8:8×|0:Off"),
+            Option("MIP_BIAS", "Texture sharpness (mip bias)", "0.5:Calm (+0.5)|-0.5:Sharp (-0.5)|0:Default"),
+            Option("DUALSENSE_NOTCH", "Driving trigger resistance", "smooth:Smooth progressive|1:70% notch|0:Off"),
+        ] + allOptions + PadOptions.all
+        let newEntries051 = OptionalFeatureCatalog.eligible(
+            options: syntheticOptions, ramGB: 64, raysEnabled: true, hasHDRDisplay: false, currentVersion: "0.5.1"
+        )
+        for expected in ["ultra-gi", "anisotropy", "mip-bias", "dualsense-smooth"] {
+            let match = newEntries051.first { $0.id == expected }
+            precondition(match != nil && match!.isNew, "expected \(expected) to appear as New in v0.5.1")
+        }
+        precondition(OptionalFeatureCatalog.latestNewVersion(in: newEntries051) == "0.5.1")
+        let sig051 = OptionalFeatureCatalog.spotlightSignature(for: newEntries051)
+        precondition(sig051 != "base")
+        // Version advance to 0.5.2 retires the 0.5.1 "New" pills automatically.
+        let entries052 = OptionalFeatureCatalog.eligible(
+            options: syntheticOptions, ramGB: 64, raysEnabled: true, hasHDRDisplay: false, currentVersion: "0.5.2"
+        )
+        precondition(entries052.allSatisfy { !$0.isNew }, "0.5.1 items must not show New on 0.5.2")
+
+        // Dismissal hides for current signature and automatically re-appears when a newer release adds new features.
+        precondition(!OptionalFeatureCatalog.shouldShowCard(
+            entries: mainOptEntries64, needsSetup: false, running: false, settingUp: false,
+            hasExe: true, anyCustomized: false, dismissedSignature: "base"
+        ))
+        precondition(OptionalFeatureCatalog.shouldShowCard(
+            entries: newEntries051, needsSetup: false, running: false, settingUp: false,
+            hasExe: true, anyCustomized: false, dismissedSignature: "base"
+        ), "card must re-appear automatically when new release adds Tier 2 features")
+        precondition(!OptionalFeatureCatalog.shouldShowCard(
+            entries: newEntries051, needsSetup: false, running: false, settingUp: false,
+            hasExe: true, anyCustomized: false, dismissedSignature: sig051
+        ))
+
+        // Single-source-of-truth Settings sync + ZERO experiment pollution.
+        var optSettings = Settings(exe: exe.path, folder: temp.path)
+        for entry in mainOptEntries64 {
+            let val = entry.option.resolvedControlStyle == .toggle ? "1" : entry.option.choices.last?.0
+            optSettings.setOptionalFeature(entry.spec, value: val)
+            precondition(optSettings.values[entry.option.id] == val)
+            precondition(optSettings.isOptionalFeatureCustomized(entry.spec))
+        }
+        precondition(optSettings.environment["HAYT_PRO_LOOK"] == "1")
+        precondition(optSettings.environment["HAYT_HDR"] == "1")
+        precondition(optSettings.environment["HAYT_TITLE_SET"]?.contains("rt_directional_shadows=2") == true)
+        precondition(!optSettings.anyExperimentActive, "Tier 2 optional features must never mark experiments active")
+        precondition(optSettings.activeExperimentTags.isEmpty, "Tier 2 optional features must not emit experiment tags")
+        optSettings.resetOptionalFeatures(in: mainOptEntries64)
+        precondition(mainOptEntries64.allSatisfy { !optSettings.isOptionalFeatureCustomized($0.spec) })
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull + PreflightFix + ExperimentCard + StorageCleanup + DualSenseDefaults + PreparePipelinesPrompt + OptionalFeaturesCard)")
     }
 }

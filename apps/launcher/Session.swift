@@ -358,6 +358,7 @@ final class Session: ObservableObject {
     private var dismissedPastLogPaths: [String] = []
     @Published var acknowledgedShaderHashes: [String] = []
     @Published var experimentCardDismissed = false
+    @Published var dismissedOptionalFeaturesSignature = ""
     @Published var preparedAllPipelinesFingerprints: [String] = []
     @Published var preparePipelinesHintDismissed = false
     @Published var prewarmState: PrewarmGateState = .idle
@@ -416,6 +417,10 @@ final class Session: ObservableObject {
 
     private var experimentCardDismissedDefaultsKey: String {
         profile.isolated ? "\(profile.key).experimentCardDismissed" : "hayt.experimentCardDismissed"
+    }
+
+    private var optionalFeaturesDismissedDefaultsKey: String {
+        profile.isolated ? "\(profile.key).optionalFeaturesDismissedSignature" : "hayt.optionalFeaturesDismissedSignature"
     }
 
     private var preparedAllPipelinesDefaultsKey: String {
@@ -497,6 +502,53 @@ final class Session: ObservableObject {
     func dismissExperimentCard() {
         experimentCardDismissed = true
         defaults.set(true, forKey: experimentCardDismissedDefaultsKey)
+    }
+
+    var currentAppVersion: String? {
+        let v = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+            .flatMap { $0.isEmpty ? nil : $0 }
+        return v ?? (buildMeta.appVersion == "dev" ? nil : buildMeta.appVersion)
+    }
+
+    var eligibleOptionalFeatures: [ResolvedOptionalFeature] {
+        let ramGB = effectiveConfig?.host.ram_gb ?? Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024))
+        return OptionalFeatureCatalog.eligible(
+            ramGB: ramGB,
+            raysEnabled: settings.effectiveRaysEnabled(effective: effectiveConfig),
+            hasHDRDisplay: hasHDRDisplay,
+            currentVersion: currentAppVersion
+        )
+    }
+
+    var optionalFeaturesActiveCount: Int {
+        eligibleOptionalFeatures.filter { settings.isOptionalFeatureCustomized($0.spec) }.count
+    }
+
+    var showsOptionalFeaturesCard: Bool {
+        let entries = eligibleOptionalFeatures
+        return OptionalFeatureCatalog.shouldShowCard(
+            entries: entries,
+            needsSetup: needsSetup,
+            running: running,
+            settingUp: settingUp,
+            hasExe: !settings.exe.isEmpty,
+            anyCustomized: optionalFeaturesActiveCount > 0,
+            dismissedSignature: dismissedOptionalFeaturesSignature
+        )
+    }
+
+    func setOptionalFeature(_ spec: OptionalFeatureSpec, value: String?) {
+        settings.setOptionalFeature(spec, value: value)
+    }
+
+    func resetOptionalFeatures() {
+        settings.resetOptionalFeatures(in: eligibleOptionalFeatures)
+    }
+
+    func dismissOptionalFeaturesCard() {
+        let sig = OptionalFeatureCatalog.spotlightSignature(for: eligibleOptionalFeatures)
+        dismissedOptionalFeaturesSignature = sig
+        defaults.set(sig, forKey: optionalFeaturesDismissedDefaultsKey)
     }
 
     var hasPreparedAllPipelinesForCurrentConfig: Bool {
@@ -994,6 +1046,7 @@ final class Session: ObservableObject {
         dismissedPastLogPaths = defaults.stringArray(forKey: "hayt.dismissedPastLogPaths") ?? []
         acknowledgedShaderHashes = defaults.stringArray(forKey: profile.isolated ? "\(profile.key).acknowledgedShaderHashes" : "hayt.acknowledgedShaderHashes") ?? []
         experimentCardDismissed = defaults.bool(forKey: experimentCardDismissedDefaultsKey)
+        dismissedOptionalFeaturesSignature = defaults.string(forKey: optionalFeaturesDismissedDefaultsKey) ?? ""
         preparedAllPipelinesFingerprints = defaults.stringArray(forKey: preparedAllPipelinesDefaultsKey) ?? []
         preparePipelinesHintDismissed = defaults.bool(forKey: preparePipelinesDismissedDefaultsKey)
         DispatchQueue.global(qos: .utility).async { [weak self] in

@@ -94,6 +94,8 @@ struct Launcher: View {
     @ViewState private var confirmPlayFSR = false
     @ViewState private var confirmPlayRedstone = false
     @ViewState private var showPgoHowItWorks = false
+    @ViewState private var showOptionalFeatures = false
+    @ViewState private var didInitOptionalFeaturesExpansion = false
     @AppStorage("dismissedBaseUpgradesV1") private var dismissedBaseUpgrades = false
     @ViewState private var showLaunchActions = false
     @ViewState private var pendingGraphicsCustomScroll = false
@@ -1803,6 +1805,124 @@ struct Launcher: View {
                         }
                     }
                     .animation(.easeInOut(duration: 0.2), value: s.showsHelpImproveResultsInCard)
+                }
+
+                if s.showsOptionalFeaturesCard {
+                    let optionalEntries = s.eligibleOptionalFeatures
+                    let activeOptionalCount = s.optionalFeaturesActiveCount
+                    let newVersion = OptionalFeatureCatalog.latestNewVersion(in: optionalEntries)
+                    Panel {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 8) {
+                                Label("New & Optional Features", systemImage: "sparkles.rectangle.stack")
+                                    .font(.headline)
+                                    .foregroundStyle(ibad)
+                                if let ver = newVersion {
+                                    TelemetryChip(text: "New in v\(ver)", tint: ibad)
+                                }
+                                if activeOptionalCount > 0 {
+                                    TelemetryChip(text: "\(activeOptionalCount) on", tint: spiceGlow)
+                                }
+                                Spacer()
+                                LauncherDisclosureButton(
+                                    title: showOptionalFeatures ? "Hide" : "Browse (\(optionalEntries.count))",
+                                    isExpanded: $showOptionalFeatures
+                                )
+                                if activeOptionalCount == 0 {
+                                    Button("Not now") {
+                                        s.dismissOptionalFeaturesCard()
+                                    }
+                                    .buttonStyle(LauncherLink(.subtle))
+                                }
+                            }
+                            if showOptionalFeatures {
+                                Text("Permanent opt-in visual upgrades and hardware extras that stay off by default due to GPU/RAM cost or personal taste. Changes sync directly with Graphics and Controls and won’t tag sessions as experiment tests.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                VStack(alignment: .leading, spacing: 10) {
+                                    ForEach(optionalEntries) { entry in
+                                        let spec = entry.spec
+                                        let opt = entry.option
+                                        let customized = s.settings.isOptionalFeatureCustomized(spec)
+                                        HStack(alignment: .center, spacing: 10) {
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                HStack(spacing: 6) {
+                                                    Text(spec.title)
+                                                        .font(.subheadline.weight(.semibold))
+                                                    if entry.isNew {
+                                                        TestMetaTag(text: "New", tint: ibad)
+                                                    }
+                                                    TestMetaTag(text: spec.badge, tint: customized ? ibad : spiceGlow)
+                                                    if opt.badges.contains(.retranslatesShaders) {
+                                                        TestMetaTag(text: "Shader refresh", tint: spiceGlow)
+                                                    }
+                                                }
+                                                Text(spec.summary)
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                            }
+                                            Spacer(minLength: 8)
+                                            if opt.resolvedControlStyle == .toggle {
+                                                Toggle("", isOn: Binding<Bool>(
+                                                    get: { s.settings.optionalFeatureValue(spec) == "1" },
+                                                    set: { s.setOptionalFeature(spec, value: $0 ? "1" : nil) }
+                                                ))
+                                                .toggleStyle(.switch)
+                                                .labelsHidden()
+                                            } else {
+                                                let dropdownItems = [DropdownChoice(nil, opt.defaultLabel)]
+                                                    + opt.choices.map { DropdownChoice($0.0, $0.1) }
+                                                HaytDropdown(
+                                                    items: dropdownItems,
+                                                    selection: s.settings.optionalFeatureValue(spec),
+                                                    width: 195,
+                                                    separatorAfterFirst: true,
+                                                    accessibilityLabel: spec.title,
+                                                    onSelect: { s.setOptionalFeature(spec, value: $0) }
+                                                )
+                                                .frame(width: 195)
+                                            }
+                                        }
+                                        .help(opt.id)
+                                        if entry.id != optionalEntries.last?.id {
+                                            Divider().opacity(0.25)
+                                        }
+                                    }
+                                }
+
+                                HStack(spacing: 10) {
+                                    if optionalEntries.contains(where: { $0.spec.destination == .graphics }) {
+                                        Button("Open Graphics") { navigate(to: .graphics) }
+                                            .buttonStyle(LauncherLink(.utility))
+                                    }
+                                    if optionalEntries.contains(where: { $0.spec.destination == .controls }) {
+                                        Button("Open Controls") { navigate(to: .controls) }
+                                            .buttonStyle(LauncherLink(.utility))
+                                    }
+                                    Spacer()
+                                    if activeOptionalCount > 0 {
+                                        Button("Reset optional") { s.resetOptionalFeatures() }
+                                            .buttonStyle(LauncherLink(.subtle))
+                                    }
+                                }
+                            } else {
+                                Text("Optional high-cost visual upgrades and hardware extras (synced with Settings; never marks experiment reports).")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .onAppear {
+                        if !didInitOptionalFeaturesExpansion {
+                            didInitOptionalFeaturesExpansion = true
+                            showOptionalFeatures = optionalEntries.contains(where: \.isNew) || activeOptionalCount > 0
+                        }
+                    }
+                    .animation(.easeInOut(duration: 0.18), value: showOptionalFeatures)
                 }
 
                 if s.showsStandaloneMetalWatchBanner, let report = s.readyBenchmarkReport {
