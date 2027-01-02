@@ -4865,13 +4865,13 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
         }
         View::Sampler(words) if sampler => {
             meta.cache_sampler = true;
-            sampler_entry(*words)
+            sampler_entry(apply_sampler_overrides(*words))
         }
         View::ConsoleSampler(words) if sampler => {
             meta.cache_sampler = true;
             let d = crate::sampler::console(words, true);
             let b = d.BorderColor;
-            sampler_entry([
+            sampler_entry(apply_sampler_overrides([
                 d.Filter.0 as u32,
                 d.AddressU.0 as u32,
                 d.AddressV.0 as u32,
@@ -4885,7 +4885,7 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                 b[3].to_bits(),
                 d.MinLOD.to_bits(),
                 d.MaxLOD.to_bits(),
-            ])
+            ]))
         }
         _ => unwritten(sampler),
     }
@@ -6846,6 +6846,207 @@ fn shared_sampler_id(key: SamplerKey) -> Option<u64> {
     Some(s.resource_id)
 }
 
+/// Parses `HAYT_ANISOTROPY` (`""`/`"0"`/`"off"` → `None`, `"8"` → `Some(8)`, `"16"` → `Some(16)`).
+fn parse_anisotropy_override(value: Option<&str>) -> Option<u32> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "8" => Some(8),
+        "16" => Some(16),
+        _ => None,
+    }
+}
+
+/// Parses `HAYT_MIP_BIAS` (finite additive float delta in `-2.0..=2.0`; `0.0` or `"off"` → `None`).
+fn parse_mip_bias_override(value: Option<&str>) -> Option<f32> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    let delta = trimmed.parse::<f32>().ok()?;
+    if delta.is_finite() && (-2.0..=2.0).contains(&delta) && delta != 0.0 {
+        Some(delta)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SamplerCategory {
+    Reduction,
+    OrigAniso,
+    PromotedTrilinear,
+    Untouched,
+}
+
+/// Pure sampler override rule applied only to real title samplers (never `unwritten`).
+/// - Comparison / min / max reduction samplers are always left untouched.
+/// - `target_aniso` raises existing anisotropic samplers (`max(orig, target)`) and
+///   promotes repeating trilinear samplers (no border mode on U/V) to `0x55` (`target`).
+/// - `mip_bias_delta` adjusts LOD bias ONLY on originally anisotropic surface samplers
+///   so UI/video/LUT/volume samplers are never shifted:
+///   - Positive deltas (`> 0.0`, calming oversharpened upscaler bias) apply only to
+///     finite negative base biases and clamp upward at `0.0` so neutral (`0.0`)
+///     samplers never blur positive.
+///   - Negative deltas (`< 0.0`, sharpening) add to all originally anisotropic
+///     surface samplers and clamp to `[-16.0, 15.99]`.
+fn apply_sampler_overrides_with(
+    mut words: SamplerKey,
+    target_aniso: Option<u32>,
+    mip_bias_delta: Option<f32>,
+) -> (SamplerKey, SamplerCategory) {
+    let reduction_kind = (words[0] >> 7) & 3;
+    if reduction_kind != 0 {
+        return (words, SamplerCategory::Reduction);
+    }
+    let orig_aniso = (words[0] & 0x40) != 0;
+    let min_lin = (words[0] >> 4) & 1 != 0;
+    let mag_lin = (words[0] >> 2) & 1 != 0;
+    let mip_lin = (words[0] & 1) != 0;
+    let repeating_no_border =
+        words[1] != 4 && words[2] != 4 && (matches!(words[1], 1 | 2) || matches!(words[2], 1 | 2));
+
+    let category = if orig_aniso {
+        if let Some(target) = target_aniso {
+            words[5] = words[5].clamp(1, 16).max(target);
+        }
+        if let Some(delta) = mip_bias_delta {
+            let raw = f32::from_bits(words[4]);
+            if delta > 0.0 {
+                if raw.is_finite() && raw < 0.0 {
+                    let next = (raw + delta).min(0.0);
+                    words[4] = if next == 0.0 { 0 } else { next.to_bits() };
+                }
+            } else {
+                let base = if raw.is_finite() { raw } else { 0.0 };
+                let next = (base + delta).clamp(-16.0, 15.99);
+                words[4] = if next == 0.0 { 0 } else { next.to_bits() };
+            }
+        }
+        SamplerCategory::OrigAniso
+    } else if target_aniso.is_some() && min_lin && mag_lin && mip_lin && repeating_no_border {
+        words[0] = 0x55;
+        words[5] = target_aniso.unwrap_or(1);
+        SamplerCategory::PromotedTrilinear
+    } else {
+        SamplerCategory::Untouched
+    };
+    (words, category)
+}
+
+#[derive(Default)]
+struct SamplerStats {
+    seen: std::collections::HashSet<SamplerKey>,
+    orig_aniso: u32,
+    promoted_trilinear: u32,
+    untouched: u32,
+    reduction: u32,
+    aniso_bias_min: Option<f32>,
+    aniso_bias_max: Option<f32>,
+    other_bias_min: Option<f32>,
+    other_bias_max: Option<f32>,
+    aniso_levels: std::collections::BTreeMap<u32, u32>,
+    aniso_samples: Vec<(u32, u32, u32, u32, f32, u32)>,
+    promoted_samples: Vec<(u32, u32, u32, u32, f32, u32)>,
+    logged_total: u32,
+}
+
+fn record_sampler_stats(orig: SamplerKey, out: SamplerKey, category: SamplerCategory) {
+    static STATS: Mutex<Option<SamplerStats>> = Mutex::new(None);
+    let mut guard = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let st = guard.get_or_insert_with(SamplerStats::default);
+    if !st.seen.insert(orig) {
+        return;
+    }
+    let bias = f32::from_bits(orig[4]);
+    let finite_bias = bias.is_finite().then_some(bias);
+    let mut new_extremum = false;
+    match category {
+        SamplerCategory::Reduction => st.reduction += 1,
+        SamplerCategory::OrigAniso => {
+            st.orig_aniso += 1;
+            *st.aniso_levels.entry(orig[5]).or_insert(0) += 1;
+            if let Some(b) = finite_bias {
+                if st.aniso_bias_min.is_none_or(|m| b < m) {
+                    st.aniso_bias_min = Some(b);
+                    new_extremum = true;
+                }
+                if st.aniso_bias_max.is_none_or(|m| b > m) {
+                    st.aniso_bias_max = Some(b);
+                    new_extremum = true;
+                }
+            }
+            if st.aniso_samples.len() < 16 {
+                st.aniso_samples.push((orig[0], orig[1], orig[2], orig[5], bias, out[5]));
+            }
+        }
+        SamplerCategory::PromotedTrilinear => {
+            st.promoted_trilinear += 1;
+            if let Some(b) = finite_bias {
+                st.other_bias_min = Some(st.other_bias_min.map_or(b, |m| m.min(b)));
+                st.other_bias_max = Some(st.other_bias_max.map_or(b, |m| m.max(b)));
+            }
+            if st.promoted_samples.len() < 8 {
+                st.promoted_samples.push((orig[0], orig[1], orig[2], orig[5], bias, out[5]));
+            }
+        }
+        SamplerCategory::Untouched => {
+            st.untouched += 1;
+            if let Some(b) = finite_bias {
+                st.other_bias_min = Some(st.other_bias_min.map_or(b, |m| m.min(b)));
+                st.other_bias_max = Some(st.other_bias_max.map_or(b, |m| m.max(b)));
+            }
+        }
+    }
+    let total = st.seen.len() as u32;
+    let milestone = matches!(total, 16 | 32 | 64 | 128 | 256 | 512) || (st.orig_aniso == 16 && st.logged_total < total);
+    if milestone || (new_extremum && st.orig_aniso >= 2) {
+        st.logged_total = total;
+        tracing::info!(
+            total,
+            orig_aniso = st.orig_aniso,
+            promoted_trilinear = st.promoted_trilinear,
+            untouched = st.untouched,
+            reduction = st.reduction,
+            aniso_bias_min = ?st.aniso_bias_min,
+            aniso_bias_max = ?st.aniso_bias_max,
+            other_bias_min = ?st.other_bias_min,
+            other_bias_max = ?st.other_bias_max,
+            aniso_levels = ?st.aniso_levels,
+            aniso_samples = ?st.aniso_samples,
+            promoted_samples = ?st.promoted_samples,
+            "HAYT_SAMPLER_STATS: unique title samplers"
+        );
+    }
+}
+
+fn sampler_override_cfg() -> (Option<u32>, Option<f32>, bool) {
+    static CFG: std::sync::OnceLock<(Option<u32>, Option<f32>, bool)> = std::sync::OnceLock::new();
+    *CFG.get_or_init(|| {
+        let aniso = parse_anisotropy_override(std::env::var("HAYT_ANISOTROPY").ok().as_deref());
+        let mip = parse_mip_bias_override(std::env::var("HAYT_MIP_BIAS").ok().as_deref());
+        let stats = crate::switch::on("HAYT_SAMPLER_STATS");
+        if aniso.is_some() || mip.is_some() {
+            tracing::info!(
+                anisotropy = ?aniso,
+                mip_bias_delta = ?mip,
+                "sampler overrides active (HAYT_ANISOTROPY / HAYT_MIP_BIAS)"
+            );
+        }
+        (aniso, mip, stats)
+    })
+}
+
+fn apply_sampler_overrides(words: SamplerKey) -> SamplerKey {
+    let (aniso, mip, stats) = sampler_override_cfg();
+    if aniso.is_none() && mip.is_none() && !stats {
+        return words;
+    }
+    let (out, cat) = apply_sampler_overrides_with(words, aniso, mip);
+    if stats {
+        record_sampler_stats(words, out, cat);
+    }
+    out
+}
+
 /// Quantizes D3D12 `MipLODBias` float bits to S4.6 fixed-point (`[-16.0, 15.984375]`,
 /// 1/64 steps) so near-duplicate biases share Metal argument-buffer sampler slots.
 pub(crate) fn quantize_lod_bias_s4_6(bits: u32) -> u32 {
@@ -6944,7 +7145,7 @@ pub(crate) fn static_sampler_table(samplers: &[hayt_shader::emit::root::RootSamp
     }
     let block = t.blocks.last()?;
     for (i, w) in words.iter().enumerate() {
-        let e = sampler_entry(*w);
+        let e = sampler_entry(apply_sampler_overrides(*w));
         // SAFETY: inside the block: `used + bytes` fits.
         unsafe { block.at.add(t.used).cast::<Slot16>().add(i).write(Slot16 { lo: e.gpu, hi: e.metadata }) };
     }
@@ -8319,6 +8520,91 @@ mod tests {
         assert_eq!(biased, Entry { metadata: u64::from(words[4]), ..plain });
         assert_eq!(std::thread::spawn(move || sampler_entry(words)).join().unwrap(), biased);
         assert_eq!(plain.metadata, 0);
+    }
+
+    #[test]
+    fn sampler_overrides_promote_surfaces_and_preserve_non_surface_samplers() {
+        let key = |filter: u32, u: u32, v: u32, bias: f32, aniso: u32| -> SamplerKey {
+            [filter, u, v, 3, bias.to_bits(), aniso, 1, 0, 0, 0, 0, 0, 13.0f32.to_bits()]
+        };
+
+        // Unset: exact passthrough.
+        let orig = key(0x55, 1, 1, -0.5, 4);
+        assert_eq!(apply_sampler_overrides_with(orig, None, None), (orig, SamplerCategory::OrigAniso));
+
+        // Existing aniso: raises 4 -> 16, never lowers 8 -> 8 or 16 -> 8.
+        let (out, cat) = apply_sampler_overrides_with(orig, Some(16), None);
+        assert_eq!(cat, SamplerCategory::OrigAniso);
+        assert_eq!(out[0], 0x55);
+        assert_eq!(out[5], 16);
+        let orig16 = key(0x55, 3, 3, 0.0, 16);
+        assert_eq!(apply_sampler_overrides_with(orig16, Some(8), None).0[5], 16);
+
+        // Repeating trilinear (wrap/mirror, no border on U/V): promoted to 0x55 @ target.
+        let trilin_wrap = key(0x15, 1, 3, 0.0, 1);
+        let (out, cat) = apply_sampler_overrides_with(trilin_wrap, Some(16), Some(-0.5));
+        assert_eq!(cat, SamplerCategory::PromotedTrilinear);
+        assert_eq!((out[0], out[5], out[4]), (0x55, 16, 0)); // mip bias NOT shifted on non-orig-aniso
+
+        let trilin_mirror = key(0x15, 3, 2, 0.0, 1);
+        assert_eq!(apply_sampler_overrides_with(trilin_mirror, Some(8), None).0[5], 8);
+
+        // Clamped, bordered, point, nearest-mip, comparison, and min/max stay untouched.
+        for untouched in [
+            key(0x15, 3, 3, 0.0, 1), // clamped
+            key(0x15, 1, 4, 0.0, 1), // bordered V
+            key(0x15, 4, 1, 0.0, 1), // bordered U
+            key(0x00, 1, 1, 0.0, 1), // point
+            key(0x14, 1, 1, 0.0, 1), // linear with nearest mip
+        ] {
+            let (out, cat) = apply_sampler_overrides_with(untouched, Some(16), Some(-0.5));
+            assert_eq!(cat, SamplerCategory::Untouched);
+            assert_eq!(out, untouched);
+        }
+        for red in [key(0x95, 1, 1, 0.0, 1), key(0x115, 1, 1, 0.0, 1), key(0x155, 1, 1, 0.0, 8)] {
+            let (out, cat) = apply_sampler_overrides_with(red, Some(16), Some(-0.5));
+            assert_eq!(cat, SamplerCategory::Reduction);
+            assert_eq!(out, red);
+        }
+
+        // Asymmetric mip bias on orig-aniso:
+        // - Positive deltas only calm negative biases and clamp at 0.0.
+        let (out, _) = apply_sampler_overrides_with(key(0x55, 1, 1, 0.0, 4), None, Some(0.5));
+        assert_eq!(out[4], 0);
+        let (out, _) = apply_sampler_overrides_with(key(0x55, 1, 1, -1.8125, 4), None, Some(0.5));
+        assert_eq!(f32::from_bits(out[4]), -1.3125);
+        let (out, _) = apply_sampler_overrides_with(key(0x55, 1, 1, -0.25, 4), None, Some(0.5));
+        assert_eq!(out[4], 0);
+        let (out, _) = apply_sampler_overrides_with(key(0x55, 1, 1, 0.5, 4), None, Some(0.5));
+        assert_eq!(f32::from_bits(out[4]), 0.5);
+        let (out, _) = apply_sampler_overrides_with(key(0x55, 1, 1, f32::NAN, 4), None, Some(0.5));
+        assert!(f32::from_bits(out[4]).is_nan());
+        // - Negative deltas sharpen all orig-aniso samplers, with exact zero normalization and clamp.
+        let (out, _) = apply_sampler_overrides_with(key(0x55, 1, 1, 0.0, 4), None, Some(-0.5));
+        assert_eq!(f32::from_bits(out[4]), -0.5);
+        let (out, _) = apply_sampler_overrides_with(key(0x55, 1, 1, -0.5, 4), None, Some(-0.25));
+        assert_eq!(f32::from_bits(out[4]), -0.75);
+        let (out, _) = apply_sampler_overrides_with(key(0x55, 1, 1, 0.5, 4), None, Some(-0.5));
+        assert_eq!(out[4], 0);
+        let (out, _) = apply_sampler_overrides_with(key(0x55, 1, 1, -15.5, 4), None, Some(-2.0));
+        assert_eq!(f32::from_bits(out[4]), -16.0);
+        let (out, _) = apply_sampler_overrides_with(key(0x55, 1, 1, f32::NAN, 4), None, Some(-0.5));
+        assert_eq!(f32::from_bits(out[4]), -0.5);
+        let (out, _) = apply_sampler_overrides_with(key(0x55, 1, 1, -0.0, 4), None, Some(0.0));
+        assert_eq!(out[4], (-0.0f32).to_bits());
+
+        // Parsers.
+        assert_eq!(parse_anisotropy_override(None), None);
+        assert_eq!(parse_anisotropy_override(Some("off")), None);
+        assert_eq!(parse_anisotropy_override(Some("4")), None);
+        assert_eq!(parse_anisotropy_override(Some("8")), Some(8));
+        assert_eq!(parse_anisotropy_override(Some(" 16 ")), Some(16));
+        assert_eq!(parse_mip_bias_override(None), None);
+        assert_eq!(parse_mip_bias_override(Some("off")), None);
+        assert_eq!(parse_mip_bias_override(Some("0")), None);
+        assert_eq!(parse_mip_bias_override(Some("2.5")), None);
+        assert_eq!(parse_mip_bias_override(Some("NaN")), None);
+        assert_eq!(parse_mip_bias_override(Some("-0.5")), Some(-0.5));
     }
 
     #[test]

@@ -393,6 +393,8 @@ struct LauncherTests {
 
         // 7. Visual polish & title quality composition into HAYT_TITLE_SET
         var gfx = Settings(exe: exe.path, folder: temp.path)
+        gfx.values["HAYT_ANISOTROPY"] = "16"
+        gfx.values["HAYT_MIP_BIAS"] = "0.5"
         gfx.values["HAYT_HAIR_BLUR"] = "0.35"
         gfx.values["HAYT_METALFX_UNCOVERED"] = "1"
         gfx.values["HAYT_TITLE_FIELD_reflection_quality"] = "2"
@@ -400,6 +402,8 @@ struct LauncherTests {
         gfx.values["HAYT_TITLE_FIELD_rt_directional_shadows"] = "2"
         gfx.values["HAYT_TITLE_FIELD_water_res"] = "1024x512"
         let gfxEnv = gfx.environment
+        precondition(gfxEnv["HAYT_ANISOTROPY"] == "16")
+        precondition(gfxEnv["HAYT_MIP_BIAS"] == "0.5")
         precondition(gfxEnv["HAYT_HAIR_BLUR"] == "0.35")
         precondition(gfxEnv["HAYT_METALFX_UNCOVERED"] == "1")
         precondition(

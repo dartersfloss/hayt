@@ -314,6 +314,10 @@ let world = [
 ]
 // Visual polish levers.
 let visualPolish = [
+    Option("ANISOTROPY", "Anisotropic filtering", "16:16×|8:8×|0:Off (Title default)",
+           "Raises texture filtering on angled surfaces such as roads and signs up to 16× without rebuilding shaders."),
+    Option("MIP_BIAS", "Texture sharpness (mip bias)", "0.5:Calm upscaler (+0.5)|1.0:Softer upscaler (+1.0)|-0.25:Sharper (-0.25)|-0.5:Sharp (-0.5)|0:Title default",
+           "Adjusts texture mip-level sharpness without rebuilding shaders. Positive values calm aggressive negative upscaler bias without blurring neutral textures; negative values sharpen."),
     Option("HAIR_BLUR", "Hair blur strength", "0.35:Light (35%)|0.5:Medium (50%)|0:Off",
            "Reduces the post-upscale blur over hair, brows, and lashes so faces stay sharper with negligible GPU impact."),
     Option("METALFX_UNCOVERED", "Disocclusion shimmer calm", "1:On|0:Off",
@@ -3585,6 +3589,7 @@ extension Settings {
         "HAYT_CONSOLE", "HAYT_OUTPUT", "RAYS", "HAYT_UPSCALER_MODE",
         "HAYT_FIDELITYFX_METALFX", "HAYT_METALFX_FG", "HAYT_METALFX_FG_CLEAN",
         "HAYT_HDR", "HAYT_CROWD_DENSITY", "HAYT_TRAFFIC_DENSITY", "HAYT_DRAW_SCALE",
+        "HAYT_ANISOTROPY", "HAYT_MIP_BIAS",
         "HAYT_HAIR_BLUR", "HAYT_METALFX_UNCOVERED",
         "HAYT_PRO_LOOK", "HAYT_FULL_REFLECTIONS",
         "HAYT_TITLE_FIELD_reflection_quality",
