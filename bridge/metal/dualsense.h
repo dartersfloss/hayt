@@ -37,3 +37,6 @@ struct wm_dualsense {
 };
 _Static_assert(sizeof(struct wm_dualsense) == 112, "DualSense ABI");
 uint32_t wm_dualsense_call(void *args);
+// Latest right-stick reading from any connected GCExtendedGamepad, sampled on the
+// main queue (returns zeros if disconnected, inactive, or stale > 0.25 s).
+void wm_gamepad_latest_right_stick(float *rx, float *ry, double *ts_s);

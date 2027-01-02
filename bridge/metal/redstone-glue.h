@@ -687,9 +687,12 @@ extern "C" int redstone_times(id<MTLCommandBuffer> commands, float t, id<MTLText
     return redstone_times_ex(commands, t, before, now, middle, out, fence, 0, why, room);
 }
 
+#include "redstone-late-warp.h"
+extern "C" void wm_gamepad_latest_right_stick(float *rx, float *ry, double *ts_s);
+
 namespace {
 const char *const EXTRAP_SRC = R"METAL(
-struct ExtrapArgs { uint rw; uint rh; uint gw; uint gh; uint w; uint h; float tx; float ty; float t_extra; uint pad; };
+struct ExtrapArgs { uint rw; uint rh; uint gw; uint gh; uint w; uint h; float tx; float ty; float t_extra; float extra_wx; float extra_wy; uint pad; };
 struct StateEx { float to_current[16]; float to_older[16]; uint shown[4]; float last[16]; float share; uint pictures; float cam_r[9]; float cam_t[3]; float scale; };
 constexpr sampler ex_soft(coord::normalized, address::clamp_to_edge, filter::linear);
 
@@ -710,7 +713,7 @@ kernel void rs_extrap_splat(texture2d<float, access::read> depth [[texture(0)]],
         RsPose c;
         for (int i = 0; i < 9; i++) c.r[i] = st.cam_r[i];
         for (int i = 0; i < 3; i++) c.t[i] = st.cam_t[i];
-        const RsPose ext = rs_extrap_pose(c, a.t_extra);
+        const RsPose ext = rs_extrap_pose_delta(c, a.t_extra, a.extra_wx, a.extra_wy);
         float M[16];
         rs_matrix(ext, st.scale, a.tx, a.ty, a.tx, a.ty, M);
         const float2 ndc = uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
@@ -821,9 +824,54 @@ extern "C" int redstone_extrapolate(id<MTLCommandBuffer> commands, const struct 
     const bool fresh = p->reset || with->ty <= 0;
     const float Tx = fresh ? tx : with->tx, Ty = fresh ? ty : with->ty;
     const ViewArgs view = { tx, ty, Tx, Ty, float(c.render_height) / (2 * Ty), fresh ? 1u : 0u, c.render_width, c.render_height };
-    struct ExtrapArgs { uint32_t rw, rh, gw, gh, w, h; float tx, ty, t_extra; uint32_t pad; };
-    const ExtrapArgs ex = { c.render_width, c.render_height, gw, gh, c.width, c.height, tx, ty, t_extra, 0u };
+    float extra_wx = 0.0f, extra_wy = 0.0f;
+    static int late_warp_mode = -1;
+    static int late_warp_stats = -1;
+    static RsLateWarp late_warp = {};
+    static std::chrono::steady_clock::time_point lw_next_log{};
+    static uint64_t lw_prev_applied = 0, lw_prev_clamped = 0;
+    if (late_warp_mode < 0) {
+        const char *lw = getenv("HAYT_FG_LATE_WARP");
+        late_warp_mode = (lw && !strcmp(lw, "1")) ? 1 : 0;
+        const char *st = getenv("HAYT_METAL_STATS");
+        late_warp_stats = (st && !strcmp(st, "1")) ? 1 : 0;
+        rs_late_warp_init(&late_warp);
+        lw_next_log = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        if (late_warp_mode)
+            fprintf(stderr, "hayt_metal: live input late-warp enabled (HAYT_FG_LATE_WARP=1, self-calibrating)\n");
+    }
     id<MTLBuffer> camera = with->camera[with->cam_turn];
+    if (late_warp_mode == 1) {
+        float rx_now = 0.0f, ry_now = 0.0f;
+        double ts_now = 0.0;
+        wm_gamepad_latest_right_stick(&rx_now, &ry_now, &ts_now);
+        const State *prev_st = camera ? static_cast<const State *>(camera.contents) : nullptr;
+        float prev_share = prev_st ? prev_st->share : 0.0f;
+        if (prev_st && !fresh) {
+            float wx_meas = 0.0f, wy_meas = 0.0f, wz_meas = 0.0f;
+            rs_late_warp_omega(prev_st->cam_r, &wx_meas, &wy_meas, &wz_meas);
+            rs_late_warp_update_gain(&late_warp, wx_meas, wy_meas, prev_share, 0);
+        } else {
+            rs_late_warp_update_gain(&late_warp, 0.0f, 0.0f, 0.0f, 1);
+        }
+        rs_late_warp_compute(&late_warp, prev_share, rx_now, ry_now, t_extra, &extra_wx, &extra_wy);
+        rs_late_warp_commit_frame(&late_warp, rx_now, ry_now, fresh ? 1 : 0);
+        if (late_warp_stats == 1) {
+            const auto now_tp = std::chrono::steady_clock::now();
+            if (now_tp >= lw_next_log) {
+                const uint64_t da = late_warp.applied - lw_prev_applied;
+                const uint64_t dc = late_warp.clamped - lw_prev_clamped;
+                lw_prev_applied = late_warp.applied;
+                lw_prev_clamped = late_warp.clamped;
+                lw_next_log = now_tp + std::chrono::seconds(5);
+                fprintf(stderr, "hayt_metal: late-warp (5 s): cal=Y(%u)/P(%u) gain=(%.4f,%.4f) applied=%llu clamped=%llu\n",
+                        late_warp.n_yaw, late_warp.n_pitch, late_warp.gain_yaw, late_warp.gain_pitch,
+                        (unsigned long long)da, (unsigned long long)dc);
+            }
+        }
+    }
+    struct ExtrapArgs { uint32_t rw, rh, gw, gh, w, h; float tx, ty, t_extra, extra_wx, extra_wy; uint32_t pad; };
+    const ExtrapArgs ex = { c.render_width, c.render_height, gw, gh, c.width, c.height, tx, ty, t_extra, extra_wx, extra_wy, 0u };
     id<MTLBuffer> splat = with->extrap_splat;
 
     id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];

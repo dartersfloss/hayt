@@ -1122,3 +1122,76 @@ uint32_t wm_dualsense_call(void *args)
     submit(a, CACurrentMediaTime());
     return 0;
 }
+
+static os_unfair_lock gamepad_stick_lock = OS_UNFAIR_LOCK_INIT;
+static float gamepad_rx, gamepad_ry;
+static double gamepad_ts_s;
+static dispatch_source_t gamepad_timer;
+
+static void sample_any_gamepad(void)
+{
+    double now = CACurrentMediaTime();
+    bool active = !NSApp || NSApp.isActive;
+    GCController *best = nil;
+    float best_rx = 0.0f, best_ry = 0.0f, best_mag = -1.0f;
+    if (active) {
+        for (GCController *c in GCController.controllers) {
+            GCExtendedGamepad *gp = c.extendedGamepad;
+            if (!gp) continue;
+            float rx = gp.rightThumbstick.xAxis.value;
+            float ry = gp.rightThumbstick.yAxis.value;
+            float mag = fabsf(rx) + fabsf(ry);
+            if (!best || mag > best_mag) {
+                best = c;
+                best_rx = rx;
+                best_ry = ry;
+                best_mag = mag;
+            }
+        }
+    }
+    static __weak GCController *logged_pad;
+    if (best && best != logged_pad) {
+        logged_pad = best;
+        fprintf(stderr, "hayt_metal: live input late-warp gamepad active (%s)\n",
+                best.vendorName.UTF8String ?: "unknown");
+    } else if (!best) {
+        logged_pad = nil;
+    }
+    os_unfair_lock_lock(&gamepad_stick_lock);
+    if (best) {
+        gamepad_rx = best_rx;
+        gamepad_ry = best_ry;
+        gamepad_ts_s = now;
+    } else {
+        gamepad_rx = 0.0f;
+        gamepad_ry = 0.0f;
+        gamepad_ts_s = 0.0;
+    }
+    os_unfair_lock_unlock(&gamepad_stick_lock);
+}
+
+void wm_gamepad_latest_right_stick(float *rx, float *ry, double *ts_s)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gamepad_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+            dispatch_source_set_timer(gamepad_timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 120, NSEC_PER_MSEC);
+            dispatch_source_set_event_handler(gamepad_timer, ^{ @autoreleasepool { sample_any_gamepad(); } });
+            dispatch_resume(gamepad_timer);
+        });
+    });
+    double now = CACurrentMediaTime();
+    float out_rx = 0.0f, out_ry = 0.0f;
+    double out_ts = 0.0;
+    os_unfair_lock_lock(&gamepad_stick_lock);
+    if (gamepad_ts_s > 0.0 && now >= gamepad_ts_s && (now - gamepad_ts_s) <= 0.25) {
+        out_rx = gamepad_rx;
+        out_ry = gamepad_ry;
+        out_ts = gamepad_ts_s;
+    }
+    os_unfair_lock_unlock(&gamepad_stick_lock);
+    if (rx) *rx = out_rx;
+    if (ry) *ry = out_ry;
+    if (ts_s) *ts_s = out_ts;
+}

@@ -162,6 +162,23 @@ static inline RsPose rs_back(thread const RsPose &c)
     return o;
 }
 
+// Extract the SO(3) axis-angle rotation vector (radians) for the forward step (before -> now)
+// from `c` (now -> before).
+static inline void rs_pose_omega(thread const RsPose &c, thread float *wx, thread float *wy, thread float *wz)
+{
+    const RsPose home = rs_back(c);
+    const float tr = home.r[0] + home.r[4] + home.r[8];
+    const float cos_t = clamp((tr - 1.0f) * 0.5f, -1.0f, 1.0f);
+    const float theta = acos(cos_t);
+    const float s0 = home.r[7] - home.r[5];
+    const float s1 = home.r[2] - home.r[6];
+    const float s2 = home.r[3] - home.r[1];
+    const float k = (theta < 1e-4f) ? 0.5f : (theta / (2.0f * max(sin(theta), 1e-6f)));
+    if (wx) *wx = s0 * k;
+    if (wy) *wy = s1 * k;
+    if (wz) *wz = s2 * k;
+}
+
 // Extrapolate `dt` frames forward (now -> future) assuming constant body-frame velocity
 // from `c` (now -> before). Uses SO(3) Rodrigues log/exp so small and large turns stay exact.
 static inline RsPose rs_extrap_pose(thread const RsPose &c, float dt)
@@ -191,6 +208,35 @@ static inline RsPose rs_extrap_pose(thread const RsPose &c, float dt)
     o.r[8] = 1.0f - B * (wx * wx + wy * wy);
     for (int i = 0; i < 3; i++)
         o.t[i] = (o.r[3 * i] * home.t[0] + o.r[3 * i + 1] * home.t[1] + o.r[3 * i + 2] * home.t[2]) * dt;
+    return o;
+}
+
+// Same as `rs_extrap_pose(c, dt)` composed with a small incremental body-frame rotation
+// `(extra_wx, extra_wy, 0)` (in radians) from live input sampling.
+static inline RsPose rs_extrap_pose_delta(thread const RsPose &c, float dt, float extra_wx, float extra_wy)
+{
+    RsPose base = rs_extrap_pose(c, dt);
+    if (extra_wx == 0.0f && extra_wy == 0.0f) return base;
+    const float ang2 = extra_wx * extra_wx + extra_wy * extra_wy;
+    const float ang = sqrt(ang2);
+    const float A = (ang < 1e-4f) ? (1.0f - ang2 / 6.0f) : (sin(ang) / ang);
+    const float B = (ang < 1e-4f) ? (0.5f - ang2 / 24.0f) : ((1.0f - cos(ang)) / ang2);
+    float dr[9];
+    dr[0] = 1.0f - B * (extra_wy * extra_wy);
+    dr[1] = B * extra_wx * extra_wy;
+    dr[2] = A * extra_wy;
+    dr[3] = B * extra_wx * extra_wy;
+    dr[4] = 1.0f - B * (extra_wx * extra_wx);
+    dr[5] = -A * extra_wx;
+    dr[6] = -A * extra_wy;
+    dr[7] = A * extra_wx;
+    dr[8] = 1.0f - B * (extra_wx * extra_wx + extra_wy * extra_wy);
+    RsPose o;
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++)
+            o.r[3 * i + j] = dr[3 * i] * base.r[j] + dr[3 * i + 1] * base.r[3 + j] + dr[3 * i + 2] * base.r[6 + j];
+        o.t[i] = dr[3 * i] * base.t[0] + dr[3 * i + 1] * base.t[1] + dr[3 * i + 2] * base.t[2];
+    }
     return o;
 }
 

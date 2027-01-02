@@ -163,6 +163,7 @@ for test_script in \
     tools/tests/redstone-turn.sh \
     tools/tests/redstone-worker.sh \
     tools/tests/redstone-camera.sh \
+    tools/tests/redstone-late-warp.sh \
     tools/tests/redstone-hud.sh \
     tools/tests/pgo-build.sh
 do
