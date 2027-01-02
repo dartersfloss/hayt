@@ -445,6 +445,7 @@ final class Session: ObservableObject {
         return ExperimentCatalog.eligible(
             gpuFamily: host?.gpu_family,
             fallbackApple7Or8: Settings.isApple7Or8,
+            fallbackApple8Plus: Settings.isApple8Plus,
             ramGB: ramGB,
             macosMajor: macosMajor,
             raysEnabled: settings.effectiveRaysEnabled(effective: effectiveConfig),

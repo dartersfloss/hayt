@@ -525,6 +525,9 @@ struct BenchmarkReport: Codable, Equatable {
             if tokens.contains(where: { ["hayt_rain_fix=1", "hayt_rain_fix=on", "hayt_rain_fix=true", "hayt_rain_fix=yes"].contains($0.lowercased()) }) {
                 appendUnique("rain-fix")
             }
+            if tokens.contains(where: { $0.lowercased() == "hayt_metal_rt_lossy=1" }) {
+                appendUnique("rt-lossy")
+            }
         }
         if let resolved = FrameGenMode.resolveRedstoneTokens(from: manifest?.fg, hint: redstoneModeHint) {
             if resolved.mode == "auto" { appendUnique("fg-auto") }
