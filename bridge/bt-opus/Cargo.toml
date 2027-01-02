@@ -13,7 +13,7 @@ publish = false
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-opus-pure = "=0.2.4"
+opus-pure = "=0.2.6"
 
 [profile.release]
 debug = "line-tables-only"

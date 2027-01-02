@@ -32,6 +32,7 @@
 // C-ABI exported by bridge/bt-opus (linked statically into hayt_metal.so).
 typedef struct HaytBtOpus HaytBtOpus;
 extern HaytBtOpus *hayt_bt_opus_new(uint32_t frame_bytes);
+extern HaytBtOpus *hayt_bt_opus_new_padded(uint32_t wire_bytes, uint32_t pad_to_bytes);
 extern int32_t hayt_bt_opus_encode_mono(HaytBtOpus *enc, const float *mono480, uint8_t *out, uint32_t out_cap);
 extern void hayt_bt_opus_reset(HaytBtOpus *enc);
 extern void hayt_bt_opus_free(HaytBtOpus *enc);
@@ -57,6 +58,7 @@ enum {
     BT_OPUS_BYTES_48K = 60,
     BT_OPUS_BYTES_64K = 80,
     BT_MAX_OPUS_BYTES = 80,
+    BT_OPUS_HW_DECODE_BYTES = 200, // DualSense BT Opus decoder fixed buffer size
 
     BT_BUF_LEN_HINT = 48,
     BT_POOL_SIZE = 8,
@@ -398,6 +400,7 @@ static HaytBtOpus *bt_opus;
 static uint8_t bt_report_id = BT_REPORT_ID_32;
 static size_t bt_report_len = BT_REPORT_LEN_32;
 static uint8_t bt_frame_bytes = BT_OPUS_BYTES_48K;
+static uint32_t bt_pad_to = BT_OPUS_HW_DECODE_BYTES;
 static double bt_pace_sec = 1024.0 / 48000.0;
 static uint8_t bt_seq;
 static uint8_t bt_pkt_counter;
@@ -462,6 +465,19 @@ static void bt_select_profile(void)
     }
     const char *force = getenv("HAYT_DUALSENSE_BT_FORCE");
     bt_force_rate = force && !strcmp(force, "1");
+    bt_pad_to = BT_OPUS_HW_DECODE_BYTES;
+    const char *pad_env = getenv("HAYT_DUALSENSE_BT_PAD_TO");
+    if (pad_env && pad_env[0]) {
+        char *end = NULL;
+        long parsed = strtol(pad_env, &end, 10);
+        if (end && end != pad_env) {
+            if (parsed == 0 || parsed == (long)bt_frame_bytes) {
+                bt_pad_to = 0;
+            } else if (parsed > (long)bt_frame_bytes && parsed <= (long)bt_frame_bytes + 253) {
+                bt_pad_to = (uint32_t)parsed;
+            }
+        }
+    }
     double pace_ms = 1024000.0 / 48000.0;
     const char *pace_env = getenv("HAYT_DUALSENSE_BT_PACE_MS");
     if (pace_env && pace_env[0]) {
@@ -731,7 +747,7 @@ static void bt_stream_tick(void)
         memset(pkt_pcm, 0, sizeof(pkt_pcm));
     } else if (bt_pcm_ready_to_pop(&bt_pcm, true, cue_active, now)) {
         float host_pcm[BT_HOST_PACKET_SAMPLES];
-        bt_pcm_pop(&bt_pcm, host_pcm, bt_pcm.count < BT_HOST_PACKET_SAMPLES && cue_active, &bt_underruns);
+        bt_pcm_pop(&bt_pcm, host_pcm, bt_pcm.count < BT_HOST_PACKET_SAMPLES, &bt_underruns);
         bt_resample_1024_to_960(&bt_resampler, host_pcm, pkt_pcm);
     } else {
         memset(pkt_pcm, 0, sizeof(pkt_pcm));
@@ -786,7 +802,7 @@ static bool bt_speaker_open_locked(void)
     bt_last_find_miss = -1;
     bt_last_logged_state = 0;
     bt_logged_wait_hz = false;
-    bt_opus = hayt_bt_opus_new(bt_frame_bytes);
+    bt_opus = hayt_bt_opus_new_padded(bt_frame_bytes, bt_pad_to);
     if (!bt_opus) {
         IOHIDDeviceClose(bt_pad, kIOHIDOptionsTypeNone);
         CFRelease(bt_pad);
@@ -831,8 +847,8 @@ static bool bt_speaker_open_locked(void)
     dispatch_source_set_timer(bt_stream_timer, DISPATCH_TIME_NOW, BT_DRAIN_INTERVAL_NS, 250 * NSEC_PER_USEC);
     dispatch_source_set_event_handler(bt_stream_timer, ^{ @autoreleasepool { bt_stream_tick(); } });
     dispatch_resume(bt_stream_timer);
-    fprintf(stderr, "hayt_metal: DualSense BT speaker opened report=0x%02X len=%zu frame=%uB pace=%.2fms force=%d\n",
-            bt_report_id, bt_report_len, bt_frame_bytes, bt_pace_sec * 1000.0, bt_force_rate);
+    fprintf(stderr, "hayt_metal: DualSense BT speaker opened report=0x%02X len=%zu frame=%uB padTo=%uB pace=%.2fms force=%d\n",
+            bt_report_id, bt_report_len, bt_frame_bytes, bt_pad_to, bt_pace_sec * 1000.0, bt_force_rate);
     return true;
 }
 

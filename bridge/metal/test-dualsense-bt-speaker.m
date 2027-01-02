@@ -296,6 +296,41 @@ int main(void)
     double rs_snr = 10.0 * log10(sig_e / (err_e + 1e-30));
     assert(rs_snr > 55.0);
 
+    // 11. RFC 6716 Code 3 padded frames (60 B & 80 B -> 200 B HW decode buffer) inside 0x32/0x33 reports.
+    {
+        const struct { uint8_t report_id; size_t report_len; uint8_t frame_bytes; uint8_t expected_pad; } cases[] = {
+            { BT_REPORT_ID_32, BT_REPORT_LEN_32, BT_OPUS_BYTES_48K, 140 },
+            { BT_REPORT_ID_33, BT_REPORT_LEN_33, BT_OPUS_BYTES_64K, 120 },
+        };
+        float sil[BT_OPUS_FRAME_SAMPLES] = {0};
+        float tone[BT_OPUS_FRAME_SAMPLES];
+        for (unsigned i = 0; i < BT_OPUS_FRAME_SAMPLES; i++) {
+            tone[i] = 0.25f * sinf(2.0f * (float)M_PI * 660.0f * (float)i / 48000.0f);
+        }
+        for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+            HaytBtOpus *penc = hayt_bt_opus_new_padded(cases[c].frame_bytes, BT_OPUS_HW_DECODE_BYTES);
+            assert(penc != NULL);
+            uint8_t two[2 * BT_MAX_OPUS_BYTES] = {0};
+            assert(hayt_bt_opus_encode_mono(penc, sil, two, cases[c].frame_bytes) == (int32_t)cases[c].frame_bytes);
+            assert(two[0] == 0xF7 && two[1] == 0x41 && two[2] == cases[c].expected_pad);
+            assert(hayt_bt_opus_encode_mono(penc, tone, two + cases[c].frame_bytes, cases[c].frame_bytes) == (int32_t)cases[c].frame_bytes);
+            assert(two[cases[c].frame_bytes] == 0xF7 && two[cases[c].frame_bytes + 1] == 0x41 && two[cases[c].frame_bytes + 2] == cases[c].expected_pad);
+            uint8_t rep[BT_REPORT_LEN_33] = {0};
+            uint8_t rseq = 3, rcnt = 10;
+            bt_build_report_audio(rep, cases[c].report_id, cases[c].report_len, &rseq, &rcnt, cases[c].frame_bytes, two);
+            assert(rep[0] == cases[c].report_id && rep[10] == 0xD3 && rep[11] == cases[c].frame_bytes);
+            assert(rep[12] == 0xF7 && rep[13] == 0x41 && rep[14] == cases[c].expected_pad);
+            assert(rep[12 + cases[c].frame_bytes] == 0xF7 && rep[13 + cases[c].frame_bytes] == 0x41 &&
+                   rep[14 + cases[c].frame_bytes] == cases[c].expected_pad);
+            uint32_t got_crc = (uint32_t)rep[cases[c].report_len - 4] |
+                               ((uint32_t)rep[cases[c].report_len - 3] << 8) |
+                               ((uint32_t)rep[cases[c].report_len - 2] << 16) |
+                               ((uint32_t)rep[cases[c].report_len - 1] << 24);
+            assert(got_crc == bt_crc32(rep, cases[c].report_len - 4));
+            hayt_bt_opus_free(penc);
+        }
+    }
+
     puts("test-dualsense-bt-speaker: ALL PASS");
     return 0;
 }
