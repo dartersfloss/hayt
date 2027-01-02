@@ -14,7 +14,7 @@ enum {
     FG_PRESENT_MAX_MADE = 3,
     FG_PRESENT_MAX_IMAGES = 4,
 };
-enum { FG_SLOT_WAIT_MS = 50, FG_PRESENTER_STALL_MS = 500 };
+enum { FG_SLOT_WAIT_MS = 50, FG_PRESENTER_STALL_MS = 500, FG_COMPOSITION_STALL_MS = 1500, FG_COMPOSITION_MAX_STALLS = 3 };
 
 static inline unsigned fg_present_made_slot(unsigned i)
 {
@@ -73,6 +73,8 @@ static u64 fg_present_epoch = 1;
 static BOOL fg_present_active, fg_present_failed;
 static unsigned fg_present_copies; // Committed on the copy queue, including prior epochs.
 static u64 fg_present_exhausted_since; // Present caller only.
+static u64 fg_present_comp_stall_ms = FG_COMPOSITION_STALL_MS; // Overridable by standalone tests.
+static _Atomic unsigned fg_present_comp_stalls;
 static double fg_present_last_at; // Serial presenter worker only.
 static _Atomic u64 fg_present_row_shown;
 static _Atomic u64 fg_present_row_dropped_late;
@@ -196,6 +198,7 @@ static BOOL fg_present_stop(BOOL failed)
     if (was_active) fg_present_epoch++;
     fg_present_active = NO;
     fg_present_failed |= failed;
+    if (!failed) atomic_store_explicit(&fg_present_comp_stalls, 0, memory_order_relaxed);
     fg_present_last_at = 0.0;
     BOOL drained = fg_present_copies == 0;
     os_unfair_lock_unlock(&fg_present_lock);
@@ -221,6 +224,35 @@ static void fg_present_fail_job(HaytFGPresent *job, NSString *reason, BOOL perma
     if (live) {
         fprintf(stderr, "hayt_metal: FG presenter %s, returning to inline presentation\n", reason.UTF8String);
         fg_present_retire_unused();
+    }
+}
+
+static void fg_present_timeout_job(HaytFGPresent *job, u64 waited_ms)
+{
+    BOOL live = NO, permanent = NO;
+    unsigned stalls = 0;
+    os_unfair_lock_lock(&fg_present_lock);
+    live = fg_present_live_locked(job);
+    if (live) {
+        stalls = atomic_fetch_add_explicit(&fg_present_comp_stalls, 1, memory_order_acq_rel) + 1;
+        permanent = (stalls >= FG_COMPOSITION_MAX_STALLS);
+        fg_present_epoch++;
+        fg_present_last_at = 0.0;
+        if (permanent) {
+            fg_present_active = NO;
+            fg_present_failed = YES;
+        }
+    }
+    os_unfair_lock_unlock(&fg_present_lock);
+    if (live) {
+        if (permanent) {
+            fprintf(stderr, "hayt_metal: FG presenter composition timed out (%u consecutive, %llu ms), returning to inline presentation\n",
+                    stalls, (unsigned long long)waited_ms);
+            fg_present_retire_unused();
+        } else {
+            fprintf(stderr, "hayt_metal: FG presenter composition stall (%u/%u, %llu ms), dropping frame and keeping deferred presenter\n",
+                    stalls, (unsigned)FG_COMPOSITION_MAX_STALLS, (unsigned long long)waited_ms);
+        }
     }
 }
 
@@ -424,11 +456,16 @@ static void fg_present_composed(HaytFGPresent *job, unsigned image, BOOL ok)
 static BOOL fg_present_wait(HaytFGPresent *job, unsigned image)
 {
     u64 start = now_ns();
+    u64 limit_ns = fg_present_comp_stall_ms * NSEC_PER_MSEC;
     while (fg_present_live(job)) {
-        if (dispatch_semaphore_wait(job->ready[image], dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_MSEC)) == 0)
+        if (dispatch_semaphore_wait(job->ready[image], dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_MSEC)) == 0) {
+            if (job->composed[image])
+                atomic_store_explicit(&fg_present_comp_stalls, 0, memory_order_relaxed);
             return job->composed[image];
-        if (now_ns() - start >= FG_PRESENTER_STALL_MS * NSEC_PER_MSEC) {
-            fg_present_fail_job(job, @"composition timed out", YES);
+        }
+        u64 elapsed = now_ns() - start;
+        if (elapsed >= limit_ns) {
+            fg_present_timeout_job(job, elapsed / NSEC_PER_MSEC);
             return NO;
         }
     }

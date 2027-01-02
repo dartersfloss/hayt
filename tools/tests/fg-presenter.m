@@ -632,6 +632,96 @@ static void test_multi_frame_row(PresenterTestLayer *layer)
     puts("fg-presenter: multi-frame row (VRR rates, 2x/4x slots, presentAtTime order, late deadline skip, late-drawable release) PASS");
 }
 
+static void test_composition_timeout_recovery(PresenterTestLayer *layer)
+{
+    fg_present_stop(NO);
+    os_unfair_lock_lock(&fg_present_lock);
+    fg_present_failed = NO;
+    os_unfair_lock_unlock(&fg_present_lock);
+    atomic_store_explicit(&fg_present_comp_stalls, 0, memory_order_relaxed);
+    fg_present_comp_stall_ms = 25;
+    atomic_store(&deny_drawable, false);
+    atomic_store(&drawable_calls, 0);
+    layer.displaySyncEnabled = YES;
+    layer.allowsNextDrawableTimeout = YES;
+    layer.presentsWithTransaction = NO;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.drawableSize = CGSizeMake(320, 180);
+
+    PresenterTestScreen *screen = [PresenterTestScreen new];
+    screen.minimumRefreshInterval = screen.maximumRefreshInterval = 1.0 / 60.0;
+    screen.deviceDescription = @{ @"NSScreenNumber": @1 };
+    PresenterTestWindow *window = [PresenterTestWindow new];
+    window.windowNumber = 1;
+    window.screen = screen;
+    window.visible = YES;
+    window.occlusionState = NSWindowOcclusionStateVisible;
+    NSWindow *host = (NSWindow *)window;
+    fg_present_invalidate_surface();
+    fg_present_update_surface(layer, host, NO);
+    assert(fg_present_surface.supported);
+
+    // Part 1: transient stalls drop the frame but keep the deferred presenter alive,
+    // and a subsequent healthy composition resets the consecutive stall counter.
+    for (unsigned expected = 1; expected <= 2; expected++) {
+        HaytFGPresent *stalled = acquire(layer, expected, NO);
+        dispatch_group_enter(stalled->users);
+        queue_pair(stalled, NO, 0);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        present_in_turn(nil, 0, 0, ^{ dispatch_semaphore_signal(done); });
+        test_wait(done);
+        assert(!fg_present_live(stalled));
+        assert(!fg_present_failed && fg_present_active);
+        assert(atomic_load_explicit(&fg_present_comp_stalls, memory_order_relaxed) == expected);
+        fg_present_composed(stalled, FG_PRESENT_REAL, YES);
+        drain_slots();
+    }
+
+    HaytFGPresent *healthy = acquire(layer, 3, NO);
+    dispatch_group_enter(healthy->users);
+    fg_present_composed(healthy, FG_PRESENT_REAL, YES);
+    queue_pair(healthy, NO, 0);
+    dispatch_semaphore_t healthy_done = dispatch_semaphore_create(0);
+    present_in_turn(nil, 0, 0, ^{ dispatch_semaphore_signal(healthy_done); });
+    test_wait(healthy_done);
+    drain_slots();
+    assert(!fg_present_failed && fg_present_active);
+    assert(atomic_load_explicit(&fg_present_comp_stalls, memory_order_relaxed) == 0);
+
+    // Part 2: FG_COMPOSITION_MAX_STALLS consecutive timeouts permanently fall back
+    // to inline presentation and retire slot residency once drained.
+    for (unsigned i = 1; i <= FG_COMPOSITION_MAX_STALLS; i++) {
+        HaytFGPresent *stalled = acquire(layer, 10 + i, NO);
+        dispatch_group_enter(stalled->users);
+        queue_pair(stalled, NO, 0);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        present_in_turn(nil, 0, 0, ^{ dispatch_semaphore_signal(done); });
+        test_wait(done);
+        assert(!fg_present_live(stalled));
+        assert(atomic_load_explicit(&fg_present_comp_stalls, memory_order_relaxed) == i);
+        if (i < FG_COMPOSITION_MAX_STALLS) {
+            assert(!fg_present_failed && fg_present_active);
+        } else {
+            assert(fg_present_failed && !fg_present_active);
+        }
+        fg_present_composed(stalled, FG_PRESENT_REAL, YES);
+        drain_slots();
+    }
+    for (NSUInteger i = 0; i < FG_PRESENT_SLOTS; i++) assert(!fg_present_slots[i].residency);
+    fg_present_update_surface(layer, host, NO);
+    BOOL drop = NO;
+    assert(!fg_present_acquire(layer, layer.pixelFormat, 99, YES, NO, &drop) && !drop);
+
+    // Restore defaults cleanly.
+    fg_present_comp_stall_ms = FG_COMPOSITION_STALL_MS;
+    os_unfair_lock_lock(&fg_present_lock);
+    fg_present_failed = NO;
+    os_unfair_lock_unlock(&fg_present_lock);
+    atomic_store_explicit(&fg_present_comp_stalls, 0, memory_order_relaxed);
+    fg_present_stop(NO);
+    puts("fg-presenter: transient composition timeout recovery and 3-stall permanent fallback PASS");
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -656,6 +746,7 @@ int main(int argc, char **argv)
             test_vrr_high_hz();
             test_state(layer);
             test_multi_frame_row(layer);
+            test_composition_timeout_recovery(layer);
         }
     }
     return 0;
