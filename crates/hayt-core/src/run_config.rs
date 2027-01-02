@@ -1450,6 +1450,9 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_FULL_REFLECTIONS", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_WEATHER_FIX", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_RAIN_FIX", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_ANISOTROPY", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_MIP_BIAS", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_SAMPLER_STATS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SERIES_S_POOLS", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_IDLE_TEXTURE_MEMORY", category: SettingCategory::HardwarePolicy, default_value: "60", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DIRECT_TEXTURES", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
@@ -3921,6 +3924,72 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
                 key: "HAYT_METAL_BOUNDS".to_owned(),
                 message: "HAYT_METAL_BOUNDS=0 on Apple family 7/8 (M1/M2) risks GPU hangs; recommended 1".to_owned(),
             });
+        }
+    }
+
+    // Validate optional sampler anisotropy override (""/0/off, 8, or 16).
+    if let Some(raw_aniso) = entries.get("HAYT_ANISOTROPY").map(|e| e.value.clone()) {
+        let trimmed = raw_aniso.trim();
+        let src = entries["HAYT_ANISOTROPY"].source.clone();
+        let norm = match trimmed.to_ascii_lowercase().as_str() {
+            "" | "0" | "off" => Some(""),
+            "8" => Some("8"),
+            "16" => Some("16"),
+            _ => None,
+        };
+        match norm {
+            Some(v) => {
+                if v != raw_aniso {
+                    set(&mut entries, "HAYT_ANISOTROPY", v, src);
+                }
+            }
+            None => {
+                set(
+                    &mut entries,
+                    "HAYT_ANISOTROPY",
+                    "",
+                    ValueSource::Fallback("invalid-anisotropy"),
+                );
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    key: "HAYT_ANISOTROPY".to_owned(),
+                    message: format!(
+                        "invalid HAYT_ANISOTROPY '{trimmed}' (expected 8, 16, or off); fell back to title default"
+                    ),
+                });
+            }
+        }
+    }
+
+    // Validate optional additive mip LOD bias override (""/off or finite float in -2.0..=2.0).
+    if let Some(raw_bias) = entries.get("HAYT_MIP_BIAS").map(|e| e.value.clone()) {
+        let trimmed = raw_bias.trim();
+        let src = entries["HAYT_MIP_BIAS"].source.clone();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.is_empty() || lower == "off" {
+            if !raw_bias.is_empty() {
+                set(&mut entries, "HAYT_MIP_BIAS", "", src);
+            }
+        } else {
+            let valid = trimmed
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && (-2.0..=2.0).contains(v));
+            if valid.is_none() {
+                set(
+                    &mut entries,
+                    "HAYT_MIP_BIAS",
+                    "",
+                    ValueSource::Fallback("invalid-mip-bias"),
+                );
+                diagnostics.push(Diagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    key: "HAYT_MIP_BIAS".to_owned(),
+                    message: format!(
+                        "invalid HAYT_MIP_BIAS '{trimmed}' (expected finite float in -2.0..=2.0 or off); fell back to title default"
+                    ),
+                });
+            }
         }
     }
 
@@ -7073,5 +7142,55 @@ Load command 10
         assert!(!r.has_conflicts());
         assert_eq!(r.warning_count(), 0);
         assert_eq!(r.shader_option_bitmask(), base.shader_option_bitmask());
+    }
+
+    #[test]
+    fn sampler_anisotropy_and_mip_bias_validate_cleanly() {
+        let base = resolve(&ResolveInput::default());
+        for key in ["HAYT_ANISOTROPY", "HAYT_MIP_BIAS", "HAYT_SAMPLER_STATS"] {
+            let spec = REGISTRY
+                .iter()
+                .find(|s| s.key == key)
+                .unwrap_or_else(|| panic!("{key} must be registered in REGISTRY"));
+            assert!(!spec.affects_shader_cache, "{key} must not affect shader cache");
+            assert_eq!(base.get(key), "");
+        }
+
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_ANISOTROPY".to_owned(), "16".to_owned());
+        env.insert("HAYT_MIP_BIAS".to_owned(), "-0.5".to_owned());
+        env.insert("HAYT_SAMPLER_STATS".to_owned(), "1".to_owned());
+        let r = resolve(&ResolveInput {
+            explicit_env: env,
+            ..Default::default()
+        });
+        assert_eq!(r.get("HAYT_ANISOTROPY"), "16");
+        assert_eq!(r.get("HAYT_MIP_BIAS"), "-0.5");
+        assert_eq!(r.get("HAYT_SAMPLER_STATS"), "1");
+        assert!(!r.has_conflicts());
+        assert_eq!(r.warning_count(), 0);
+        assert_eq!(r.shader_option_bitmask(), base.shader_option_bitmask());
+
+        let mut norm_env = BTreeMap::new();
+        norm_env.insert("HAYT_ANISOTROPY".to_owned(), "off".to_owned());
+        norm_env.insert("HAYT_MIP_BIAS".to_owned(), "OFF".to_owned());
+        let rn = resolve(&ResolveInput {
+            explicit_env: norm_env,
+            ..Default::default()
+        });
+        assert_eq!(rn.get("HAYT_ANISOTROPY"), "");
+        assert_eq!(rn.get("HAYT_MIP_BIAS"), "");
+        assert_eq!(rn.warning_count(), 0);
+
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert("HAYT_ANISOTROPY".to_owned(), "4".to_owned());
+        bad_env.insert("HAYT_MIP_BIAS".to_owned(), "3.5".to_owned());
+        let rb = resolve(&ResolveInput {
+            explicit_env: bad_env,
+            ..Default::default()
+        });
+        assert_eq!(rb.get("HAYT_ANISOTROPY"), "");
+        assert_eq!(rb.get("HAYT_MIP_BIAS"), "");
+        assert_eq!(rb.warning_count(), 2);
     }
 }
