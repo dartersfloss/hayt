@@ -26,6 +26,7 @@ pub enum WineRuntime {
     Arm64CrossArch,
     Arm64Fex,
     Arm64Mast,
+    Arm64MastEc,
 }
 
 impl WineRuntime {
@@ -34,6 +35,18 @@ impl WineRuntime {
             Self::Arm64CrossArch => "arm64-crossarch",
             Self::Arm64Fex => "arm64-fex",
             Self::Arm64Mast => "arm64-mast",
+            Self::Arm64MastEc => "arm64-mast-arm64ec",
+        }
+    }
+
+    pub const fn is_mast(self) -> bool {
+        matches!(self, Self::Arm64Mast | Self::Arm64MastEc)
+    }
+
+    pub const fn guest_target(self) -> &'static str {
+        match self {
+            Self::Arm64Mast => "x86_64-pc-windows-gnullvm",
+            Self::Arm64MastEc | Self::Arm64CrossArch | Self::Arm64Fex => "arm64ec-pc-windows-msvc",
         }
     }
 
@@ -42,7 +55,8 @@ impl WineRuntime {
             "crossarch" | "arm64-crossarch" | "arm64" => Ok(Self::Arm64CrossArch),
             "fex" | "arm64-fex" => Ok(Self::Arm64Fex),
             "mast" | "arm64-mast" => Ok(Self::Arm64Mast),
-            other => bail!("unsupported runtime '{other}' (expected crossarch, fex, or mast)"),
+            "mast-arm64ec" | "arm64-mast-arm64ec" => Ok(Self::Arm64MastEc),
+            other => bail!("unsupported runtime '{other}' (expected crossarch, fex, mast, or mast-arm64ec)"),
         }
     }
 }
@@ -287,13 +301,12 @@ impl HostCaps {
         let gpu_family = detect_gpu_family(repo_root, selected_bridge_dir).unwrap_or(9);
         let ram_gb = detect_ram_gb().unwrap_or(24);
         let macos_major = detect_macos_major().unwrap_or(26);
-        let runtime = match std::env::var("HAYT_ARM64_TRANSLATOR").as_deref() {
-            Ok("fex" | "arm64-fex") => WineRuntime::Arm64Fex,
-            Ok("mast" | "arm64-mast") => WineRuntime::Arm64Mast,
-            Ok("crossarch" | "arm64-crossarch" | "arm64") => WineRuntime::Arm64CrossArch,
-            _ => {
-                if detect_mast_usable(repo_root) {
-                    WineRuntime::Arm64Mast
+        let runtime = std::env::var("HAYT_ARM64_TRANSLATOR")
+            .ok()
+            .and_then(|value| WineRuntime::parse(&value).ok())
+            .unwrap_or_else(|| {
+                if let Some(runtime) = detect_mast_runtime(repo_root, macos_major) {
+                    runtime
                 } else if let Some(wine_dir) = detect_arm64_wine_dir(repo_root)
                     && (!wine_has_crossarch(&wine_dir)
                         || !wine_loader_supports_crossarch(&wine_dir))
@@ -302,8 +315,7 @@ impl HostCaps {
                 } else {
                     WineRuntime::Arm64CrossArch
                 }
-            }
-        };
+            });
         let fsr4_installed = detect_fsr4_installed_in(repo_root);
         let redstone_installed = detect_redstone_installed();
         let form_factor = detect_form_factor();
@@ -660,31 +672,166 @@ pub fn mast_framework_allows_external_bridges(fw: &Path) -> bool {
     false
 }
 
-fn detect_mast_usable(repo_root: &Path) -> bool {
-    let has_helper = |fw: &Path| {
-        fw.join("Versions/Current/Helpers/mast").is_file() || fw.join("Helpers/mast").is_file()
-    };
-    let local_fw = repo_root.join("target/mast/mast.framework");
-    if has_helper(&local_fw) {
-        return true;
+pub const MAST_ARM64EC_MIN_VERSION: &str = "1.1.0";
+
+pub fn mast_arm64ec_supported(version: &str) -> bool {
+    parse_numeric_version(version).is_some() && !version_is_newer(MAST_ARM64EC_MIN_VERSION, version)
+}
+
+pub fn parse_numeric_version(raw: &str) -> Option<Vec<u32>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    let mut candidates = Vec::new();
+    let mut parts = Vec::new();
+    for seg in trimmed.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(seg.parse::<u32>().ok()?);
+    }
+    Some(parts)
+}
+
+pub fn version_is_newer(candidate: &str, current: &str) -> bool {
+    let Some(cand) = parse_numeric_version(candidate) else {
+        return false;
+    };
+    let Some(curr) = parse_numeric_version(current) else {
+        return true;
+    };
+    let max_len = cand.len().max(curr.len());
+    for i in 0..max_len {
+        let a = cand.get(i).copied().unwrap_or(0);
+        let b = curr.get(i).copied().unwrap_or(0);
+        if a != b {
+            return a > b;
+        }
+    }
+    false
+}
+
+fn plist_short_version(plist: &Path) -> Option<String> {
+    if !plist.is_file() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/usr/libexec/PlistBuddy")
+            .args(["-c", "Print :CFBundleShortVersionString"])
+            .arg(plist)
+            .output()
+            && out.status.success()
+        {
+            let v = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    let text = std::fs::read_to_string(plist).ok()?;
+    let key_idx = text.find("<key>CFBundleShortVersionString</key>")?;
+    let rest = &text[key_idx + "<key>CFBundleShortVersionString</key>".len()..];
+    let s_idx = rest.find("<string>")?;
+    let after = &rest[s_idx + "<string>".len()..];
+    let e_idx = after.find("</string>")?;
+    let v = after[..e_idx].trim();
+    (!v.is_empty()).then(|| v.to_owned())
+}
+
+pub fn mast_version_for_framework(fw: &Path) -> Option<String> {
+    for anc in fw.ancestors() {
+        if anc.extension().and_then(|e| e.to_str()) == Some("app")
+            && let Some(v) = plist_short_version(&anc.join("Contents/Info.plist"))
+        {
+            return Some(v);
+        }
+    }
+    plist_short_version(&fw.join("Resources/Info.plist"))
+        .or_else(|| plist_short_version(&fw.join("Versions/Current/Resources/Info.plist")))
+}
+
+pub fn select_newest_mast_framework(candidates: &[PathBuf]) -> Option<PathBuf> {
+    let mut best: Option<(PathBuf, Option<String>)> = None;
+    for cand in candidates {
+        if !mast_cli_bin(cand).is_file() {
+            continue;
+        }
+        let ver = mast_version_for_framework(cand);
+        match &best {
+            None => best = Some((cand.clone(), ver)),
+            Some((_, best_ver)) => {
+                let newer = match (ver.as_deref(), best_ver.as_deref()) {
+                    (Some(v), Some(b)) => version_is_newer(v, b),
+                    (Some(v), None) => parse_numeric_version(v).is_some(),
+                    _ => false,
+                };
+                if newer {
+                    best = Some((cand.clone(), ver));
+                }
+            }
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
+pub fn find_mast_framework(repo_root: &Path) -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("HAYT_MAST_DIR")
         && !explicit.trim().is_empty()
     {
         let p = PathBuf::from(explicit.trim());
-        candidates.push(p.join("Contents/Frameworks/mast.framework"));
-        candidates.push(p.join("mast.framework"));
-        candidates.push(p);
+        if mast_cli_bin(&p).is_file() {
+            return Some(p);
+        }
+        let nested = p.join("Contents/Frameworks/mast.framework");
+        if mast_cli_bin(&nested).is_file() {
+            return Some(nested);
+        }
+        let nested_fw = p.join("mast.framework");
+        if mast_cli_bin(&nested_fw).is_file() {
+            return Some(nested_fw);
+        }
+    }
+    let local = repo_root.join("target/mast/mast.framework");
+    if mast_cli_bin(&local).is_file() {
+        return Some(local);
     }
     let home = std::env::var("HOME").unwrap_or_default();
-    candidates.push(PathBuf::from("/Applications/Mast.app/Contents/Frameworks/mast.framework"));
-    candidates.push(PathBuf::from(&home).join("Applications/Mast.app/Contents/Frameworks/mast.framework"));
-    candidates.push(PathBuf::from("/Library/Frameworks/mast.framework"));
-    if let Some(fw) = candidates.into_iter().find(|p| has_helper(p)) {
-        return mast_framework_allows_external_bridges(&fw);
+    let app_candidates = [
+        PathBuf::from("/Applications/Mast.app/Contents/Frameworks/mast.framework"),
+        PathBuf::from(&home).join("Applications/Mast.app/Contents/Frameworks/mast.framework"),
+    ];
+    if let Some(best) = select_newest_mast_framework(&app_candidates) {
+        return Some(best);
     }
-    false
+    let sys_fw = PathBuf::from("/Library/Frameworks/mast.framework");
+    mast_cli_bin(&sys_fw).is_file().then_some(sys_fw)
+}
+
+pub fn mast_cli_bin(fw: &Path) -> PathBuf {
+    let current = fw.join("Versions/Current/Helpers/mast");
+    if current.is_file() {
+        return current;
+    }
+    fw.join("Helpers/mast")
+}
+
+fn detect_mast_runtime(repo_root: &Path, macos_major: u32) -> Option<WineRuntime> {
+    let framework = find_mast_framework(repo_root)?;
+    if !framework.starts_with(repo_root.join("target/mast"))
+        && !mast_framework_allows_external_bridges(&framework)
+    {
+        return None;
+    }
+    let supports_arm64ec = macos_major >= 27
+        && mast_version_for_framework(&framework)
+            .as_deref()
+            .is_some_and(mast_arm64ec_supported);
+    Some(if supports_arm64ec {
+        WineRuntime::Arm64MastEc
+    } else {
+        WineRuntime::Arm64Mast
+    })
 }
 
 fn detect_arm64_wine_dir(repo_root: &Path) -> Option<PathBuf> {
@@ -952,8 +1099,12 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METALFX_FG_FLOW_DIV", category: SettingCategory::HardwarePolicy, default_value: "2", affects_shader_cache: false },
     SettingSpec { key: "HAYT_MTL4_CLAMP_BARRIER", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_NATIVE_LOD_BIAS", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    // Metal 3 queue for the Metal 4 queue's ray-structure commands (Apple 7-8 policy below; bridge-config.h reserved[2..4]).
+    SettingSpec { key: "HAYT_MTL4_RT_M3", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_MTL4_RT_M3_LEAN", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TARGET_EVICT_ANY", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WIRE_OVERLAY", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WIRE_OVERLAY_STEADY_2X2", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_GOVERNOR", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_BUF_HEAP_MB", category: SettingCategory::HardwarePolicy, default_value: "256", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TEX_HEAP_MB", category: SettingCategory::HardwarePolicy, default_value: "32", affects_shader_cache: false },
@@ -1161,6 +1312,10 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_GLASS_SMOOTH", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WIRE_OVERLAY_ONCE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WIRE_OVERLAY_SPREAD", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WIRE_OVERLAY_SMOOTH", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WIRE_OVERLAY_KNEE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WIRE_OVERLAY_EDGE", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_WIRE_OVERLAY_GUARD", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HDR_SHADOWS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HDR_SLIDERS", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_NO_DEPTH_WRITE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
@@ -2433,10 +2588,11 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             WineRuntime::Arm64CrossArch => "crossarch",
             WineRuntime::Arm64Fex => "fex",
             WineRuntime::Arm64Mast => "mast",
+            WineRuntime::Arm64MastEc => "mast-arm64ec",
         },
         ValueSource::HardwarePolicy("arm64-runtime"),
     );
-    if h.runtime == WineRuntime::Arm64Mast {
+    if h.runtime.is_mast() {
         // Under Mast, Win32 THREAD_PRIORITY_ABOVE_NORMAL (+1) maps directly to
         // macOS QOS_CLASS_USER_INTERACTIVE (PRI 46T), while default-priority (0)
         // threads (including the title's 5 subrender workers) run at
@@ -2481,6 +2637,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_AGX_FAST_VALU", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_METAL_RT_TOP_REFIT", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
         set(&mut entries, "HAYT_FSR4_KERNELS", "port", ValueSource::HardwarePolicy("apple7-8-fsr4"));
+        set(&mut entries, "HAYT_WIRE_OVERLAY_STEADY_2X2", "0", ValueSource::HardwarePolicy("apple7-8-safety"));
     } else if h.gpu_family == 9 {
         set(&mut entries, "HAYT_NATIVE_ATOMICS", "1", ValueSource::HardwarePolicy("apple9-atomics"));
         set(&mut entries, "HAYT_HAIR_ORDER", "0", ValueSource::HardwarePolicy("apple9-atomics"));
@@ -2495,6 +2652,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         // #551: Apple-10-only defaults remain off on Apple family 9 unless profile/user opts in
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "0", ValueSource::HardwarePolicy("apple9-guard"));
         set(&mut entries, "HAYT_WIRE_OVERLAY", "0", ValueSource::HardwarePolicy("apple9-guard"));
+        set(&mut entries, "HAYT_WIRE_OVERLAY_STEADY_2X2", "1", ValueSource::HardwarePolicy("apple9-wire-steady"));
     } else {
         // Apple family 10+ (M5+)
         set(&mut entries, "HAYT_NATIVE_ATOMICS", "1", ValueSource::HardwarePolicy("apple10-atomics"));
@@ -2510,6 +2668,7 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
         set(&mut entries, "HAYT_METAL_NATIVE_LOD_BIAS", "1", ValueSource::HardwarePolicy("apple10-native-lod-bias"));
         set(&mut entries, "HAYT_METAL_TARGET_EVICT_ANY", "1", ValueSource::HardwarePolicy("apple10-evict"));
         set(&mut entries, "HAYT_WIRE_OVERLAY", "1", ValueSource::HardwarePolicy("apple10-wires"));
+        set(&mut entries, "HAYT_WIRE_OVERLAY_STEADY_2X2", "1", ValueSource::HardwarePolicy("apple10-wire-steady"));
     }
 
     if h.ram_gb <= 18 {
@@ -3130,6 +3289,44 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             }
         }
         _ => {}
+    }
+
+    // Apple 7-8 (M1/M2) with Metal 4 and rays: Metal 4 cannot build ray structures on these GPUs
+    // (the builds do nothing and every ray misses); the bridge builds them on a Metal 3 queue in
+    // batches instead (HAYT_MTL4_RT_M3=2, HAYT_MTL4_RT_M3_LEAN=1; adapted from earlier
+    // GPL-3.0-or-later work, see NOTICE). Switches that fault or show a wrong picture on top
+    // of that fix stay off.
+    let mtl4_cmd = entries
+        .get("HAYT_METAL4_CMD")
+        .map(|e| e.value.trim().to_owned())
+        .unwrap_or_else(|| "1".to_owned());
+    if h.gpu_family <= 8
+        && h.macos_major >= 26
+        && mtl4_cmd != "0"
+        && matches!(rays.as_str(), "1" | "hw" | "hybrid")
+    {
+        for (key, val) in [
+            ("HAYT_MTL4_RT_M3", "2"),
+            ("HAYT_MTL4_RT_M3_LEAN", "1"),
+            ("HAYT_METAL_RT_TOP_REFIT", "0"),
+            ("HAYT_METAL_RT_SKIP_STATIC_TLAS", "0"),
+            ("HAYT_METAL_RT_COALESCE_CALLS", "0"),
+        ] {
+            if not_explicit(&entries, key) {
+                set(&mut entries, key, val, ValueSource::HardwarePolicy("apple7-8-rt-m3"));
+            }
+        }
+        // HAYT_METAL_RT_FAST_TRACE stays off (0): also when a profile sets it.
+        if entries.contains_key("HAYT_METAL_RT_FAST_TRACE")
+            && not_explicit(&entries, "HAYT_METAL_RT_FAST_TRACE")
+        {
+            set(
+                &mut entries,
+                "HAYT_METAL_RT_FAST_TRACE",
+                "0",
+                ValueSource::HardwarePolicy("apple7-8-rt-m3"),
+            );
+        }
     }
 
     // Match crates/hayt-gpu/src/full_reflections.rs: when HAYT_PRO_LOOK=1 and ray tracing
@@ -3816,6 +4013,7 @@ mod tests {
                         WineRuntime::Arm64CrossArch,
                         WineRuntime::Arm64Fex,
                         WineRuntime::Arm64Mast,
+                        WineRuntime::Arm64MastEc,
                     ] {
                         let resolved = resolve(&ResolveInput {
                             host: HostCaps {
@@ -3874,6 +4072,7 @@ mod tests {
                             );
                             assert_eq!(resolved.get("HAYT_METAL_TARGET_EVICT_ANY"), "0");
                             assert_eq!(resolved.get("HAYT_WIRE_OVERLAY"), "0");
+                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_STEADY_2X2"), "1");
                         }
                         // Invariant 5: Apple 10 gets Apple-10-proven defaults
                         if gpu_family >= 10 {
@@ -3886,6 +4085,7 @@ mod tests {
                             );
                             assert_eq!(resolved.get("HAYT_METALFX_FG_SPACING"), "1");
                             assert_eq!(resolved.get("HAYT_METAL_PRESENT_FILTER"), "metalfx");
+                            assert_eq!(resolved.get("HAYT_WIRE_OVERLAY_STEADY_2X2"), "1");
                         }
                         // Invariant 6: <=24 GB Macs get governor + lean/spilled shaders; <=16 GB also gets tight heap caps
                         if ram_gb <= 24 {
@@ -3949,13 +4149,13 @@ mod tests {
                         assert_eq!(resolved.get("HAYT_METAL_SHARED_PSO"), "1");
                         assert_eq!(
                             resolved.get("HAYT_THREAD_PRIORITY_CAP"),
-                            if runtime == WineRuntime::Arm64Mast { "0" } else { "1" }
+                            if runtime.is_mast() { "0" } else { "1" }
                         );
                         assert_eq!(resolved.get("HAYT_METAL_RECORD_QOS"), "1");
                         assert_eq!(resolved.get("HAYT_PIN_TABLES"), "1");
                         assert_eq!(
                             resolved.get("HAYT_METAL_PUMP_WRAP_CACHE"),
-                            if runtime == WineRuntime::Arm64Mast { "1" } else { "0" }
+                            if runtime.is_mast() { "1" } else { "0" }
                         );
                         // Invariant 13: Promoted Batch 1 & 2 defaults are active everywhere
                         for key in [
@@ -4124,6 +4324,34 @@ mod tests {
         });
         assert_eq!(resolved.get("HAYT_METAL_RESIDENCY_KEEP"), "250");
         assert!(resolved.fallback_count() >= 1);
+    }
+
+    #[test]
+    fn mast_arm64ec_auto_selection_requires_a_supported_version() {
+        assert!(!mast_arm64ec_supported("1.0.40"));
+        assert!(!mast_arm64ec_supported("dev"));
+        assert!(mast_arm64ec_supported("1.1.0"));
+        assert!(mast_arm64ec_supported("1.1.1"));
+        assert!(mast_arm64ec_supported("2.0"));
+    }
+
+    #[test]
+    fn mast_ec_round_trips_and_retains_the_explicit_x86_64_guest() {
+        let host = HostCaps::parse_override("runtime=mast-arm64ec", &HostCaps::default()).unwrap();
+        assert_eq!(host.runtime, WineRuntime::Arm64MastEc);
+        assert_eq!(host.runtime.as_str(), "arm64-mast-arm64ec");
+        let parsed = HostCaps::parse_override(&host.to_spec(), &HostCaps::default()).unwrap();
+        assert_eq!(parsed.runtime, host.runtime);
+        assert_eq!(host.runtime.guest_target(), "arm64ec-pc-windows-msvc");
+        let mut x64 = host.clone();
+        x64.runtime = WineRuntime::parse("mast").unwrap();
+        assert_eq!(x64.runtime.guest_target(), "x86_64-pc-windows-gnullvm");
+        let fallback = resolve(&ResolveInput { host: x64, ..Default::default() });
+        let resolved = resolve(&ResolveInput { host, ..Default::default() });
+        assert_eq!(resolved.shader_option_bitmask(), fallback.shader_option_bitmask());
+        assert_eq!(resolved.get("HAYT_ARM64_TRANSLATOR"), "mast-arm64ec");
+        assert_eq!(resolved.get("HAYT_THREAD_PRIORITY_CAP"), "0");
+        assert_eq!(resolved.get("HAYT_METAL_PUMP_WRAP_CACHE"), "1");
     }
 
     #[test]
@@ -4607,6 +4835,116 @@ mod tests {
         });
         assert_eq!(prof_override.get("HAYT_OUTPUT"), "1920x1080");
         assert_eq!(prof_override.entries["HAYT_OUTPUT"].source, ValueSource::Profile("series-s-1080p-rt".to_owned()));
+    }
+
+    #[test]
+    fn apple7_8_metal4_rays_use_mtl4_rt_m3() {
+        let host = |gpu_family: u32, macos_major: u32| HostCaps {
+            gpu_family,
+            ram_gb: 16,
+            macos_major,
+            ..HostCaps::default()
+        };
+        let with_rays = |host: HostCaps, rays: &str| {
+            let mut env = BTreeMap::new();
+            env.insert("HAYT_RAYS".to_owned(), rays.to_owned());
+            resolve(&ResolveInput {
+                host,
+                explicit_env: env,
+                ..Default::default()
+            })
+        };
+
+        // Family 7 and 8 with Metal 4 and rays: the Metal 3 ray-structure queue, batched
+        // and LEAN, and the combinations that fault or show a wrong picture off.
+        for family in [7u32, 8] {
+            for macos in [26u32, 27] {
+                for rays in ["1", "hw", "hybrid"] {
+                    let r = with_rays(host(family, macos), rays);
+                    assert_eq!(r.get("HAYT_METAL4_CMD"), "1");
+                    assert_eq!(r.get("HAYT_MTL4_RT_M3"), "2", "family {family} macOS {macos} rays {rays}");
+                    assert_eq!(r.get("HAYT_MTL4_RT_M3_LEAN"), "1");
+                    assert_eq!(r.entries["HAYT_MTL4_RT_M3"].source, ValueSource::HardwarePolicy("apple7-8-rt-m3"));
+                    assert_eq!(r.get("HAYT_METAL_RT_TOP_REFIT"), "0");
+                    assert_eq!(r.get("HAYT_METAL_RT_SKIP_STATIC_TLAS"), "0");
+                    assert_eq!(r.get("HAYT_METAL_RT_COALESCE_CALLS"), "0");
+                    // Registered and off (0) for these hosts; forced back to 0 when a profile sets it.
+                    assert_eq!(r.get("HAYT_METAL_RT_FAST_TRACE"), "0");
+                }
+            }
+        }
+
+        // A profile that sets HAYT_METAL_RT_FAST_TRACE on family 7/8 with rays is brought back to 0.
+        let mut prof_env = BTreeMap::new();
+        prof_env.insert("HAYT_RAYS".to_owned(), "1".to_owned());
+        let profile = ProfileFile {
+            name: "rt".to_owned(),
+            ..Default::default()
+        };
+        let mut profile = profile;
+        profile.experimental_overrides.insert("HAYT_METAL_RT_FAST_TRACE".to_owned(), "1".to_owned());
+        let r = resolve(&ResolveInput {
+            host: host(8, 27),
+            profile_file: Some(profile.clone()),
+            explicit_env: prof_env.clone(),
+            ..Default::default()
+        });
+        assert_eq!(r.get("HAYT_METAL_RT_FAST_TRACE"), "0");
+        assert_eq!(
+            r.entries["HAYT_METAL_RT_FAST_TRACE"].source,
+            ValueSource::HardwarePolicy("apple7-8-rt-m3")
+        );
+
+        // Explicit environment wins over the policy, for every key.
+        let mut explicit = prof_env.clone();
+        for (key, val) in [
+            ("HAYT_MTL4_RT_M3", "0"),
+            ("HAYT_MTL4_RT_M3_LEAN", "0"),
+            ("HAYT_METAL_RT_SKIP_STATIC_TLAS", "1"),
+            ("HAYT_METAL_RT_COALESCE_CALLS", "1"),
+            ("HAYT_METAL_RT_FAST_TRACE", "1"),
+        ] {
+            explicit.insert(key.to_owned(), val.to_owned());
+        }
+        let r = resolve(&ResolveInput {
+            host: host(7, 27),
+            explicit_env: explicit,
+            ..Default::default()
+        });
+        assert_eq!(r.get("HAYT_MTL4_RT_M3"), "0");
+        assert_eq!(r.get("HAYT_MTL4_RT_M3_LEAN"), "0");
+        assert_eq!(r.get("HAYT_METAL_RT_SKIP_STATIC_TLAS"), "1");
+        assert_eq!(r.get("HAYT_METAL_RT_COALESCE_CALLS"), "1");
+        assert_eq!(r.get("HAYT_METAL_RT_FAST_TRACE"), "1");
+        assert_eq!(r.entries["HAYT_MTL4_RT_M3"].source, ValueSource::ExplicitEnv);
+
+        // Off everywhere else: rays off, no Metal 4, macOS before 26, other GPU families.
+        for r in [
+            with_rays(host(7, 27), "0"),
+            with_rays(host(8, 27), "off"),
+            resolve(&ResolveInput {
+                host: host(8, 27),
+                explicit_env: {
+                    let mut env = BTreeMap::new();
+                    env.insert("HAYT_RAYS".to_owned(), "1".to_owned());
+                    env.insert("HAYT_METAL4_CMD".to_owned(), "0".to_owned());
+                    env
+                },
+                ..Default::default()
+            }),
+            with_rays(host(7, 15), "1"),
+            with_rays(host(9, 27), "1"),
+            with_rays(host(10, 27), "1"),
+        ] {
+            assert_eq!(r.get("HAYT_MTL4_RT_M3"), "0");
+            assert_eq!(r.get("HAYT_MTL4_RT_M3_LEAN"), "0");
+            assert_eq!(r.entries["HAYT_MTL4_RT_M3"].source, ValueSource::CompiledDefault);
+        }
+        // On family 9/10 the ray switches keep their own defaults.
+        let r = with_rays(host(10, 27), "1");
+        assert_eq!(r.get("HAYT_METAL_RT_SKIP_STATIC_TLAS"), "1");
+        assert_eq!(r.get("HAYT_METAL_RT_COALESCE_CALLS"), "1");
+        assert_eq!(r.get("HAYT_METAL_RT_TOP_REFIT"), "12");
     }
 
     #[test]

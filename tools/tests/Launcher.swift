@@ -70,11 +70,11 @@ struct LauncherTests {
 
         // 3. ARM64/Mast runtime selection & declarative profile routing
         precondition(settings.wineArm64, "Hayt is ARM64-only")
-        precondition(settings.arm64Translator == "mast")
+        precondition(settings.arm64Translator == nil)
         precondition(settings.selectedProfile == "default")
         precondition(settings.arguments == ["hayt", "run", "--profile", "default", exe.path])
         precondition(settings.environment["HAYT_WINE_ARM64"] == "1")
-        precondition(settings.environment["HAYT_ARM64_TRANSLATOR"] == "mast")
+        precondition(settings.environment["HAYT_ARM64_TRANSLATOR"] == nil)
 
         settings.values[wineRuntime.id] = "arm64-crossarch"
         precondition(settings.arm64Translator == "crossarch")
@@ -90,6 +90,13 @@ struct LauncherTests {
         settings.values[wineRuntime.id] = "arm64-mast"
         precondition(settings.arm64Translator == "mast")
         precondition(settings.environment["HAYT_ARM64_TRANSLATOR"] == "mast")
+        settings.values[wineRuntime.id] = "arm64-mast-arm64ec"
+        precondition(settings.arm64Translator == "mast-arm64ec")
+        precondition(settings.environment["HAYT_ARM64_TRANSLATOR"] == "mast-arm64ec")
+        precondition(settings.effectiveTranslator(root: repo) == "mast-arm64ec")
+        precondition(Settings.setupActionTitle(activeTranslator: "mast-arm64ec", mastInstalled: true, mastExternalBridgesOK: true) == "Finish setup")
+        precondition(Settings.mastSetupProcess(root: repo, arm64ec: true).arguments?.last == "--mast-arm64ec")
+        precondition(Settings.mastSetupProcess(root: repo).arguments?.last == "--mast")
         settings.values[wineRuntime.id] = "arm64-fex"
 
         // 3b. HAYT_RAYS emitted (never bare RAYS), FSR4 omitted when not installed, Series X profile enables 1440p/4K
@@ -120,8 +127,8 @@ struct LauncherTests {
         // 5. ARM64 Wine + CrossArchitecture + bridge install detection
         let arm64Cache = temp.appendingPathComponent("arm64-cache")
         precondition(
-            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false, systemMastRoots: []) == "mast",
-            "Clean machine with neither Mast nor ARM64 Wine must default to mast"
+            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false, systemMastRoots: []) == (Settings.arm64Supported ? "mast-arm64ec" : "mast"),
+            "Clean machine must set up the default Mast guest"
         )
         precondition(!Settings.arm64Installed(root: repo, cache: arm64Cache))
         let arm64Wine = arm64Cache.appendingPathComponent("target/wine-arm64")
@@ -190,7 +197,21 @@ struct LauncherTests {
         precondition(Settings.mastReady(root: repo, systemFrameworkRoots: []))
         precondition(
             Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false, systemMastRoots: []) == "mast",
-            "Usable Mast must default to mast"
+            "An unversioned Mast installation must use the x86-64 guest"
+        )
+        precondition(!Settings.mastSupportsArm64EC("1.0.40"))
+        precondition(!Settings.mastSupportsArm64EC("dev"))
+        precondition(Settings.mastSupportsArm64EC("1.1.0"))
+        precondition(Settings.mastSupportsArm64EC("1.1.1"))
+        let localVersion = fakeMastHelper.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/Info.plist")
+        try fm.createDirectory(at: localVersion.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleShortVersionString": "1.1.0"], format: .xml, options: 0
+        ).write(to: localVersion)
+        precondition(
+            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, systemMastRoots: []) == (Settings.arm64Supported ? "mast-arm64ec" : "mast"),
+            "Mast 1.1.0 must select the ARM64EC guest on macOS 27+"
         )
 
         let fakeFsrV47 = temp.appendingPathComponent("fsr4-native-macos-v4.7")
@@ -313,25 +334,32 @@ struct LauncherTests {
             return fw.path
         }
         let cleanRepo = temp.appendingPathComponent("clean-repo")
-        try fm.createDirectory(at: cleanRepo, withIntermediateDirectories: true)
+        try fm.createDirectory(at: cleanRepo.appendingPathComponent("tools/macos"), withIntermediateDirectories: true)
+        try "#!/bin/zsh\nMAST_VERSION=\"1.1.0\"\n".write(
+            to: cleanRepo.appendingPathComponent("tools/macos/install-mast.sh"),
+            atomically: true,
+            encoding: .utf8
+        )
         let oldMastFw = try makeFakeMastApp("OldMast.app", version: "1.0.3")
-        let newMastFw = try makeFakeMastApp("NewMast.app", version: "1.0.40")
+        let prevMastFw = try makeFakeMastApp("PrevMast.app", version: "1.0.40")
+        let newMastFw = try makeFakeMastApp("NewMast.app", version: "1.1.0")
         let noPlistFw = try makeFakeMastApp("NoPlistMast.app", version: nil)
         precondition(Settings.stockMastAppVersion(root: cleanRepo, systemFrameworkRoots: [oldMastFw]) == "1.0.3")
         precondition(Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [oldMastFw]), "stock Mast 1.0.3 must require upgrade")
-        precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [newMastFw]), "stock Mast 1.0.40 must not require upgrade")
+        precondition(Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [prevMastFw]), "stock Mast 1.0.40 must require upgrade when pinned version is 1.1.0")
+        precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [newMastFw]), "stock Mast 1.1.0 must not require upgrade")
         precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [noPlistFw]), "missing Info.plist must fail open")
-        precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [oldMastFw, newMastFw]), "newer Mast 1.0.40 alongside older 1.0.3 must satisfy version gate")
+        precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [oldMastFw, newMastFw]), "newer Mast 1.1.0 alongside older 1.0.3 must satisfy version gate")
         precondition(!Settings.mastNeedsUpgrade(root: repo, systemFrameworkRoots: [oldMastFw]), "local target/mast/mast.framework dev build must bypass stock Mast.app gate")
         let bumpedRepo = temp.appendingPathComponent("bumped-repo")
         try fm.createDirectory(at: bumpedRepo.appendingPathComponent("tools/macos"), withIntermediateDirectories: true)
-        try "#!/bin/zsh\nMAST_VERSION=\"1.0.45\"\n".write(
+        try "#!/bin/zsh\nMAST_VERSION=\"1.1.1\"\n".write(
             to: bumpedRepo.appendingPathComponent("tools/macos/install-mast.sh"),
             atomically: true,
             encoding: .utf8
         )
-        precondition(Settings.readPinnedMastVersion(root: bumpedRepo) == "1.0.45", "pinned Mast version must be read dynamically from install-mast.sh")
-        precondition(Settings.mastNeedsUpgrade(root: bumpedRepo, systemFrameworkRoots: [newMastFw]), "1.0.40 must require upgrade when install-mast.sh bumps MAST_VERSION to 1.0.45")
+        precondition(Settings.readPinnedMastVersion(root: bumpedRepo) == "1.1.1", "pinned Mast version must be read dynamically from install-mast.sh")
+        precondition(Settings.mastNeedsUpgrade(root: bumpedRepo, systemFrameworkRoots: [newMastFw]), "1.1.0 must require upgrade when install-mast.sh bumps MAST_VERSION to 1.1.1")
 
         // 5c. /Applications/Hayt.app symlink & moved-copy root resolution
         let fakeRoot = temp.appendingPathComponent("HaytRoot")
@@ -729,15 +757,16 @@ struct LauncherTests {
         }
         pwSet.values["HAYT_PREWARM"] = nil
         pwSet.values[runProfile.id] = "seriesx-1440p-rt"
+        let prewarmRuntime = Settings.arm64Supported ? "mast-arm64ec" : "mast"
         let autoProc = pwSet.autoPrewarmProcess(root: repo, backgroundJobs: 6)
-        precondition(autoProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "auto", "--jobs", "6", "--runtime", "mast", exe.path])
+        precondition(autoProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "auto", "--jobs", "6", "--runtime", prewarmRuntime, exe.path])
         precondition(autoProc.environment?["HAYT_PREWARM"] == "auto")
         let fullProc = pwSet.autoPrewarmProcess(root: repo, backgroundJobs: nil)
-        precondition(fullProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "auto", "--runtime", "mast", exe.path])
+        precondition(fullProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "auto", "--runtime", prewarmRuntime, exe.path])
         let pipeProc = pwSet.prewarmProcess(root: repo, mode: "pipelines", backgroundJobs: nil)
-        precondition(pipeProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "pipelines", "--runtime", "mast", exe.path])
+        precondition(pipeProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "pipelines", "--runtime", prewarmRuntime, exe.path])
         let recentProc = pwSet.prewarmProcess(root: repo, mode: "recent", backgroundJobs: 4)
-        precondition(recentProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "recent", "--jobs", "4", "--runtime", "mast", exe.path])
+        precondition(recentProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "recent", "--jobs", "4", "--runtime", prewarmRuntime, exe.path])
 
         if RunConfigBridge.cliBinary(root: cwd) != nil {
             let baseCfg = RunConfigBridge.resolve(root: cwd, profile: "seriesx-1440p-rt", overrides: ["HAYT_OUTPUT": "1920x1080"])
@@ -1310,19 +1339,24 @@ struct LauncherTests {
         // 28. Unified hardware-gated Help Improve Hayt catalog & zero-leak incremental toggles
         let m1_16 = ExperimentCatalog.eligible(gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false)
         precondition(
-            m1_16 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .clampBarrier, .nativeLodBias, .noFence, .directTextures, .targetEvictAny, .firstLevel],
+            m1_16 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .clampBarrier, .nativeLodBias, .noFence, .m1m2WireOverlay, .directTextures, .targetEvictAny, .firstLevel],
             "unexpected M1 16 GB experiments: \(m1_16)"
         )
         let m1_16_pre26 = ExperimentCatalog.eligible(gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 15, raysEnabled: false)
         precondition(
-            m1_16_pre26 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .noFence, .directTextures, .targetEvictAny, .firstLevel],
+            m1_16_pre26 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .noFence, .m1m2WireOverlay, .directTextures, .targetEvictAny, .firstLevel],
             "macOS <26 M1 must omit Metal 4 clampBarrier/nativeLodBias: \(m1_16_pre26)"
         )
         let m2_36 = ExperimentCatalog.eligible(gpuFamily: 8, fallbackApple7Or8: false, ramGB: 36, macosMajor: 27, raysEnabled: false)
         precondition(
-            m2_36 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .clampBarrier, .nativeLodBias, .noFence],
-            "36 GB M2 must omit RAM-saving <=24GB tests: \(m2_36)"
+            m2_36 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .clampBarrier, .nativeLodBias, .noFence, .m1m2Rays, .m1m2WireOverlay],
+            "36 GB M2 on macOS 26+ must include m1m2Rays and m1m2WireOverlay and omit <=24GB tests: \(m2_36)"
         )
+        let m2_24 = ExperimentCatalog.eligible(gpuFamily: 8, fallbackApple7Or8: false, ramGB: 24, macosMajor: 26, raysEnabled: false)
+        precondition(m2_24.contains(.m1m2Rays) && m2_24.contains(.m1m2WireOverlay), "24 GB M2 on macOS 26+ must include m1m2Rays and m1m2WireOverlay: \(m2_24)")
+        let m2_32_pre26 = ExperimentCatalog.eligible(gpuFamily: 8, fallbackApple7Or8: false, ramGB: 32, macosMajor: 15, raysEnabled: false)
+        precondition(!m2_32_pre26.contains(.m1m2Rays) && m2_32_pre26.contains(.m1m2WireOverlay), "macOS <26 M2 must omit m1m2Rays and keep m1m2WireOverlay: \(m2_32_pre26)")
+        precondition(!m1_16.contains(.m1m2Rays), "16 GB M1 must omit m1m2Rays: \(m1_16)")
         let m4_64_rt = ExperimentCatalog.eligible(gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 27, raysEnabled: true)
         precondition(m4_64_rt == [.noFence, .rtLane], "M4 64 GB RT must never show Apple 7-8 or <=24GB experiments: \(m4_64_rt)")
         let m4_24_rt = ExperimentCatalog.eligible(gpuFamily: 9, fallbackApple7Or8: false, ramGB: 24, macosMajor: 27, raysEnabled: true)
@@ -1336,12 +1370,43 @@ struct LauncherTests {
         let m4_old_os = ExperimentCatalog.eligible(gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 15, raysEnabled: true)
         precondition(m4_old_os == [.noFence], "macOS <26 must omit Metal 4 rtLane: \(m4_old_os)")
 
+        // Hardware gating for v0.5.1 Help Improve Hayt additions (fgAuto, fgExtrap, fsr4LiteRg)
+        let m5_air_60hz = ExperimentCatalog.eligible(
+            gpuFamily: 10, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false,
+            maxDisplayHz: 60, redstoneActive: true, fsrInstalled: true, fsrReducedGrid: true
+        )
+        precondition(m5_air_60hz == [.noFence, .fgExtrap, .firstLevel], "60 Hz M5 Air must include fgExtrap and omit fgAuto & fsr4LiteRg: \(m5_air_60hz)")
+        let m4_studio_120hz = ExperimentCatalog.eligible(
+            gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 27, raysEnabled: true,
+            maxDisplayHz: 120, redstoneActive: true, fsrInstalled: true, fsrReducedGrid: true
+        )
+        precondition(m4_studio_120hz == [.noFence, .rtLane, .fgAuto, .fgExtrap], "120 Hz M4 Studio with Redstone must include fgAuto + fgExtrap and omit fsr4LiteRg: \(m4_studio_120hz)")
+        let m4_120hz_no_rs = ExperimentCatalog.eligible(
+            gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 27, raysEnabled: true,
+            maxDisplayHz: 120, redstoneActive: false, fsrInstalled: true, fsrReducedGrid: true
+        )
+        precondition(m4_120hz_no_rs == [.noFence, .rtLane], "Redstone inactive must omit fgAuto & fgExtrap: \(m4_120hz_no_rs)")
+        let m1_fsr_rg = ExperimentCatalog.eligible(
+            gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false,
+            maxDisplayHz: 60, redstoneActive: false, fsrInstalled: true, fsrReducedGrid: true
+        )
+        precondition(m1_fsr_rg.contains(.fsr4LiteRg) && m1_fsr_rg.contains(.m1m2WireOverlay) && !m1_fsr_rg.contains(.fgAuto) && !m1_fsr_rg.contains(.fgExtrap), "M1 with FSR4 RG must include fsr4LiteRg and m1m2WireOverlay only: \(m1_fsr_rg)")
+        let m1_fsr_no_rg = ExperimentCatalog.eligible(
+            gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false,
+            maxDisplayHz: 60, redstoneActive: false, fsrInstalled: true, fsrReducedGrid: false
+        )
+        precondition(!m1_fsr_no_rg.contains(.fsr4LiteRg), "M1 without reduced-grid FSR4 must omit fsr4LiteRg: \(m1_fsr_no_rg)")
+
         precondition(ExperimentCatalog.shouldShowCard(eligible: m1_16, needsSetup: false, running: false, settingUp: false, hasExe: true, anyActive: false, dismissed: false))
         precondition(!ExperimentCatalog.shouldShowCard(eligible: m1_16, needsSetup: false, running: false, settingUp: false, hasExe: true, anyActive: false, dismissed: true))
         precondition(ExperimentCatalog.shouldShowCard(eligible: m1_16, needsSetup: false, running: false, settingUp: false, hasExe: true, anyActive: true, dismissed: true), "active experiments must stay visible even if invite was dismissed")
+        precondition(ExperimentCatalog.shouldShowCard(eligible: [], needsSetup: false, running: false, settingUp: false, hasExe: true, anyActive: false, dismissed: true, pgoActiveOrBusy: true), "active PGO tuning must keep card visible even when dismissed")
         precondition(!ExperimentCatalog.shouldShowCard(eligible: m1_16, needsSetup: true, running: false, settingUp: false, hasExe: true, anyActive: true, dismissed: false))
         precondition(!ExperimentCatalog.shouldShowCard(eligible: [], needsSetup: false, running: false, settingUp: false, hasExe: true, anyActive: false, dismissed: false))
 
+        let savedFsrDefault = Settings.fsrDefaultOnChip
+        defer { Settings.fsrDefaultOnChip = savedFsrDefault }
+        Settings.fsrDefaultOnChip = false
         var expSet = Settings(exe: exe.path, folder: temp.path)
         precondition(!expSet.anyExperimentActive && expSet.activeExperimentTags.isEmpty)
         for exp in ExperimentID.allCases {
@@ -1350,6 +1415,13 @@ struct LauncherTests {
         }
         precondition(expSet.anyExperimentActive)
         precondition(expSet.environment["HAYT_MTL4_RT_LANE"] == "1")
+        precondition(expSet.environment["HAYT_RAYS"] == "1" && expSet.environment["HAYT_MTL4_RT_M3"] == "2")
+        precondition(expSet.activeExperimentTags.contains("m1-m2-rays"))
+        precondition(expSet.environment["HAYT_WIRE_OVERLAY"] == "1" && expSet.environment["HAYT_WIRE_OVERLAY_STEADY_2X2"] == "1")
+        precondition(expSet.activeExperimentTags.contains("m1-m2-wire-overlay"))
+        precondition(expSet.environment["HAYT_FG_EXTRAPOLATE"] == "1")
+        precondition(expSet.environment["HAYT_FG_MULTIPLIER"] == nil, "fgExtrap enabled after fgAuto must mutually exclude fgAuto")
+        precondition(expSet.environment["HAYT_FSR4"] == "412" && expSet.environment["HAYT_FSR4_MODE"] == "lite-rg")
         precondition(expSet.environment["HAYT_FIRST_LEVEL"] == "1")
         precondition(expSet.environment["HAYT_METAL_RECT_VERTEX"] == "1")
         precondition(expSet.environment["HAYT_METAL_BOUNDS"] == "nobounds_compute")
@@ -1363,29 +1435,87 @@ struct LauncherTests {
         precondition(expSet.environment["HAYT_METAL_TARGET_EVICT_ANY"] == "1")
         precondition(expSet.environment["HAYT_NOFENCE"] == "1")
         precondition(expSet.environment["HAYT_METAL_MESH_PULL"] == "all")
+
+        // Mutual exclusion & preservation of non-experiment user values
+        expSet.setExperiment(.fgAuto, enabled: true)
+        precondition(expSet.isFgAutoEnabled && !expSet.isFgExtrapEnabled && expSet.environment["HAYT_FG_MULTIPLIER"] == "auto" && expSet.environment["HAYT_FG_EXTRAPOLATE"] == nil)
+        expSet.setExperiment(.fgExtrap, enabled: true)
+        precondition(expSet.isFgExtrapEnabled && !expSet.isFgAutoEnabled && expSet.environment["HAYT_FG_EXTRAPOLATE"] == "1" && expSet.environment["HAYT_FG_MULTIPLIER"] == nil)
+        expSet.values["HAYT_FG_MULTIPLIER"] = "3"
+        expSet.setExperiment(.fgAuto, enabled: false)
+        precondition(expSet.values["HAYT_FG_MULTIPLIER"] == "3", "turning off fgAuto must not clobber explicit 3x multiplier")
+        expSet.values.removeValue(forKey: "HAYT_FG_MULTIPLIER")
+        expSet.values[upscaler.id] = "spatial"
+        expSet.setExperiment(.fsr4LiteRg, enabled: false)
+        precondition(expSet.values[upscaler.id] == "spatial", "turning off fsr4LiteRg must not clobber explicit spatial upscaler")
+        expSet.values.removeValue(forKey: upscaler.id)
+        expSet.values["RAYS"] = "compute"
+        expSet.setExperiment(.m1m2Rays, enabled: false)
+        precondition(expSet.values["RAYS"] == "compute" && expSet.values["HAYT_MTL4_RT_M3"] == nil, "turning off m1m2Rays must not clobber explicit compute rays")
+        expSet.values.removeValue(forKey: "RAYS")
+        expSet.values["HAYT_WIRE_OVERLAY"] = "0"
+        expSet.setExperiment(.m1m2WireOverlay, enabled: false)
+        precondition(expSet.values["HAYT_WIRE_OVERLAY"] == "0" && expSet.values["HAYT_WIRE_OVERLAY_STEADY_2X2"] == nil, "turning off m1m2WireOverlay must not clobber explicit wire overlay off")
+        expSet.values.removeValue(forKey: "HAYT_WIRE_OVERLAY")
+
         expSet.disableAllExperiments()
         precondition(!expSet.anyExperimentActive && expSet.activeExperimentTags.isEmpty)
         let expOffEnv = expSet.environment
-        for k in ["HAYT_MTL4_RT_LANE", "HAYT_FIRST_LEVEL", "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_BOUNDS", "HAYT_METAL_NULL_GUARD", "HAYT_NATIVE_F16", "HAYT_AGX_FAST_VALU", "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "HAYT_MTL4_CLAMP_BARRIER", "HAYT_METAL_NATIVE_LOD_BIAS", "HAYT_DIRECT_TEXTURES", "HAYT_METAL_TARGET_EVICT_ANY", "HAYT_NOFENCE", "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
+        for k in ["HAYT_MTL4_RT_LANE", "HAYT_MTL4_RT_M3", "HAYT_WIRE_OVERLAY", "HAYT_WIRE_OVERLAY_STEADY_2X2", "HAYT_FG_MULTIPLIER", "HAYT_FG_EXTRAPOLATE", "HAYT_FSR4", "HAYT_FSR4_MODE", "HAYT_FIRST_LEVEL", "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_BOUNDS", "HAYT_METAL_NULL_GUARD", "HAYT_NATIVE_F16", "HAYT_AGX_FAST_VALU", "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "HAYT_MTL4_CLAMP_BARRIER", "HAYT_METAL_NATIVE_LOD_BIAS", "HAYT_DIRECT_TEXTURES", "HAYT_METAL_TARGET_EVICT_ANY", "HAYT_NOFENCE", "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
             precondition(expOffEnv[k] == nil, "experiment key \(k) leaked after disableAllExperiments()")
         }
+        var raysOnlySet = Settings(exe: exe.path, folder: temp.path)
+        raysOnlySet.values["RAYS"] = "1"
+        precondition(!raysOnlySet.isM1M2RaysEnabled && !raysOnlySet.anyExperimentActive, "RAYS=1 alone must not mark m1m2Rays active")
+        var wireOnlySet = Settings(exe: exe.path, folder: temp.path)
+        wireOnlySet.values["HAYT_WIRE_OVERLAY"] = "1"
+        precondition(!wireOnlySet.isM1M2WireOverlayEnabled && !wireOnlySet.anyExperimentActive, "HAYT_WIRE_OVERLAY=1 alone must not mark m1m2WireOverlay active")
+
+        // Default M3/M4 FSR 4 chip default must never trip isFsr4LiteRgEnabled when upscaler value is unset.
+        Settings.fsrDefaultOnChip = true
+        let defaultM4Set = Settings(exe: exe.path, folder: temp.path)
+        precondition(!defaultM4Set.isFsr4LiteRgEnabled && !defaultM4Set.anyExperimentActive, "chip default FSR4 must not mark fsr4LiteRg active")
+        Settings.fsrDefaultOnChip = false
 
         // Shader pre-warm tagging & 1-click "Try all recommended" sizing
-        precondition(ExperimentID.allCases.filter(\.requiresShaderPrewarm) == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence])
-        precondition(ExperimentID.allCases.filter { !$0.requiresShaderPrewarm } == [.directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane, .directTextures, .targetEvictAny, .firstLevel])
+        precondition(ExperimentID.allCases.filter(\.requiresShaderPrewarm) == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence, .m1m2Rays])
+        precondition(ExperimentID.allCases.filter { !$0.requiresShaderPrewarm } == [.directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane, .m1m2WireOverlay, .fgAuto, .fgExtrap, .fsr4LiteRg, .directTextures, .targetEvictAny, .firstLevel])
         var recM1 = Settings(exe: exe.path, folder: temp.path)
-        recM1.enableRecommendedExperiments(from: m1_16, ramGB: 16)
+        recM1.enableRecommendedExperiments(from: m1_fsr_rg, ramGB: 16)
         precondition(recM1.meshPullStep == .lowRAM, "16 GB M1 recommended must pick 256M ring")
         precondition(recM1.boundsTestStep == .compute && recM1.noFenceStep == .fog, "recommended batch must stay conservative on compute-only bounds and fog nofence")
         precondition(recM1.isRectVertexEnabled && recM1.isNoBoundsComputeEnabled && recM1.isNativeF16ValuEnabled && recM1.isDirectIndirectComputeEnabled && recM1.isClampBarrierEnabled && recM1.isNativeLodBiasEnabled && recM1.isNoFenceEnabled && recM1.isDirectTexturesEnabled && recM1.isTargetEvictAnyEnabled)
-        precondition(!recM1.isFirstLevelEnabled, "recommended batch must leave optional pop-in firstLevel off")
+        precondition(!recM1.isFirstLevelEnabled && !recM1.isFsr4LiteRgEnabled && !recM1.isM1M2WireOverlayEnabled, "recommended batch must leave optional pop-in firstLevel, fsr4LiteRg, and m1m2WireOverlay off")
         var recM2 = Settings(exe: exe.path, folder: temp.path)
         recM2.enableRecommendedExperiments(from: m2_36, ramGB: 36)
         precondition(recM2.meshPullStep == .full, "36 GB M2 recommended must pick Full ring")
-        precondition(!recM2.isDirectTexturesEnabled && !recM2.isTargetEvictAnyEnabled)
+        precondition(!recM2.isDirectTexturesEnabled && !recM2.isTargetEvictAnyEnabled && !recM2.isM1M2RaysEnabled && !recM2.isM1M2WireOverlayEnabled, "recommended batch must leave opt-in m1m2Rays and m1m2WireOverlay off on 36 GB M2")
         var recM4 = Settings(exe: exe.path, folder: temp.path)
-        recM4.enableRecommendedExperiments(from: m4_64_rt, ramGB: 64)
-        precondition(recM4.isNoFenceEnabled && recM4.isRtLaneEnabled && !recM4.isMeshPullEnabled && !recM4.isRectVertexEnabled && !recM4.isNativeF16ValuEnabled)
+        recM4.enableRecommendedExperiments(from: m4_studio_120hz, ramGB: 64)
+        precondition(recM4.isNoFenceEnabled && recM4.isRtLaneEnabled && !recM4.isFgAutoEnabled && !recM4.isFgExtrapEnabled && !recM4.isMeshPullEnabled && !recM4.isRectVertexEnabled && !recM4.isNativeF16ValuEnabled, "recommended batch must exclude fgAuto and fgExtrap")
+
+        // 28b. PGO progress line parser, status JSON parser, and Play-gating invariants
+        let prog = PgoProgressLine.parse("HAYT_PGO_PROGRESS pct=65 step=3/4 label=Building tuned Metal bridge")
+        precondition(prog == PgoProgressLine(pct: 65, step: "3/4", label: "Building tuned Metal bridge"))
+        precondition(abs((prog?.fraction ?? 0) - 0.65) < 0.0001)
+        precondition(PgoProgressLine.parse("regular log line") == nil)
+
+        func pgoJson(_ state: String, available: Bool = true, guest: Bool = false) -> Data {
+            Data("""
+            {"state":"\(state)","available":\(available),"missing_tools":[],"git_head":"abc123","version":"0.5.0","saved_head":"abc123","saved_version":"0.5.0","recorded_profiles":{"guest":\(guest),"bridge":false,"native":true},"recorded_count":\(guest ? 2 : 1),"started_at":100,"completed_at":0}
+            """.utf8)
+        }
+        precondition(Settings.parsePgoStatusOutput(exitCode: 0, stdout: pgoJson("idle"), stderr: Data()) == .idle)
+        precondition(Settings.parsePgoStatusOutput(exitCode: 0, stdout: pgoJson("idle", available: false), stderr: Data()) == .unavailable)
+        let recState = Settings.parsePgoStatusOutput(exitCode: 0, stdout: pgoJson("recording"), stderr: Data())
+        precondition(recState == .recording && !recState.isBuilding && recState.keepsCardVisible, "recording must NOT gate Play")
+        let readyState = Settings.parsePgoStatusOutput(exitCode: 0, stdout: pgoJson("ready_to_finish", guest: true), stderr: Data())
+        precondition(readyState == .readyToFinish(profiles: PgoRecordedProfiles(guest: true, bridge: false, native: true)) && !readyState.isBuilding)
+        precondition(Settings.parsePgoStatusOutput(exitCode: 0, stdout: pgoJson("optimized"), stderr: Data()) == .optimized)
+        precondition(Settings.parsePgoStatusOutput(exitCode: 0, stdout: pgoJson("stale"), stderr: Data()) == .stale)
+        precondition(PgoTuningState.buildingTrain(label: "Building", fraction: 0.4).isBuilding)
+        precondition(PgoTuningState.buildingOptimized(label: "Building", fraction: 0.6).isBuilding)
+        precondition(PgoTuningState.reverting(label: "Rebuilding", fraction: 0.5).isBuilding)
 
         // bypassExperiments: true strips active experiments from Process without mutating Settings.
         let bypassProc = recM4.process(root: repo, bypassExperiments: true)

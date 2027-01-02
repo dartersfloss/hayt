@@ -1,8 +1,23 @@
 # Running Hayt on Mast Framework
 
-Hayt supports running its guest runtime (`hayt-rt.exe`, built as `x86_64-pc-windows-gnullvm`) under an externally installed **Mast Framework** (`mast.framework`) on Apple Silicon Macs running macOS 27+, bypassing Wine, `wineserver`, Rosetta 2, CrossArchitecture.framework, and FEX.
+Hayt runs its Windows guest (`hayt-rt.exe`) under the external **Mast Framework** on Apple Silicon with macOS 27+. Automatic selection uses the ARM64EC guest with Mast 1.1.0 or later. Older Mast installations use the x86-64 guest. Mast runs x86-64 title code with either guest, and both use the same Metal and native MBI plugins.
 
-> **Status:** Mast Framework support is integrated on `main` at parity with Native ARM64 Wine + CrossArchitecture.framework using both the dual-entry Metal bridge (`hayt_metal_mast.dll`) and the native ARM64 MBI helper bridge (`hayt_native_mast.dll` from `crates/hayt-mast-bridge`).
+## Guest selection
+
+```sh
+./setup.sh
+./target/release/hayt doctor
+./target/release/hayt config --effective
+./target/release/hayt run --dry-run /path/to/title.exe
+```
+
+Default setup builds both guests and installs the ARM64EC Rust target, LLVM-MinGW and Microsoft SDK libraries. The ARM64EC build is shared with CrossArch and FEX. For an x86-64-only Mast installation, use `./setup.sh --mast`.
+
+To choose a guest explicitly, select **Mast ARM64EC** or **Mast x86-64** in the launcher, or pass `--runtime mast-arm64ec` or `--runtime mast` to `run` or `prewarm`. ARM64EC requires Mast 1.1.0 or later, which fixes an ARM64EC fault-tracking race. The manifest identifies this guest as `arm64-mast-arm64ec`.
+
+The ARM64EC guest uses the standard Rust/MSVC entry point. Under Mast, Hayt checks whether mimalloc still needs initialization before starting workers. It supplies thread cleanup only when it had to initialize mimalloc itself.
+
+The CLI inspects the selected executable to locate its Mast container for saves and guest caches. Both builds use the same shader format and compiler settings. Changing this selector alone does not invalidate compatible shader entries. Separate containers can have independent cold caches.
 
 ## Architecture & Clean-Room Licensing
 
@@ -12,7 +27,7 @@ Hayt supports running its guest runtime (`hayt-rt.exe`, built as `x86_64-pc-wind
 - **Native ARM64 helper bridge:** `tools/macos/build-mast-native.sh` builds `crates/hayt-mast-bridge` (`libhayt_native_mast.dylib`), accelerating hot pure-Rust operations (zlib inflate, BCPack decode, hashing, texture walks, DSP convolution, XMA decode) directly in shared guest memory.
 - **In-process native calls:** When running under Mast (`HAYT_MAST=1`), `hayt-metal-bridge` calls `hayt_metal_call(code, args)` directly on the same thread instead of going through `ntdll!__wine_unix_call`.
 - **Direct-AIR 2.7:** Shaders compile directly from SSA IR to Apple AIR 2.7 (`MTLB` v2.8) with no MSC or GPTK dependency.
-- **Modern Retina HUD (`F9`):** The in-game FPS / frame time / CPU / RAM / HEAT overlay renders crisp 1:1 Retina CoreText typography with the active runtime badge (`MAST`, `CROSSARCH`, or `FEX`) and a subtle `F9 Hide` hint, and can be toggled live with `F9` or from the `F10` menu.
+- The F9 HUD hides the default Mast runtime badge (showing `CROSSARCH` or `FEX` only for optional Wine runtimes). Toggle it with `F9` or from the `F10` menu.
 
 ## Signing & Automatic Detection
 
@@ -22,10 +37,10 @@ Starting in Mast `1.0.3+`, upstream ships dedicated `mast-host-own-game.app` / `
 
 Hayt handles this automatically with zero manual configuration:
 
-- **`setup.sh` (default `--auto`):** Chooses Mast automatically if `target/mast/mast.framework` exists, if installed `Mast.app` already includes `com.apple.security.cs.disable-library-validation`, or if a local paid Apple Developer cert plus `com.apple.developer.cross-architecture-support` provisioning profile is found. Otherwise it runs the zero-signing Native ARM64 Wine setup. Both `setup.sh` and `tools/macos/install-mast.sh` automatically build `Hayt.app` using Command Line Tools alone (no `Xcode.app` required), and FEX-only ARM64 Wine installs auto-default to `arm64-fex` until CrossArchitecture.framework or Mast becomes usable.
-- **Automatic Mast `1.0.40+` detection & fast upgrades:** `setup.sh`, `hayt-core::run_config`, `hayt doctor`, and `Hayt.app` detect `com.apple.security.cs.disable-library-validation` automatically so stock `Mast.app` runs with zero signing required. If an older Mast build is installed, `Hayt.app` prompts to upgrade and `./target/release/hayt install mast` (or `tools/macos/install-mast.sh --upgrade-mast-only`) upgrades `Mast.app` in place without rebuilding bridges or touching saves.
+- `./setup.sh` installs Mast and both guests. Use `./setup.sh --mast` to build only the x86-64 guest. The launcher builds with Command Line Tools alone.
+- **Automatic Mast `1.1.0+` detection & fast upgrades:** `setup.sh`, `hayt-core::run_config`, `hayt doctor`, and `Hayt.app` detect `com.apple.security.cs.disable-library-validation` automatically so stock `Mast.app` runs with zero signing required. If an older Mast build is installed, `Hayt.app` prompts to upgrade and `./target/release/hayt install mast` (or `tools/macos/install-mast.sh --upgrade-mast-only`) upgrades `Mast.app` in place without rebuilding bridges or touching saves.
 - **Automatic Team ID bridge signing & yield default:** When running against a Team-ID-signed local `target/mast/mast.framework`, `tools/macos/build-metal-bridge.sh`, `tools/macos/build-mast-native.sh`, and `hayt-cli` automatically sign Mast bridge libraries to match the installed framework's `TeamIdentifier` (and re-sign stale ad-hoc binaries automatically on launch). `hayt-cli` also defaults `PTHREAD_YIELD_TO_ZERO=0` on launch to avoid macOS `sched_yield()` `DEPRESSPRI` stalls.
-- **Manual installer:** Run `./tools/macos/install-mast.sh` directly to install/verify `Mast.app` `1.0.40+`, install minimal Homebrew dependencies (`rustup`, `llvm`, `lld`, `mingw-w64`), build the Mast bridges (no `llvm-mingw` required), set up **FSR 4 v5.3** and **AMD Redstone** (non-fatal fallback to MetalFX if offline), build `x86_64` `hayt-rt.exe`, compile `hayt`, and link `/Applications/Hayt.app`.
+- **Manual installer:** Run `./tools/macos/install-mast.sh` directly to install/verify `Mast.app` `1.1.0+`, install minimal Homebrew dependencies (`rustup`, `llvm`, `lld`, `mingw-w64`), build the Mast bridges (no `llvm-mingw` required), set up **FSR 4 v5.3** and **AMD Redstone** (non-fatal fallback to MetalFX if offline), build `x86_64` `hayt-rt.exe`, compile `hayt`, and link `/Applications/Hayt.app`.
 
 ## Verify & Launch
 

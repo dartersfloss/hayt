@@ -21,6 +21,7 @@ struct InstallState: Equatable, Sendable {
     let arm64Installed: Bool
     let arm64CrossArch: Bool
     let arm64LegacyLoader: Bool
+    let arm64ECGuestBuilt: Bool
     let hasArm64MetalSo: Bool
     let fsrInstalled: Bool
     let fsrNeedsUpdate: Bool
@@ -40,7 +41,7 @@ struct InstallState: Equatable, Sendable {
         let mastInstalled = Settings.mastInstalled(root: root)
         let mastExternalBridgesOK = Settings.mastSupportsExternalBridges(root: root)
         let mastBridgesInstalled = Settings.mastBridgesInstalled(root: root)
-        let mastInstalledVersion = mastInstalled ? Settings.stockMastAppVersion(root: root) : nil
+        let mastInstalledVersion = mastInstalled ? Settings.stockMastAppVersion(root: root, includeOverrides: true) : nil
         let mastNeedsUpgrade = mastInstalled && Settings.mastNeedsUpgrade(root: root)
         let arm64Installed = Settings.arm64Installed(root: root)
         let arm64CrossArch = Settings.arm64CrossArchInstalled(root: root)
@@ -51,11 +52,7 @@ struct InstallState: Equatable, Sendable {
         let fsrReducedGrid = Settings.fsrReducedGrid(root: root)
         let redstoneInstalled = Settings.redstoneInstalled()
         let inApplications = Settings.isLinkedInApplications(root: root)
-        let preferredTranslator: String = {
-            if mastExternalBridgesOK { return "mast" }
-            if arm64Installed { return (arm64CrossArch && !arm64LegacyLoader) ? "crossarch" : "fex" }
-            return "mast"
-        }()
+        let preferredTranslator = Settings.preferredDefaultTranslator(root: root)
         return InstallState(
             hasSource: hasSource,
             hasCli: hasCli,
@@ -67,6 +64,7 @@ struct InstallState: Equatable, Sendable {
             arm64Installed: arm64Installed,
             arm64CrossArch: arm64CrossArch,
             arm64LegacyLoader: arm64LegacyLoader,
+            arm64ECGuestBuilt: fm.fileExists(atPath: root.appendingPathComponent("target/arm64ec-pc-windows-msvc/release/hayt-rt.exe").path),
             hasArm64MetalSo: hasArm64MetalSo,
             fsrInstalled: fsrInstalled,
             fsrNeedsUpdate: fsrNeedsUpdate,
@@ -115,13 +113,12 @@ final class Session: ObservableObject {
     private var memoryRefreshTimer: Timer?
 
     var activeTranslator: String {
-        switch settings.values[wineRuntime.id] {
-        case "arm64-mast": return "mast"
-        case "arm64-crossarch": return "crossarch"
-        case "arm64-fex": return "fex"
-        default: return installState.preferredTranslator
-        }
+        settings.arm64Translator ?? installState.preferredTranslator
     }
+
+    var mastArm64EC: Bool { activeTranslator == "mast-arm64ec" }
+    var usesMast: Bool { activeTranslator == "mast" || mastArm64EC }
+    var arm64ECGuestBuilt: Bool { installState.arm64ECGuestBuilt }
 
     private func scheduleSettingsSave() {
         saveWorkItem?.cancel()
@@ -366,6 +363,7 @@ final class Session: ObservableObject {
     @Published var prewarmHasEarlyPipelines = false
     @Published var prewarmModeLabel = "Shaders & Metal IR"
     @Published var launchAfterPrewarm = false
+    @Published var pgoState: PgoTuningState = .unavailable
     @Published var dmg: URL?
     @Published var arm64Dmg: URL?
     @Published var arm64Loader: URL?
@@ -381,11 +379,17 @@ final class Session: ObservableObject {
     private var prewarmTask: Process?
     private var prewarmTimer: Timer?
     private var prewarmCancelTimer: Timer?
+    private var sigtermSource: DispatchSourceSignal?
     private var prewarmGeneration = 0
     private var lastPrewarmFingerprint: String?
     private var activePrewarmFingerprint: String?
     private var prewarmLogTail = ""
     private var prewarmLineBuffer = ""
+    private var pgoTask: Process?
+    private var pgoCancelTimer: Timer?
+    private var pgoGeneration = 0
+    private var pgoLineBuffer = ""
+    private var pgoLogTail = ""
 
     private var metalWatchSubmittedDefaultsKey: String {
         profile.isolated ? "\(profile.key).metalWatchSubmittedKey" : "metalWatchSubmittedKey"
@@ -435,9 +439,15 @@ final class Session: ObservableObject {
             fallbackApple7Or8: Settings.isApple7Or8,
             ramGB: ramGB,
             macosMajor: macosMajor,
-            raysEnabled: settings.effectiveRaysEnabled(effective: effectiveConfig)
+            raysEnabled: settings.effectiveRaysEnabled(effective: effectiveConfig),
+            maxDisplayHz: Displays.maxDisplayHz,
+            redstoneActive: settings.isRedstoneActive(redstoneInstalled: redstoneInstalled),
+            fsrInstalled: fsrInstalled,
+            fsrReducedGrid: fsrReducedGrid
         )
     }
+
+    var isPgoBuilding: Bool { pgoState.isBuilding }
 
     var showsExperimentCard: Bool {
         ExperimentCatalog.shouldShowCard(
@@ -447,7 +457,8 @@ final class Session: ObservableObject {
             settingUp: settingUp,
             hasExe: !settings.exe.isEmpty,
             anyActive: settings.anyExperimentActive,
-            dismissed: experimentCardDismissed
+            dismissed: experimentCardDismissed,
+            pgoActiveOrBusy: pgoState.keepsCardVisible
         )
     }
 
@@ -995,6 +1006,19 @@ final class Session: ObservableObject {
         refreshEffectiveConfig(immediate: true)
         refreshWorkarounds()
         refreshPastSessions()
+        refreshPgoStatus()
+        installSigtermHandler()
+    }
+
+    private func installSigtermHandler() {
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { [weak self] in
+            self?.cleanUp()
+            Darwin.exit(0)
+        }
+        source.resume()
+        sigtermSource = source
     }
 
     struct PendingSaveImport: Identifiable {
@@ -1076,14 +1100,16 @@ final class Session: ObservableObject {
     }
 
     var checks: [(String, Bool)] {
-        if activeTranslator == "mast" {
-            return [
+        if usesMast {
+            var checks = [
                 ("Hayt source folder", installState.hasSource),
                 ("Hayt runtime CLI", installState.hasCli),
                 ("Mast Framework", installState.mastInstalled),
                 ("Compatible Mast version (\(Settings.recommendedMastVersion)+)", installState.mastExternalBridgesOK),
                 ("Hayt Metal graphics support", installState.mastBridgesInstalled),
             ]
+            if mastArm64EC { checks.append(("ARM64EC guest", arm64ECGuestBuilt)) }
+            return checks
         }
         return [
             ("Hayt source folder", installState.hasSource),
@@ -1098,8 +1124,27 @@ final class Session: ObservableObject {
     var mastBridgesInstalled: Bool { installState.mastBridgesInstalled }
     var mastInstalledVersion: String? { installState.mastInstalledVersion }
     var mastNeedsUpgrade: Bool { installState.mastNeedsUpgrade }
-    var mastUpgradeBlocksPlay: Bool { activeTranslator == "mast" && installState.mastNeedsUpgrade }
-    var mastReady: Bool { installState.mastReady && !installState.mastNeedsUpgrade }
+    /// Whether upgrading Mast to the recommended release will default to the ARM64EC guest.
+    var willUseMastArm64EC: Bool {
+        mastArm64EC || (settings.arm64Translator == nil && Settings.arm64Supported)
+    }
+
+    /// True only when upgrading Mast.app alone leaves the active guest ready to play.
+    var mastFastUpgradeOnly: Bool {
+        (!willUseMastArm64EC || arm64ECGuestBuilt)
+            && mastInstalled && mastExternalBridgesOK && mastBridgesInstalled && mastNeedsUpgrade
+    }
+
+    var mastUpgradeBlocksPlay: Bool {
+        guard usesMast else { return false }
+        if installState.mastNeedsUpgrade { return true }
+        if mastArm64EC && mastInstalled {
+            guard let version = mastInstalledVersion else { return true }
+            return !Settings.mastSupportsArm64EC(version)
+        }
+        return false
+    }
+    var mastReady: Bool { installState.mastReady && !mastUpgradeBlocksPlay && (!mastArm64EC || arm64ECGuestBuilt) }
     var arm64Installed: Bool { installState.arm64Installed }
     var arm64CrossArch: Bool { installState.arm64CrossArch }
     var arm64LegacyLoader: Bool { installState.arm64LegacyLoader }
@@ -1189,8 +1234,13 @@ final class Session: ObservableObject {
     }
 
     func cleanUp() {
+        sigtermSource?.cancel()
+        sigtermSource = nil
         flushSettingsSave()
         cancelBackgroundPrewarm()
+        if isPgoBuilding {
+            cancelPgoTask()
+        }
         memoryRefreshTimer?.invalidate()
         memoryRefreshTimer = nil
         if temporary, !running, let log { try? fm.removeItem(at: log) }
@@ -1485,20 +1535,151 @@ final class Session: ObservableObject {
         if let p = prewarmTask {
             prewarmTask = nil
             if p.isRunning {
-                let pkill = Process()
-                pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-                pkill.arguments = ["-TERM", "-P", String(p.processIdentifier)]
-                pkill.standardOutput = FileHandle.nullDevice
-                pkill.standardError = FileHandle.nullDevice
-                try? pkill.run()
-                pkill.waitUntilExit()
-                p.terminate()
+                Self.terminateProcessTree(rootPid: p.processIdentifier)
+                if p.isRunning {
+                    p.terminate()
+                }
             }
         }
     }
 
+    func refreshPgoStatus() {
+        guard !isPgoBuilding else { return }
+        let targetRoot = root
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let next = Settings.probePgoStatus(root: targetRoot)
+            DispatchQueue.main.async {
+                guard let self, !self.isPgoBuilding else { return }
+                self.pgoState = next
+            }
+        }
+    }
+
+    func startPgoTrain() {
+        runPgoAction("train", initialState: .buildingTrain(label: "Checking developer tools", fraction: 0.03))
+    }
+
+    func startPgoFinish() {
+        runPgoAction("finish", initialState: .buildingOptimized(label: "Combining recorded session data", fraction: 0.05))
+    }
+
+    func startPgoRevert() {
+        runPgoAction("revert", initialState: .reverting(label: "Rebuilding standard runtime", fraction: 0.05))
+    }
+
+    func cancelPgoTask() {
+        pgoCancelTimer?.invalidate()
+        pgoCancelTimer = nil
+        pgoGeneration += 1
+        if let p = pgoTask {
+            pgoTask = nil
+            if p.isRunning {
+                let rootPid = p.processIdentifier
+                DispatchQueue.global(qos: .userInitiated).async {
+                    Self.terminateProcessTree(rootPid: rootPid)
+                    if p.isRunning {
+                        p.terminate()
+                    }
+                    Thread.sleep(forTimeInterval: 0.4)
+                    if p.isRunning {
+                        _ = Darwin.kill(rootPid, SIGKILL)
+                    }
+                }
+            }
+        }
+        pgoState = .idle
+        refreshPgoStatus()
+    }
+
+    private func runPgoAction(_ action: String, initialState: PgoTuningState) {
+        guard !running && !settingUp && !isPgoBuilding else { return }
+        cancelBackgroundPrewarm()
+        pgoGeneration += 1
+        let gen = pgoGeneration
+        pgoLineBuffer = ""
+        pgoLogTail = ""
+        pgoState = initialState
+        let p = Settings.pgoProcess(root: root, action: action)
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        p.standardInput = FileHandle.nullDevice
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty else { return }
+            let chunk = String(decoding: data, as: UTF8.self)
+            DispatchQueue.main.async {
+                guard let self, self.pgoGeneration == gen else { return }
+                self.consumePgoChunk(chunk, action: action)
+            }
+        }
+        p.terminationHandler = { [weak self] proc in
+            pipe.fileHandleForReading.readabilityHandler = nil
+            DispatchQueue.main.async {
+                guard let self, self.pgoGeneration == gen else { return }
+                self.pgoTask = nil
+                self.pgoCancelTimer?.invalidate()
+                self.pgoCancelTimer = nil
+                if !self.pgoLineBuffer.isEmpty {
+                    self.consumePgoLine(self.pgoLineBuffer, action: action)
+                    self.pgoLineBuffer = ""
+                }
+                if proc.terminationStatus == 0 {
+                    self.pgoState = .idle
+                    self.refreshInstallState(invalidateCache: true)
+                    self.refreshPgoStatus()
+                } else {
+                    let msg = self.lastMeaningfulPgoLine() ?? "Engine tuning failed (exit \(proc.terminationStatus))."
+                    self.pgoState = .failed(message: msg, canRevert: action != "revert")
+                }
+            }
+        }
+        do {
+            try p.run()
+            pgoTask = p
+        } catch {
+            pgoState = .failed(message: error.localizedDescription, canRevert: false)
+        }
+    }
+
+    private func consumePgoChunk(_ chunk: String, action: String) {
+        pgoLogTail.append(chunk)
+        if pgoLogTail.count > 4000 {
+            pgoLogTail = String(pgoLogTail.suffix(4000))
+        }
+        pgoLineBuffer.append(chunk)
+        while let range = pgoLineBuffer.rangeOfCharacter(from: .newlines) {
+            let line = String(pgoLineBuffer[..<range.lowerBound])
+            pgoLineBuffer.removeSubrange(..<range.upperBound)
+            consumePgoLine(line, action: action)
+        }
+    }
+
+    private func consumePgoLine(_ line: String, action: String) {
+        guard let prog = PgoProgressLine.parse(line) else { return }
+        switch action {
+        case "train":
+            pgoState = .buildingTrain(label: prog.label, fraction: prog.fraction)
+        case "finish":
+            pgoState = .buildingOptimized(label: prog.label, fraction: prog.fraction)
+        case "revert":
+            pgoState = .reverting(label: prog.label, fraction: prog.fraction)
+        default:
+            break
+        }
+    }
+
+    private func lastMeaningfulPgoLine() -> String? {
+        for raw in pgoLogTail.split(whereSeparator: \.isNewline).reversed() {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("HAYT_PGO_PROGRESS ") { continue }
+            return line
+        }
+        return nil
+    }
+
     func start(prepareRecent: Bool = false, prewarmMode: String? = nil, benchmarkMode: Bool = false) {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
         if needsSetup { error = "Missing components. See System for setup instructions."; return }
         if mastUpgradeBlocksPlay {
@@ -1525,7 +1706,7 @@ final class Session: ObservableObject {
     }
 
     func startBaselineComparison() {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
         if needsSetup { error = "Missing components. See System for setup instructions."; return }
         if mastUpgradeBlocksPlay {
@@ -1549,10 +1730,10 @@ final class Session: ObservableObject {
     }
 
     func startTroubleshoot(options: TroubleshootLaunchOptions, candidate: TroubleshootCandidateDTO? = nil) {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
         if needsSetup { error = "Missing components. See System for setup instructions."; return }
-        let switchingAwayFromMast = options.runtimeOverride != nil && options.runtimeOverride != "mast"
+        let switchingAwayFromMast = options.runtimeOverride.map { !["mast", "mast-arm64ec", "arm64-mast", "arm64-mast-arm64ec"].contains($0) } ?? false
         if mastUpgradeBlocksPlay && !switchingAwayFromMast {
             error = "Mast \(Settings.recommendedMastVersion) or newer is required. Upgrade Mast before playing."
             return
@@ -1582,21 +1763,26 @@ final class Session: ObservableObject {
     }
 
     func setup() {
-        guard !running else { return }
-        let kind: SetupKind = activeTranslator == "mast" ? .mast : .arm64
-        run(Settings.setupProcess(root: root, dmg: dmg), setup: true, setupKind: kind)
+        guard !running && !isPgoBuilding else { return }
+        if usesMast { installMast(); return }
+        run(Settings.setupProcess(root: root, dmg: dmg), setup: true, setupKind: .arm64)
     }
 
     /// Automatic Mast Framework + bridge + runtime installer (Play / System page).
     func installMast() {
-        guard !running else { return }
-        run(Settings.mastSetupProcess(root: root), setup: true, setupKind: .mast)
+        guard !running && !isPgoBuilding else { return }
+        run(Settings.mastSetupProcess(root: root, arm64ec: mastArm64EC), setup: true, setupKind: .mast)
     }
 
-    /// Fast stock Mast.app upgrade (`--upgrade-mast-only`) for existing users on Mast < 1.0.40.
+    /// Upgrades stock Mast.app in one pass: fast `--upgrade-mast-only` when the
+    /// active guest is already built, otherwise `./setup.sh --mast-arm64ec`.
     func upgradeMast() {
-        guard !running else { return }
-        run(Settings.mastUpgradeProcess(root: root), setup: true, setupKind: .mast)
+        guard !running && !isPgoBuilding else { return }
+        if willUseMastArm64EC && !arm64ECGuestBuilt {
+            run(Settings.mastSetupProcess(root: root, arm64ec: true), setup: true, setupKind: .mast)
+        } else {
+            run(Settings.mastUpgradeProcess(root: root), setup: true, setupKind: .mast)
+        }
     }
 
     var fsrInstalled: Bool { installState.fsrInstalled }
@@ -1644,25 +1830,29 @@ final class Session: ObservableObject {
 
     /// The optional FSR 4 upscaler, from the System page. Its log is kept in bench-logs like setup's.
     func installFSR() {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         run(Settings.fsrProcess(root: root), setup: true, setupKind: .fsr)
     }
 
     /// The optional AMD Redstone ML frame generation installer, from the System page.
     func installRedstone() {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         run(Settings.redstoneProcess(root: root), setup: true, setupKind: .redstone)
     }
 
     /// The optional Native ARM64 Wine runtime, from the System page. Its log is kept in bench-logs like setup's.
     func installARM64() {
-        guard !running else { return }
+        guard !running && !isPgoBuilding else { return }
         run(Settings.arm64SetupProcess(root: root, dmg: arm64Dmg ?? dmg, signedLoader: arm64Loader, profile: arm64Profile), setup: true, setupKind: .arm64)
     }
 
     private func run(_ p: Process, setup: Bool, setupKind: SetupKind? = nil, benchmarkMode: Bool = false, isGameplaySession: Bool = false) {
         cancelBackgroundPrewarm()
         cleanUp()
+        if isGameplaySession && pgoState == .recording {
+            try? fm.createDirectory(atPath: "/tmp/hayt-pgo/bridge", withIntermediateDirectories: true)
+            try? fm.createDirectory(atPath: "/tmp/hayt-pgo/native", withIntermediateDirectories: true)
+        }
         do {
             temporary = !setup && !settings.keepLog
             let dir = temporary ? fm.temporaryDirectory : logs
@@ -1671,7 +1861,7 @@ final class Session: ObservableObject {
             try Data().write(to: file, options: .withoutOverwriting)
             log = file
             if setup {
-                let kind = setupKind ?? (activeTranslator == "mast" ? .mast : .arm64)
+                let kind = setupKind ?? (usesMast ? .mast : .arm64)
                 self.setupKind = kind
                 self.setupProgress = SetupProgress.parse(kind: kind, output: "")
                 self.setupJustCompleted = false
@@ -1794,6 +1984,7 @@ final class Session: ObservableObject {
                     self.setupKind = nil
                     self.setupProgress = nil
                     self.refreshWorkarounds()
+                    self.refreshPgoStatus()
                     self.refreshInstallState(invalidateCache: true) { [weak self] in
                         guard let self else { return }
                         if setup && proc.terminationStatus == 0 {

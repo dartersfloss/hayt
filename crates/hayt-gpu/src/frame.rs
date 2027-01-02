@@ -267,7 +267,6 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
-        #[allow(unexpected_cfgs)]
         #[cfg(hayt_pgo_gen)]
         if frame >= 1200 && (frame - 1200).is_multiple_of(1000) {
             unsafe extern "C" {

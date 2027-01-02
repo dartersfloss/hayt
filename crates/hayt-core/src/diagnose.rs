@@ -1286,7 +1286,7 @@ pub fn analyze_session(
     };
 
     // Rule 1: Outdated Mast Framework
-    if resolved.host.runtime == WineRuntime::Arm64Mast && host_health.mast_needs_upgrade {
+    if resolved.host.runtime.is_mast() && host_health.mast_needs_upgrade {
         let cur = host_health.mast_version.as_deref().unwrap_or("unknown");
         let rec = host_health
             .recommended_mast_version
@@ -1635,6 +1635,39 @@ pub fn analyze_session(
         if resolved.get("HAYT_FIRST_LEVEL").trim() == "1" {
             names.push("Lower memory spikes");
             rollbacks.insert("HAYT_FIRST_LEVEL".to_owned(), "0".to_owned());
+        }
+        if is_opt_in("HAYT_FG_MULTIPLIER")
+            && resolved
+                .get("HAYT_FG_MULTIPLIER")
+                .trim()
+                .eq_ignore_ascii_case("auto")
+        {
+            names.push("Adaptive display-Hz frame gen");
+            rollbacks.insert("HAYT_FG_MULTIPLIER".to_owned(), "2".to_owned());
+        }
+        if is_opt_in("HAYT_FG_EXTRAPOLATE")
+            && matches!(
+                resolved
+                    .get("HAYT_FG_EXTRAPOLATE")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        {
+            names.push("Low-latency frame extrapolation");
+            rollbacks.insert("HAYT_FG_EXTRAPOLATE".to_owned(), "0".to_owned());
+        }
+        if resolved.host.gpu_family <= 8
+            && is_opt_in("HAYT_FSR4")
+            && matches!(resolved.get("HAYT_FSR4").trim(), "1" | "412")
+            && resolved
+                .get("HAYT_FSR4_MODE")
+                .trim()
+                .eq_ignore_ascii_case("lite-rg")
+        {
+            names.push("FSR 4 Lite (reduced grid)");
+            rollbacks.insert("HAYT_FSR4".to_owned(), "0".to_owned());
         }
         (names, rollbacks, rebuilds)
     };
@@ -1985,14 +2018,37 @@ pub fn analyze_session(
                 rule: "log:guest-crash-secondary".to_owned(),
             });
         }
-    } else if resolved.host.runtime == WineRuntime::Arm64Mast && log_summary.mast_sigbus {
+    } else if resolved.host.runtime.is_mast() && log_summary.mast_sigbus {
+        let is_mast_ec = resolved.host.runtime == WineRuntime::Arm64MastEc;
+        let detail = if is_mast_ec {
+            "A host-level signal under Mast ARM64EC with no prior GPU or memory error may be guest-translator specific. Retry with the Mast x86-64 guest (--runtime mast) first, or test ARM64 Wine CrossArch (--runtime crossarch) / Fast Safe Mode (--safe)."
+        } else {
+            "A host-level signal under Mast with no prior GPU or memory error may be runtime-specific. If ARM64 Wine CrossArch is installed, retry once with --runtime crossarch, or test Fast Safe Mode (--safe)."
+        };
         findings.push(DiagnosisFinding {
             id: "mast-host-signal".to_owned(),
             severity: FindingSeverity::Critical,
             title: "Host process faulted under Mast (SIGBUS / EXC_BAD_ACCESS)".to_owned(),
-            detail: "A host-level signal under Mast with no prior GPU or memory error may be runtime-specific. If ARM64 Wine CrossArch is installed, retry once with --runtime crossarch, or test Fast Safe Mode (--safe).".to_owned(),
+            detail: detail.to_owned(),
             rule: "log:mast-host-signal".to_owned(),
         });
+        if is_mast_ec {
+            push_pinpointed(TroubleshootCandidate {
+                id: "runtime-mast-x64".to_owned(),
+                title: "Fall back to Mast x86-64 guest (--runtime mast)".to_owned(),
+                reason: "Isolates whether the host-level signal is specific to the Mast ARM64EC guest."
+                    .to_owned(),
+                env_overrides: BTreeMap::new(),
+                cli_flags: vec!["--runtime".to_owned(), "mast".to_owned()],
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: false,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: true,
+            });
+        }
         push_pinpointed(TroubleshootCandidate {
             id: "runtime-crossarch".to_owned(),
             title: "Test with ARM64 CrossArch runtime (--runtime crossarch)".to_owned(),
@@ -2127,7 +2183,24 @@ pub fn analyze_session(
             detail,
             rule: "log:guest-crash-exception".to_owned(),
         });
-        if resolved.host.runtime == WineRuntime::Arm64Mast {
+        if resolved.host.runtime.is_mast() {
+            if resolved.host.runtime == WineRuntime::Arm64MastEc {
+                tip_candidates.push(TroubleshootCandidate {
+                    id: "runtime-mast-x64".to_owned(),
+                    title: "Fall back to Mast x86-64 guest (--runtime mast)".to_owned(),
+                    reason: "Checks whether an unexplained guest crash repeats on the x86-64 Mast guest."
+                        .to_owned(),
+                    env_overrides: BTreeMap::new(),
+                    cli_flags: vec!["--runtime".to_owned(), "mast".to_owned()],
+                    safe_mode: SafeMode::Off,
+                    cache_bypass: false,
+                    rebuilds_shaders: false,
+                    requires_confirmation: false,
+                    confirmation_prompt: None,
+                    changed_since_last_good: false,
+                    pinpointed: false,
+                });
+            }
             tip_candidates.push(TroubleshootCandidate {
                 id: "runtime-crossarch".to_owned(),
                 title: "Optional: test with ARM64 CrossArch if installed (--runtime crossarch)".to_owned(),
@@ -2179,6 +2252,23 @@ pub fn analyze_session(
             detail,
             rule: "log:unclassified".to_owned(),
         });
+        if resolved.host.runtime == WineRuntime::Arm64MastEc && abnormal_exit {
+            tip_candidates.push(TroubleshootCandidate {
+                id: "runtime-mast-x64".to_owned(),
+                title: "Fall back to Mast x86-64 guest (--runtime mast)".to_owned(),
+                reason: "Checks whether the abnormal exit under Mast ARM64EC repeats on the x86-64 guest."
+                    .to_owned(),
+                env_overrides: BTreeMap::new(),
+                cli_flags: vec!["--runtime".to_owned(), "mast".to_owned()],
+                safe_mode: SafeMode::Off,
+                cache_bypass: false,
+                rebuilds_shaders: false,
+                requires_confirmation: false,
+                confirmation_prompt: None,
+                changed_since_last_good: false,
+                pinpointed: false,
+            });
+        }
     }
 
     // Rule 8: Folded host health checks (Bottles / Whisky style)
@@ -4716,6 +4806,72 @@ mod tests {
         assert!(report.findings.iter().any(|f| f.id == "mast-host-signal"));
         assert_eq!(report.candidates[0].id, "runtime-crossarch");
         assert!(report.candidates[0].pinpointed);
+        assert!(!report.candidates.iter().any(|c| c.id == "runtime-mast-x64"));
+    }
+
+    #[test]
+    fn mast_arm64ec_failures_suggest_x86_64_rollback() {
+        let resolved_ec = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64MastEc),
+            ..Default::default()
+        });
+        let sigbus = analyze_session(
+            "mast: caught SIGBUS at address 0x0\n",
+            None,
+            Some(138),
+            &resolved_ec,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert_eq!(sigbus.candidates[0].id, "runtime-mast-x64");
+        assert!(sigbus.candidates[0].pinpointed);
+        assert_eq!(sigbus.candidates[0].cli_flags, vec!["--runtime", "mast"]);
+        assert_eq!(sigbus.candidates[1].id, "runtime-crossarch");
+
+        let exc = analyze_session(
+            "Hayt: unhandled exception 0xc0000005 at title.dll+0xdeadbeef\n",
+            None,
+            Some(1),
+            &resolved_ec,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        let x64_pos = exc.candidates.iter().position(|c| c.id == "runtime-mast-x64").unwrap();
+        let ca_pos = exc.candidates.iter().position(|c| c.id == "runtime-crossarch").unwrap();
+        assert!(x64_pos < ca_pos);
+        assert!(!exc.candidates[x64_pos].pinpointed);
+
+        let abn = analyze_session(
+            "hayt-run: profile=default intent=11111111 effective=22222222\n",
+            None,
+            Some(42),
+            &resolved_ec,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(abn.candidates.iter().any(|c| c.id == "runtime-mast-x64"));
+
+        let resolved_x64 = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            ..Default::default()
+        });
+        let abn_x64 = analyze_session(
+            "hayt-run: profile=default intent=11111111 effective=22222222\n",
+            None,
+            Some(42),
+            &resolved_x64,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(!abn_x64.candidates.iter().any(|c| c.id == "runtime-mast-x64"));
     }
 
     #[test]
@@ -5050,5 +5206,82 @@ mod tests {
         });
         let a10_def_rep = analyze_session(fault_log, None, Some(0), &a10_def, &sample_health(), &WorkaroundsFile::default(), None, None);
         assert!(!a10_def_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+    }
+
+    #[test]
+    fn fg_auto_fg_extrap_and_apple7_fsr4_lite_rg_roll_back_without_shader_rebuild() {
+        let fault_log = "\
+            hayt-run: profile=default intent=11111111 effective=22222222 | host=apple9/64g/macos27/arm64-mast\n\
+            metal frame summary frame=100 fps=22.0 gpu_ms=40.0 gpu_errors=1 worst_ms=60 hitches=0 skipped=0\n";
+
+        // 1. Adaptive display-Hz FG + Extrapolation opt-ins roll back cleanly without shader rebuild.
+        let mut fg_env = BTreeMap::new();
+        fg_env.insert("HAYT_FG_MULTIPLIER".to_owned(), "auto".to_owned());
+        fg_env.insert("HAYT_FG_EXTRAPOLATE".to_owned(), "1".to_owned());
+        let fg_res = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            explicit_env: fg_env,
+            ..Default::default()
+        });
+        let fg_rep = analyze_session(
+            fault_log,
+            None,
+            Some(0),
+            &fg_res,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(fg_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        let top = &fg_rep.candidates[0];
+        assert_eq!(top.id, "disable-active-experiments");
+        assert!(!top.rebuilds_shaders);
+        assert_eq!(top.env_overrides.get("HAYT_FG_MULTIPLIER").map(String::as_str), Some("2"));
+        assert_eq!(top.env_overrides.get("HAYT_FG_EXTRAPOLATE").map(String::as_str), Some("0"));
+
+        // 2. Apple 7 opt-in FSR 4 Lite reduced-grid rolls back HAYT_FSR4=0 without shader rebuild.
+        let mut a7_fsr = BTreeMap::new();
+        a7_fsr.insert("HAYT_FSR4".to_owned(), "412".to_owned());
+        a7_fsr.insert("HAYT_FSR4_MODE".to_owned(), "lite-rg".to_owned());
+        let mut a7_host = sample_host(7, 16, WineRuntime::Arm64Mast);
+        a7_host.fsr4_installed = true;
+        let a7_res = resolve(&ResolveInput {
+            host: a7_host,
+            explicit_env: a7_fsr,
+            ..Default::default()
+        });
+        let a7_rep = analyze_session(
+            fault_log,
+            None,
+            Some(0),
+            &a7_res,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(a7_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        assert!(!a7_rep.candidates[0].rebuilds_shaders);
+        assert_eq!(a7_rep.candidates[0].env_overrides.get("HAYT_FSR4").map(String::as_str), Some("0"));
+
+        // 3. Apple 9 default FSR 4 Lite reduced-grid must NOT trigger Apple 7-8 opt-in rollback.
+        let mut a9_host = sample_host(9, 64, WineRuntime::Arm64Mast);
+        a9_host.fsr4_installed = true;
+        let a9_res = resolve(&ResolveInput {
+            host: a9_host,
+            ..Default::default()
+        });
+        let a9_rep = analyze_session(
+            fault_log,
+            None,
+            Some(0),
+            &a9_res,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(!a9_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
     }
 }

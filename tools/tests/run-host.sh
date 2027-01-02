@@ -111,6 +111,7 @@ for test_script in \
     tools/tests/present-in-turn.sh \
     tools/tests/fg-presenter.sh \
     tools/tests/fg-pacing.sh \
+    tools/tests/wire-resolve-steady.sh \
     tools/tests/redstone-times.sh \
     tools/tests/mtl4-cmd.sh \
     tools/tests/fg-settle.sh \
@@ -163,7 +164,8 @@ for test_script in \
     tools/tests/redstone-turn.sh \
     tools/tests/redstone-worker.sh \
     tools/tests/redstone-camera.sh \
-    tools/tests/redstone-hud.sh
+    tools/tests/redstone-hud.sh \
+    tools/tests/pgo-build.sh
 do
     step "$test_script"
     sh "$test_script"

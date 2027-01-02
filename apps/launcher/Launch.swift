@@ -37,7 +37,7 @@ struct Option: Identifiable {
         case "HAYT_PREWARM": "Automatic (default)"
         case "HAYT_KEYMAP": "PC (default)"
         case "HAYT_KEYS": "Off (default)"
-        case "HAYT_WINE_RUNTIME": "Mast Framework (default)"
+        case "HAYT_WINE_RUNTIME": "Automatic"
         case "HAYT_PROFILE": "Default (Auto for this Mac)"
         case "HAYT_FPS_CAP": "Game default (30 native)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
@@ -372,8 +372,8 @@ let controlsMore = [
 ]
 let inputOptions = controlsPrimary + controlsMore
 let wineRuntime = Option("WINE_RUNTIME", "Runtime / translator",
-    "arm64-mast:Mast Framework (recommended)|arm64-crossarch:Apple CrossArch|arm64-fex:FEX-darwin",
-    "Mast Framework is faster, simpler, and recommended. Native ARM64 Wine 12 (CrossArch or FEX) is optional and not recommended for most players.")
+    "arm64-mast-arm64ec:Mast ARM64EC|arm64-mast:Mast x86-64|arm64-crossarch:Apple CrossArch|arm64-fex:FEX-darwin",
+    "Automatic selection uses ARM64EC with Mast 1.1.0 or later. Mast x86-64 is available as a fallback.")
 let systemRuntimeOptions = [wineRuntime]
 let advancedDisplayFixes = [
     Option("METALFX_FG_CLEAN", "Motion clean-up", "1:On|0:Off",
@@ -722,6 +722,11 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
     case nativeLodBias = "native-lod-bias"
     case noFence = "nofence"
     case rtLane = "rt-lane"
+    case m1m2Rays = "m1-m2-rays"
+    case m1m2WireOverlay = "m1-m2-wire-overlay"
+    case fgAuto = "fg-auto"
+    case fgExtrap = "fg-extrap"
+    case fsr4LiteRg = "fsr4-lite-rg"
     case directTextures = "direct-textures"
     case targetEvictAny = "target-evict-any"
     case firstLevel = "first-level"
@@ -739,6 +744,11 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .nativeLodBias: "Native texture sharpness math"
         case .noFence: "Faster fog & lighting"
         case .rtLane: "Parallel ray-tracing updates"
+        case .m1m2Rays: "Ray tracing on M1/M2 (Metal 3 queue)"
+        case .m1m2WireOverlay: "Overhead wires + fast 2×2 resolve"
+        case .fgAuto: "Adaptive display-Hz frame gen"
+        case .fgExtrap: "Low-latency frame extrapolation"
+        case .fsr4LiteRg: "FSR 4 Lite (reduced grid)"
         case .directTextures: "Direct texture memory"
         case .targetEvictAny: "Free idle render targets"
         case .firstLevel: "Lower memory spikes"
@@ -751,14 +761,28 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .rectVertex, .directIndirectCompute, .clampBarrier, .nativeLodBias: "Lighter GPU load"
         case .noFence: "Faster lighting"
         case .rtLane: "Smoother RT"
+        case .m1m2Rays: "RT lighting test"
+        case .m1m2WireOverlay: "Sharper wires"
+        case .fgAuto: "Smoother pacing"
+        case .fgExtrap: "Lower input lag"
+        case .fsr4LiteRg: "Sharper upscaling"
         case .directTextures, .targetEvictAny, .firstLevel: "Saves RAM"
         }
     }
 
     var requiresShaderPrewarm: Bool {
         switch self {
-        case .meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence: true
-        case .directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane, .directTextures, .targetEvictAny, .firstLevel: false
+        case .meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence, .m1m2Rays: true
+        case .directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane,
+             .m1m2WireOverlay, .fgAuto, .fgExtrap, .fsr4LiteRg,
+             .directTextures, .targetEvictAny, .firstLevel: false
+        }
+    }
+
+    var isRecommendedForBulk: Bool {
+        switch self {
+        case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays, .m1m2WireOverlay: false
+        default: true
         }
     }
 
@@ -773,6 +797,11 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .nativeLodBias: "HAYT_METAL_NATIVE_LOD_BIAS=1"
         case .noFence: "HAYT_NOFENCE=1 or all"
         case .rtLane: "HAYT_MTL4_RT_LANE=1"
+        case .m1m2Rays: "HAYT_RAYS=1 + HAYT_MTL4_RT_M3=2"
+        case .m1m2WireOverlay: "HAYT_WIRE_OVERLAY=1 + HAYT_WIRE_OVERLAY_STEADY_2X2=1"
+        case .fgAuto: "HAYT_FG_MULTIPLIER=auto"
+        case .fgExtrap: "HAYT_FG_EXTRAPOLATE=1"
+        case .fsr4LiteRg: "HAYT_UPSCALER=temporal + HAYT_FSR4=412 + HAYT_FSR4_MODE=lite-rg"
         case .directTextures: "HAYT_DIRECT_TEXTURES=1"
         case .targetEvictAny: "HAYT_METAL_TARGET_EVICT_ANY=1"
         case .firstLevel: "HAYT_FIRST_LEVEL=1"
@@ -799,6 +828,16 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
             "Lets fog and light-beam shaders (or all compute shaders) read textures faster without extra GPU waits."
         case .rtLane:
             "Updates ray-tracing scene data in the background while frames draw."
+        case .m1m2Rays:
+            "Tests ray-traced lighting and reflections on 24 GB+ M1/M2 Macs (macOS 26+) using the Metal 3 ray-structure queue. Confirm indoor lighting looks normal and share your session report."
+        case .m1m2WireOverlay:
+            "Tests the upgraded overhead power-line overlay (edge fix, dark-triangle guard, and 2×2 steady resolve) on M1/M2 where it is off by default. Confirm wires look clean and check FPS impact."
+        case .fgAuto:
+            "Matches AMD Redstone frame generation (2×–4×) to your high-refresh display automatically. Mutually exclusive with frame extrapolation."
+        case .fgExtrap:
+            "Generates 2× frames ahead with lower input delay instead of waiting for the next frame. Mutually exclusive with adaptive display-Hz FG."
+        case .fsr4LiteRg:
+            "Tests AMD FSR 4 Lite reduced-grid upscaling on M1/M2 instead of MetalFX temporal so we can measure real-world FPS and stability."
         case .directTextures:
             "Reads textures directly from game memory instead of duplicating them in Metal (default on 16–24 GB M5)."
         case .targetEvictAny:
@@ -817,7 +856,11 @@ enum ExperimentCatalog {
         fallbackApple7Or8: Bool,
         ramGB: Int,
         macosMajor: Int,
-        raysEnabled: Bool
+        raysEnabled: Bool,
+        maxDisplayHz: Int = 60,
+        redstoneActive: Bool = false,
+        fsrInstalled: Bool = false,
+        fsrReducedGrid: Bool = false
     ) -> [ExperimentID] {
         let isApple7Or8: Bool
         let isApple9Plus: Bool
@@ -848,6 +891,21 @@ enum ExperimentCatalog {
         if isApple9Plus && macosMajor >= 26 && raysEnabled {
             list.append(.rtLane)
         }
+        if isApple7Or8 && macosMajor >= 26 && ramGB >= 24 {
+            list.append(.m1m2Rays)
+        }
+        if isApple7Or8 {
+            list.append(.m1m2WireOverlay)
+        }
+        if macosMajor >= 26 && redstoneActive && maxDisplayHz >= 100 {
+            list.append(.fgAuto)
+        }
+        if isApple9Plus && macosMajor >= 26 && redstoneActive {
+            list.append(.fgExtrap)
+        }
+        if isApple7Or8 && fsrInstalled && fsrReducedGrid {
+            list.append(.fsr4LiteRg)
+        }
         if isApple7To9 && ramGB > 0 && ramGB <= 24 {
             list.append(.directTextures)
             list.append(.targetEvictAny)
@@ -865,10 +923,136 @@ enum ExperimentCatalog {
         settingUp: Bool,
         hasExe: Bool,
         anyActive: Bool,
-        dismissed: Bool
+        dismissed: Bool,
+        pgoActiveOrBusy: Bool = false
     ) -> Bool {
-        guard !eligible.isEmpty, !needsSetup, !running, !settingUp, hasExe else { return false }
-        return anyActive || !dismissed
+        guard (!eligible.isEmpty || pgoActiveOrBusy), !needsSetup, !running, !settingUp, hasExe else { return false }
+        return anyActive || pgoActiveOrBusy || !dismissed
+    }
+}
+
+/// Recorded profile coverage reported by `tools/macos/pgo-build.sh status --json`.
+struct PgoRecordedProfiles: Codable, Equatable {
+    var guest: Bool
+    var bridge: Bool
+    var native: Bool
+}
+
+/// Structured JSON payload returned by `tools/macos/pgo-build.sh status --json`.
+struct PgoStatusReport: Codable, Equatable {
+    var state: String
+    var available: Bool
+    var missing_tools: [String]
+    var git_head: String
+    var version: String
+    var saved_head: String
+    var saved_version: String
+    var recorded_profiles: PgoRecordedProfiles
+    var recorded_count: Int
+    var started_at: Int
+    var completed_at: Int
+}
+
+/// Parsed line from `HAYT_PGO_PROGRESS pct=<0..100> step=<k>/<n> label=<text>`.
+struct PgoProgressLine: Equatable {
+    var pct: Int
+    var step: String
+    var label: String
+
+    var fraction: Double {
+        Double(min(100, max(0, pct))) / 100.0
+    }
+
+    static func parse(_ rawLine: String) -> PgoProgressLine? {
+        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard line.hasPrefix("HAYT_PGO_PROGRESS ") else { return nil }
+        let rest = String(line.dropFirst("HAYT_PGO_PROGRESS ".count))
+        guard let labelRange = rest.range(of: " label=") else { return nil }
+        let head = rest[..<labelRange.lowerBound]
+        let label = String(rest[labelRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+        var pct: Int?
+        var step = ""
+        for token in head.split(separator: " ") {
+            if token.hasPrefix("pct="), let v = Int(token.dropFirst(4)) {
+                pct = min(100, max(0, v))
+            } else if token.hasPrefix("step=") {
+                step = String(token.dropFirst(5))
+            }
+        }
+        guard let pct else { return nil }
+        return PgoProgressLine(pct: pct, step: step, label: label)
+    }
+}
+
+/// Launcher UI state machine for local Engine Speed Tuning (PGO + ThinLTO).
+enum PgoTuningState: Equatable {
+    case unavailable
+    case idle
+    case stale
+    case buildingTrain(label: String, fraction: Double)
+    case recording
+    case readyToFinish(profiles: PgoRecordedProfiles)
+    case buildingOptimized(label: String, fraction: Double)
+    case optimized
+    case reverting(label: String, fraction: Double)
+    case failed(message: String, canRevert: Bool)
+
+    /// True ONLY while actively compiling/rebuilding binaries (gates Play to prevent file races).
+    /// Explicitly false during `.recording` and `.readyToFinish` so Play stays unlocked between Step 1 & Step 2.
+    var isBuilding: Bool {
+        switch self {
+        case .buildingTrain, .buildingOptimized, .reverting: true
+        default: false
+        }
+    }
+
+    var keepsCardVisible: Bool {
+        switch self {
+        case .buildingTrain, .recording, .readyToFinish, .buildingOptimized, .reverting, .failed: true
+        default: false
+        }
+    }
+
+    var progressFraction: Double? {
+        switch self {
+        case .buildingTrain(_, let f), .buildingOptimized(_, let f), .reverting(_, let f):
+            min(1.0, max(0.0, f))
+        default:
+            nil
+        }
+    }
+
+    var progressLabel: String? {
+        switch self {
+        case .buildingTrain(let l, _), .buildingOptimized(let l, _), .reverting(let l, _):
+            l
+        default:
+            nil
+        }
+    }
+
+    var stickyBarTitle: String? {
+        switch self {
+        case .buildingTrain(_, let f):
+            "Tuning engine · Step 1/2 (\(Int((f * 100).rounded()))%)"
+        case .buildingOptimized(_, let f):
+            "Finishing engine tuning · Step 2/2 (\(Int((f * 100).rounded()))%)"
+        case .reverting(_, let f):
+            "Restoring standard build (\(Int((f * 100).rounded()))%)"
+        default:
+            nil
+        }
+    }
+
+    var stickyBarSubtitle: String? {
+        switch self {
+        case .buildingTrain(let l, _), .buildingOptimized(let l, _):
+            "\(l) · Play unlocks automatically when done"
+        case .reverting(let l, _):
+            "\(l) · Play unlocks automatically when done"
+        default:
+            nil
+        }
     }
 }
 
@@ -999,7 +1183,7 @@ struct Settings: Codable {
         mastInstalled: Bool,
         mastExternalBridgesOK: Bool
     ) -> String {
-        guard activeTranslator == "mast" else { return "Run ARM64 setup" }
+        guard activeTranslator == "mast" || activeTranslator == "mast-arm64ec" else { return "Run ARM64 setup" }
         if !mastInstalled { return "Install Mast" }
         if !mastExternalBridgesOK { return "Upgrade Mast" }
         return "Finish setup"
@@ -1053,10 +1237,11 @@ struct Settings: Codable {
 
     var arm64Translator: String? {
         switch values[wineRuntime.id] {
+        case "arm64-mast-arm64ec": return "mast-arm64ec"
         case "arm64-crossarch": return "crossarch"
         case "arm64-fex": return "fex"
         case "arm64-mast": return "mast"
-        default: return "mast"
+        default: return nil
         }
     }
 
@@ -1071,12 +1256,15 @@ struct Settings: Codable {
             if arm64Installed && legacyLoader { return label + " (needs SDK 13+ loader)" }
             return (arm64Installed && crossArch) ? label + " (not recommended)" : label + " (not installed)"
         case "arm64-fex": return arm64Installed ? label + " (not recommended)" : label + " (not installed)"
-        case "arm64-mast": return mastInstalled ? label : label + " (not installed)"
+        case "arm64-mast", "arm64-mast-arm64ec": return mastInstalled ? label : label + " (not installed)"
         default: return label
         }
     }
 
     func runtimeHint(arm64Installed: Bool, crossArch: Bool, mastInstalled: Bool = false, legacyLoader: Bool = false) -> String {
+        if arm64Translator == "mast-arm64ec" {
+            return "Mast ARM64EC requires Mast 1.1.0 or later. Select Mast x86-64 to use the other guest."
+        }
         if mastInstalled && arm64Installed {
             if legacyLoader {
                 return "Mast Framework is ready and recommended (faster). Native ARM64 Wine 12 is installed with a macOS 12 SDK loader (FEX only; Apple CrossArch requires an SDK 13+ signed loader) and is not recommended for everyday play."
@@ -1553,6 +1741,123 @@ struct Settings: Codable {
         extra.removeValue(forKey: "HAYT_FIRST_LEVEL")
     }
 
+    var isFgAutoEnabled: Bool {
+        let raw = (values["HAYT_FG_MULTIPLIER"] ?? extra["HAYT_FG_MULTIPLIER"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return raw == "auto"
+    }
+
+    mutating func setFgAutoTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_FG_MULTIPLIER"] = "auto"
+            extra.removeValue(forKey: "HAYT_FG_MULTIPLIER")
+            // Mutually exclusive with low-latency frame extrapolation (which forces 2× GPU).
+            setFgExtrapTestEnabled(false)
+        } else {
+            if values["HAYT_FG_MULTIPLIER"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto" {
+                values.removeValue(forKey: "HAYT_FG_MULTIPLIER")
+            }
+            if extra["HAYT_FG_MULTIPLIER"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto" {
+                extra.removeValue(forKey: "HAYT_FG_MULTIPLIER")
+            }
+        }
+    }
+
+    var isFgExtrapEnabled: Bool {
+        let raw = (values["HAYT_FG_EXTRAPOLATE"] ?? extra["HAYT_FG_EXTRAPOLATE"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return ["1", "on", "true", "yes"].contains(raw)
+    }
+
+    mutating func setFgExtrapTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_FG_EXTRAPOLATE"] = "1"
+            extra.removeValue(forKey: "HAYT_FG_EXTRAPOLATE")
+            // Mutually exclusive with adaptive display-Hz FG multiplier.
+            setFgAutoTestEnabled(false)
+        } else {
+            values.removeValue(forKey: "HAYT_FG_EXTRAPOLATE")
+            extra.removeValue(forKey: "HAYT_FG_EXTRAPOLATE")
+        }
+    }
+
+    var isFsr4LiteRgEnabled: Bool {
+        if values[upscaler.id] == "fsr4-lite-rg" {
+            return true
+        }
+        let fsrRaw = (extra["HAYT_FSR4"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let modeRaw = (extra["HAYT_FSR4_MODE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return (fsrRaw == "1" || fsrRaw == "412") && modeRaw == "lite-rg"
+    }
+
+    mutating func setFsr4LiteRgTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values[upscaler.id] = "fsr4-lite-rg"
+            extra.removeValue(forKey: "HAYT_FSR4")
+            extra.removeValue(forKey: "HAYT_FSR4_MODE")
+        } else {
+            if values[upscaler.id] == "fsr4-lite-rg" {
+                values.removeValue(forKey: upscaler.id)
+            }
+            let modeRaw = (extra["HAYT_FSR4_MODE"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if modeRaw == "lite-rg" {
+                extra.removeValue(forKey: "HAYT_FSR4_MODE")
+                extra.removeValue(forKey: "HAYT_FSR4")
+            }
+        }
+    }
+
+    var isM1M2RaysEnabled: Bool {
+        let raysRaw = (values["RAYS"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let m3Raw = (values["HAYT_MTL4_RT_M3"] ?? extra["HAYT_MTL4_RT_M3"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return ["1", "hw", "hybrid"].contains(raysRaw) && (m3Raw == "2" || m3Raw == "1")
+    }
+
+    mutating func setM1M2RaysTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["RAYS"] = "1"
+            values["HAYT_MTL4_RT_M3"] = "2"
+            extra.removeValue(forKey: "HAYT_MTL4_RT_M3")
+        } else {
+            values.removeValue(forKey: "HAYT_MTL4_RT_M3")
+            extra.removeValue(forKey: "HAYT_MTL4_RT_M3")
+            if values["RAYS"] == "1" {
+                values.removeValue(forKey: "RAYS")
+            }
+        }
+    }
+
+    var isM1M2WireOverlayEnabled: Bool {
+        let wireRaw = (values["HAYT_WIRE_OVERLAY"] ?? extra["HAYT_WIRE_OVERLAY"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let steadyRaw = (values["HAYT_WIRE_OVERLAY_STEADY_2X2"] ?? extra["HAYT_WIRE_OVERLAY_STEADY_2X2"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return wireRaw == "1" && steadyRaw == "1"
+    }
+
+    mutating func setM1M2WireOverlayTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_WIRE_OVERLAY"] = "1"
+            values["HAYT_WIRE_OVERLAY_STEADY_2X2"] = "1"
+            extra.removeValue(forKey: "HAYT_WIRE_OVERLAY")
+            extra.removeValue(forKey: "HAYT_WIRE_OVERLAY_STEADY_2X2")
+        } else {
+            values.removeValue(forKey: "HAYT_WIRE_OVERLAY_STEADY_2X2")
+            extra.removeValue(forKey: "HAYT_WIRE_OVERLAY_STEADY_2X2")
+            if values["HAYT_WIRE_OVERLAY"] == "1" {
+                values.removeValue(forKey: "HAYT_WIRE_OVERLAY")
+            }
+            if extra["HAYT_WIRE_OVERLAY"] == "1" {
+                extra.removeValue(forKey: "HAYT_WIRE_OVERLAY")
+            }
+        }
+    }
+
     func effectiveRaysEnabled(effective: EffectiveConfig?) -> Bool {
         let raw = (values["RAYS"] ?? effective?.env["HAYT_RAYS"] ?? "0")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1571,6 +1876,11 @@ struct Settings: Codable {
         case .nativeLodBias: isNativeLodBiasEnabled
         case .noFence: isNoFenceEnabled
         case .rtLane: isRtLaneEnabled
+        case .m1m2Rays: isM1M2RaysEnabled
+        case .m1m2WireOverlay: isM1M2WireOverlayEnabled
+        case .fgAuto: isFgAutoEnabled
+        case .fgExtrap: isFgExtrapEnabled
+        case .fsr4LiteRg: isFsr4LiteRgEnabled
         case .directTextures: isDirectTexturesEnabled
         case .targetEvictAny: isTargetEvictAnyEnabled
         case .firstLevel: isFirstLevelEnabled
@@ -1605,6 +1915,11 @@ struct Settings: Codable {
         if isNativeLodBiasEnabled { tags.append("native-lod-bias") }
         if let nfStep = noFenceStep { tags.append(nfStep.tag) }
         if isRtLaneEnabled { tags.append("rt-lane") }
+        if isM1M2RaysEnabled { tags.append("m1-m2-rays") }
+        if isM1M2WireOverlayEnabled { tags.append("m1-m2-wire-overlay") }
+        if isFgAutoEnabled { tags.append("fg-auto") }
+        if isFgExtrapEnabled { tags.append("fg-extrap") }
+        if isFsr4LiteRgEnabled { tags.append("fsr4-lite-rg") }
         if isDirectTexturesEnabled { tags.append("direct-textures") }
         if isTargetEvictAnyEnabled { tags.append("target-evict-any") }
         if isFirstLevelEnabled { tags.append("first-level") }
@@ -1622,6 +1937,11 @@ struct Settings: Codable {
         case .nativeLodBias: setNativeLodBiasTestEnabled(enabled)
         case .noFence: setNoFenceTestEnabled(enabled)
         case .rtLane: setRtLaneTestEnabled(enabled)
+        case .m1m2Rays: setM1M2RaysTestEnabled(enabled)
+        case .m1m2WireOverlay: setM1M2WireOverlayTestEnabled(enabled)
+        case .fgAuto: setFgAutoTestEnabled(enabled)
+        case .fgExtrap: setFgExtrapTestEnabled(enabled)
+        case .fsr4LiteRg: setFsr4LiteRgTestEnabled(enabled)
         case .directTextures: setDirectTexturesTestEnabled(enabled)
         case .targetEvictAny: setTargetEvictAnyTestEnabled(enabled)
         case .firstLevel: setFirstLevelTestEnabled(enabled)
@@ -1637,7 +1957,7 @@ struct Settings: Codable {
                  .clampBarrier, .nativeLodBias, .noFence, .rtLane,
                  .directTextures, .targetEvictAny:
                 setExperiment(exp, enabled: true)
-            case .firstLevel:
+            case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays, .m1m2WireOverlay:
                 break
             }
         }
@@ -1825,8 +2145,8 @@ struct Settings: Codable {
         for (key, value) in extra where key == "WINEMSYNC" || Self.validCustomKey(key) {
             if !PadOptions.keys.contains(key) && key != "HAYT_TITLE_SET" { result[key] = value }
         }
+        result["HAYT_WINE_ARM64"] = "1"
         if let translator = arm64Translator {
-            result["HAYT_WINE_ARM64"] = "1"
             result["HAYT_ARM64_TRANSLATOR"] = translator
         }
         // FSR 4 takes MetalFX temporal's place on the same inputs, and frame generation works from them as before.
@@ -1915,6 +2235,13 @@ struct Settings: Codable {
             }
         } else {
             result.removeValue(forKey: "HAYT_METAL_MESH_PULL")
+        }
+        if isM1M2RaysEnabled {
+            result["HAYT_MTL4_RT_M3"] = values["HAYT_MTL4_RT_M3"] ?? extra["HAYT_MTL4_RT_M3"] ?? "2"
+        }
+        if isM1M2WireOverlayEnabled {
+            result["HAYT_WIRE_OVERLAY"] = "1"
+            result["HAYT_WIRE_OVERLAY_STEADY_2X2"] = "1"
         }
         if !isRtLaneEnabled {
             result.removeValue(forKey: "HAYT_MTL4_RT_LANE")
@@ -2292,7 +2619,7 @@ struct Settings: Codable {
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        p.arguments = [root.appendingPathComponent("setup.sh").path]
+        p.arguments = [root.appendingPathComponent("setup.sh").path, "--wine"]
         var env = baseEnvironment
         env["HAYT_SKIP_LAUNCHER_BUILD"] = "1"
         if let dmg { env["GPTK_DMG"] = dmg.path }
@@ -2300,11 +2627,11 @@ struct Settings: Codable {
         return p
     }
 
-    static func mastSetupProcess(root: URL) -> Process {
+    static func mastSetupProcess(root: URL, arm64ec: Bool = false) -> Process {
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        p.arguments = [root.appendingPathComponent("tools/macos/install-mast.sh").path]
+        p.arguments = [root.appendingPathComponent("setup.sh").path, arm64ec ? "--mast-arm64ec" : "--mast"]
         var env = baseEnvironment
         env["HAYT_SKIP_LAUNCHER_BUILD"] = "1"
         env["NONINTERACTIVE"] = "1"
@@ -2507,7 +2834,8 @@ struct Settings: Codable {
         }
     }
 
-    static let fallbackMastVersion = "1.0.40"
+    static let minimumMastArm64ECVersion = "1.1.0"
+    static let fallbackMastVersion = minimumMastArm64ECVersion
 
     /// Reads `MAST_VERSION="..."` from `tools/macos/install-mast.sh` so future Mast bumps
     /// automatically propagate to the launcher checklist, cards, and version gate.
@@ -2567,45 +2895,56 @@ struct Settings: Codable {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    /// Reads the highest installed stock `Mast.app` version (`CFBundleShortVersionString`).
-    /// Returns `nil` when using a custom `HAYT_MAST_DIR` or locally signed `target/mast/mast.framework`.
-    static func stockMastAppVersion(root: URL, systemFrameworkRoots: [String]? = nil) -> String? {
+    static func mastSupportsArm64EC(_ version: String) -> Bool {
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } && Int($0) != nil }
+            && !mastVersionLessThan(version, minimumMastArm64ECVersion)
+    }
+
+    private static func mastFrameworkVersion(_ path: String) -> String? {
         let fm = FileManager.default
-        if systemFrameworkRoots == nil {
-            if let explicit = ProcessInfo.processInfo.environment["HAYT_MAST_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !explicit.isEmpty {
-                return nil
+        guard fm.isExecutableFile(atPath: path + "/Versions/Current/Helpers/mast")
+                || fm.isExecutableFile(atPath: path + "/Helpers/mast") else { return nil }
+        let framework = URL(fileURLWithPath: path)
+        var ancestor = framework
+        while ancestor.path != "/" {
+            if ancestor.pathExtension == "app",
+               let version = plistShortVersion(at: ancestor.appendingPathComponent("Contents/Info.plist")) {
+                return version
+            }
+            ancestor.deleteLastPathComponent()
+        }
+        return plistShortVersion(at: framework.appendingPathComponent("Resources/Info.plist"))
+            ?? plistShortVersion(at: framework.appendingPathComponent("Versions/Current/Resources/Info.plist"))
+    }
+
+    /// Reads the highest stock version, or the selected custom version when requested.
+    static func stockMastAppVersion(root: URL, systemFrameworkRoots: [String]? = nil, includeOverrides: Bool = false) -> String? {
+        let fm = FileManager.default
+        let hasHelper: (String) -> Bool = {
+            fm.isExecutableFile(atPath: $0 + "/Versions/Current/Helpers/mast")
+                || fm.isExecutableFile(atPath: $0 + "/Helpers/mast")
+        }
+        if systemFrameworkRoots == nil,
+           let raw = ProcessInfo.processInfo.environment["HAYT_MAST_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            if !includeOverrides { return nil }
+            let candidates = [raw, raw + "/Contents/Frameworks/mast.framework", raw + "/mast.framework"]
+            if let framework = candidates.first(where: hasHelper) {
+                return mastFrameworkVersion(framework)
             }
         }
-        if fm.isExecutableFile(atPath: root.appendingPathComponent("target/mast/mast.framework/Versions/Current/Helpers/mast").path)
-            || fm.isExecutableFile(atPath: root.appendingPathComponent("target/mast/mast.framework/Helpers/mast").path) {
-            return nil
+        let local = root.appendingPathComponent("target/mast/mast.framework").path
+        if hasHelper(local) {
+            return includeOverrides ? mastFrameworkVersion(local) : nil
         }
-        let sysRoots = systemFrameworkRoots ?? defaultSystemMastFrameworkRoots
-        var best: String? = nil
-        for fwPath in sysRoots {
-            let hasMast = fm.isExecutableFile(atPath: fwPath + "/Versions/Current/Helpers/mast")
-                || fm.isExecutableFile(atPath: fwPath + "/Helpers/mast")
-            guard hasMast else { continue }
-            var ver: String? = nil
-            var cur = URL(fileURLWithPath: fwPath)
-            while cur.path != "/" {
-                if cur.pathExtension == "app" {
-                    ver = plistShortVersion(at: cur.appendingPathComponent("Contents/Info.plist"))
-                    break
-                }
-                cur.deleteLastPathComponent()
-            }
-            if ver == nil {
-                let fwURL = URL(fileURLWithPath: fwPath)
-                ver = plistShortVersion(at: fwURL.appendingPathComponent("Resources/Info.plist"))
-                    ?? plistShortVersion(at: fwURL.appendingPathComponent("Versions/Current/Resources/Info.plist"))
-            }
-            guard let found = ver else { continue }
+        var best: String?
+        for path in systemFrameworkRoots ?? defaultSystemMastFrameworkRoots {
+            guard let version = mastFrameworkVersion(path) else { continue }
             if let existing = best {
-                if mastVersionLessThan(existing, found) { best = found }
+                if mastVersionLessThan(existing, version) { best = version }
             } else {
-                best = found
+                best = version
             }
         }
         return best
@@ -2826,23 +3165,19 @@ sys.exit(1)
     ) -> String {
         _ = hasDevSigning
         if mastSupportsExternalBridges(root: root, systemFrameworkRoots: systemMastRoots) {
-            return "mast"
+            let version = stockMastAppVersion(root: root, systemFrameworkRoots: systemMastRoots, includeOverrides: true)
+            return arm64Supported && version.map(mastSupportsArm64EC) == true ? "mast-arm64ec" : "mast"
         }
         if arm64WineDir(root: root, cache: cache) != nil {
             let hasCrossArch = arm64CrossArchInstalled(root: root, cache: cache)
             let legacyLoader = arm64CrossArchBlockedByLegacyLoader(root: root, cache: cache)
             return (hasCrossArch && !legacyLoader) ? "crossarch" : "fex"
         }
-        return "mast"
+        return arm64Supported ? "mast-arm64ec" : "mast"
     }
 
     func effectiveTranslator(root: URL) -> String {
-        switch values[wineRuntime.id] {
-        case "arm64-mast": return "mast"
-        case "arm64-crossarch": return "crossarch"
-        case "arm64-fex": return "fex"
-        default: return Self.preferredDefaultTranslator(root: root)
-        }
+        arm64Translator ?? Self.preferredDefaultTranslator(root: root)
     }
 
     /// Whether Mast Framework and both of Hayt's Mast bridges are installed and ready.
@@ -2957,6 +3292,74 @@ sys.exit(1)
             return (false, nil, errMsg.isEmpty ? "Cleanup failed (exit \(exitCode))." : errMsg)
         }
         return (true, nil, "Cleanup finished.")
+    }
+
+    static func pgoScript(root: URL) -> URL {
+        root.appendingPathComponent("tools/macos/pgo-build.sh")
+    }
+
+    static func pgoProcess(root: URL, action: String) -> Process {
+        let p = Process()
+        p.currentDirectoryURL = root
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = [pgoScript(root: root).path, action]
+        var env = baseEnvironment
+        env["HAYT_PGO_ROOT"] = root.path
+        p.environment = env
+        return p
+    }
+
+    static func probePgoStatus(root: URL) -> PgoTuningState {
+        let script = pgoScript(root: root)
+        let cargo = root.appendingPathComponent("Cargo.toml")
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: script.path), fm.fileExists(atPath: cargo.path) else {
+            return .unavailable
+        }
+        let p = Process()
+        let out = Pipe()
+        let err = Pipe()
+        p.currentDirectoryURL = root
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = [script.path, "status", "--json"]
+        var env = baseEnvironment
+        env["HAYT_PGO_ROOT"] = root.path
+        p.environment = env
+        p.standardOutput = out
+        p.standardError = err
+        do { try p.run() } catch { return .unavailable }
+        let outData = out.fileHandleForReading.readDataToEndOfFile()
+        let errData = err.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return parsePgoStatusOutput(exitCode: p.terminationStatus, stdout: outData, stderr: errData)
+    }
+
+    static func parsePgoStatusOutput(exitCode: Int32, stdout: Data, stderr: Data) -> PgoTuningState {
+        guard exitCode == 0,
+              let report = try? JSONDecoder().decode(PgoStatusReport.self, from: stdout) else {
+            let errMsg = String(decoding: stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if exitCode != 0 && !errMsg.isEmpty {
+                return .failed(message: errMsg, canRevert: false)
+            }
+            return .unavailable
+        }
+        guard report.available else { return .unavailable }
+        switch report.state {
+        case "idle":
+            return .idle
+        case "stale":
+            return .stale
+        case "recording":
+            return .recording
+        case "ready_to_finish":
+            return .readyToFinish(profiles: report.recorded_profiles)
+        case "optimized":
+            return .optimized
+        case "building_train", "building_optimized":
+            return .failed(message: "Previous tuning build was interrupted. Try again or restore the standard build.", canRevert: true)
+        default:
+            return .idle
+        }
     }
 
     static func runStorageCleanup(root: URL, includeWineRuntime: Bool) -> (ok: Bool, report: StorageCleanupReport?, message: String) {
