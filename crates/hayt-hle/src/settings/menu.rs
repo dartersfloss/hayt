@@ -788,7 +788,7 @@ mod page_tests {
         assert!(s.menu.edit.is_none());
         assert_eq!(s.opts[0].wanted, saved);
         let help = super::super::ours_status(def.target);
-        assert!(help.contains("Adaptive triggers for driving"));
+        assert!(help.contains("Driving trigger resistance"));
         assert!(wrap(&help, (COLUMNS - 2) as usize).len() <= EFFECT_ROWS);
     }
 

@@ -1510,15 +1510,39 @@ struct LauncherTests {
         precondition(ds.padNativeInputEnabled(parent: [:]))
         precondition(ds.padDefault(PadOptions.byKey["HAYT_DUALSENSE"]!, parent: [:]) == "Default · On")
         precondition(ds.padDefault(PadOptions.byKey["HAYT_PROMPTS"]!, parent: [:]) == "Default · Follow input")
+        precondition(PadOptions.valid("HAYT_DUALSENSE_NOTCH", "0"))
+        precondition(PadOptions.valid("HAYT_DUALSENSE_NOTCH", "smooth"))
+        precondition(PadOptions.valid("HAYT_DUALSENSE_NOTCH", "1"))
         precondition(ds.padActive("HAYT_DUALSENSE_NOTCH", parent: [:]))
         precondition(ds.padDisabledReason("HAYT_DUALSENSE_NOTCH", parent: [:]) == nil)
-        precondition(!ds.padActive("HAYT_DUALSENSE_BRAKE", parent: [:]))
+        precondition(ds.padActive("HAYT_DUALSENSE_BRAKE", parent: [:]))
+        precondition(ds.padActive("HAYT_DUALSENSE_EFFECTS", parent: [:]))
+        precondition(!ds.padActive("HAYT_DUALSENSE_RESISTANCE", parent: [:]))
+        precondition(!ds.padActive("HAYT_DUALSENSE_SPEED_LIMITER", parent: [:]))
+        precondition(!ds.padActive("HAYT_DUALSENSE_ADAPTIVE", parent: [:]))
+
+        ds.values["HAYT_DUALSENSE_EFFECTS"] = "1"
+        precondition(ds.padActive("HAYT_DUALSENSE_ADAPTIVE", parent: [:]))
+        precondition(!ds.padActive("HAYT_DUALSENSE_RESISTANCE", parent: [:]))
+        precondition(!ds.padActive("HAYT_DUALSENSE_SPEED_LIMITER", parent: [:]))
+
+        ds.values["HAYT_DUALSENSE_EFFECTS"] = nil
+        ds.values["HAYT_DUALSENSE_BRAKE"] = "1"
+        precondition(ds.padActive("HAYT_DUALSENSE_RESISTANCE", parent: [:]))
+        precondition(!ds.padActive("HAYT_DUALSENSE_SPEED_LIMITER", parent: [:]))
+
+        ds.values["HAYT_DUALSENSE_BRAKE"] = nil
+        ds.values["HAYT_DUALSENSE_NOTCH"] = "smooth"
+        precondition(ds.environment["HAYT_DUALSENSE_NOTCH"] == "smooth")
+        precondition(ds.padActive("HAYT_DUALSENSE_RESISTANCE", parent: [:]))
+        precondition(ds.padActive("HAYT_DUALSENSE_SPEED_LIMITER", parent: [:]))
 
         ds.values["HAYT_DUALSENSE_NOTCH"] = "1"
         precondition(ds.environment["HAYT_DUALSENSE_NOTCH"] == "1")
         precondition(ds.padActive("HAYT_DUALSENSE_BRAKE", parent: [:]))
         precondition(ds.padActive("HAYT_DUALSENSE_EFFECTS", parent: [:]))
         precondition(ds.padActive("HAYT_DUALSENSE_RESISTANCE", parent: [:]))
+        precondition(ds.padActive("HAYT_DUALSENSE_SPEED_LIMITER", parent: [:]))
 
         ds.values["HAYT_DUALSENSE"] = "0"
         precondition(!ds.padNativeInputEnabled(parent: [:]))

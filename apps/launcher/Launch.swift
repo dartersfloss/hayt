@@ -466,15 +466,15 @@ enum PadOptions {
         Option("DUALSENSE_TRIGGER", "Trigger vibration", steps, "Resistance takes priority during a vehicle stop.")
     ]
     static let driving = [
-        Option("DUALSENSE_NOTCH", "Adaptive triggers for driving", "1:On|0:Off", "Adds an R2 stop at 70% travel. Adjust braking and resistance in Advanced."),
-        Option("DUALSENSE_BRAKE", "Brake resistance", "1:On|0:Off", "Add an L2 stop for recognized braking effects."),
-        Option("DUALSENSE_EFFECTS", "Game effects", "1:On|0:Off", "Enable game lighting, adaptive triggers and additional brake detection."),
-        Option("DUALSENSE_EARLY_BRAKE", "Early braking", "1:On|0:Off", "Prepares L2 after acceleration and between quick brake taps. Requires brake resistance and game effects."),
+        Option("DUALSENSE_NOTCH", "Driving trigger resistance", "0:Off|smooth:Smooth progressive|1:70% notch", "DualSense only. Smooth progressive ramps pedal tension evenly; 70% notch adds a single detent for cruising. Adjust strength in Advanced."),
+        Option("DUALSENSE_BRAKE", "Brake resistance", "1:On|0:Off", "DualSense only. Adds L2 resistance for recognized braking effects (follows Driving trigger resistance style, or uses a 70% stop when Off)."),
+        Option("DUALSENSE_EFFECTS", "Game effects", "1:On|0:Off", "DualSense only. Enable game lighting and native adaptive trigger effects independently of Driving trigger resistance."),
+        Option("DUALSENSE_EARLY_BRAKE", "Early braking", "1:On|0:Off", "Prepares L2 after acceleration and between quick brake taps. Requires Brake resistance and Game effects."),
         Option("DUALSENSE_SPEED_LIMITER", "Adaptive speed limiter", "1:Allow|0:Off", "Changes driving input. Brake or squeeze R2 to 88% to override. F10 can pause it.")
     ]
     static let stops = [
         Option("DUALSENSE_RESISTANCE", "Vehicle resistance", "0:Off|10:10%|15:15%|20:20%|25:25%|30:30%|35:35%|40:40%"),
-        Option("DUALSENSE_ADAPTIVE", "Adaptive resistance", steps, "Game effects outside vehicles.")
+        Option("DUALSENSE_ADAPTIVE", "Adaptive resistance", steps, "Strength for native game adaptive trigger effects.")
     ]
     static let observers = [
         Option("DUALSENSE_MAP", "Map gestures", "1:On|0:Off", "Enable map drag and pinch. Touchpad click always sends View."),
@@ -613,17 +613,26 @@ extension Settings {
         if padValue(prefix + "_FEEDBACK", parent: parent) == "0" {
             return "Turn on Native feedback under Advanced → Input and prompts."
         }
+        func drivingOn() -> Bool {
+            let v = padValue(prefix + "_NOTCH", parent: parent)
+            return v == "1" || v == "smooth" || v == "2" || v == "notch"
+        }
         switch key {
-        case "HAYT_DUALSENSE_EARLY_BRAKE", "HAYT_DUALSENSE_ADAPTIVE", "HAYT_DUALSENSE_BRAKE",
-             "HAYT_DUALSENSE_EFFECTS", "HAYT_DUALSENSE_RESISTANCE", "HAYT_DUALSENSE_SPEED_LIMITER":
-            guard on("_NOTCH") else { return "Turn on Adaptive triggers for driving under Basic." }
-            if key == prefix + "_EARLY_BRAKE" {
-                if !on("_BRAKE") && !on("_EFFECTS") { return "Turn on Brake resistance and Game effects above." }
-                if !on("_BRAKE") { return "Turn on Brake resistance above." }
-                if !on("_EFFECTS") { return "Turn on Game effects above." }
-            }
-            if key == prefix + "_ADAPTIVE" && !on("_EFFECTS") {
+        case "HAYT_DUALSENSE_EARLY_BRAKE":
+            if !on("_BRAKE") && !on("_EFFECTS") { return "Turn on Brake resistance and Game effects above." }
+            if !on("_BRAKE") { return "Turn on Brake resistance above." }
+            if !on("_EFFECTS") { return "Turn on Game effects above." }
+        case "HAYT_DUALSENSE_ADAPTIVE":
+            if !on("_EFFECTS") {
                 return "Turn on Game effects under Advanced → Driving and game effects."
+            }
+        case "HAYT_DUALSENSE_RESISTANCE":
+            if !drivingOn() && !on("_BRAKE") {
+                return "Turn on Driving trigger resistance under Basic or Brake resistance under Advanced."
+            }
+        case "HAYT_DUALSENSE_SPEED_LIMITER":
+            if !drivingOn() {
+                return "Turn on Driving trigger resistance under Basic."
             }
         case "HAYT_DUALSENSE_USB_DETAIL", "HAYT_DUALSENSE_USB_VOLUME", "HAYT_DUALSENSE_SPEAKER":
             if !on("_AUDIO") { return "Turn on USB audio observer above." }

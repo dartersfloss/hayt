@@ -58,8 +58,42 @@ impl Notch {
     }
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum DrivingTriggerMode {
+    Off,
+    Notch,
+    Smooth,
+}
+
+impl DrivingTriggerMode {
+    fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("1" | "notch") => Self::Notch,
+            Some("2" | "smooth") => Self::Smooth,
+            _ => Self::Off,
+        }
+    }
+
+    fn enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+fn observer_requested(
+    driving: bool,
+    brakes: bool,
+    effects: bool,
+    limiter: bool,
+    native: bool,
+    feedback: bool,
+    host: bool,
+) -> bool {
+    native && feedback && host && (driving || brakes || effects || limiter)
+}
+
+#[cfg(test)]
 fn requested(notch: bool, native: bool, feedback: bool, host: bool) -> bool {
-    notch && native && feedback && host
+    observer_requested(notch, false, false, false, native, feedback, host)
 }
 
 #[cfg(windows)]
@@ -82,6 +116,7 @@ mod title {
         gate: Gate,
         flags: Lookup,
         gears: Lookup,
+        driving_enabled: bool,
         state: Mutex<Notch>,
     }
     static TITLE: OnceLock<Title> = OnceLock::new();
@@ -153,7 +188,12 @@ mod title {
         let car = vehicle
             .filter(|v| v.allowed && (brake::installed() || dualsense::Observer::Limiter.ready()))
             .map(|v| v.id);
-        dualsense::vehicle_notch(&pad, if active { NOTCH_STRENGTH } else { 0 }, car);
+        let strength = if title.driving_enabled && active {
+            NOTCH_STRENGTH
+        } else {
+            0
+        };
+        dualsense::vehicle_notch(&pad, strength, car);
         result
     }
 
@@ -165,26 +205,37 @@ mod title {
     /// during installation. The image remains loaded throughout play.
     pub unsafe fn install(image: &LoadedImage) {
         let flag = |name: &str| std::env::var(name).ok();
-        let opt_in = flag("HAYT_DUALSENSE_NOTCH").as_deref() == Some("1");
-        if !super::requested(
-            opt_in,
+        let driving = super::DrivingTriggerMode::parse(flag("HAYT_DUALSENSE_NOTCH").as_deref());
+        let brakes = flag("HAYT_DUALSENSE_BRAKE").as_deref() == Some("1");
+        let expanded = flag("HAYT_DUALSENSE_EFFECTS").as_deref() == Some("1");
+        let limiter = driving.enabled() && flag("HAYT_DUALSENSE_SPEED_LIMITER").as_deref() == Some("1");
+        let any_opt_in = driving.enabled() || brakes || expanded || limiter;
+        if !super::observer_requested(
+            driving.enabled(),
+            brakes,
+            expanded,
+            limiter,
             flag("HAYT_DUALSENSE").as_deref() == Some("1"),
             flag("HAYT_DUALSENSE_FEEDBACK").as_deref() != Some("0"),
             flag("HAYT_HOST_PADS").as_deref() != Some("0"),
         ) {
-            if opt_in {
+            if any_opt_in {
                 println!(
-                    "DualSense      vehicle R2 off (requires native pad feedback)"
+                    "DualSense      vehicle trigger observer off (requires native pad feedback)"
                 );
             }
             return;
         }
         // SAFETY: startup conditions above; place() compares the call first.
-        match unsafe { place(image) } {
+        match unsafe { place(image, driving.enabled()) } {
             Ok(()) => {
-                dualsense::Observer::Vehicle.installed();
-                println!("DualSense      vehicle R2 observer installed");
-                if flag("HAYT_DUALSENSE_SPEED_LIMITER").as_deref() == Some("1") {
+                if driving.enabled() || brakes {
+                    dualsense::Observer::Vehicle.installed();
+                }
+                println!(
+                    "DualSense      vehicle observer installed (driving={driving:?} brakes={brakes} effects={expanded})"
+                );
+                if limiter {
                     let trace = flag("HAYT_DUALSENSE_TRACE").as_deref() == Some("1");
                     // SAFETY: same verified image and startup phase as place().
                     match unsafe { super::limiter::install(image, trace) } {
@@ -196,8 +247,6 @@ mod title {
                         Err(e) => println!("DualSense      speed limiter unavailable ({e})"),
                     }
                 }
-                let brakes = flag("HAYT_DUALSENSE_BRAKE").as_deref() == Some("1");
-                let expanded = flag("HAYT_DUALSENSE_EFFECTS").as_deref() == Some("1");
                 if brakes || expanded {
                     let trace = flag("HAYT_DUALSENSE_TRACE").as_deref() == Some("1");
                     // SAFETY: same verified image and pre-launch phase as place().
@@ -212,11 +261,11 @@ mod title {
                     }
                 }
             }
-            Err(e) => println!("DualSense      vehicle R2 unavailable ({e})"),
+            Err(e) => println!("DualSense      vehicle observer unavailable ({e})"),
         }
     }
 
-    unsafe fn place(image: &LoadedImage) -> anyhow::Result<()> {
+    unsafe fn place(image: &LoadedImage, driving_enabled: bool) -> anyhow::Result<()> {
         let call = image.code_address(CALL)?;
         image.code_address(CALL + 4)?;
         // SAFETY: each routine's signature is specific to the checked build.
@@ -228,6 +277,7 @@ mod title {
                 gate: std::mem::transmute::<usize, Gate>(image.code_address(0xd1_bab0)?),
                 flags: std::mem::transmute::<usize, Lookup>(image.code_address(0x4ec_2d10)?),
                 gears: std::mem::transmute::<usize, Lookup>(image.code_address(0x4e2_4670)?),
+                driving_enabled,
                 state: Mutex::default(),
             }
         };
@@ -269,6 +319,7 @@ mod title {
             gate,
             flags: missing,
             gears: component,
+            driving_enabled: true,
             state: Mutex::default(),
         };
         let mut player = [0u8; 160];
@@ -318,6 +369,30 @@ mod tests {
         assert!(!requested(true, false, true, true));
         assert!(!requested(true, true, false, true));
         assert!(!requested(true, true, true, false));
+    }
+
+    #[test]
+    fn driving_trigger_mode_parses_off_notch_and_smooth() {
+        assert_eq!(DrivingTriggerMode::parse(None), DrivingTriggerMode::Off);
+        assert_eq!(DrivingTriggerMode::parse(Some("")), DrivingTriggerMode::Off);
+        assert_eq!(DrivingTriggerMode::parse(Some("0")), DrivingTriggerMode::Off);
+        assert_eq!(DrivingTriggerMode::parse(Some("1")), DrivingTriggerMode::Notch);
+        assert_eq!(DrivingTriggerMode::parse(Some("notch")), DrivingTriggerMode::Notch);
+        assert_eq!(DrivingTriggerMode::parse(Some("2")), DrivingTriggerMode::Smooth);
+        assert_eq!(DrivingTriggerMode::parse(Some("smooth")), DrivingTriggerMode::Smooth);
+        assert!(!DrivingTriggerMode::Off.enabled());
+        assert!(DrivingTriggerMode::Notch.enabled());
+        assert!(DrivingTriggerMode::Smooth.enabled());
+    }
+
+    #[test]
+    fn observer_allows_decoupled_effects_and_brakes() {
+        assert!(observer_requested(false, false, true, false, true, true, true));
+        assert!(observer_requested(false, true, false, false, true, true, true));
+        assert!(!observer_requested(false, false, false, false, true, true, true));
+        assert!(!observer_requested(false, false, true, false, false, true, true));
+        assert!(!observer_requested(false, true, false, false, true, false, true));
+        assert!(!observer_requested(false, true, true, false, true, true, false));
     }
 
     #[test]
