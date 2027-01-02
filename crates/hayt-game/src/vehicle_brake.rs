@@ -204,9 +204,11 @@ mod title {
                 dualsense::vehicle_brake(&sample, strength, effect.hint(hook.early));
             }
             if hook.expanded {
-                // A delayed brake must never become a generic resistance
-                // request after exiting the vehicle, even when braking is off.
-                let output = if i == 0 && effect.brake(true) {
+                // When synthetic braking owns L2, strip known brake presets so
+                // they do not become generic resistance after exiting the car.
+                // When synthetic braking is off, pass the title's progressive
+                // curves through (vehicle scoping clears them on car exit).
+                let output = if i == 0 && hook.brakes && effect.brake(true) {
                     OFF
                 } else {
                     effect

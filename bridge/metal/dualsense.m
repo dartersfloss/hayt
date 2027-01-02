@@ -26,6 +26,8 @@ static uint64_t light_brake;
 static double alternate_until;
 static double prepare_until;
 static bool brake_retry;
+static bool vehicle_smooth;
+static bool brake_override;
 static struct {
     double throttle_since, coast_until, confirm_until;
 } brake_window;
@@ -343,9 +345,10 @@ static void submit(Sample *a, double now)
                         effect.kind = (uint8_t)a->motors[0];
                         memcpy(effect.data, &a->motors[1], sizeof(effect.data));
                     }
-                    // Only the named brake profiles may resist L2 in a car.
-                    // Vibration still passes through when a stop is disabled.
-                    if (i != 2 && brake_vehicle && effect.kind != 5 && effect.kind != 9)
+                    // When synthetic brake stops own L2, suppress raw title resistance on L2
+                    // while keeping vibration. When synthetic braking is off, allow the
+                    // title's own vehicle-scoped trigger curves through (wiped on car exit).
+                    if (i == 0 && brake_vehicle && brake_override && effect.kind != 5 && effect.kind != 9)
                         effect = (PadEffect){0};
                     mailbox[i] = effect;
                     // Hard expiry for missing release events. Light is latched.
@@ -674,9 +677,17 @@ static void vehicle_trigger(GCDualSenseAdaptiveTrigger *button, uint64_t level, 
         *previous = notch;
         if (trace) fprintf(stderr, "hayt_metal: DualSense vehicle %s %s\n", name, notch ? "on" : "off");
         if (notch) {
-            GCDualSenseAdaptiveTriggerPositionalResistiveStrengths curve = {0};
-            curve.values[7] = fminf(1, notch / 65535.f);
-            [button setModeFeedbackWithResistiveStrengths:curve];
+            float strength = fminf(1.f, notch / 65535.f);
+            if (vehicle_smooth) {
+                [button setModeSlopeFeedbackWithStartPosition:0.10f
+                                                  endPosition:0.90f
+                                                startStrength:strength * 0.25f
+                                                  endStrength:strength];
+            } else {
+                GCDualSenseAdaptiveTriggerPositionalResistiveStrengths curve = {0};
+                curve.values[7] = strength;
+                [button setModeFeedbackWithResistiveStrengths:curve];
+            }
             *vibration = 0;
         } else {
             [button setModeOff];
@@ -701,10 +712,12 @@ static void left_trigger(GCDualSenseAdaptiveTrigger *button, uint64_t level, uin
     }
     // The controller replies asynchronously. Report each milestone at
     // most once per braking effect, independently of the request log.
-    if (!saw_load && button.mode == GCDualSenseAdaptiveTriggerModeFeedback) {
+    if (!saw_load && (button.mode == GCDualSenseAdaptiveTriggerModeFeedback ||
+                      button.mode == GCDualSenseAdaptiveTriggerModeSlopeFeedback)) {
         if (!saw_mode) fprintf(stderr, "hayt_metal: DualSense L2 brake feedback mode confirmed\n");
         saw_mode = true;
-        if (button.status == GCDualSenseAdaptiveTriggerStatusFeedbackLoadApplied) {
+        if (button.status == GCDualSenseAdaptiveTriggerStatusFeedbackLoadApplied ||
+            button.status == GCDualSenseAdaptiveTriggerStatusSlopeFeedbackApplyingLoad) {
             saw_load = true;
             fprintf(stderr, "hayt_metal: DualSense L2 brake load reported\n");
         }
@@ -1094,6 +1107,10 @@ uint32_t wm_dualsense_call(void *args)
         trace = log && !strcmp(log, "1");
         brake_retry = brake_retry_enabled(getenv("HAYT_DUALSENSE_EARLY_BRAKE"),
                                           getenv("HAYT_DUALSENSE_BRAKE_RETRY"));
+        const char *notch_mode = getenv("HAYT_DUALSENSE_NOTCH");
+        vehicle_smooth = notch_mode && (!strcmp(notch_mode, "smooth") || !strcmp(notch_mode, "2"));
+        const char *brake_env = getenv("HAYT_DUALSENSE_BRAKE");
+        brake_override = brake_env && !strcmp(brake_env, "1");
         if (trace && brake_retry) fprintf(stderr, "hayt_metal: DualSense L2 brake retry enabled\n");
         const char *pulses = getenv("HAYT_DUALSENSE_PULSES");
         wanted.pulses = keep_pulses = pulses && !strcmp(pulses, "1");

@@ -413,10 +413,15 @@ fn ours_status(target: Target) -> String {
             "Applies to physical gamepad sticks during gameplay (bypassed in menus).".to_owned()
         }
         Target::DualSense(Pad::Resistance) if !Observer::Vehicle.ready() => {
-            if std::env::var("HAYT_DUALSENSE_NOTCH").as_deref() == Ok("1") {
-                "Adaptive triggers for driving could not start. Check the game build and session log."
+            let driving_on = matches!(
+                std::env::var("HAYT_DUALSENSE_NOTCH").as_deref(),
+                Ok("1" | "2" | "notch" | "smooth")
+            );
+            let brake_on = std::env::var("HAYT_DUALSENSE_BRAKE").as_deref() == Ok("1");
+            if driving_on || brake_on {
+                "Driving trigger resistance could not start. Check the game build and session log."
             } else {
-                "In the launcher, open Controls > DualSense, turn on Adaptive triggers for driving and relaunch."
+                "In the launcher, open Controls > DualSense, set Driving trigger resistance and relaunch."
             }.to_owned()
         }
         Target::DualSense(Pad::Adaptive | Pad::Light) if !Observer::Effects.ready() => {
