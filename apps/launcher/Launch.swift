@@ -327,8 +327,8 @@ let proGraphics = [
 let titleQuality = [
     Option("TITLE_FIELD_reflection_quality", "Reflections", "0:Console default (0)|1:Medium (1)|2:High (2)",
            "Overrides reflection quality tier. Explicit choices override Pro graphics."),
-    Option("TITLE_FIELD_global_illumination_quality", "Global illumination", "1:Console default (1)|2:High (2)",
-           "Overrides global illumination tier. Explicit choices override Pro graphics."),
+    Option("TITLE_FIELD_global_illumination_quality", "Global illumination", "1:Console default (1)|2:High (2)|3:Ultra (3)",
+           "Overrides global illumination tier (Ultra adds extra GPU cost; recommended for 36+ GB Macs). Explicit choices override Pro graphics."),
     Option("TITLE_FIELD_rt_directional_shadows", "RT directional shadows", "0:Off (0)|1:Medium (1)|2:High (2)",
            "Enables ray-traced directional shadows (independent of Pro graphics)."),
     Option("TITLE_FIELD_water_res", "Water reflection resolution", "512x256:512 × 256 (default)|1024x512:1024 × 512 (High)",
