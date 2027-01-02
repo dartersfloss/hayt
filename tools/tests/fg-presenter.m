@@ -632,6 +632,12 @@ static void test_multi_frame_row(PresenterTestLayer *layer)
     puts("fg-presenter: multi-frame row (VRR rates, 2x/4x slots, presentAtTime order, late deadline skip, late-drawable release) PASS");
 }
 
+static _Atomic unsigned test_holdover_cancels;
+static void test_holdover_cancel_cb(void)
+{
+    atomic_fetch_add_explicit(&test_holdover_cancels, 1, memory_order_relaxed);
+}
+
 static void reset_timeout_test_state(PresenterTestLayer *layer, NSWindow *host,
                                      u64 slot_wait_ms, u64 comp_stall_ms, u64 slot_stall_ms)
 {
@@ -848,6 +854,8 @@ static void test_composition_timeout_recovery(PresenterTestLayer *layer)
     // acquires must escalate strike 3 via slot timeout and fall back inline (drop=NO).
     reset_timeout_test_state(layer, host, 5, 25, 60);
     {
+        atomic_store_explicit(&test_holdover_cancels, 0, memory_order_relaxed);
+        fg_holdover_cancel_hook = test_holdover_cancel_cb;
         HaytFGPresent *wedged0 = acquire(layer, 50, NO);
         dispatch_group_enter(wedged0->users);
         queue_pair(wedged0, NO, 0);
@@ -855,6 +863,7 @@ static void test_composition_timeout_recovery(PresenterTestLayer *layer)
         present_in_turn(nil, 0, 0, ^{ dispatch_semaphore_signal(d0); });
         test_wait(d0);
         assert(atomic_load_explicit(&fg_present_comp_stalls, memory_order_relaxed) == 1);
+        assert(atomic_load_explicit(&test_holdover_cancels, memory_order_relaxed) == 1);
         assert(!fg_present_failed && fg_present_active);
 
         HaytFGPresent *wedged1 = acquire(layer, 51, NO);
@@ -865,6 +874,7 @@ static void test_composition_timeout_recovery(PresenterTestLayer *layer)
         present_in_turn(nil, 0, 0, ^{ dispatch_semaphore_signal(d1); });
         test_wait(d1);
         assert(atomic_load_explicit(&fg_present_comp_stalls, memory_order_relaxed) == 2);
+        assert(atomic_load_explicit(&test_holdover_cancels, memory_order_relaxed) == 2);
         assert(!fg_present_failed && fg_present_active);
 
         u64 start = now_ns();
@@ -881,6 +891,8 @@ static void test_composition_timeout_recovery(PresenterTestLayer *layer)
         assert(fell_back_inline);
         assert(fg_present_failed && !fg_present_active);
         assert(atomic_load_explicit(&fg_present_comp_stalls, memory_order_relaxed) >= FG_COMPOSITION_MAX_STALLS);
+        assert(atomic_load_explicit(&test_holdover_cancels, memory_order_relaxed) >= FG_COMPOSITION_MAX_STALLS);
+        fg_holdover_cancel_hook = NULL;
         fg_present_composed(wedged0, FG_PRESENT_REAL, YES);
         fg_present_composed(wedged1, FG_PRESENT_REAL, YES);
         drain_slots();

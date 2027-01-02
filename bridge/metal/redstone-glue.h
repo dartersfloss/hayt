@@ -246,6 +246,7 @@ struct Pictures {
     __strong id<MTLBuffer> extrap_splat = nil;
     uint32_t extrap_gw = 0, extrap_gh = 0;
     int cam_turn = 0;
+    std::atomic<int> last_cam_idx{0};
     float tx = 0, ty = 0;                        // half the view as the last picture had it
     std::atomic<int> timed{0};                   // 0 not asked, 1 compiling, 2 ready, 3 refused
     std::shared_ptr<rsnet::Times> times;         // pictures at arbitrary t in (0, 1)
@@ -615,6 +616,7 @@ void finish_encoded(const std::shared_ptr<Pictures> with, const Asked &a, id<MTL
     with->tx = a.tx;
     with->ty = a.ty;
     id<MTLBuffer> cam = a.in.camera;
+    with->last_cam_idx.store(cam == with->camera[1] ? 1 : 0, std::memory_order_release);
     if (rs_neural(with->net)) with->cam_turn = !with->cam_turn;
     [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
         (void)with;
@@ -824,6 +826,7 @@ extern "C" int redstone_extrapolate(id<MTLCommandBuffer> commands, const struct 
     struct ExtrapArgs { uint32_t rw, rh, gw, gh, w, h; float tx, ty, t_extra; uint32_t pad; };
     const ExtrapArgs ex = { c.render_width, c.render_height, gw, gh, c.width, c.height, tx, ty, t_extra, 0u };
     id<MTLBuffer> camera = with->camera[with->cam_turn];
+    with->last_cam_idx.store(with->cam_turn, std::memory_order_release);
     id<MTLBuffer> splat = with->extrap_splat;
 
     id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
@@ -874,6 +877,64 @@ extern "C" int redstone_extrapolate(id<MTLCommandBuffer> commands, const struct 
         if (done.status == MTLCommandBufferStatusCompleted) share.store(static_cast<const State *>(camera.contents)->share);
     }];
     return fresh ? 0 : 1;
+}
+
+extern "C" float redstone_last_share(void)
+{
+    return share.load();
+}
+
+extern "C" int redstone_extrapolate_holdover(id<MTLCommandBuffer> commands, const struct redstone_picture *p, float t_extra, char *why, size_t room)
+{
+    const std::shared_ptr<Pictures> with = current_pictures();
+    if (!with) { say(why, room, "AMD Redstone was not ready"); return -1; }
+    if (!ensure_extrap_programs(why, room)) return -1;
+    const Config &c = with->config;
+    const uint32_t gw = (c.render_width + 2u) / 3u;
+    const uint32_t gh = (c.render_height + 2u) / 3u;
+    if (!with->extrap_splat || with->extrap_gw != gw || with->extrap_gh != gh) {
+        with->extrap_splat = [gpu newBufferWithLength:size_t(gw) * size_t(gh) * sizeof(uint64_t)
+                                              options:MTLResourceStorageModePrivate];
+        with->extrap_gw = gw;
+        with->extrap_gh = gh;
+        if (!with->extrap_splat) { say(why, room, "holdover buffer alloc failed"); return -1; }
+    }
+    const float fov = std::isfinite(p->fov) && p->fov > 1 && p->fov < 179 ? p->fov * float(M_PI) / 180 : 1.0471975512f;
+    const float ty = std::tan(fov / 2), tx = ty * float(c.render_width) / float(c.render_height);
+    struct ExtrapArgs { uint32_t rw, rh, gw, gh, w, h; float tx, ty, t_extra; uint32_t pad; };
+    const ExtrapArgs ex = { c.render_width, c.render_height, gw, gh, c.width, c.height, tx, ty, t_extra, 0u };
+    id<MTLBuffer> camera = with->camera[with->last_cam_idx.load(std::memory_order_acquire)];
+    id<MTLBuffer> splat = with->extrap_splat;
+
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    if (p->fence) [blit waitForFence:p->fence];
+    [blit fillBuffer:splat range:NSMakeRange(0, size_t(gw) * size_t(gh) * sizeof(uint64_t)) value:0];
+    if (p->fence) [blit updateFence:p->fence];
+    [blit endEncoding];
+
+    id<MTLComputeCommandEncoder> enc = [commands computeCommandEncoder];
+    if (p->fence) [enc waitForFence:p->fence];
+    [enc setComputePipelineState:extrap_splat_program];
+    [enc setTexture:p->depth atIndex:0];
+    [enc setTexture:p->motion atIndex:1];
+    [enc setBuffer:camera offset:0 atIndex:0];
+    [enc setBuffer:splat offset:0 atIndex:1];
+    [enc setBytes:&ex length:sizeof ex atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake((c.render_width + 7u) / 8u, (c.render_height + 7u) / 8u, 1)
+        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    [enc setComputePipelineState:extrap_warp_program];
+    [enc setTexture:p->now atIndex:0];
+    [enc setTexture:p->out atIndex:1];
+    [enc setBuffer:splat offset:0 atIndex:0];
+    [enc setBytes:&ex length:sizeof ex atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake((c.width + 7u) / 8u, (c.height + 7u) / 8u, 1)
+        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    if (p->fence) [enc updateFence:p->fence];
+    [enc endEncoding];
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)with; (void)done; }];
+    return 1;
 }
 
 // ---- Over the Neural Engine ----

@@ -101,6 +101,7 @@ static BOOL fg_display_vrr_or_high_hz(double fastest, double slowest, NSInteger 
     return vrr || high_hz;
 }
 
+static void (*fg_holdover_cancel_hook)(void);
 static void fg_present_invalidate_surface(void)
 {
     os_unfair_lock_lock(&fg_present_lock);
@@ -108,6 +109,7 @@ static void fg_present_invalidate_surface(void)
     fg_present_surface.supported = NO;
     fg_present_surface.vrr_supported = NO;
     os_unfair_lock_unlock(&fg_present_lock);
+    if (fg_holdover_cancel_hook) fg_holdover_cancel_hook();
 }
 
 static void fg_present_surface_rates(double *least_s, double *fine_s)
@@ -212,6 +214,7 @@ static BOOL fg_present_stop(BOOL failed)
     BOOL drained = fg_present_copies == 0;
     os_unfair_lock_unlock(&fg_present_lock);
     if (was_active) fg_present_retire_unused();
+    if (fg_holdover_cancel_hook) fg_holdover_cancel_hook();
     return drained;
 }
 
@@ -233,6 +236,7 @@ static void fg_present_fail_job(HaytFGPresent *job, NSString *reason, BOOL perma
     if (live) {
         fprintf(stderr, "hayt_metal: FG presenter %s, returning to inline presentation\n", reason.UTF8String);
         fg_present_retire_unused();
+        if (fg_holdover_cancel_hook) fg_holdover_cancel_hook();
     }
 }
 
@@ -262,6 +266,7 @@ static void fg_present_timeout_job(HaytFGPresent *job, u64 waited_ms)
             fprintf(stderr, "hayt_metal: FG presenter composition stall (%u/%u, %llu ms), dropping frame and keeping deferred presenter\n",
                     stalls, (unsigned)FG_COMPOSITION_MAX_STALLS, (unsigned long long)waited_ms);
         }
+        if (fg_holdover_cancel_hook) fg_holdover_cancel_hook();
     }
 }
 
@@ -278,6 +283,7 @@ static void fg_present_slot_timeout(u64 waited_ms)
     fg_present_last_at = 0.0;
     os_unfair_lock_unlock(&fg_present_lock);
     fg_present_retire_unused();
+    if (fg_holdover_cancel_hook) fg_holdover_cancel_hook();
     if (permanent) {
         fprintf(stderr, "hayt_metal: FG presenter composition timed out (%u consecutive, slot pool exhausted %llu ms), returning to inline presentation\n",
                 stalls, (unsigned long long)waited_ms);
