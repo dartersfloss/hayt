@@ -101,8 +101,10 @@ int main(void)
     in[1] = 0x02; // mic report
     assert(!no_headphones_bt(in, sizeof(in)));
 
-    // 5. Game Mode rate gate, silence hangover gate, 20 ms cadence, & burst wait.
-    assert(BT_INTERVAL_NS == 20000000ULL);
+    // 5. Game Mode rate gate, silence hangover gate, 21.3333 ms cadence, & burst wait.
+    assert(BT_INTERVAL_NS == 21333333ULL);
+    assert(BT_DRAIN_INTERVAL_NS == 5333333ULL);
+    assert(BT_HOST_PACKET_SAMPLES == 1024);
     assert(!bt_rate_ready(66.0, false));
     assert(bt_rate_ready(66.0, true));
     assert(bt_rate_ready(132.0, false));
@@ -147,7 +149,8 @@ int main(void)
     assert(bt_makeup_gain(1.0f) > 0.70f && bt_makeup_gain(1.0f) <= 0.85f);
     assert(bt_makeup_gain(-1.0f) < -0.70f && bt_makeup_gain(-1.0f) >= -0.85f);
 
-    // 8. BT jitter ring: early start at 10 ms, short-click timeout, 100-pkt continuous radio with 40 ms lead-in (0 underruns/overflows), overflow trim.
+    // 8. BT jitter ring: early start at 10.67 ms (512 samples), short-click timeout,
+    // 100-pkt continuous radio with 64 ms lead-in at 21.3333 ms (0 underruns/overflows), overflow trim.
     BtPcmRing ring = {0};
     unsigned underruns = 0, overflows = 0;
     float click[DS_FRAME];
@@ -157,17 +160,18 @@ int main(void)
     assert(bt_pcm_ready_to_start(&ring, false, 1.016)); // short click starts at 15 ms
     assert(!bt_pcm_ready_to_pop(&ring, false, false, 1.010));
     assert(bt_pcm_ready_to_pop(&ring, false, false, 1.026)); // short click flushes at 25 ms
-    float popped[BT_OPUS_PACKET_SAMPLES];
+    float popped[BT_HOST_PACKET_SAMPLES];
     bt_pcm_pop(&ring, popped, false, &underruns);
     assert(ring.count == 0 && underruns == 0);
     bt_pcm_push(&ring, click, DS_FRAME, true, 2.000, &overflows);
     bt_pcm_push(&ring, click, DS_FRAME, true, 2.005, &overflows);
-    assert(ring.count >= BT_OPUS_FRAME_SAMPLES && bt_pcm_ready_to_start(&ring, false, 2.005));
+    assert(ring.count >= BT_HOST_FRAME_SAMPLES && bt_pcm_ready_to_start(&ring, false, 2.005));
 
-    // Simulate 2 seconds of continuous 48 kHz 256-sample game radio drained into the BT ring:
-    // start at 10 ms (480 samples), send BT_LEAD_SILENCE_PKTS silent lead-in packets (40 ms),
-    // then pop 960-sample packets every 20 ms with zero underruns and zero overflows.
+    // Simulate ~2.13 seconds of continuous 48 kHz 256-sample game radio drained into the BT ring:
+    // start at 10.67 ms (512 samples), send BT_LEAD_SILENCE_PKTS silent lead-in packets (64 ms),
+    // then pop 1024-sample host packets every 21.3333 ms with zero underruns and zero overflows.
     bt_pcm_reset(&ring);
+    const double pace_s = (double)BT_HOST_PACKET_SAMPLES / 48000.0;
     double t = 0.0;
     double next_push = 0.0;
     double next_pop = 0.0;
@@ -184,39 +188,40 @@ int main(void)
                 if (bt_pcm_ready_to_start(&ring, false, t)) {
                     streaming = true;
                     lead_left = BT_LEAD_SILENCE_PKTS;
-                    next_pop = t + 0.020;
+                    next_pop = t + pace_s;
                     lead_left--; // first silent lead-in packet sent immediately
                 }
             } else if (lead_left > 0) {
                 lead_left--;
-                next_pop += 0.020;
+                next_pop += pace_s;
             } else {
                 bt_pcm_pop(&ring, popped, true, &underruns);
                 pkts_popped++;
-                next_pop += 0.020;
+                next_pop += pace_s;
             }
         }
-        t += 0.0005;
+        t += 0.00025;
     }
     assert(underruns == 0 && overflows == 0);
 
-    // Backlog cap trims oldest 480 samples cleanly.
+    // Backlog cap trims oldest 512 samples cleanly.
     bt_pcm_reset(&ring);
     float bulk[BT_MAX_BACKLOG_SAMPLES + 10];
     memset(bulk, 0, sizeof(bulk));
     bt_pcm_push(&ring, bulk, BT_MAX_BACKLOG_SAMPLES + 10, true, 5.0, &overflows);
-    assert(overflows == 1 && ring.count == BT_MAX_BACKLOG_SAMPLES + 10 - BT_OPUS_FRAME_SAMPLES);
+    assert(overflows == 1 && ring.count == BT_MAX_BACKLOG_SAMPLES + 10 - BT_HOST_FRAME_SAMPLES);
 
-    // 9. F10 two-tone cue drained via bt_cue_pull_budget completes cleanly with zero overflows/underruns.
-    assert(bt_cue_pull_budget(0) == BT_OPUS_FRAME_SAMPLES);
-    assert(bt_cue_pull_budget(BT_OPUS_PACKET_SAMPLES * 2u - 100u) == 100u);
-    assert(bt_cue_pull_budget(BT_OPUS_PACKET_SAMPLES * 2u) == 0u);
+    // 9. F10 two-tone cue drained via bt_cue_pull_budget every 5.3333 ms completes cleanly with zero overflows/underruns.
+    assert(bt_cue_pull_budget(0) == 256u);
+    assert(bt_cue_pull_budget(3584u - 100u) == 100u);
+    assert(bt_cue_pull_budget(3584u) == 0u);
     SpeakerQueue q_cue = {0};
     configure_speaker(&q_cue, 1, 5, 2);
     assert(speaker_test(&q_cue, 1, 0.0));
     bt_pcm_reset(&ring);
     underruns = 0;
     overflows = 0;
+    const double drain_s = (double)DS_FRAME / 48000.0;
     double ct = 0.0, c_drain = 0.0, c_send = 0.0;
     bool c_stream = false;
     unsigned c_lead = 0;
@@ -231,7 +236,7 @@ int main(void)
             if (got > 0 && (act || cue_act || ring.count > 0)) {
                 bt_pcm_push(&ring, drain, got, act || cue_act, ct, &overflows);
             }
-            c_drain += 0.010;
+            c_drain += drain_s;
         }
         if (ct >= c_send) {
             bool cue_act = (q_cue.cue_left != 0);
@@ -241,21 +246,55 @@ int main(void)
                     c_lead = BT_LEAD_SILENCE_PKTS;
                     c_send = ct;
                 } else {
-                    ct += 0.0005;
+                    ct += 0.00025;
                     continue;
                 }
             }
             if (c_lead > 0) {
                 c_lead--;
             } else if (bt_pcm_ready_to_pop(&ring, true, cue_act, ct)) {
-                bt_pcm_pop(&ring, popped, ring.count < BT_OPUS_PACKET_SAMPLES && cue_act, &underruns);
+                bt_pcm_pop(&ring, popped, ring.count < BT_HOST_PACKET_SAMPLES && cue_act, &underruns);
             }
-            c_send += 0.020;
+            c_send += pace_s;
         }
-        ct += 0.0005;
+        ct += 0.00025;
     }
     assert(q_cue.cue_left == 0 && q_cue.stats.completed == 1 && q_cue.stats.expired == 0);
     assert(underruns == 0 && overflows == 0);
+
+    // 10. 16:15 polyphase Kaiser-sinc resampler: DC unity & seamless 660 Hz sine @ 45 kHz playback (>55 dB SNR).
+    BtResampler16to15 rs;
+    bt_rs_reset(&rs);
+    float dc_in[BT_HOST_PACKET_SAMPLES], dc_out[BT_OPUS_PACKET_SAMPLES];
+    for (unsigned i = 0; i < BT_HOST_PACKET_SAMPLES; i++) dc_in[i] = 0.5f;
+    bt_resample_1024_to_960(&rs, dc_in, dc_out);
+    bt_resample_1024_to_960(&rs, dc_in, dc_out);
+    for (unsigned i = 0; i < BT_OPUS_PACKET_SAMPLES; i++) {
+        assert(fabsf(dc_out[i] - 0.5f) < 1e-5f);
+    }
+
+    bt_rs_reset(&rs);
+    enum { N_PKTS = 10 };
+    float rs_all[N_PKTS * BT_OPUS_PACKET_SAMPLES];
+    for (unsigned p = 0; p < N_PKTS; p++) {
+        float s_in[BT_HOST_PACKET_SAMPLES];
+        for (unsigned i = 0; i < BT_HOST_PACKET_SAMPLES; i++) {
+            double idx = (double)(p * BT_HOST_PACKET_SAMPLES + i);
+            s_in[i] = 0.5f * (float)sin(2.0 * M_PI * 660.0 * idx / 48000.0);
+        }
+        bt_resample_1024_to_960(&rs, s_in, rs_all + p * BT_OPUS_PACKET_SAMPLES);
+    }
+    // Check steady-state packets 1..9 against exact 660 Hz @ 45000 Hz (with 8 host-sample filter delay = 7.5 output samples).
+    double sig_e = 0.0, err_e = 0.0;
+    for (unsigned k = BT_OPUS_PACKET_SAMPLES; k < (N_PKTS - 1) * BT_OPUS_PACKET_SAMPLES; k++) {
+        double t_sec = ((double)k - 7.5) / 45000.0;
+        double ref = 0.5 * sin(2.0 * M_PI * 660.0 * t_sec);
+        double d = (double)rs_all[k] - ref;
+        sig_e += ref * ref;
+        err_e += d * d;
+    }
+    double rs_snr = 10.0 * log10(sig_e / (err_e + 1e-30));
+    assert(rs_snr > 55.0);
 
     puts("test-dualsense-bt-speaker: ALL PASS");
     return 0;

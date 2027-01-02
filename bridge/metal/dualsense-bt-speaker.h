@@ -3,8 +3,9 @@
 // Uses proven Game Mode sweet-spot framing (verified on macOS 27.2.1):
 //   - Default: report 0x32 (142 B), two 60-byte 48 kbps CBR CELT frames (~6.69 KB/s)
 //   - Optional: HAYT_DUALSENSE_BT_KBPS=64 -> report 0x33 (206 B), two 80-byte frames (~9.51 KB/s)
-//   - Optional: HAYT_DUALSENSE_BT_PACE_MS (default 20.0, clamped 18.0..24.0 ms)
-//   - Drains game ring every 10 ms into a 4096-sample jitter ring (30 ms prime, 40 ms lead silence)
+//   - Optional: HAYT_DUALSENSE_BT_PACE_MS (default 21.3333 ms = 1024/48000 s, clamped 18.0..24.0 ms)
+//   - Exact 16:15 Kaiser-sinc polyphase FIR resampler (1024 host @ 48 kHz -> 960 Opus @ 45 kHz DAC clock)
+//   - Drains game ring every 5.3333 ms (256 samples) into an 8192-sample jitter ring (64 ms silent lead-in)
 //   - Silence hangover gate stops all BT audio packets after 1.5 s of silence
 //   - Game Mode input-rate gate with hysteresis (enter >= 95 Hz, exit < 75 Hz for 1.5 s; HAYT_DUALSENSE_BT_FORCE=1)
 //
@@ -49,8 +50,10 @@ enum {
     BT_REPORT_ID_33 = 0x33,
     BT_REPORT_LEN_33 = 206,
 
-    BT_OPUS_FRAME_SAMPLES = 480,
-    BT_OPUS_PACKET_SAMPLES = 960,
+    BT_HOST_FRAME_SAMPLES = 512,   // 2 * 256 @ 48 kHz = 10.6667 ms
+    BT_HOST_PACKET_SAMPLES = 1024, // 4 * 256 @ 48 kHz = 21.3333 ms
+    BT_OPUS_FRAME_SAMPLES = 480,   // 480 Opus samples played in 10.6667 ms (45 kHz hardware DAC clock)
+    BT_OPUS_PACKET_SAMPLES = 960,  // two 480-sample Opus frames per packet
     BT_OPUS_BYTES_48K = 60,
     BT_OPUS_BYTES_64K = 80,
     BT_MAX_OPUS_BYTES = 80,
@@ -58,13 +61,13 @@ enum {
     BT_BUF_LEN_HINT = 48,
     BT_POOL_SIZE = 8,
     BT_MAX_IN_FLIGHT = 4,
-    BT_DRAIN_INTERVAL_NS = 10000000ULL, // 10.0 ms drain tick
-    BT_INTERVAL_NS = 20000000ULL,       // 2 * 480 / 48000 s (exact 20 ms Opus cadence)
+    BT_DRAIN_INTERVAL_NS = 5333333ULL,  // 256 / 48000 s (5.3333 ms, exact 1/4 packet)
+    BT_INTERVAL_NS = 21333333ULL,       // 1024 / 48000 s (exact 21.3333 ms DualSense BT clock)
 
-    BT_PCM_RING = 4096,            // ~85.3 ms @ 48 kHz
-    BT_PRIME_SAMPLES = 1440,       // 30 ms prime target before first active packet
-    BT_MAX_BACKLOG_SAMPLES = 3600, // 75 ms max backlog (fits 30 ms prime + 40 ms lead-in with 0 trims)
-    BT_LEAD_SILENCE_PKTS = 2,      // 40 ms silent Opus lead-in to wake BT DSP
+    BT_PCM_RING = 8192,            // ~170.7 ms @ 48 kHz host rate
+    BT_PRIME_SAMPLES = 1536,       // 32 ms prime target (1.5 host packets)
+    BT_MAX_BACKLOG_SAMPLES = 4608, // 96 ms max backlog (4.5 host packets, 0 trims across 64 ms lead-in)
+    BT_LEAD_SILENCE_PKTS = 3,      // 64 ms silent Opus lead-in to wake BT speaker amp
     BT_RATE_LOW_STREAK_LIMIT = 3,  // 3 * 0.5 s = 1.5 s below exit threshold
 };
 
@@ -226,6 +229,85 @@ static inline float bt_makeup_gain(float sample)
     return copysignf(y, s);
 }
 
+// Clean-room 16:15 polyphase Kaiser-windowed sinc FIR resampler (1024 host @ 48 kHz -> 960 Opus @ 45 kHz).
+// DualSense BT speaker hardware plays each 480-sample Opus frame over 10.6667 ms (512/48000 s),
+// so resampling 16->15 preserves exact pitch and prevents hardware buffer overflow.
+static float bt_rs_taps[15][16];
+static int bt_rs_base[15];
+static bool bt_rs_ready;
+
+static double bt_bessel_i0(double x)
+{
+    double sum = 1.0, term = 1.0;
+    double half = 0.5 * x;
+    for (int k = 1; k <= 24; k++) {
+        term *= (half / (double)k) * (half / (double)k);
+        sum += term;
+        if (term < 1e-12 * sum) break;
+    }
+    return sum;
+}
+
+static void bt_rs_init(void)
+{
+    if (bt_rs_ready) return;
+    const double beta = 6.0;
+    const double inv_i0 = 1.0 / bt_bessel_i0(beta);
+    const double fc = 0.45 * (15.0 / 16.0); // 20.25 kHz @ 48 kHz; flat to 18 kHz, zero alias above 22.5 kHz
+    for (int p = 0; p < 15; p++) {
+        double t = (double)p * (16.0 / 15.0);
+        int base = (int)floor(t);
+        double frac = t - (double)base;
+        bt_rs_base[p] = base;
+        double sum = 0.0;
+        double w[16];
+        for (int j = 0; j < 16; j++) {
+            double x = (double)(j - 7) - frac;
+            double sinc = fabs(x) < 1e-9 ? 1.0 : sin(2.0 * M_PI * fc * x) / (2.0 * M_PI * fc * x);
+            double u = x / 8.0;
+            double arg = 1.0 - u * u;
+            double win = arg > 0.0 ? bt_bessel_i0(beta * sqrt(arg)) * inv_i0 : 0.0;
+            w[j] = sinc * win;
+            sum += w[j];
+        }
+        for (int j = 0; j < 16; j++) {
+            bt_rs_taps[p][j] = (float)(w[j] / sum);
+        }
+    }
+    bt_rs_ready = true;
+}
+
+typedef struct {
+    float hist[16];
+} BtResampler16to15;
+
+static inline void bt_rs_reset(BtResampler16to15 *rs)
+{
+    memset(rs->hist, 0, sizeof(rs->hist));
+}
+
+static inline void bt_resample_1024_to_960(BtResampler16to15 *rs,
+                                           const float in[BT_HOST_PACKET_SAMPLES],
+                                           float out[BT_OPUS_PACKET_SAMPLES])
+{
+    bt_rs_init();
+    float ext[16 + BT_HOST_PACKET_SAMPLES];
+    memcpy(ext, rs->hist, 16 * sizeof(float));
+    memcpy(ext + 16, in, BT_HOST_PACKET_SAMPLES * sizeof(float));
+    unsigned o = 0;
+    for (int b = 0; b < 64; b++) {
+        int block_in = 8 + b * 16;
+        for (int p = 0; p < 15; p++) {
+            const float *src = ext + block_in + bt_rs_base[p] - 7;
+            const float *c = bt_rs_taps[p];
+            float acc = 0.0f;
+            for (int j = 0; j < 16; j++) acc += src[j] * c[j];
+            out[o++] = acc;
+        }
+    }
+    memcpy(rs->hist, in + BT_HOST_PACKET_SAMPLES - 16, 16 * sizeof(float));
+}
+
 typedef struct {
     float data[BT_PCM_RING];
     unsigned head;
@@ -253,23 +335,23 @@ static inline void bt_pcm_push(BtPcmRing *r, const float *samples, unsigned n, b
         r->data[at] = bt_makeup_gain(samples[i]);
     }
     while (r->count > BT_MAX_BACKLOG_SAMPLES) {
-        r->head = (r->head + BT_OPUS_FRAME_SAMPLES) % BT_PCM_RING;
-        r->count -= BT_OPUS_FRAME_SAMPLES;
+        r->head = (r->head + BT_HOST_FRAME_SAMPLES) % BT_PCM_RING;
+        r->count -= BT_HOST_FRAME_SAMPLES;
         if (overflows) (*overflows)++;
     }
 }
 
 static inline unsigned bt_cue_pull_budget(unsigned ring_count)
 {
-    const unsigned target = BT_OPUS_PACKET_SAMPLES * 2u; // 1920 samples (40 ms headroom)
+    const unsigned target = 3584u; // ~74.7 ms headroom (fits 64 ms silent lead-in with 0 pauses/overflows)
     if (ring_count >= target) return 0u;
     unsigned room = target - ring_count;
-    return room > BT_OPUS_FRAME_SAMPLES ? BT_OPUS_FRAME_SAMPLES : room;
+    return room > 256u ? 256u : room; // 256 samples / 5.3333 ms tick = exact 1x real-time
 }
 
 static inline bool bt_pcm_ready_to_start(const BtPcmRing *r, bool has_cue, double now)
 {
-    if (r->count >= BT_OPUS_FRAME_SAMPLES) return true; // 10 ms; 40 ms lead-in fills jitter ring to ~50 ms
+    if (r->count >= BT_HOST_FRAME_SAMPLES) return true; // 10.67 ms; 64 ms lead-in fills jitter ring cleanly
     if (has_cue && r->count > 0) return true;
     return r->count > 0 && !has_cue && r->first_active_time > 0.0
         && now >= r->first_active_time && (now - r->first_active_time) >= 0.015;
@@ -278,25 +360,25 @@ static inline bool bt_pcm_ready_to_start(const BtPcmRing *r, bool has_cue, doubl
 static inline bool bt_pcm_ready_to_pop(const BtPcmRing *r, bool streaming, bool has_cue, double now)
 {
     if (r->count >= BT_PRIME_SAMPLES) return true;
-    if (streaming && r->count >= BT_OPUS_PACKET_SAMPLES) return true;
-    if (has_cue && r->count >= BT_OPUS_PACKET_SAMPLES) return true;
+    if (streaming && r->count >= BT_HOST_PACKET_SAMPLES) return true;
+    if (has_cue && r->count >= BT_HOST_PACKET_SAMPLES) return true;
     return r->count > 0 && !has_cue && r->first_active_time > 0.0
         && now >= r->first_active_time && (now - r->first_active_time) >= 0.025;
 }
 
-static inline void bt_pcm_pop(BtPcmRing *r, float out[BT_OPUS_PACKET_SAMPLES], bool count_underrun, unsigned *underruns)
+static inline void bt_pcm_pop(BtPcmRing *r, float out[BT_HOST_PACKET_SAMPLES], bool count_underrun, unsigned *underruns)
 {
-    if (r->count > 0 && r->count < BT_OPUS_PACKET_SAMPLES && count_underrun && underruns) {
+    if (r->count > 0 && r->count < BT_HOST_PACKET_SAMPLES && count_underrun && underruns) {
         (*underruns)++;
     }
-    unsigned take = r->count < BT_OPUS_PACKET_SAMPLES ? r->count : BT_OPUS_PACKET_SAMPLES;
+    unsigned take = r->count < BT_HOST_PACKET_SAMPLES ? r->count : BT_HOST_PACKET_SAMPLES;
     for (unsigned i = 0; i < take; i++) {
         out[i] = r->data[r->head];
         r->head = (r->head + 1u) % BT_PCM_RING;
     }
     r->count -= take;
-    if (take < BT_OPUS_PACKET_SAMPLES) {
-        memset(out + take, 0, (BT_OPUS_PACKET_SAMPLES - take) * sizeof(float));
+    if (take < BT_HOST_PACKET_SAMPLES) {
+        memset(out + take, 0, (BT_HOST_PACKET_SAMPLES - take) * sizeof(float));
     }
     if (r->count == 0) r->first_active_time = 0.0;
 }
@@ -316,7 +398,7 @@ static HaytBtOpus *bt_opus;
 static uint8_t bt_report_id = BT_REPORT_ID_32;
 static size_t bt_report_len = BT_REPORT_LEN_32;
 static uint8_t bt_frame_bytes = BT_OPUS_BYTES_48K;
-static double bt_pace_sec = 0.020;
+static double bt_pace_sec = 1024.0 / 48000.0;
 static uint8_t bt_seq;
 static uint8_t bt_pkt_counter;
 static bool bt_removed;
@@ -335,6 +417,7 @@ static double bt_next_send_time;
 static double bt_retry_after;
 static double bt_last_stats_time;
 static BtPcmRing bt_pcm;
+static BtResampler16to15 bt_resampler;
 static unsigned bt_lead_left;
 static BtAsyncSlot bt_slots[BT_POOL_SIZE];
 static int bt_in_flight;
@@ -379,7 +462,7 @@ static void bt_select_profile(void)
     }
     const char *force = getenv("HAYT_DUALSENSE_BT_FORCE");
     bt_force_rate = force && !strcmp(force, "1");
-    double pace_ms = 20.0;
+    double pace_ms = 1024000.0 / 48000.0;
     const char *pace_env = getenv("HAYT_DUALSENSE_BT_PACE_MS");
     if (pace_env && pace_env[0]) {
         char *end = NULL;
@@ -515,6 +598,7 @@ static void bt_removal_cb(void *context, IOReturn rc, void *sender)
     bt_rate_low_streak = 0;
     bt_in_hz = 0.0;
     bt_pcm_reset(&bt_pcm);
+    bt_rs_reset(&bt_resampler);
     os_unfair_lock_lock(&stream_lock);
     speaker.level = 0;
     speaker_flush(&speaker);
@@ -578,10 +662,11 @@ static void bt_stream_tick(void)
         bt_lead_left = 0;
         bt_next_send_time = 0.0;
         bt_pcm_reset(&bt_pcm);
+        bt_rs_reset(&bt_resampler);
         return;
     }
 
-    // 1. Drain exact available game/cue samples into the BT jitter ring every 10 ms.
+    // 1. Drain exact available game/cue samples into the BT jitter ring every 5.3333 ms.
     float drain_buf[1024];
     bool drain_active = false;
     bool cue_active = false;
@@ -602,14 +687,15 @@ static void bt_stream_tick(void)
 
     bt_log_stats_locked(now);
 
-    // 2. Send phase paced strictly at bt_pace_sec (default 20.000 ms).
-    if (bt_next_send_time > 0.0 && now + 0.001 < bt_next_send_time) return;
+    // 2. Send phase paced strictly at bt_pace_sec (default 21.3333 ms = 4 drain ticks).
+    if (bt_next_send_time > 0.0 && now + 0.002 < bt_next_send_time) return;
 
     if (!bt_hangover_active(drain_active || cue_active || bt_pcm.count > 0, now, &bt_last_active)) {
         bt_was_streaming = false;
         bt_lead_left = 0;
         bt_next_send_time = 0.0;
         bt_pcm_reset(&bt_pcm);
+        bt_rs_reset(&bt_resampler);
         return;
     }
 
@@ -633,6 +719,7 @@ static void bt_stream_tick(void)
     if (!bt_was_streaming) {
         if (!bt_pcm_ready_to_start(&bt_pcm, cue_active, now)) return;
         hayt_bt_opus_reset(bt_opus);
+        bt_rs_reset(&bt_resampler);
         bt_was_streaming = true;
         bt_lead_left = BT_LEAD_SILENCE_PKTS;
         bt_next_send_time = now;
@@ -643,7 +730,9 @@ static void bt_stream_tick(void)
         bt_lead_left--;
         memset(pkt_pcm, 0, sizeof(pkt_pcm));
     } else if (bt_pcm_ready_to_pop(&bt_pcm, true, cue_active, now)) {
-        bt_pcm_pop(&bt_pcm, pkt_pcm, bt_pcm.count < BT_OPUS_PACKET_SAMPLES && cue_active, &bt_underruns);
+        float host_pcm[BT_HOST_PACKET_SAMPLES];
+        bt_pcm_pop(&bt_pcm, host_pcm, bt_pcm.count < BT_HOST_PACKET_SAMPLES && cue_active, &bt_underruns);
+        bt_resample_1024_to_960(&bt_resampler, host_pcm, pkt_pcm);
     } else {
         memset(pkt_pcm, 0, sizeof(pkt_pcm));
     }
@@ -716,6 +805,7 @@ static bool bt_speaker_open_locked(void)
     bt_cb_lat_sum_ms = bt_cb_lat_max_ms = 0.0;
     bt_in_flight = 0;
     bt_pcm_reset(&bt_pcm);
+    bt_rs_reset(&bt_resampler);
     memset(bt_slots, 0, sizeof(bt_slots));
 
     IOHIDDeviceRef pad = bt_pad;
@@ -738,7 +828,7 @@ static bool bt_speaker_open_locked(void)
     IOHIDDeviceActivate(pad);
 
     bt_stream_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, bt_hid_queue);
-    dispatch_source_set_timer(bt_stream_timer, DISPATCH_TIME_NOW, BT_DRAIN_INTERVAL_NS, 500 * NSEC_PER_USEC);
+    dispatch_source_set_timer(bt_stream_timer, DISPATCH_TIME_NOW, BT_DRAIN_INTERVAL_NS, 250 * NSEC_PER_USEC);
     dispatch_source_set_event_handler(bt_stream_timer, ^{ @autoreleasepool { bt_stream_tick(); } });
     dispatch_resume(bt_stream_timer);
     fprintf(stderr, "hayt_metal: DualSense BT speaker opened report=0x%02X len=%zu frame=%uB pace=%.2fms force=%d\n",
@@ -774,6 +864,7 @@ static bool bt_speaker_close_locked(void)
     bt_in_hz = bt_last_active = bt_next_send_time = bt_last_stats_time = 0.0;
     bt_in_flight = 0;
     bt_pcm_reset(&bt_pcm);
+    bt_rs_reset(&bt_resampler);
     memset(bt_slots, 0, sizeof(bt_slots));
     return ok;
 }
