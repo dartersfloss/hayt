@@ -723,6 +723,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
     case nativeLodBias = "native-lod-bias"
     case noFence = "nofence"
     case rtLane = "rt-lane"
+    case m1m2Rays = "m1-m2-rays"
     case fgAuto = "fg-auto"
     case fgExtrap = "fg-extrap"
     case fsr4LiteRg = "fsr4-lite-rg"
@@ -743,6 +744,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .nativeLodBias: "Native texture sharpness math"
         case .noFence: "Faster fog & lighting"
         case .rtLane: "Parallel ray-tracing updates"
+        case .m1m2Rays: "Ray tracing on M1/M2 (Metal 3 queue)"
         case .fgAuto: "Adaptive display-Hz frame gen"
         case .fgExtrap: "Low-latency frame extrapolation"
         case .fsr4LiteRg: "FSR 4 Lite (reduced grid)"
@@ -758,6 +760,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .rectVertex, .directIndirectCompute, .clampBarrier, .nativeLodBias: "Lighter GPU load"
         case .noFence: "Faster lighting"
         case .rtLane: "Smoother RT"
+        case .m1m2Rays: "RT lighting test"
         case .fgAuto: "Smoother pacing"
         case .fgExtrap: "Lower input lag"
         case .fsr4LiteRg: "Sharper upscaling"
@@ -767,7 +770,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
 
     var requiresShaderPrewarm: Bool {
         switch self {
-        case .meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence: true
+        case .meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence, .m1m2Rays: true
         case .directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane,
              .fgAuto, .fgExtrap, .fsr4LiteRg,
              .directTextures, .targetEvictAny, .firstLevel: false
@@ -776,7 +779,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
 
     var isRecommendedForBulk: Bool {
         switch self {
-        case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg: false
+        case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays: false
         default: true
         }
     }
@@ -792,6 +795,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .nativeLodBias: "HAYT_METAL_NATIVE_LOD_BIAS=1"
         case .noFence: "HAYT_NOFENCE=1 or all"
         case .rtLane: "HAYT_MTL4_RT_LANE=1"
+        case .m1m2Rays: "HAYT_RAYS=1 + HAYT_MTL4_RT_M3=2"
         case .fgAuto: "HAYT_FG_MULTIPLIER=auto"
         case .fgExtrap: "HAYT_FG_EXTRAPOLATE=1"
         case .fsr4LiteRg: "HAYT_UPSCALER=temporal + HAYT_FSR4=412 + HAYT_FSR4_MODE=lite-rg"
@@ -821,6 +825,8 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
             "Lets fog and light-beam shaders (or all compute shaders) read textures faster without extra GPU waits."
         case .rtLane:
             "Updates ray-tracing scene data in the background while frames draw."
+        case .m1m2Rays:
+            "Tests ray-traced lighting and reflections on 24 GB+ M1/M2 Macs (macOS 26+) using the Metal 3 ray-structure queue. Confirm indoor lighting looks normal and share your session report."
         case .fgAuto:
             "Matches AMD Redstone frame generation (2×–4×) to your high-refresh display automatically. Mutually exclusive with frame extrapolation."
         case .fgExtrap:
@@ -879,6 +885,9 @@ enum ExperimentCatalog {
         list.append(.noFence)
         if isApple9Plus && macosMajor >= 26 && raysEnabled {
             list.append(.rtLane)
+        }
+        if isApple7Or8 && macosMajor >= 26 && ramGB >= 24 {
+            list.append(.m1m2Rays)
         }
         if macosMajor >= 26 && redstoneActive && maxDisplayHz >= 100 {
             list.append(.fgAuto)
@@ -1788,6 +1797,29 @@ struct Settings: Codable {
         }
     }
 
+    var isM1M2RaysEnabled: Bool {
+        let raysRaw = (values["RAYS"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let m3Raw = (values["HAYT_MTL4_RT_M3"] ?? extra["HAYT_MTL4_RT_M3"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return ["1", "hw", "hybrid"].contains(raysRaw) && (m3Raw == "2" || m3Raw == "1")
+    }
+
+    mutating func setM1M2RaysTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["RAYS"] = "1"
+            values["HAYT_MTL4_RT_M3"] = "2"
+            extra.removeValue(forKey: "HAYT_MTL4_RT_M3")
+        } else {
+            values.removeValue(forKey: "HAYT_MTL4_RT_M3")
+            extra.removeValue(forKey: "HAYT_MTL4_RT_M3")
+            if values["RAYS"] == "1" {
+                values.removeValue(forKey: "RAYS")
+            }
+        }
+    }
+
     func effectiveRaysEnabled(effective: EffectiveConfig?) -> Bool {
         let raw = (values["RAYS"] ?? effective?.env["HAYT_RAYS"] ?? "0")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1806,6 +1838,7 @@ struct Settings: Codable {
         case .nativeLodBias: isNativeLodBiasEnabled
         case .noFence: isNoFenceEnabled
         case .rtLane: isRtLaneEnabled
+        case .m1m2Rays: isM1M2RaysEnabled
         case .fgAuto: isFgAutoEnabled
         case .fgExtrap: isFgExtrapEnabled
         case .fsr4LiteRg: isFsr4LiteRgEnabled
@@ -1843,6 +1876,7 @@ struct Settings: Codable {
         if isNativeLodBiasEnabled { tags.append("native-lod-bias") }
         if let nfStep = noFenceStep { tags.append(nfStep.tag) }
         if isRtLaneEnabled { tags.append("rt-lane") }
+        if isM1M2RaysEnabled { tags.append("m1-m2-rays") }
         if isFgAutoEnabled { tags.append("fg-auto") }
         if isFgExtrapEnabled { tags.append("fg-extrap") }
         if isFsr4LiteRgEnabled { tags.append("fsr4-lite-rg") }
@@ -1863,6 +1897,7 @@ struct Settings: Codable {
         case .nativeLodBias: setNativeLodBiasTestEnabled(enabled)
         case .noFence: setNoFenceTestEnabled(enabled)
         case .rtLane: setRtLaneTestEnabled(enabled)
+        case .m1m2Rays: setM1M2RaysTestEnabled(enabled)
         case .fgAuto: setFgAutoTestEnabled(enabled)
         case .fgExtrap: setFgExtrapTestEnabled(enabled)
         case .fsr4LiteRg: setFsr4LiteRgTestEnabled(enabled)
@@ -1881,7 +1916,7 @@ struct Settings: Codable {
                  .clampBarrier, .nativeLodBias, .noFence, .rtLane,
                  .directTextures, .targetEvictAny:
                 setExperiment(exp, enabled: true)
-            case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg:
+            case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays:
                 break
             }
         }
@@ -2159,6 +2194,9 @@ struct Settings: Codable {
             }
         } else {
             result.removeValue(forKey: "HAYT_METAL_MESH_PULL")
+        }
+        if isM1M2RaysEnabled {
+            result["HAYT_MTL4_RT_M3"] = values["HAYT_MTL4_RT_M3"] ?? extra["HAYT_MTL4_RT_M3"] ?? "2"
         }
         if !isRtLaneEnabled {
             result.removeValue(forKey: "HAYT_MTL4_RT_LANE")
