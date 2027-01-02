@@ -1643,30 +1643,39 @@ struct LauncherTests {
 
         // 32. Tier 2 New & Optional Features card: dynamic lookup, Settings sync, zero experiment pollution, release spotlight
         let mainOptEntries64 = OptionalFeatureCatalog.eligible(
-            ramGB: 64, raysEnabled: true, hasHDRDisplay: true, currentVersion: "0.5.0"
+            ramGB: 64, raysEnabled: true, hasHDRDisplay: true, currentVersion: "0.5.1"
         )
         let mainOptIDs = mainOptEntries64.map(\.id)
+        precondition(mainOptIDs.contains("ultra-gi"))
+        precondition(mainOptEntries64.first { $0.id == "ultra-gi" }?.isNew == true)
         precondition(mainOptIDs.contains("pro-look"))
         precondition(mainOptIDs.contains("rt-dir-shadows"))
         precondition(mainOptIDs.contains("water-res"))
         precondition(mainOptIDs.contains("hdr10"))
-        // Upcoming PR options stay hidden on main until their Option / choice is merged.
-        precondition(!mainOptIDs.contains("ultra-gi"))
+        // Remaining upcoming PR options stay hidden on main until their Option / choice is merged.
         precondition(!mainOptIDs.contains("anisotropy"))
         precondition(!mainOptIDs.contains("mip-bias"))
         precondition(!mainOptIDs.contains("dualsense-smooth"))
-        precondition(OptionalFeatureCatalog.latestNewVersion(in: mainOptEntries64) == nil)
-        precondition(OptionalFeatureCatalog.spotlightSignature(for: mainOptEntries64) == "base")
+        precondition(OptionalFeatureCatalog.latestNewVersion(in: mainOptEntries64) == "0.5.1")
+        let mainSig = OptionalFeatureCatalog.spotlightSignature(for: mainOptEntries64)
+        precondition(mainSig != "base")
+
+        let mainOptEntries64_052 = OptionalFeatureCatalog.eligible(
+            ramGB: 64, raysEnabled: true, hasHDRDisplay: true, currentVersion: "0.5.2"
+        )
+        precondition(OptionalFeatureCatalog.latestNewVersion(in: mainOptEntries64_052) == nil)
+        precondition(OptionalFeatureCatalog.spotlightSignature(for: mainOptEntries64_052) == "base")
 
         // Low-RAM (16 GB) & non-HDR & no-rays gating hides 24+/32+ GB, RT, and HDR entries cleanly.
         let mainOptEntries16 = OptionalFeatureCatalog.eligible(
-            ramGB: 16, raysEnabled: false, hasHDRDisplay: false, currentVersion: "0.5.0"
+            ramGB: 16, raysEnabled: false, hasHDRDisplay: false, currentVersion: "0.5.1"
         )
-        precondition(!mainOptEntries16.contains { $0.id == "pro-look" || $0.id == "rt-dir-shadows" || $0.id == "water-res" || $0.id == "hdr10" })
+        precondition(!mainOptEntries16.contains {
+            $0.id == "ultra-gi" || $0.id == "pro-look" || $0.id == "rt-dir-shadows" || $0.id == "water-res" || $0.id == "hdr10"
+        })
 
-        // When upcoming Tier 2 options/choices are present, they auto-surface with "New in v0.5.1" spotlight.
+        // When remaining upcoming Tier 2 options/choices are present, they auto-surface with "New in v0.5.1" spotlight.
         let syntheticOptions: [Option] = [
-            Option("TITLE_FIELD_global_illumination_quality", "Global illumination", "1:Console default (1)|2:High (2)|3:Ultra (3)"),
             Option("ANISOTROPY", "Anisotropic filtering", "16:16×|8:8×|0:Off"),
             Option("MIP_BIAS", "Texture sharpness (mip bias)", "0.5:Calm (+0.5)|-0.5:Sharp (-0.5)|0:Default"),
             Option("DUALSENSE_NOTCH", "Driving trigger resistance", "smooth:Smooth progressive|1:70% notch|0:Off"),
@@ -1689,13 +1698,21 @@ struct LauncherTests {
 
         // Dismissal hides for current signature and automatically re-appears when a newer release adds new features.
         precondition(!OptionalFeatureCatalog.shouldShowCard(
-            entries: mainOptEntries64, needsSetup: false, running: false, settingUp: false,
+            entries: mainOptEntries64_052, needsSetup: false, running: false, settingUp: false,
             hasExe: true, anyCustomized: false, dismissedSignature: "base"
         ))
         precondition(OptionalFeatureCatalog.shouldShowCard(
-            entries: newEntries051, needsSetup: false, running: false, settingUp: false,
+            entries: mainOptEntries64, needsSetup: false, running: false, settingUp: false,
             hasExe: true, anyCustomized: false, dismissedSignature: "base"
-        ), "card must re-appear automatically when new release adds Tier 2 features")
+        ), "card must re-appear automatically when ultra-gi lands as New in v0.5.1")
+        precondition(!OptionalFeatureCatalog.shouldShowCard(
+            entries: mainOptEntries64, needsSetup: false, running: false, settingUp: false,
+            hasExe: true, anyCustomized: false, dismissedSignature: mainSig
+        ))
+        precondition(OptionalFeatureCatalog.shouldShowCard(
+            entries: newEntries051, needsSetup: false, running: false, settingUp: false,
+            hasExe: true, anyCustomized: false, dismissedSignature: mainSig
+        ), "card must re-appear automatically when additional v0.5.1 Tier 2 features land")
         precondition(!OptionalFeatureCatalog.shouldShowCard(
             entries: newEntries051, needsSetup: false, running: false, settingUp: false,
             hasExe: true, anyCustomized: false, dismissedSignature: sig051
@@ -1711,14 +1728,16 @@ struct LauncherTests {
         }
         precondition(optSettings.environment["HAYT_PRO_LOOK"] == "1")
         precondition(optSettings.environment["HAYT_HDR"] == "1")
+        precondition(optSettings.environment["HAYT_TITLE_SET"]?.contains("global_illumination_quality=3") == true)
         precondition(optSettings.environment["HAYT_TITLE_SET"]?.contains("rt_directional_shadows=2") == true)
         let activeOptLabels = optSettings.activeOptionalFeatureLabels(from: mainOptEntries64)
+        precondition(activeOptLabels.contains("Ultra Global Illumination (3): Ultra (3)"), "missing Ultra GI label: \(activeOptLabels)")
         precondition(activeOptLabels.contains("Pro graphics preset"), "missing Pro label: \(activeOptLabels)")
         precondition(activeOptLabels.contains("RT directional shadows: High (2)"), "missing RT shadows choice label: \(activeOptLabels)")
         precondition(activeOptLabels.contains("HDR10 highlights"), "missing HDR10 label: \(activeOptLabels)")
         precondition(OptionalFeatureCatalog.shouldShowCard(
             entries: mainOptEntries64, needsSetup: false, running: false, settingUp: false,
-            hasExe: true, anyCustomized: false, hasPostRunFeedback: true, dismissedSignature: "base"
+            hasExe: true, anyCustomized: false, hasPostRunFeedback: true, dismissedSignature: mainSig
         ), "post-run optional feature feedback must keep card visible until dismissed")
         precondition(!optSettings.anyExperimentActive, "Tier 2 optional features must never mark experiments active")
         precondition(optSettings.activeExperimentTags.isEmpty, "Tier 2 optional features must not emit experiment tags")
