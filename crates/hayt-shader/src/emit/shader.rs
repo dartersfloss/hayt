@@ -16,6 +16,8 @@ thread_local! {
     static MEET_TOGETHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FIRST_LANE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TYPED_FUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `emit::Options::join_reads` for the programs this thread makes (mac).
+    static JOIN_READS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     static RECT_VERTICES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static OWN_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(test)]
@@ -45,6 +47,22 @@ bool_scope!(FirstLaneScope, FIRST_LANE);
 bool_scope!(TypedFuseScope, TYPED_FUSE);
 bool_scope!(RectVerticesScope, RECT_VERTICES);
 bool_scope!(OwnReadsScope, OWN_READS);
+
+/// Sets `emit::Options::join_reads` for the programs this thread makes until
+/// it is dropped (mac).
+pub(crate) struct JoinReadsScope(u8);
+
+impl JoinReadsScope {
+    pub(crate) fn new(level: u8) -> Self {
+        JoinReadsScope(JOIN_READS.with(|c| c.replace(level)))
+    }
+}
+
+impl Drop for JoinReadsScope {
+    fn drop(&mut self) {
+        JOIN_READS.with(|c| c.set(self.0));
+    }
+}
 
 /// Gives the programs this thread makes the clean-up passes `passes`
 /// ([`opt`]; `emit::Options::shader_clean`) until it is dropped, when the
@@ -347,6 +365,8 @@ pub(crate) struct Shader {
     pub first_lane: bool,
     /// `emit::Options::typed_fuse`, captured from [`TypedFuseScope`].
     pub typed_fuse: bool,
+    /// `emit::Options::join_reads`, from the thread's [`JoinReadsScope`] (mac).
+    pub join_reads: u8,
     /// `emit::Options::own_reads`, captured from [`OwnReadsScope`].
     pub own_reads: bool,
     /// Set when lowering emitted a native 64-bit typed texture atomic
@@ -429,6 +449,7 @@ impl Shader {
             loop_stop: None,
             first_lane: FIRST_LANE.with(std::cell::Cell::get),
             typed_fuse: TYPED_FUSE.with(std::cell::Cell::get),
+            join_reads: JOIN_READS.with(std::cell::Cell::get),
             own_reads: OWN_READS.with(std::cell::Cell::get),
             used_native_tex_atomic64: false,
             used_hair_order: false,
@@ -962,6 +983,10 @@ impl Shader {
         }
         if self.typed_fuse {
             self.m.typed_fuse();
+        }
+        // Mac (`Options::join_reads`): after the clean-up, before single reads are made again.
+        if self.join_reads != 0 {
+            self.m.join_reads(self.join_reads);
         }
         if RECT_VERTICES.with(std::cell::Cell::get)
             && fused_geom.is_none()

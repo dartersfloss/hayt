@@ -994,6 +994,11 @@ pub struct Options {
     pub first_lane: bool,
     /// Fuses consecutive diamond branches sharing the same condition (`HAYT_TYPED_FUSE=1`).
     pub typed_fuse: bool,
+    /// Reads of neighbouring dwords of a read-only buffer are one read
+    /// (`bitcode::opt::join_reads`): 0 off, 1 within a block, 2 also across a
+    /// branch that comes together again. The same results, where the
+    /// converter adds no bounds checks. The shader cache keys on it. Mac.
+    pub join_reads: u8,
     /// `HAYT_METAL_RECT_VERTEX=1`: vertex programs for rectangle lists emit
     /// six triangle vertices directly instead of going through geometry/mesh
     /// expansion (`bitcode::rect_vertices`). Ineligible programs are unchanged.
@@ -1886,6 +1891,19 @@ fn effective_shader_clean_for(options: Options, stage: HwStage) -> u32 {
     }
 }
 
+/// A read of four past the end of a view may give 0 for dwords the view still
+/// holds where the converter checks bounds for `stage`, for every program
+/// (`HAYT_METAL_BOUNDS=1`), for the graphics stages
+/// (`HAYT_METAL_BOUNDS=graphics`) or for this one (`HAYT_AIR_BOUNDS_FOR`), so
+/// reads are not joined there.
+fn effective_join_reads(options: Options, stage: HwStage) -> u8 {
+    if options.air_direct && stage_air_bounds_check(options, stage) {
+        0
+    } else {
+        options.join_reads
+    }
+}
+
 #[cfg(test)]
 fn effective_shader_clean(options: Options) -> u32 {
     effective_shader_clean_for(options, HwStage::Cs)
@@ -1904,6 +1922,7 @@ fn emit_pruned(
     let _meet_together = shader::MeetTogetherScope::new(options.meet_together);
     let _first_lane = shader::FirstLaneScope::new(options.first_lane);
     let _typed_fuse = shader::TypedFuseScope::new(options.typed_fuse);
+    let _join_reads = shader::JoinReadsScope::new(effective_join_reads(options, input.native.stage));
     let _rect_vertices = shader::RectVerticesScope::new(options.rect_vertices);
     let _own_reads = shader::OwnReadsScope::new(options.own_reads);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened

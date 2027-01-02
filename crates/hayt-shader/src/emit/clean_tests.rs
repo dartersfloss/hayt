@@ -158,6 +158,22 @@ fn effective_shader_clean_masks_join_only_for_direct_air_bounds_check() {
 }
 
 #[test]
+fn joined_reads_are_left_out_where_the_program_checks_bounds() {
+    let on = super::Options { join_reads: 2, ..Default::default() };
+    for (air_direct, air_bounds_check, level) in [(true, true, 0), (true, false, 2), (false, true, 2), (false, false, 2)] {
+        let options = super::Options { air_direct, air_bounds_check, ..on };
+        assert_eq!(super::effective_join_reads(options, crate::native::HwStage::Cs), level);
+    }
+    // Checks on the graphics stages alone leave the reads of compute programs joined.
+    let graphics = super::Options { air_direct: true, air_bounds_graphics_only: true, ..on };
+    use crate::native::HwStage;
+    assert_eq!(super::effective_join_reads(graphics, HwStage::Cs), 2);
+    for stage in [HwStage::Vs, HwStage::Ps, HwStage::Ms] {
+        assert_eq!(super::effective_join_reads(graphics, stage), 0);
+    }
+}
+
+#[test]
 fn stage_air_bounds_check_gates_compute_under_graphics_only() {
     use crate::native::HwStage;
 
