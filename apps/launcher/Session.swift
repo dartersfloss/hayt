@@ -1478,7 +1478,14 @@ final class Session: ObservableObject {
                 self.activePrewarmFingerprint = nil
                 self.prewarmCancelTimer?.invalidate()
                 self.prewarmCancelTimer = nil
-                if proc.terminationStatus == 0 {
+                if !self.prewarmLineBuffer.isEmpty {
+                    let leftover = self.prewarmLineBuffer
+                    self.prewarmLineBuffer = ""
+                    if let prog = PrewarmProgress.parse(line: leftover) {
+                        self.prewarmState = .warming(prog)
+                    }
+                }
+                if proc.terminationReason == .exit && proc.terminationStatus == 0 {
                     if let finishedFP, finishedFP != self.currentPrewarmFingerprint() {
                         self.prepareAllPipelinesAfterPrewarm = false
                         self.lastPrewarmFingerprint = nil
@@ -1500,19 +1507,21 @@ final class Session: ObservableObject {
                         self.launchAfterPrewarm = false
                         self.start()
                     }
-                } else if proc.terminationReason == .exit {
+                } else {
                     self.prepareAllPipelinesAfterPrewarm = false
                     self.launchAfterPrewarm = false
-                    let tail = self.prewarmLogTail.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let msg = tail.isEmpty
-                        ? "Shader preparation failed (exit \(proc.terminationStatus))."
-                        : "Shader preparation failed (exit \(proc.terminationStatus)). \(String(tail.suffix(180)))"
+                    let msg = PrewarmProgress.failureMessage(
+                        terminationReason: proc.terminationReason,
+                        terminationStatus: proc.terminationStatus,
+                        logTail: self.prewarmLogTail
+                    )
                     self.prewarmState = .failed(msg)
                 }
             }
         }
         do {
             try p.run()
+            try? errPipe.fileHandleForWriting.close()
             prewarmTask = p
             activePrewarmFingerprint = startedFP
         } catch {
@@ -1706,12 +1715,15 @@ final class Session: ObservableObject {
                     self.consumePgoLine(self.pgoLineBuffer, action: action)
                     self.pgoLineBuffer = ""
                 }
-                if proc.terminationStatus == 0 {
+                if proc.terminationReason == .exit && proc.terminationStatus == 0 {
                     self.pgoState = .idle
                     self.refreshInstallState(invalidateCache: true)
                     self.refreshPgoStatus()
                 } else {
-                    let msg = self.lastMeaningfulPgoLine() ?? "Engine tuning failed (exit \(proc.terminationStatus))."
+                    let statusDesc = proc.terminationReason == .uncaughtSignal
+                        ? "signal \(proc.terminationStatus)"
+                        : "exit \(proc.terminationStatus)"
+                    let msg = self.lastMeaningfulPgoLine() ?? "Engine tuning failed (\(statusDesc))."
                     self.pgoState = .failed(message: msg, canRevert: action != "revert")
                 }
             }

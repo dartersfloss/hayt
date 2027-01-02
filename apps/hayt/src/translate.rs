@@ -857,6 +857,12 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         }
     }
     if warm_metal {
+        if emit_progress {
+            eprintln!(
+                "hayt-prewarm: stage=saving scope=shaders done=0 total=0 pct=0 elapsed_s={}",
+                started.elapsed().as_secs()
+            );
+        }
         let flushed_ok = hayt_gpu::pipeline::finish_metal_prebuild().is_some_and(|[hits, _, _, saved]| {
             saved > 0 || hits > 0 || hayt_gpu::pipeline::metal_archive_shards_loaded() > 0
         });
@@ -872,6 +878,12 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         }
     }
     if pipelines {
+        if emit_progress {
+            eprintln!(
+                "hayt-prewarm: stage=pipelines done=0 total=0 pct=0 elapsed_s={}",
+                started.elapsed().as_secs()
+            );
+        }
         crate::prebuild::run(&paths, threads, false)?;
     } else if mode == "auto" && metal {
         let early_file = config.cache_subdir("pipelines")?.join("early-pipelines.txt");

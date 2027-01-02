@@ -610,14 +610,31 @@ struct PrewarmCheckResult: Decodable, Equatable {
 }
 
 /// Parsed progress emitted by `hayt-rt translate` lines:
-/// `hayt-prewarm: stage=shaders|pipelines done=123 total=456 pct=27 elapsed_s=14`
+/// `hayt-prewarm: stage=shaders|pipelines|saving [scope=shaders|pipelines] done=123 total=456 pct=27 elapsed_s=14`
 /// or `hayt-prewarm: stage=done warm=1`.
 struct PrewarmProgress: Equatable {
     let stage: String
+    let scope: String?
     let done: Int
     let total: Int
     let pct: Int
     let elapsedSeconds: Int
+
+    init(
+        stage: String,
+        scope: String? = nil,
+        done: Int,
+        total: Int,
+        pct: Int,
+        elapsedSeconds: Int
+    ) {
+        self.stage = stage
+        self.scope = scope
+        self.done = done
+        self.total = total
+        self.pct = pct
+        self.elapsedSeconds = elapsedSeconds
+    }
 
     var fraction: Double? {
         if stage == "done" { return 1.0 }
@@ -629,6 +646,7 @@ struct PrewarmProgress: Equatable {
         switch stage {
         case "shaders": return "Preparing base shaders & Metal IR"
         case "pipelines": return "Building Metal pipelines"
+        case "saving": return "Saving Metal shader cache"
         case "done": return "Base shaders ready"
         default: return "Preparing base shaders"
         }
@@ -636,11 +654,13 @@ struct PrewarmProgress: Equatable {
 
     func stepInfo(mode: String, hasEarlyPipelines: Bool) -> (step: Int, total: Int)? {
         if mode == "recent" { return nil }
+        let isFirstStep = stage == "shaders" || (stage == "saving" && scope == "shaders")
+        let isSecondStep = stage == "pipelines" || (stage == "saving" && scope == "pipelines")
         if mode == "pipelines" {
-            return (stage == "shaders" ? 1 : 2, 2)
+            return (isFirstStep ? 1 : 2, 2)
         }
-        if stage == "pipelines" || hasEarlyPipelines {
-            return (stage == "shaders" ? 1 : 2, 2)
+        if isSecondStep || hasEarlyPipelines {
+            return (isFirstStep ? 1 : 2, 2)
         }
         return nil
     }
@@ -652,6 +672,7 @@ struct PrewarmProgress: Equatable {
             switch stage {
             case "pipelines": label = "Indexing pipelines…"
             case "shaders": label = "Scanning shaders…"
+            case "saving": label = "Writing Metal cache to disk…"
             default: label = "Indexing…"
             }
             return elapsedSeconds > 0 ? "\(label) · \(elapsedSeconds)s" : label
@@ -675,11 +696,34 @@ struct PrewarmProgress: Equatable {
             }
         }
         guard let stage = fields["stage"], !stage.isEmpty else { return nil }
+        let scope = fields["scope"].flatMap { $0.isEmpty ? nil : $0 }
         let done = Int(fields["done"] ?? "") ?? 0
         let total = Int(fields["total"] ?? "") ?? 0
         let pct = Int(fields["pct"] ?? "") ?? (stage == "done" ? 100 : (total > 0 ? min(100, done * 100 / total) : 0))
         let elapsed = Int(fields["elapsed_s"] ?? "") ?? 0
-        return PrewarmProgress(stage: stage, done: done, total: total, pct: pct, elapsedSeconds: elapsed)
+        return PrewarmProgress(stage: stage, scope: scope, done: done, total: total, pct: pct, elapsedSeconds: elapsed)
+    }
+
+    static func failureMessage(
+        terminationReason: Process.TerminationReason,
+        terminationStatus: Int32,
+        logTail: String
+    ) -> String {
+        let prefix: String
+        switch terminationReason {
+        case .exit:
+            prefix = "Shader preparation failed (exit \(terminationStatus))."
+        case .uncaughtSignal:
+            if terminationStatus == 9 {
+                prefix = "Shader preparation was killed (signal 9 — possibly out of memory)."
+            } else {
+                prefix = "Shader preparation crashed (signal \(terminationStatus))."
+            }
+        @unknown default:
+            prefix = "Shader preparation failed (status \(terminationStatus))."
+        }
+        let tail = logTail.trimmingCharacters(in: .whitespacesAndNewlines)
+        return tail.isEmpty ? prefix : "\(prefix) \(String(tail.suffix(180)))"
     }
 }
 
@@ -790,6 +834,7 @@ struct HardwareFitAdvisory: Equatable {
 enum LaunchPhase: Equatable {
     case starting
     case preparingShaders(percent: Int?)
+    case savingShaderCache
     case buildingRuntime(step: Int, totalSteps: Int, stepLabel: String?)
     case buildingBridge
     case launchingGame
@@ -804,7 +849,7 @@ enum LaunchPhase: Equatable {
         switch self {
         case .preparingShaders(let pct):
             return pct.map { min(1.0, max(0.05, Double($0) / 100.0)) }
-        case .starting, .buildingRuntime, .buildingBridge, .launchingGame, .inGame:
+        case .starting, .savingShaderCache, .buildingRuntime, .buildingBridge, .launchingGame, .inGame:
             return nil
         }
     }
@@ -815,7 +860,7 @@ enum LaunchPhase: Equatable {
             return pct.map { "\($0)%" }
         case .buildingRuntime(let step, let total, _):
             return "Step \(step) of \(total)"
-        case .starting, .buildingBridge, .launchingGame, .inGame:
+        case .starting, .savingShaderCache, .buildingBridge, .launchingGame, .inGame:
             return nil
         }
     }
@@ -826,6 +871,7 @@ enum LaunchPhase: Equatable {
         case .preparingShaders(let pct):
             if let pct { return "Preparing shaders (\(pct)%)…" }
             return "Preparing shaders…"
+        case .savingShaderCache: return "Saving Metal cache…"
         case .buildingRuntime: return "Finishing Hayt update…"
         case .buildingBridge: return "Updating graphics support…"
         case .launchingGame: return "Launching game…"
@@ -839,6 +885,8 @@ enum LaunchPhase: Equatable {
             return "Checking your settings and shader cache before opening the game."
         case .preparingShaders:
             return "Pre-translating shaders so gameplay stays smooth. The game will open automatically."
+        case .savingShaderCache:
+            return "Writing compiled Metal shaders and pipelines to disk. The game will open automatically."
         case .buildingRuntime(let step, _, let stepLabel):
             if step >= 4 {
                 return "Finishing up (final step usually takes ~1 min) · One-time step after an update. Future launches start right away."
@@ -916,6 +964,8 @@ enum LaunchPhase: Equatable {
             } else if lower.contains("hayt-prewarm:") {
                 if lower.contains("stage=done") {
                     phase = .launchingGame
+                } else if let prog = PrewarmProgress.parse(line: line), prog.stage == "saving" {
+                    phase = .savingShaderCache
                 } else {
                     let pct = PrewarmProgress.parse(line: line)?.pct
                     phase = .preparingShaders(percent: pct)

@@ -484,6 +484,12 @@ pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
         });
     });
     if metal {
+        if std::env::var_os("HAYT_PREWARM").is_some() {
+            eprintln!(
+                "hayt-prewarm: stage=saving scope=pipelines done=0 total=0 pct=0 elapsed_s={}",
+                started.elapsed().as_secs()
+            );
+        }
         let [hits, added, failed, saved] = pipeline::finish_metal_prebuild()
             .ok_or_else(|| anyhow::anyhow!("Metal prebuild did not create a device"))?;
         let shards_loaded = pipeline::metal_archive_shards_loaded();
