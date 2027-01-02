@@ -724,6 +724,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
     case noFence = "nofence"
     case rtLane = "rt-lane"
     case m1m2Rays = "m1-m2-rays"
+    case m1m2WireOverlay = "m1-m2-wire-overlay"
     case fgAuto = "fg-auto"
     case fgExtrap = "fg-extrap"
     case fsr4LiteRg = "fsr4-lite-rg"
@@ -745,6 +746,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .noFence: "Faster fog & lighting"
         case .rtLane: "Parallel ray-tracing updates"
         case .m1m2Rays: "Ray tracing on M1/M2 (Metal 3 queue)"
+        case .m1m2WireOverlay: "Overhead wires + fast 2×2 resolve"
         case .fgAuto: "Adaptive display-Hz frame gen"
         case .fgExtrap: "Low-latency frame extrapolation"
         case .fsr4LiteRg: "FSR 4 Lite (reduced grid)"
@@ -761,6 +763,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .noFence: "Faster lighting"
         case .rtLane: "Smoother RT"
         case .m1m2Rays: "RT lighting test"
+        case .m1m2WireOverlay: "Sharper wires"
         case .fgAuto: "Smoother pacing"
         case .fgExtrap: "Lower input lag"
         case .fsr4LiteRg: "Sharper upscaling"
@@ -772,14 +775,14 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         switch self {
         case .meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence, .m1m2Rays: true
         case .directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane,
-             .fgAuto, .fgExtrap, .fsr4LiteRg,
+             .m1m2WireOverlay, .fgAuto, .fgExtrap, .fsr4LiteRg,
              .directTextures, .targetEvictAny, .firstLevel: false
         }
     }
 
     var isRecommendedForBulk: Bool {
         switch self {
-        case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays: false
+        case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays, .m1m2WireOverlay: false
         default: true
         }
     }
@@ -796,6 +799,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .noFence: "HAYT_NOFENCE=1 or all"
         case .rtLane: "HAYT_MTL4_RT_LANE=1"
         case .m1m2Rays: "HAYT_RAYS=1 + HAYT_MTL4_RT_M3=2"
+        case .m1m2WireOverlay: "HAYT_WIRE_OVERLAY=1 + HAYT_WIRE_OVERLAY_STEADY_2X2=1"
         case .fgAuto: "HAYT_FG_MULTIPLIER=auto"
         case .fgExtrap: "HAYT_FG_EXTRAPOLATE=1"
         case .fsr4LiteRg: "HAYT_UPSCALER=temporal + HAYT_FSR4=412 + HAYT_FSR4_MODE=lite-rg"
@@ -827,6 +831,8 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
             "Updates ray-tracing scene data in the background while frames draw."
         case .m1m2Rays:
             "Tests ray-traced lighting and reflections on 24 GB+ M1/M2 Macs (macOS 26+) using the Metal 3 ray-structure queue. Confirm indoor lighting looks normal and share your session report."
+        case .m1m2WireOverlay:
+            "Tests the upgraded overhead power-line overlay (edge fix, dark-triangle guard, and 2×2 steady resolve) on M1/M2 where it is off by default. Confirm wires look clean and check FPS impact."
         case .fgAuto:
             "Matches AMD Redstone frame generation (2×–4×) to your high-refresh display automatically. Mutually exclusive with frame extrapolation."
         case .fgExtrap:
@@ -888,6 +894,9 @@ enum ExperimentCatalog {
         }
         if isApple7Or8 && macosMajor >= 26 && ramGB >= 24 {
             list.append(.m1m2Rays)
+        }
+        if isApple7Or8 {
+            list.append(.m1m2WireOverlay)
         }
         if macosMajor >= 26 && redstoneActive && maxDisplayHz >= 100 {
             list.append(.fgAuto)
@@ -1820,6 +1829,32 @@ struct Settings: Codable {
         }
     }
 
+    var isM1M2WireOverlayEnabled: Bool {
+        let wireRaw = (values["HAYT_WIRE_OVERLAY"] ?? extra["HAYT_WIRE_OVERLAY"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let steadyRaw = (values["HAYT_WIRE_OVERLAY_STEADY_2X2"] ?? extra["HAYT_WIRE_OVERLAY_STEADY_2X2"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return wireRaw == "1" && steadyRaw == "1"
+    }
+
+    mutating func setM1M2WireOverlayTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_WIRE_OVERLAY"] = "1"
+            values["HAYT_WIRE_OVERLAY_STEADY_2X2"] = "1"
+            extra.removeValue(forKey: "HAYT_WIRE_OVERLAY")
+            extra.removeValue(forKey: "HAYT_WIRE_OVERLAY_STEADY_2X2")
+        } else {
+            values.removeValue(forKey: "HAYT_WIRE_OVERLAY_STEADY_2X2")
+            extra.removeValue(forKey: "HAYT_WIRE_OVERLAY_STEADY_2X2")
+            if values["HAYT_WIRE_OVERLAY"] == "1" {
+                values.removeValue(forKey: "HAYT_WIRE_OVERLAY")
+            }
+            if extra["HAYT_WIRE_OVERLAY"] == "1" {
+                extra.removeValue(forKey: "HAYT_WIRE_OVERLAY")
+            }
+        }
+    }
+
     func effectiveRaysEnabled(effective: EffectiveConfig?) -> Bool {
         let raw = (values["RAYS"] ?? effective?.env["HAYT_RAYS"] ?? "0")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1839,6 +1874,7 @@ struct Settings: Codable {
         case .noFence: isNoFenceEnabled
         case .rtLane: isRtLaneEnabled
         case .m1m2Rays: isM1M2RaysEnabled
+        case .m1m2WireOverlay: isM1M2WireOverlayEnabled
         case .fgAuto: isFgAutoEnabled
         case .fgExtrap: isFgExtrapEnabled
         case .fsr4LiteRg: isFsr4LiteRgEnabled
@@ -1877,6 +1913,7 @@ struct Settings: Codable {
         if let nfStep = noFenceStep { tags.append(nfStep.tag) }
         if isRtLaneEnabled { tags.append("rt-lane") }
         if isM1M2RaysEnabled { tags.append("m1-m2-rays") }
+        if isM1M2WireOverlayEnabled { tags.append("m1-m2-wire-overlay") }
         if isFgAutoEnabled { tags.append("fg-auto") }
         if isFgExtrapEnabled { tags.append("fg-extrap") }
         if isFsr4LiteRgEnabled { tags.append("fsr4-lite-rg") }
@@ -1898,6 +1935,7 @@ struct Settings: Codable {
         case .noFence: setNoFenceTestEnabled(enabled)
         case .rtLane: setRtLaneTestEnabled(enabled)
         case .m1m2Rays: setM1M2RaysTestEnabled(enabled)
+        case .m1m2WireOverlay: setM1M2WireOverlayTestEnabled(enabled)
         case .fgAuto: setFgAutoTestEnabled(enabled)
         case .fgExtrap: setFgExtrapTestEnabled(enabled)
         case .fsr4LiteRg: setFsr4LiteRgTestEnabled(enabled)
@@ -1916,7 +1954,7 @@ struct Settings: Codable {
                  .clampBarrier, .nativeLodBias, .noFence, .rtLane,
                  .directTextures, .targetEvictAny:
                 setExperiment(exp, enabled: true)
-            case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays:
+            case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays, .m1m2WireOverlay:
                 break
             }
         }
@@ -2197,6 +2235,10 @@ struct Settings: Codable {
         }
         if isM1M2RaysEnabled {
             result["HAYT_MTL4_RT_M3"] = values["HAYT_MTL4_RT_M3"] ?? extra["HAYT_MTL4_RT_M3"] ?? "2"
+        }
+        if isM1M2WireOverlayEnabled {
+            result["HAYT_WIRE_OVERLAY"] = "1"
+            result["HAYT_WIRE_OVERLAY_STEADY_2X2"] = "1"
         }
         if !isRtLaneEnabled {
             result.removeValue(forKey: "HAYT_MTL4_RT_LANE")

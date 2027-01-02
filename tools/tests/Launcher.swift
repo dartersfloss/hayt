@@ -1310,23 +1310,23 @@ struct LauncherTests {
         // 28. Unified hardware-gated Help Improve Hayt catalog & zero-leak incremental toggles
         let m1_16 = ExperimentCatalog.eligible(gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false)
         precondition(
-            m1_16 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .clampBarrier, .nativeLodBias, .noFence, .directTextures, .targetEvictAny, .firstLevel],
+            m1_16 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .clampBarrier, .nativeLodBias, .noFence, .m1m2WireOverlay, .directTextures, .targetEvictAny, .firstLevel],
             "unexpected M1 16 GB experiments: \(m1_16)"
         )
         let m1_16_pre26 = ExperimentCatalog.eligible(gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 15, raysEnabled: false)
         precondition(
-            m1_16_pre26 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .noFence, .directTextures, .targetEvictAny, .firstLevel],
+            m1_16_pre26 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .noFence, .m1m2WireOverlay, .directTextures, .targetEvictAny, .firstLevel],
             "macOS <26 M1 must omit Metal 4 clampBarrier/nativeLodBias: \(m1_16_pre26)"
         )
         let m2_36 = ExperimentCatalog.eligible(gpuFamily: 8, fallbackApple7Or8: false, ramGB: 36, macosMajor: 27, raysEnabled: false)
         precondition(
-            m2_36 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .clampBarrier, .nativeLodBias, .noFence, .m1m2Rays],
-            "36 GB M2 on macOS 26+ must include m1m2Rays and omit <=24GB tests: \(m2_36)"
+            m2_36 == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .directIndirectCompute, .clampBarrier, .nativeLodBias, .noFence, .m1m2Rays, .m1m2WireOverlay],
+            "36 GB M2 on macOS 26+ must include m1m2Rays and m1m2WireOverlay and omit <=24GB tests: \(m2_36)"
         )
         let m2_24 = ExperimentCatalog.eligible(gpuFamily: 8, fallbackApple7Or8: false, ramGB: 24, macosMajor: 26, raysEnabled: false)
-        precondition(m2_24.contains(.m1m2Rays), "24 GB M2 on macOS 26+ must include m1m2Rays: \(m2_24)")
+        precondition(m2_24.contains(.m1m2Rays) && m2_24.contains(.m1m2WireOverlay), "24 GB M2 on macOS 26+ must include m1m2Rays and m1m2WireOverlay: \(m2_24)")
         let m2_32_pre26 = ExperimentCatalog.eligible(gpuFamily: 8, fallbackApple7Or8: false, ramGB: 32, macosMajor: 15, raysEnabled: false)
-        precondition(!m2_32_pre26.contains(.m1m2Rays), "macOS <26 M2 must omit m1m2Rays: \(m2_32_pre26)")
+        precondition(!m2_32_pre26.contains(.m1m2Rays) && m2_32_pre26.contains(.m1m2WireOverlay), "macOS <26 M2 must omit m1m2Rays and keep m1m2WireOverlay: \(m2_32_pre26)")
         precondition(!m1_16.contains(.m1m2Rays), "16 GB M1 must omit m1m2Rays: \(m1_16)")
         let m4_64_rt = ExperimentCatalog.eligible(gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 27, raysEnabled: true)
         precondition(m4_64_rt == [.noFence, .rtLane], "M4 64 GB RT must never show Apple 7-8 or <=24GB experiments: \(m4_64_rt)")
@@ -1361,7 +1361,7 @@ struct LauncherTests {
             gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false,
             maxDisplayHz: 60, redstoneActive: false, fsrInstalled: true, fsrReducedGrid: true
         )
-        precondition(m1_fsr_rg.contains(.fsr4LiteRg) && !m1_fsr_rg.contains(.fgAuto) && !m1_fsr_rg.contains(.fgExtrap), "M1 with FSR4 RG must include fsr4LiteRg only: \(m1_fsr_rg)")
+        precondition(m1_fsr_rg.contains(.fsr4LiteRg) && m1_fsr_rg.contains(.m1m2WireOverlay) && !m1_fsr_rg.contains(.fgAuto) && !m1_fsr_rg.contains(.fgExtrap), "M1 with FSR4 RG must include fsr4LiteRg and m1m2WireOverlay only: \(m1_fsr_rg)")
         let m1_fsr_no_rg = ExperimentCatalog.eligible(
             gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false,
             maxDisplayHz: 60, redstoneActive: false, fsrInstalled: true, fsrReducedGrid: false
@@ -1388,6 +1388,8 @@ struct LauncherTests {
         precondition(expSet.environment["HAYT_MTL4_RT_LANE"] == "1")
         precondition(expSet.environment["HAYT_RAYS"] == "1" && expSet.environment["HAYT_MTL4_RT_M3"] == "2")
         precondition(expSet.activeExperimentTags.contains("m1-m2-rays"))
+        precondition(expSet.environment["HAYT_WIRE_OVERLAY"] == "1" && expSet.environment["HAYT_WIRE_OVERLAY_STEADY_2X2"] == "1")
+        precondition(expSet.activeExperimentTags.contains("m1-m2-wire-overlay"))
         precondition(expSet.environment["HAYT_FG_EXTRAPOLATE"] == "1")
         precondition(expSet.environment["HAYT_FG_MULTIPLIER"] == nil, "fgExtrap enabled after fgAuto must mutually exclude fgAuto")
         precondition(expSet.environment["HAYT_FSR4"] == "412" && expSet.environment["HAYT_FSR4_MODE"] == "lite-rg")
@@ -1422,16 +1424,23 @@ struct LauncherTests {
         expSet.setExperiment(.m1m2Rays, enabled: false)
         precondition(expSet.values["RAYS"] == "compute" && expSet.values["HAYT_MTL4_RT_M3"] == nil, "turning off m1m2Rays must not clobber explicit compute rays")
         expSet.values.removeValue(forKey: "RAYS")
+        expSet.values["HAYT_WIRE_OVERLAY"] = "0"
+        expSet.setExperiment(.m1m2WireOverlay, enabled: false)
+        precondition(expSet.values["HAYT_WIRE_OVERLAY"] == "0" && expSet.values["HAYT_WIRE_OVERLAY_STEADY_2X2"] == nil, "turning off m1m2WireOverlay must not clobber explicit wire overlay off")
+        expSet.values.removeValue(forKey: "HAYT_WIRE_OVERLAY")
 
         expSet.disableAllExperiments()
         precondition(!expSet.anyExperimentActive && expSet.activeExperimentTags.isEmpty)
         let expOffEnv = expSet.environment
-        for k in ["HAYT_MTL4_RT_LANE", "HAYT_MTL4_RT_M3", "HAYT_FG_MULTIPLIER", "HAYT_FG_EXTRAPOLATE", "HAYT_FSR4", "HAYT_FSR4_MODE", "HAYT_FIRST_LEVEL", "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_BOUNDS", "HAYT_METAL_NULL_GUARD", "HAYT_NATIVE_F16", "HAYT_AGX_FAST_VALU", "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "HAYT_MTL4_CLAMP_BARRIER", "HAYT_METAL_NATIVE_LOD_BIAS", "HAYT_DIRECT_TEXTURES", "HAYT_METAL_TARGET_EVICT_ANY", "HAYT_NOFENCE", "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
+        for k in ["HAYT_MTL4_RT_LANE", "HAYT_MTL4_RT_M3", "HAYT_WIRE_OVERLAY", "HAYT_WIRE_OVERLAY_STEADY_2X2", "HAYT_FG_MULTIPLIER", "HAYT_FG_EXTRAPOLATE", "HAYT_FSR4", "HAYT_FSR4_MODE", "HAYT_FIRST_LEVEL", "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_BOUNDS", "HAYT_METAL_NULL_GUARD", "HAYT_NATIVE_F16", "HAYT_AGX_FAST_VALU", "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "HAYT_MTL4_CLAMP_BARRIER", "HAYT_METAL_NATIVE_LOD_BIAS", "HAYT_DIRECT_TEXTURES", "HAYT_METAL_TARGET_EVICT_ANY", "HAYT_NOFENCE", "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
             precondition(expOffEnv[k] == nil, "experiment key \(k) leaked after disableAllExperiments()")
         }
         var raysOnlySet = Settings(exe: exe.path, folder: temp.path)
         raysOnlySet.values["RAYS"] = "1"
         precondition(!raysOnlySet.isM1M2RaysEnabled && !raysOnlySet.anyExperimentActive, "RAYS=1 alone must not mark m1m2Rays active")
+        var wireOnlySet = Settings(exe: exe.path, folder: temp.path)
+        wireOnlySet.values["HAYT_WIRE_OVERLAY"] = "1"
+        precondition(!wireOnlySet.isM1M2WireOverlayEnabled && !wireOnlySet.anyExperimentActive, "HAYT_WIRE_OVERLAY=1 alone must not mark m1m2WireOverlay active")
 
         // Default M3/M4 FSR 4 chip default must never trip isFsr4LiteRgEnabled when upscaler value is unset.
         Settings.fsrDefaultOnChip = true
@@ -1441,17 +1450,17 @@ struct LauncherTests {
 
         // Shader pre-warm tagging & 1-click "Try all recommended" sizing
         precondition(ExperimentID.allCases.filter(\.requiresShaderPrewarm) == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence, .m1m2Rays])
-        precondition(ExperimentID.allCases.filter { !$0.requiresShaderPrewarm } == [.directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane, .fgAuto, .fgExtrap, .fsr4LiteRg, .directTextures, .targetEvictAny, .firstLevel])
+        precondition(ExperimentID.allCases.filter { !$0.requiresShaderPrewarm } == [.directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane, .m1m2WireOverlay, .fgAuto, .fgExtrap, .fsr4LiteRg, .directTextures, .targetEvictAny, .firstLevel])
         var recM1 = Settings(exe: exe.path, folder: temp.path)
         recM1.enableRecommendedExperiments(from: m1_fsr_rg, ramGB: 16)
         precondition(recM1.meshPullStep == .lowRAM, "16 GB M1 recommended must pick 256M ring")
         precondition(recM1.boundsTestStep == .compute && recM1.noFenceStep == .fog, "recommended batch must stay conservative on compute-only bounds and fog nofence")
         precondition(recM1.isRectVertexEnabled && recM1.isNoBoundsComputeEnabled && recM1.isNativeF16ValuEnabled && recM1.isDirectIndirectComputeEnabled && recM1.isClampBarrierEnabled && recM1.isNativeLodBiasEnabled && recM1.isNoFenceEnabled && recM1.isDirectTexturesEnabled && recM1.isTargetEvictAnyEnabled)
-        precondition(!recM1.isFirstLevelEnabled && !recM1.isFsr4LiteRgEnabled, "recommended batch must leave optional pop-in firstLevel and fsr4LiteRg off")
+        precondition(!recM1.isFirstLevelEnabled && !recM1.isFsr4LiteRgEnabled && !recM1.isM1M2WireOverlayEnabled, "recommended batch must leave optional pop-in firstLevel, fsr4LiteRg, and m1m2WireOverlay off")
         var recM2 = Settings(exe: exe.path, folder: temp.path)
         recM2.enableRecommendedExperiments(from: m2_36, ramGB: 36)
         precondition(recM2.meshPullStep == .full, "36 GB M2 recommended must pick Full ring")
-        precondition(!recM2.isDirectTexturesEnabled && !recM2.isTargetEvictAnyEnabled && !recM2.isM1M2RaysEnabled, "recommended batch must leave opt-in m1m2Rays off on 36 GB M2")
+        precondition(!recM2.isDirectTexturesEnabled && !recM2.isTargetEvictAnyEnabled && !recM2.isM1M2RaysEnabled && !recM2.isM1M2WireOverlayEnabled, "recommended batch must leave opt-in m1m2Rays and m1m2WireOverlay off on 36 GB M2")
         var recM4 = Settings(exe: exe.path, folder: temp.path)
         recM4.enableRecommendedExperiments(from: m4_studio_120hz, ramGB: 64)
         precondition(recM4.isNoFenceEnabled && recM4.isRtLaneEnabled && !recM4.isFgAutoEnabled && !recM4.isFgExtrapEnabled && !recM4.isMeshPullEnabled && !recM4.isRectVertexEnabled && !recM4.isNativeF16ValuEnabled, "recommended batch must exclude fgAuto and fgExtrap")
