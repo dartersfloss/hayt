@@ -382,13 +382,23 @@ pub fn audio_connection() -> Option<u64> {
 }
 
 #[cfg(windows)]
+pub fn speaker_connection() -> Option<u64> {
+    let connection = CONNECTION.load(Ordering::Acquire);
+    (connection != 0 && available()).then_some(connection)
+}
+
+#[cfg(windows)]
 pub fn speaker_enabled() -> bool {
-    Observer::Speaker.ready() && audio_connection().is_some()
+    let status = speaker_status();
+    let usb_ok = status == 4
+        && VALUES[Control::Audio as usize].load(Ordering::Relaxed) == 2
+        && VALUES[Control::Gain as usize].load(Ordering::Relaxed) != 0;
+    let bt_ok = status == 5;
+    Observer::Speaker.ready()
+        && speaker_connection().is_some()
         && VALUES[Control::Speaker as usize].load(Ordering::Relaxed) == 1
         && VALUES[Control::SpeakerLevel as usize].load(Ordering::Relaxed) != 0
-        && VALUES[Control::Audio as usize].load(Ordering::Relaxed) == 2
-        && VALUES[Control::Gain as usize].load(Ordering::Relaxed) != 0
-        && speaker_status() == 4
+        && (usb_ok || bt_ok)
 }
 
 #[cfg(windows)]
@@ -403,7 +413,7 @@ pub fn scanner_mode() -> u32 {
 /// One immediate request, never saved or replayed on a replacement pad.
 pub fn test_speaker() -> bool {
     #[cfg(windows)]
-    if let Some(connection) = audio_connection().filter(|_| speaker_enabled()) {
+    if let Some(connection) = speaker_connection().filter(|_| speaker_enabled()) {
         return call(Sample { op: 12, connection, ..Sample::default() })
             .is_some_and(|reply| reply.op == 0);
     }
@@ -427,7 +437,7 @@ pub fn speaker_audio(connection: u64, mono: &[f32; 256]) {
 // Packet 0 keeps the scanner ABI. Packet 1 is the independent title mix.
 #[cfg(windows)]
 fn speaker_block(connection: u64, packet: u64, mono: &[f32; 256]) {
-    if audio_connection() != Some(connection) {
+    if speaker_connection() != Some(connection) {
         return;
     }
     if let Some(bridge) = crate::bridge::active() {
@@ -743,6 +753,22 @@ mod tests {
         assert_eq!(drain().sticks, [0.; 4]);
         ask(Control::Speaker, Some(1));
         ask(Control::Scanner, Some(1));
+        poll().unwrap();
+        tick(7, 8);
+        poll().unwrap();
+
+        // Bluetooth speaker status 5 works with USB haptics off; status 6 stays gated.
+        ask(Control::Audio, Some(0));
+        poll().unwrap();
+        tick(7, 5);
+        assert_eq!(audio_connection(), None);
+        assert_eq!(speaker_connection(), Some(7));
+        assert!(speaker_enabled());
+        assert_eq!(scanner_mode(), 1);
+        tick(7, 6);
+        assert!(!speaker_enabled());
+        assert_eq!(scanner_mode(), 0);
+        ask(Control::Audio, Some(2));
         poll().unwrap();
         tick(7, 8);
         poll().unwrap();

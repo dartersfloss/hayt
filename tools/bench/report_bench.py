@@ -277,10 +277,10 @@ def truncate_cleanly(text: str, max_length: int) -> str:
     return result
 
 
-def _fps_low1(p99_ms: float | None) -> float | None:
-    if p99_ms is None or p99_ms <= 0.0:
+def _fps_low1(low1_ms: float | None) -> float | None:
+    if low1_ms is None or low1_ms <= 0.0:
         return None
-    return 1000.0 / p99_ms
+    return 1000.0 / low1_ms
 
 
 def _mw_v22_rt_label(rays: str | None, reduced_rt: bool) -> str:
@@ -789,7 +789,8 @@ def generate_report(
     skipped = int(overall.get("skipped_draws", 0))
     over_100 = int(overall["over_100ms"]) if "over_100ms" in overall else None
     p99_med = float(overall["p99_ms"]) if "p99_ms" in overall else None
-    fps_low1 = _fps_low1(p99_med)
+    low1_ms_mean = float(overall["low1_ms"]) if "low1_ms" in overall else None
+    fps_low1 = _fps_low1(low1_ms_mean)
     if fps_low1 is not None:
         overall["fps_low1"] = round(fps_low1, 2)
     peak_wrapped = overall.get("peak_wrapped_mib")
@@ -901,6 +902,11 @@ def generate_report(
     if p99_med is not None and fps_low1 is not None:
         md_lines.append(
             f"- Frame pacing: 1% low {fps_low1:.1f} FPS (p99 {p99_med:.1f} ms), worst {worst_max:.0f} ms, "
+            f"{over_100 or 0} frames >100 ms, skipped={skipped}"
+        )
+    elif fps_low1 is not None:
+        md_lines.append(
+            f"- Frame pacing: 1% low {fps_low1:.1f} FPS, worst {worst_max:.0f} ms, "
             f"{over_100 or 0} frames >100 ms, skipped={skipped}"
         )
     elif p99_med is not None:
@@ -1090,7 +1096,8 @@ def _history_entry_to_report_data(entry: dict[str, Any], submit_base: str | None
     cpu_gap_med = float(rep.get("cpuGapMsMedian") or 0.0)
     worst_max = float(rep.get("worstMsMax") or 0.0)
     p99_med = float(rep["p99MsMedian"]) if isinstance(rep.get("p99MsMedian"), (int, float)) else None
-    fps_low1 = _fps_low1(p99_med)
+    low1_ms_mean = float(rep["low1MsMean"]) if isinstance(rep.get("low1MsMean"), (int, float)) else None
+    fps_low1 = _fps_low1(low1_ms_mean)
     over_100 = rep.get("over100MsTotal")
     hitches = int(rep.get("hitchesTotal") or 0)
     gpu_errors = int(rep.get("gpuErrorsMax") or 0)
@@ -1206,6 +1213,11 @@ def _history_entry_to_report_data(entry: dict[str, Any], submit_base: str | None
     if p99_med is not None and fps_low1 is not None:
         md_lines.append(
             f"- Frame pacing: 1% low {fps_low1:.1f} FPS (p99 {float(p99_med):.1f} ms), worst {worst_max:.0f} ms, "
+            f"{over_100 or 0} frames >100 ms, skipped={skipped}"
+        )
+    elif fps_low1 is not None:
+        md_lines.append(
+            f"- Frame pacing: 1% low {fps_low1:.1f} FPS, worst {worst_max:.0f} ms, "
             f"{over_100 or 0} frames >100 ms, skipped={skipped}"
         )
     elif p99_med is not None:

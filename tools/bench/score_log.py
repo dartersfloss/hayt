@@ -248,6 +248,7 @@ def parse_hayt_log(
                         "p50_ms": float(kv.get("p50_ms", 0.0)),
                         "p95_ms": float(kv.get("p95_ms", 0.0)),
                         "p99_ms": float(kv.get("p99_ms", 0.0)),
+                        "low1_ms": float(kv["low1_ms"]) if "low1_ms" in kv else None,
                         "max_ms": float(kv.get("max_ms", 0.0)),
                         "over_100ms": int(float(kv.get("over_100ms", 0))),
                     })
@@ -312,6 +313,9 @@ def summarize_rows(summaries: list[dict[str, Any]], cpus: list[dict[str, Any]]) 
         out["p50_ms"] = statistics.median(r["p50_ms"] for r in cpus)
         out["p95_ms"] = statistics.median(r["p95_ms"] for r in cpus)
         out["p99_ms"] = statistics.median(r["p99_ms"] for r in cpus)
+        low1_vals = [r["low1_ms"] for r in cpus if r.get("low1_ms") is not None]
+        if low1_vals:
+            out["low1_ms"] = statistics.fmean(low1_vals)
         out["max_ms"] = max(r["max_ms"] for r in cpus)
         out["over_100ms"] = sum(r["over_100ms"] for r in cpus)
         out["sync_ms_mean"] = statistics.fmean(r["sync_ms"] for r in cpus)
@@ -354,6 +358,8 @@ def analyze_presents_csv(path: Path, passes: list[dict[str, Any]]) -> dict[str, 
                 for i in range(1, len(in_pass))
             ]
             dur_s = (in_pass[-1][0] - in_pass[0][0]) / in_pass[0][1]
+            tail_n = max(1, math.ceil(len(dts_ms) * 0.01))
+            sorted_dts = sorted(dts_ms)
             info["passes"].append({
                 "index": p["index"],
                 "name": p["name"],
@@ -362,6 +368,7 @@ def analyze_presents_csv(path: Path, passes: list[dict[str, Any]]) -> dict[str, 
                 "p50_ms": percentile(dts_ms, 50),
                 "p95_ms": percentile(dts_ms, 95),
                 "p99_ms": percentile(dts_ms, 99),
+                "low1_ms": statistics.fmean(sorted_dts[-tail_n:]),
             })
     return info
 

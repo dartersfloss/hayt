@@ -17,12 +17,12 @@ say() { print -nP "%F{cyan}==>%f "; print -r -- "$*"; }
 warn() { print -nP "%F{yellow}note:%f " >&2; print -r -- "$*" >&2; }
 die() { print -nP "%F{red}error:%f " >&2; print -r -- "$*" >&2; exit 1; }
 
-MAST_VERSION="1.0.40"
+MAST_VERSION="1.1.0"
 MAST_TEAM_ID="TQK8H7V7RP"
 MAST_DMG_ARM64_URL="https://github.com/metalsharp/mast/releases/download/v${MAST_VERSION}/Mast-${MAST_VERSION}-arm64.dmg"
-MAST_DMG_ARM64_SHA="6f38665042bd09b063748e455d3963772c8428b764c1df535f3b010c5976e511"
+MAST_DMG_ARM64_SHA="2ea2a06bc1c6388680329ef47a1c104fd69b2f640a7de9195a9336af5c9a3b6b"
 MAST_DMG_X64_URL="https://github.com/metalsharp/mast/releases/download/v${MAST_VERSION}/Mast-${MAST_VERSION}-x86_64.dmg"
-MAST_DMG_X64_SHA="5744f629e6dc4fd896a7dea65276f026935cb0554ef69992b62f501658d1f5a9"
+MAST_DMG_X64_SHA="f08b5e0ec5967cab3fcd815bd6a76bb3c0e317e1796b7740f94ae3f80676e920"
 
 # 1. Machine and tool checks.
 [[ $(uname -m) == arm64 ]] || die "this needs an Apple Silicon Mac (M1 or newer)"

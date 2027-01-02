@@ -13,7 +13,7 @@
 
 **Hayt** is a clean-room, GPL-3.0-or-later **ARM64/Metal** compatibility layer for Apple Silicon Macs (M1–M5, Apple GPU families 7–10, 16 GB+ unified memory).
 
-It runs natively on Apple Silicon, automatically selecting an externally installed **Mast Framework** (`arm64-mast`, `1.0.40+` on macOS 27+, bypassing Wine and `wineserver`) with automatic fallback to **Native ARM64 Wine 12 + ARM64EC** (`FEX-darwin` or `CrossArchitecture.framework`) on macOS 15–26 or zero-Mast setups — with **zero Rosetta 2** and built-in **Direct-AIR 2.7 (`MTLB` v2.8)** shader compilation (no Apple Metal Shader Converter or GPTK `.dmg` required for shaders).
+It runs natively on Apple Silicon, automatically selecting an externally installed **Mast Framework** (`arm64-mast-arm64ec` with Mast 1.1.0+ on macOS 27+, bypassing Wine and `wineserver`) with automatic fallback to **Native ARM64 Wine 12 + ARM64EC** (`FEX-darwin` or `CrossArchitecture.framework`) on macOS 15–26 or zero-Mast setups — with **zero Rosetta 2** and built-in **Direct-AIR 2.7 (`MTLB` v2.8)** shader compilation (no Apple Metal Shader Converter or GPTK `.dmg` required for shaders).
 
 ---
 
@@ -26,7 +26,7 @@ It runs natively on Apple Silicon, automatically selecting an externally install
 - **Hardware-adaptive defaults:** Detects your Apple GPU family, unified memory tier, and fanless vs active-cooled chassis to pick the right console profile, resolution, ray-tracing mode, and crowd/traffic/draw scales automatically.
 - **Live Memory Fit estimator:** Shows macOS/app usage, estimated peak game footprint, and free headroom before launch — with clear warnings and one-click safe-profile switching on tighter memory budgets.
 - **Automatic offline shader prewarming:** Keeps Direct-AIR 2.7 shaders and Metal pipeline archives warm ahead of play so launches skip long in-game compilation stutters.
-- **Guided setup & one-click upgrades:** Builds with Xcode Command Line Tools alone (no full `Xcode.app` required), installs Mast `1.0.40+`, **FSR 4 v5.3**, and **AMD Redstone ML** frame generation out of the box (with one-click upgrades for existing installs).
+- **Guided setup & one-click upgrades:** Builds with Xcode Command Line Tools alone (no full `Xcode.app` required), installs Mast `1.1.0+`, **FSR 4 v5.3**, and **AMD Redstone ML** frame generation out of the box (with one-click upgrades for existing installs).
 
 ---
 
@@ -40,7 +40,7 @@ One setup step powers **both** `Hayt.app` and the `./target/release/hayt` CLI �
 
 1. Download `Hayt-v0.2.0-macOS-arm64.zip` from [GitHub Releases](https://github.com/dartersfloss/hayt/releases) and extract it to a writable folder.
 2. Open `Hayt.app`. If macOS blocks the unnotarized build, allow it in **System Settings → Privacy & Security → Open Anyway**, or clear quarantine with `xattr -dr com.apple.quarantine <extracted-folder>` (see [START HERE.txt](START%20HERE.txt)).
-3. Click **Finish setup** inside `Hayt.app` — it configures Mast `1.0.40+` (or ARM64 Wine 12), installs **FSR 4 v5.3** and **AMD Redstone** out of the box (falling back to MetalFX if offline), builds the runtime/bridges and `./target/release/hayt` CLI, and links `/Applications/Hayt.app` for Spotlight & Launchpad.
+3. Click **Finish setup** inside `Hayt.app` — it configures Mast `1.1.0+` (or ARM64 Wine 12), installs **FSR 4 v5.3** and **AMD Redstone** out of the box (falling back to MetalFX if offline), builds the runtime/bridges and `./target/release/hayt` CLI, and links `/Applications/Hayt.app` for Spotlight & Launchpad.
 
 **Option B — Build from source (`git clone`):**
 
@@ -50,7 +50,7 @@ cd hayt
 ./setup.sh
 ```
 
-`./setup.sh` (`--auto` default; or `--mast`, `--wine`, `--all`) sets up the runtime, installs **FSR 4 v5.3** and **AMD Redstone** out of the box (non-fatal fallback to MetalFX if offline), builds the CLI & bridges, builds `Hayt.app` using Xcode Command Line Tools alone, and links `/Applications/Hayt.app`.
+`./setup.sh` (`--auto` default; or `--mast`, `--mast-arm64ec`, `--wine`, `--all`) sets up the runtime, installs **FSR 4 v5.3** and **AMD Redstone** out of the box (non-fatal fallback to MetalFX if offline), builds the CLI & bridges, builds `Hayt.app` using Xcode Command Line Tools alone, and links `/Applications/Hayt.app`.
 
 ### 2. Launch (`Hayt.app` or CLI)
 
@@ -65,7 +65,7 @@ cd hayt
 ./target/release/hayt config --effective --profile default --explain
 ./target/release/hayt config --effective --profile default --host gpu=apple7,ram=16,macos=26
 
-# Upgrade or reinstall Mast 1.0.40+, FSR 4 v5.3, or AMD Redstone (existing installs / offline retry)
+# Upgrade or reinstall Mast 1.1.0+, FSR 4 v5.3, or AMD Redstone (existing installs / offline retry)
 ./target/release/hayt install mast
 ./target/release/hayt install fsr4
 ./target/release/hayt install redstone
@@ -73,7 +73,7 @@ cd hayt
 # Optional ahead-of-time Direct-AIR shader/pipeline prewarm
 ./target/release/hayt prewarm --profile default "/path/to/title.exe"
 
-# Launch with hardware-adaptive defaults (override with --runtime mast | fex | crossarch)
+# Launch with hardware-adaptive defaults (override with --runtime mast | mast-arm64ec | fex | crossarch)
 ./target/release/hayt run "/path/to/title.exe"
 
 # Launch in pure native FPS benchmark mode (FG off, stats enabled, 100 ms hitch threshold)
@@ -127,7 +127,7 @@ Hayt counts real rendered guest `Present` frames even when Frame Generation is a
 </p>
 
 - **Direct-AIR 2.7 (`MTLB` v2.8) & AGX Shader Pipeline:** Built-in SSA → Apple AIR 2.7 compiler (`crates/hayt-shader/src/emit/air/`) with zero MSC/GPTK dependency, native 64-bit atomics, native `f16` / AGX `superopt`, counted loops, typed fusion, first-lane optimization, and hardware ray queries.
-- **Dual Native ARM64 Runtimes:** Defaults to external **Mast Framework `1.0.40+`** (`arm64-mast`, dual-entry Metal bridge `hayt_metal_mast.dll`, `libhayt_native_mast.dylib`, and automatic Team ID bridge signing) on macOS 27+, with clean fallback to Native ARM64 Wine 12 (`arm64-fex` / `arm64-crossarch`).
+- **Dual Native ARM64 Runtimes:** Defaults to external **Mast Framework `1.1.0+`** (`arm64-mast-arm64ec`, dual-entry Metal bridge `hayt_metal_mast.dll`, `libhayt_native_mast.dylib`, and automatic Team ID bridge signing) on macOS 27+, with clean fallback to Native ARM64 Wine 12 (`arm64-fex` / `arm64-crossarch`).
 - **Modular Metal 3 / Metal 4 Bridge (`BridgeConfig` ABI 43):** `bridge/metal/` with MetalFX Settle FG & AMD Redstone ML FG, TBDR `MTLStoreActionDontCare` lookahead, Metal 4 pass merge and compute lookahead, MetalFX direct output, FSR 4 v5.3 kernels, occlusion queries, partitioned `MTLResidencySet`s, RAM-tiered idle texture reclamation (`30s` on `<=24 GB`, `60s` on `>=36 GB`), Series S pool fitting, ultrawide support (`hayt-ultrawide`), modern 1:1 Retina `F9` HUD + `F10` live overlay, and opt-in `visual-shot.h` capture.
 - **Unified Typed Configuration (`crates/hayt-core/src/run_config.rs`):** 6-layer linear precedence, 9 declarative `profiles/*.toml`, reproducible `hayt-run:` manifests with `blake3` `intent=` / `effective=` hashes, and `--strict` / `--allow-var` validation.
 - **Clean-Room Benchmarking & 4-Tier Regression Testing (`tools/bench/`, `tools/tests/`):** Generic `scenario.jsonl` benchmark protocol (`--bench-dir` / `HAYT_BENCH_DIR`), interleaved A/B harness with APFS CoW cache isolation, visual SSIM/PSNR/tile diff + burst flicker checks, and CI-aligned Tier 1–4 testing.
@@ -165,7 +165,7 @@ Hayt keeps saves, in-game `F10` settings, and `controls.ini` in a single shared 
 |---|---|
 | [Architecture](docs/architecture.md) | Pipeline diagram, modular crate map, import resolution, and shader lowering |
 | [Native ARM64 Wine 12](docs/macos-arm64.md) | ARM64 Wine 12 + ARM64EC (`CrossArchitecture` / `FEX-darwin`) setup and notes |
-| [Mast Framework](docs/macos-mast.md) | External Mast Framework runtime (`--runtime mast`), bridge signing, and drive layout |
+| [Mast Framework](docs/macos-mast.md) | Default ARM64EC guest, x86-64 fallback, bridge signing and drive layout |
 | [Shader Pipeline](docs/metal/SHADER_PIPELINE.md) | Direct-AIR 2.7 (`MTLB` v2.8) pipeline and historical MSC measurements |
 | [Configuration & HardwarePolicy](docs/config-architecture.md) | 6-layer precedence, Apple 7–10 / RAM / macOS policy matrix, and `BridgeConfig` ABI 43 |
 | [Benchmarking & Visual A/B](docs/BENCHMARKING.md) | Clean-room `scenario.jsonl` protocol, `hayt bench ab`, and `visual-shot.h` capture |

@@ -292,7 +292,7 @@ fn grow_pro_page_pool(base: usize, size_of_image: usize) {
 pub fn needs_pro_rt_heap(pro_look: bool, series_x: bool, output_size: Option<(u32, u32)>) -> bool {
     pro_look
         && series_x
-        && output_size.is_none_or(|(w, h)| u64::from(w) * u64::from(h) > 2560 * 1440)
+        && output_size.is_none_or(|(w, h)| u64::from(w) * u64::from(h) >= 2560 * 1440)
 }
 
 /// Raises the Series X render-target heap entry from stock (or ultrawide-grown below 3,584 MiB) to `PRO_X_HEAP`.
@@ -469,7 +469,7 @@ mod tests {
         assert!(needs_pro_rt_heap(true, true, None));
         assert!(needs_pro_rt_heap(true, true, Some((3840, 2160))));
         assert!(needs_pro_rt_heap(true, true, Some((3440, 1440))));
-        assert!(!needs_pro_rt_heap(true, true, Some((2560, 1440))));
+        assert!(needs_pro_rt_heap(true, true, Some((2560, 1440))));
         assert!(!needs_pro_rt_heap(true, true, Some((1920, 1080))));
         assert!(!needs_pro_rt_heap(false, true, Some((3840, 2160))));
         assert!(!needs_pro_rt_heap(true, false, Some((3840, 2160))));

@@ -379,7 +379,7 @@ struct PlaySetupCard<Header: View>: View {
     private var isTranslocated: Bool { root.path.contains("/AppTranslocation/") }
 
     var body: some View {
-        let isMast = s.activeTranslator == "mast"
+        let isMast = s.usesMast
         let needGB = isMast ? 4 : 20
         VStack(alignment: .leading, spacing: 12) {
             header()
@@ -505,7 +505,7 @@ struct PlaySetupCard<Header: View>: View {
             }.value
             if !Task.isCancelled {
                 core = result
-                let isMastNow = s.activeTranslator == "mast"
+                let isMastNow = s.usesMast
                 let reqGB = isMastNow ? 4 : 20
                 let built = isMastNow ? s.mastReady : fm.isExecutableFile(atPath: root.appendingPathComponent("target/wine-arm64/bin/wine").path)
                 let diskOK = (result.freeGB ?? reqGB) >= reqGB || built
@@ -516,7 +516,8 @@ struct PlaySetupCard<Header: View>: View {
     }
 
     private var playSetupAlertMessage: String {
-        guard s.activeTranslator == "mast" else {
+        if s.mastArm64EC { return mastArm64ECSetupMessage }
+        guard s.usesMast else {
             return "This runs ./setup.sh from \(root.path). Only continue if you trust this folder. Setup installs missing Homebrew packages and Rust tools, builds Native ARM64 Wine 12 + ARM64EC and Hayt’s graphics support, and compiles the hayt CLI. Allow about 20 minutes and 20 GB for the first build. Keep Hayt open."
         }
         if !s.mastInstalled {
@@ -546,6 +547,8 @@ struct PlaySetupCard<Header: View>: View {
         }
     }
 }
+
+private let mastArm64ECSetupMessage = "This runs ./setup.sh --mast-arm64ec from \(root.path). It installs Mast, build tools, LLVM-MinGW and the ARM64EC SDK, then builds both guests and the bridges. Keep Hayt open."
 
 struct SetupGuide: View {
     @ObservedObject var s: Session
@@ -597,7 +600,7 @@ struct SetupGuide: View {
             }.value
             if !Task.isCancelled {
                 core = result
-                let isMastNow = s.activeTranslator == "mast"
+                let isMastNow = s.usesMast
                 let reqGB = isMastNow ? 4 : 20
                 let built = isMastNow ? s.mastReady : fm.isExecutableFile(atPath: root.appendingPathComponent("target/wine-arm64/bin/wine").path)
                 let diskOK = (result.freeGB ?? reqGB) >= reqGB || built
@@ -620,7 +623,7 @@ struct SetupGuide: View {
     /// Recommended Mast Framework runtime: auto-installed signed upstream Mast + native Hayt bridges.
     @ViewBuilder var mast: some View {
         let ready = s.mastReady
-        let fastUpgradeOnly = s.mastInstalled && s.mastExternalBridgesOK && s.mastBridgesInstalled && s.mastNeedsUpgrade
+        let fastUpgradeOnly = s.mastFastUpgradeOnly
         let needsUpgrade = s.mastInstalled && ((!s.mastExternalBridgesOK && arm64Info?.signingMatch == nil) || s.mastNeedsUpgrade)
         Panel {
             HStack {
@@ -651,6 +654,9 @@ struct SetupGuide: View {
                     row("Compatible Mast version (\(Settings.recommendedMastVersion)+)", s.mastExternalBridgesOK)
                 }
                 row("Hayt Metal & native ARM64 Mast bridges", s.mastBridgesInstalled)
+                if s.mastArm64EC {
+                    row("ARM64EC guest built", s.arm64ECGuestBuilt)
+                }
                 if needsUpgrade {
                     Text("Installed Mast.app is an older version. Upgrade to Mast \(Settings.recommendedMastVersion)+ for the latest compatibility and performance improvements.")
                         .font(.callout).foregroundStyle(.secondary)
@@ -665,12 +671,13 @@ struct SetupGuide: View {
                         title: ready ? "Reinstall Mast Framework?" : (fastUpgradeOnly ? "Upgrade Mast to \(Settings.recommendedMastVersion)?" : "Install Mast Framework?"),
                         message: fastUpgradeOnly
                             ? "This runs tools/macos/install-mast.sh --upgrade-mast-only from \(root.path). It downloads and verifies official signed Mast.app \(Settings.recommendedMastVersion) (about 5 seconds, no Homebrew or Xcode required) without touching your saves or shader cache. Keep Hayt open."
-                            : "This runs tools/macos/install-mast.sh from \(root.path). It verifies and installs official signed Mast.app \(Settings.recommendedMastVersion)+, installs minimal Homebrew build tools (rustup, llvm, lld, mingw-w64), builds Hayt’s Mast bridges and x86_64 runtime, and compiles the hayt CLI. Keep Hayt open.",
+                            : (s.willUseMastArm64EC && needsUpgrade) || s.mastArm64EC ? mastArm64ECSetupMessage
+                            : "This runs ./setup.sh --mast from \(root.path). It verifies and installs official signed Mast.app \(Settings.recommendedMastVersion)+, installs minimal Homebrew build tools (rustup, llvm, lld, mingw-w64), builds Hayt’s Mast bridges and x86_64 runtime, and compiles the hayt CLI. Keep Hayt open.",
                         confirmLabel: ready ? "Run installer" : (fastUpgradeOnly ? "Upgrade Mast" : "Install"),
                         onCancel: { confirmMast = false },
                         onConfirm: {
                             confirmMast = false
-                            if fastUpgradeOnly {
+                            if needsUpgrade && (fastUpgradeOnly || s.willUseMastArm64EC) {
                                 s.upgradeMast()
                             } else {
                                 s.installMast()
@@ -1116,11 +1123,11 @@ struct SetupGuide: View {
                 }
                 if s.settingUp {
                     SetupProgressPanel(
-                        progress: s.setupProgress ?? SetupProgress.parse(kind: s.setupKind ?? (s.activeTranslator == "mast" ? .mast : .arm64), output: s.output),
+                        progress: s.setupProgress ?? SetupProgress.parse(kind: s.setupKind ?? (s.usesMast ? .mast : .arm64), output: s.output),
                         showSession: showSession
                     )
                 } else if missing || expand {
-                    let isMast = s.activeTranslator == "mast"
+                    let isMast = s.usesMast
                     let needGB = isMast ? 4 : 20
                     Divider()
                     Text(isMast
@@ -1137,7 +1144,8 @@ struct SetupGuide: View {
                         if confirm {
                             InlineSetupConfirmation(
                                 title: "Run setup on this Mac?",
-                                message: s.activeTranslator == "mast"
+                                message: s.mastArm64EC ? mastArm64ECSetupMessage
+                                    : s.usesMast
                                     ? "This runs ./setup.sh from \(root.path). Only continue if you trust this folder. It installs Mast Framework and builds Hayt’s runtime and Metal bridges. Allow about 2 minutes and 4 GB. Keep Hayt open."
                                     : "This runs ./setup.sh from \(root.path). Only continue if you trust this folder. Setup installs missing Homebrew packages and Rust tools, builds Native ARM64 Wine 12 + ARM64EC and the ARM64 Metal bridge, and compiles the hayt CLI. Allow about 20 minutes and 20 GB for the first build. Keep Hayt open.",
                                 confirmLabel: s.setupActionTitle,

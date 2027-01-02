@@ -168,6 +168,8 @@ int main(void)
             check(strcmp(hud_runtime_badge_for_env(0, "1", NULL, NULL), "") == 0, "HAYT_MAST=1 hides badge");
             check(strcmp(hud_runtime_badge_for_env(0, NULL, "mast", NULL), "") == 0, "translator=mast hides badge");
             check(strcmp(hud_runtime_badge_for_env(0, NULL, "arm64-mast", NULL), "") == 0, "translator=arm64-mast hides badge");
+            check(strcmp(hud_runtime_badge_for_env(0, NULL, "mast-arm64ec", NULL), "") == 0, "translator=mast-arm64ec hides badge");
+            check(strcmp(hud_runtime_badge_for_env(0, NULL, "arm64-mast-arm64ec", NULL), "") == 0, "translator=arm64-mast-arm64ec hides badge");
             check(strcmp(hud_runtime_badge_for_env(0, NULL, "crossarch", NULL), "CROSSARCH") == 0, "translator=crossarch shows badge");
             check(strcmp(hud_runtime_badge_for_env(0, NULL, "arm64-crossarch", NULL), "CROSSARCH") == 0, "translator=arm64-crossarch shows badge");
             check(strcmp(hud_runtime_badge_for_env(0, NULL, "fex", NULL), "FEX") == 0, "translator=fex shows badge");
@@ -196,7 +198,12 @@ int main(void)
         s1.upscale_style = HUD_UPSCALE_STYLE_MFX;
         hud_format_resolution(s1.res_str, sizeof(s1.res_str), 1600, 900, 2560, 1440);
         strcpy(s1.runtime_str, "CROSSARCH");
-        test_state("hud-normal", &s1);
+        uint32_t w_s1_with_res = test_state("hud-normal", &s1);
+        struct hud_state s1_no_res = s1;
+        s1_no_res.res_str[0] = '\0';
+        uint32_t w_s1_no_res = test_state("hud-normal-no-res", &s1_no_res);
+        check(w_s1_with_res > w_s1_no_res, "resolution badge widens Row 2 pill beyond no-res width");
+        check(w_s1_with_res <= 860, "compact HUD stays <= 430 pt with CROSSARCH + res");
 
         struct hud_state s2 = s1;
         hud_format_primary_metrics(
@@ -213,11 +220,10 @@ int main(void)
         strcpy(s2.upscale_str, "FSR4 LITE");
         s2.upscale_style = HUD_UPSCALE_STYLE_FSR4;
         s2.runtime_str[0] = '\0';
-        uint32_t w_with_res = test_state("hud-mfx-fg-fsr4", &s2);
+        test_state("hud-mfx-fg-fsr4", &s2);
         struct hud_state s2_no_res = s2;
         s2_no_res.res_str[0] = '\0';
-        uint32_t w_no_res = test_state("hud-mfx-fg-fsr4-no-res", &s2_no_res);
-        check(w_with_res > w_no_res, "resolution badge widens pill beyond no-res width");
+        test_state("hud-mfx-fg-fsr4-no-res", &s2_no_res);
 
         struct hud_state s3 = s2;
         s3.fg_kind = HUD_FG_REDSTONE;
@@ -263,6 +269,7 @@ int main(void)
         s6.hdr_state = 2;
         uint32_t w_hdr = test_state("hud-redstone-hdr-active", &s6);
         check(w_hdr > w_sdr, "HDR badge widens pill beyond SDR width");
+        check(w_hdr <= 860, "compact HUD stays <= 430 pt with RS 4x + HDR + FSR4 LITE-RG");
 
         struct hud_state s7 = s6;
         s7.hdr_state = 1;

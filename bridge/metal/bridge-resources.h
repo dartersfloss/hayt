@@ -38,6 +38,60 @@ static MTLTextureUsage sanitize_texture_usage(MTLTextureUsage u, MTLPixelFormat 
     return u;
 }
 
+static int rt_lossy_enabled(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("HAYT_METAL_RT_LOSSY");
+        int req = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        if (!req) {
+            v = 0;
+        } else if (!device || hayt_family(device) < 1008) {
+            fprintf(stderr, "hayt_metal: HAYT_METAL_RT_LOSSY=1 ignored (requires Apple 8+ / M2+; detected family %d)\n",
+                    device ? hayt_family(device) : 0);
+            v = 0;
+        } else {
+            fprintf(stderr, "hayt_metal: HAYT_METAL_RT_LOSSY=1: hardware lossy compression active on eligible private 4-channel color render targets (Apple 8+)\n");
+            v = 1;
+        }
+    }
+    return v;
+}
+
+static int format_supports_rt_lossy(MTLPixelFormat fmt)
+{
+    switch (fmt) {
+    case MTLPixelFormatRGBA16Float:
+    case MTLPixelFormatRGBA8Unorm:
+    case MTLPixelFormatRGBA8Unorm_sRGB:
+    case MTLPixelFormatBGRA8Unorm:
+    case MTLPixelFormatBGRA8Unorm_sRGB:
+    case MTLPixelFormatRGB10A2Unorm:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int texture_eligible_rt_lossy(MTLTextureDescriptor *d)
+{
+    if (!rt_lossy_enabled() || !d) return 0;
+    if (d.storageMode != MTLStorageModePrivate) return 0;
+    if (!(d.usage & MTLTextureUsageRenderTarget)) return 0;
+    if (d.usage & (MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView | (MTLTextureUsage)0x20)) return 0;
+    if (d.sampleCount != 1) return 0;
+    switch (d.textureType) {
+    case MTLTextureType2D:
+    case MTLTextureType2DArray:
+    case MTLTextureTypeCube:
+    case MTLTextureTypeCubeArray:
+        break;
+    default:
+        return 0;
+    }
+    return format_supports_rt_lossy(d.pixelFormat);
+}
+
 static NTSTATUS placed(void *p)
 {
     struct placed_args *a = p;
@@ -75,6 +129,13 @@ static NTSTATUS placed(void *p)
         d.storageMode = MTLStorageModePrivate;
         d.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+        int want_lossy = 0;
+        if (@available(macOS 12.5, *)) {
+            if (texture_eligible_rt_lossy(d)) {
+                d.compressionType = MTLTextureCompressionTypeLossy;
+                want_lossy = 1;
+            }
+        }
         MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:d];
         a->size = sa.size;
         a->align = sa.align;
@@ -83,7 +144,23 @@ static NTSTATUS placed(void *p)
         id<MTLHeap> h = OBJ(a->heap);
         if (h.type != MTLHeapTypePlacement || a->offset % sa.align || a->offset + sa.size > h.size) return 0;
         id<MTLTexture> t = [h newTextureWithDescriptor:d offset:a->offset];
-        if (!t) return 0;
+        if (!t) {
+            if (want_lossy) atomic_fetch_add(&rt_lossy_fallback_n, 1);
+            return 0;
+        }
+        if (want_lossy) {
+            if (@available(macOS 12.5, *)) {
+                if (t.compressionType == MTLTextureCompressionTypeLossy) {
+                    MTLTextureDescriptor *dl = [d copy];
+                    dl.compressionType = MTLTextureCompressionTypeLossless;
+                    MTLSizeAndAlign sal = [device heapTextureSizeAndAlignWithDescriptor:dl];
+                    u64 saved = sal.size > sa.size ? (u64)(sal.size - sa.size) : 0;
+                    atomic_fetch_add(&rt_lossy_placed_n, 1);
+                    atomic_fetch_add(&rt_lossy_placed_bytes, (u64)sa.size);
+                    atomic_fetch_add(&rt_lossy_placed_saved, saved);
+                }
+            }
+        }
         a->resource_id = t.gpuResourceID._impl;
         a->handle = hand_out(t);
         a->ok = 1;
@@ -113,6 +190,13 @@ static NTSTATUS make_texture(void *p)
         d.storageMode = (MTLStorageMode)a->storage;
         d.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+        int want_lossy = 0;
+        if (@available(macOS 12.5, *)) {
+            if (texture_eligible_rt_lossy(d)) {
+                d.compressionType = MTLTextureCompressionTypeLossy;
+                want_lossy = 1;
+            }
+        }
         id<MTLTexture> t = nil;
         int pooled = 0;
         if (a->storage == MTLStorageModePrivate) {
@@ -120,6 +204,23 @@ static NTSTATUS make_texture(void *p)
             pooled = (t != nil);
         }
         if (!t) t = [device newTextureWithDescriptor:d];
+        if (!t && want_lossy) {
+            static _Atomic uint32_t lossy_fb_warn = 0;
+            if (atomic_fetch_add(&lossy_fb_warn, 1) < 8) {
+                fprintf(stderr, "hayt_metal: make_texture rejected Lossy fmt=%lu type=%lu %lux%lu; retrying lossless\n",
+                        (unsigned long)d.pixelFormat, (unsigned long)d.textureType,
+                        (unsigned long)d.width, (unsigned long)d.height);
+            }
+            atomic_fetch_add(&rt_lossy_fallback_n, 1);
+            if (@available(macOS 12.5, *)) {
+                d.compressionType = MTLTextureCompressionTypeLossless;
+            }
+            if (a->storage == MTLStorageModePrivate) {
+                t = alloc_private_texture(d);
+                pooled = (t != nil);
+            }
+            if (!t) t = [device newTextureWithDescriptor:d];
+        }
         if (!t && (d.usage & kAtomic)) {
             static _Atomic uint32_t atomic_fb_warn = 0;
             if (atomic_fetch_add(&atomic_fb_warn, 1) < 8) {
@@ -136,6 +237,20 @@ static NTSTATUS make_texture(void *p)
         }
         if (!t) return 0;
         if (!pooled) { make_resident(t); atomic_fetch_add(&mem_tex, (long long)t.allocatedSize); }
+        if (want_lossy) {
+            if (@available(macOS 12.5, *)) {
+                if (t.compressionType == MTLTextureCompressionTypeLossy) {
+                    MTLTextureDescriptor *dl = [d copy];
+                    dl.compressionType = MTLTextureCompressionTypeLossless;
+                    MTLSizeAndAlign sal = [device heapTextureSizeAndAlignWithDescriptor:dl];
+                    u64 alloc_b = (u64)t.allocatedSize;
+                    u64 saved = sal.size > alloc_b ? (u64)(sal.size - alloc_b) : 0;
+                    atomic_fetch_add(&rt_lossy_standalone_n, 1);
+                    atomic_fetch_add(&rt_lossy_standalone_bytes, alloc_b);
+                    atomic_fetch_add(&rt_lossy_standalone_saved, saved);
+                }
+            }
+        }
         tex_census_note(t, pooled);
         a->resource_id = t.gpuResourceID._impl;
         a->handle = hand_out(t);

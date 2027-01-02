@@ -576,7 +576,9 @@ static const char *hud_runtime_badge_for_env(int mast_host, const char *mast_env
     if (mast_host) return "";
     if (mast_env && strcmp(mast_env, "1") == 0) return "";
     if (tr && *tr) {
-        if (strcasecmp(tr, "mast") == 0 || strcasecmp(tr, "arm64-mast") == 0) return "";
+        if (strcasecmp(tr, "mast") == 0 || strcasecmp(tr, "arm64-mast") == 0
+            || strcasecmp(tr, "mast-arm64ec") == 0 || strcasecmp(tr, "arm64-mast-arm64ec") == 0)
+            return "";
         if (strcasecmp(tr, "fex") == 0 || strcasecmp(tr, "arm64-fex") == 0) return "FEX";
         if (strcasecmp(tr, "crossarch") == 0 || strcasecmp(tr, "arm64-crossarch") == 0 || strcasecmp(tr, "arm64") == 0)
             return "CROSSARCH";
@@ -616,7 +618,7 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     CGFloat fg_fr = 0.22, fg_fg = 0.78, fg_fb = 0.98, fg_fa = 0.96;
     if (st->fg_kind == HUD_FG_REDSTONE) {
         int rs_mult = st->fg_rs_mult;
-        fg_badge_txt = rs_mult == 4 ? "REDSTONE 4x" : (rs_mult == 3 ? "REDSTONE 3x" : "REDSTONE");
+        fg_badge_txt = rs_mult == 4 ? "RS 4x" : (rs_mult == 3 ? "RS 3x" : "RS FG");
         fg_tr = 0.99; fg_tg = 0.99; fg_tb = 1.00; fg_ta = 1.0;
         fg_fr = 0.90; fg_fg = 0.24; fg_fb = 0.22; fg_fa = 0.96;
     } else if (st->fg_kind == HUD_FG_METALFX) {
@@ -640,7 +642,7 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     CGFloat fi_fr = 0.22, fi_fg = 0.78, fi_fb = 0.98, fi_fa = 0.12;
     CGFloat fi_sr = 0.35, fi_sg = 0.80, fi_sb = 0.98, fi_sa = 0.32;
     if (st->fg_kind == HUD_FG_REDSTONE) {
-        fg_idle_txt = st->fg_building ? "REDSTONE init" : "REDSTONE idle";
+        fg_idle_txt = st->fg_building ? "RS init" : "RS idle";
         fi_tr = 1.00; fi_tg = 0.68; fi_tb = 0.60; fi_ta = 0.92;
         fi_fr = 0.92; fi_fg = 0.28; fi_fb = 0.24; fi_fa = 0.16;
         fi_sr = 0.98; fi_sg = 0.42; fi_sb = 0.34; fi_sa = 0.44;
@@ -746,7 +748,11 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
                       + 9.0 + 1.0 + 9.0
                       + hud_line_width(l_ms) + 2.5 + hud_line_width(l_ms_u)
                       + (l_real ? (7.0 + hud_line_width(l_real)) : 0.0);
-    CGFloat row1_w = row1_left + 16.0 + w_hint;
+    CGFloat row1_badges_w = 0.0;
+    if (l_hdr) row1_badges_w += w_hdr_badge;
+    if (l_upscale) row1_badges_w += (row1_badges_w > 0.0 ? 5.0 : 0.0) + w_up_badge;
+    CGFloat row1_right = w_hint + (row1_badges_w > 0.0 ? (row1_badges_w + 8.0) : 0.0);
+    CGFloat row1_w = row1_left + 16.0 + row1_right;
 
     CGFloat row2_w = hud_line_width(l_cpu_k) + 3.5 + hud_line_width(l_cpu_v)
                    + 14.0
@@ -755,9 +761,7 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
         row2_w += 14.0 + hud_line_width(l_heat_k) + 4.5 + 5.5 + 3.5 + hud_line_width(l_heat_v);
     }
     CGFloat badges_w = 0.0;
-    if (l_hdr) badges_w += w_hdr_badge;
-    if (l_upscale) badges_w += (badges_w > 0.0 ? 5.0 : 0.0) + w_up_badge;
-    if (l_res) badges_w += (badges_w > 0.0 ? 5.0 : 0.0) + w_res_badge;
+    if (l_res) badges_w += w_res_badge;
     if (l_runtime) badges_w += (badges_w > 0.0 ? 5.0 : 0.0) + w_rt_badge;
     if (l_snap) badges_w += (badges_w > 0.0 ? 5.0 : 0.0) + w_snap_badge;
     if (badges_w > 0.0) {
@@ -857,7 +861,7 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     CGContextSetLineWidth(ctx, 1.0 / sc);
     CGContextStrokePath(ctx);
 
-    // Row 1: Primary FPS | ms (+ FG badge or idle tag) and right-aligned F9 Hide hint.
+    // Row 1: Primary FPS | ms (+ FG badge or idle tag), right-aligned HDR / Upscaler badges, and F9 Hide hint.
     CGFloat x = pad_x;
     const CGFloat r1_base = 22.5;
     if (l_fg_badge) {
@@ -898,7 +902,7 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
         hud_draw_line(ctx, l_real, x, r1_base - 0.5, h_pt);
     }
 
-    // Right-aligned F9 Hide hint.
+    // Right-aligned HDR / Upscaler badges and F9 Hide hint.
     CGFloat hx = w_pt - pad_x - w_hint;
     CGRect kr = CGRectMake(hx, h_pt - 10.5 - 13.5, w_f9_cap, 13.5);
     hud_rounded_rect_path(ctx, kr, 3.5);
@@ -911,7 +915,34 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
     hud_draw_line(ctx, l_f9, hx + 4.5, r1_base - 2.0, h_pt);
     hud_draw_line(ctx, l_hide, hx + w_f9_cap + 4.0, r1_base - 2.0, h_pt);
 
-    // Row 2: CPU · RAM · HEAT dot + level.
+    CGFloat rx1_right = hx - 8.0;
+    if (l_upscale) {
+        CGFloat ux = rx1_right - w_up_badge;
+        CGRect ur = CGRectMake(ux, h_pt - 10.5 - 13.5, w_up_badge, 13.5);
+        hud_rounded_rect_path(ctx, ur, 3.5);
+        CGContextSetRGBFillColor(ctx, up_fr, up_fg, up_fb, up_fa);
+        CGContextFillPath(ctx);
+        hud_rounded_rect_path(ctx, ur, 3.5);
+        CGContextSetRGBStrokeColor(ctx, up_sr, up_sg, up_sb, up_sa);
+        CGContextSetLineWidth(ctx, 1.0 / sc);
+        CGContextStrokePath(ctx);
+        hud_draw_line(ctx, l_upscale, ux + 5.0, r1_base - 2.0, h_pt);
+        rx1_right = ux - 5.0;
+    }
+    if (l_hdr) {
+        CGFloat hx_b = rx1_right - w_hdr_badge;
+        CGRect hr = CGRectMake(hx_b, h_pt - 10.5 - 13.5, w_hdr_badge, 13.5);
+        hud_rounded_rect_path(ctx, hr, 3.5);
+        CGContextSetRGBFillColor(ctx, hdr_fr, hdr_fg, hdr_fb, hdr_fa);
+        CGContextFillPath(ctx);
+        hud_rounded_rect_path(ctx, hr, 3.5);
+        CGContextSetRGBStrokeColor(ctx, hdr_sr, hdr_sg, hdr_sb, hdr_sa);
+        CGContextSetLineWidth(ctx, 1.0 / sc);
+        CGContextStrokePath(ctx);
+        hud_draw_line(ctx, l_hdr, hx_b + 5.0, r1_base - 2.0, h_pt);
+    }
+
+    // Row 2: CPU · RAM · HEAT dot + level, and right-aligned Resolution / Runtime / Snap badges.
     CGFloat x2 = pad_x;
     const CGFloat r2_base = 40.5;
     hud_draw_line(ctx, l_cpu_k, x2, r2_base, h_pt);
@@ -985,32 +1016,6 @@ static int hud_rasterize_bgra(const struct hud_state *st, uint8_t **out_pixels, 
         CGContextSetLineWidth(ctx, 1.0 / sc);
         CGContextStrokePath(ctx);
         hud_draw_line(ctx, l_res, resx + 5.0, r2_base, h_pt);
-        rx_right = resx - 5.0;
-    }
-    if (l_upscale) {
-        CGFloat ux = rx_right - w_up_badge;
-        CGRect ur = CGRectMake(ux, h_pt - 30.5 - 13.5, w_up_badge, 13.5);
-        hud_rounded_rect_path(ctx, ur, 3.5);
-        CGContextSetRGBFillColor(ctx, up_fr, up_fg, up_fb, up_fa);
-        CGContextFillPath(ctx);
-        hud_rounded_rect_path(ctx, ur, 3.5);
-        CGContextSetRGBStrokeColor(ctx, up_sr, up_sg, up_sb, up_sa);
-        CGContextSetLineWidth(ctx, 1.0 / sc);
-        CGContextStrokePath(ctx);
-        hud_draw_line(ctx, l_upscale, ux + 5.0, r2_base, h_pt);
-        rx_right = ux - 5.0;
-    }
-    if (l_hdr) {
-        CGFloat hx_b = rx_right - w_hdr_badge;
-        CGRect hr = CGRectMake(hx_b, h_pt - 30.5 - 13.5, w_hdr_badge, 13.5);
-        hud_rounded_rect_path(ctx, hr, 3.5);
-        CGContextSetRGBFillColor(ctx, hdr_fr, hdr_fg, hdr_fb, hdr_fa);
-        CGContextFillPath(ctx);
-        hud_rounded_rect_path(ctx, hr, 3.5);
-        CGContextSetRGBStrokeColor(ctx, hdr_sr, hdr_sg, hdr_sb, hdr_sa);
-        CGContextSetLineWidth(ctx, 1.0 / sc);
-        CGContextStrokePath(ctx);
-        hud_draw_line(ctx, l_hdr, hx_b + 5.0, r2_base, h_pt);
     }
 
     // Optional pipeline compile status row + smooth rounded progress bar.
