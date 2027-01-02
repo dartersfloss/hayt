@@ -1372,22 +1372,32 @@ struct LauncherTests {
             gpuFamily: 10, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false,
             maxDisplayHz: 60, redstoneActive: true, fsrInstalled: true, fsrReducedGrid: true
         )
-        precondition(m5_air_60hz == [.noFence, .firstLevel, .weatherRainFix, .rtLossy], "60 Hz M5 Air must omit fgAuto & fsr4LiteRg: \(m5_air_60hz)")
+        precondition(m5_air_60hz == [.noFence, .fgHoldover, .firstLevel, .weatherRainFix, .rtLossy], "60 Hz M5 Air must include fgHoldover and omit fgAuto & fsr4LiteRg: \(m5_air_60hz)")
         let m4_studio_120hz = ExperimentCatalog.eligible(
             gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 27, raysEnabled: true,
             maxDisplayHz: 120, redstoneActive: true, fsrInstalled: true, fsrReducedGrid: true
         )
-        precondition(m4_studio_120hz == [.noFence, .rtLane, .fgAuto, .weatherRainFix, .rtLossy], "120 Hz M4 Studio with Redstone must include fgAuto and omit fsr4LiteRg: \(m4_studio_120hz)")
+        precondition(m4_studio_120hz == [.noFence, .rtLane, .fgAuto, .fgHoldover, .weatherRainFix, .rtLossy], "120 Hz M4 Studio with Redstone must include fgAuto + fgHoldover and omit fsr4LiteRg: \(m4_studio_120hz)")
+        let m1_rs_holdover = ExperimentCatalog.eligible(
+            gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 26, raysEnabled: false,
+            maxDisplayHz: 60, redstoneActive: true, fsrInstalled: true, fsrReducedGrid: true
+        )
+        precondition(m1_rs_holdover.contains(.fgHoldover), "Apple 7 on macOS 26+ with Redstone must include fgHoldover: \(m1_rs_holdover)")
+        let m4_old_os_rs = ExperimentCatalog.eligible(
+            gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 15, raysEnabled: false,
+            maxDisplayHz: 60, redstoneActive: true, fsrInstalled: false, fsrReducedGrid: false
+        )
+        precondition(!m4_old_os_rs.contains(.fgHoldover), "macOS <26 must omit fgHoldover: \(m4_old_os_rs)")
         let m4_120hz_no_rs = ExperimentCatalog.eligible(
             gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 27, raysEnabled: true,
             maxDisplayHz: 120, redstoneActive: false, fsrInstalled: true, fsrReducedGrid: true
         )
-        precondition(m4_120hz_no_rs == [.noFence, .rtLane, .weatherRainFix, .rtLossy], "Redstone inactive must omit fgAuto: \(m4_120hz_no_rs)")
+        precondition(m4_120hz_no_rs == [.noFence, .rtLane, .weatherRainFix, .rtLossy], "Redstone inactive must omit fgAuto and fgHoldover: \(m4_120hz_no_rs)")
         let m1_fsr_rg = ExperimentCatalog.eligible(
             gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false,
             maxDisplayHz: 60, redstoneActive: false, fsrInstalled: true, fsrReducedGrid: true
         )
-        precondition(m1_fsr_rg.contains(.fsr4LiteRg) && m1_fsr_rg.contains(.m1m2WireOverlay) && !m1_fsr_rg.contains(.fgAuto), "M1 with FSR4 RG must include fsr4LiteRg and m1m2WireOverlay only: \(m1_fsr_rg)")
+        precondition(m1_fsr_rg.contains(.fsr4LiteRg) && m1_fsr_rg.contains(.m1m2WireOverlay) && !m1_fsr_rg.contains(.fgAuto) && !m1_fsr_rg.contains(.fgHoldover), "M1 with FSR4 RG must include fsr4LiteRg and m1m2WireOverlay only: \(m1_fsr_rg)")
         let m1_fsr_no_rg = ExperimentCatalog.eligible(
             gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false,
             maxDisplayHz: 60, redstoneActive: false, fsrInstalled: true, fsrReducedGrid: false
@@ -1417,6 +1427,7 @@ struct LauncherTests {
         precondition(expSet.environment["HAYT_WIRE_OVERLAY"] == "1" && expSet.environment["HAYT_WIRE_OVERLAY_STEADY_2X2"] == "1")
         precondition(expSet.activeExperimentTags.contains("m1-m2-wire-overlay"))
         precondition(expSet.environment["HAYT_FG_MULTIPLIER"] == "auto")
+        precondition(expSet.environment["HAYT_FG_HOLDOVER"] == "1")
         precondition(expSet.environment["HAYT_FG_EXTRAPOLATE"] == nil)
         precondition(expSet.environment["HAYT_FSR4"] == "412" && expSet.environment["HAYT_FSR4_MODE"] == "lite-rg")
         precondition(expSet.environment["HAYT_FIRST_LEVEL"] == "1")
@@ -1433,9 +1444,10 @@ struct LauncherTests {
         precondition(expSet.environment["HAYT_NOFENCE"] == "1")
         precondition(expSet.environment["HAYT_METAL_MESH_PULL"] == "all")
 
-        // Preservation of non-experiment user values & scrubbing legacy HAYT_FG_EXTRAPOLATE
+        // Preservation of non-experiment user values & scrubbing legacy HAYT_FG_EXTRAPOLATE (fgHoldover coexists with fgAuto)
+        expSet.setExperiment(.fgHoldover, enabled: true)
         expSet.setExperiment(.fgAuto, enabled: true)
-        precondition(expSet.isFgAutoEnabled && expSet.environment["HAYT_FG_MULTIPLIER"] == "auto")
+        precondition(expSet.isFgAutoEnabled && expSet.isFgHoldoverEnabled && expSet.environment["HAYT_FG_MULTIPLIER"] == "auto" && expSet.environment["HAYT_FG_HOLDOVER"] == "1")
         expSet.values["HAYT_FG_MULTIPLIER"] = "3"
         expSet.setExperiment(.fgAuto, enabled: false)
         precondition(expSet.values["HAYT_FG_MULTIPLIER"] == "3", "turning off fgAuto must not clobber explicit 3x multiplier")
@@ -1457,7 +1469,7 @@ struct LauncherTests {
         expSet.disableAllExperiments()
         precondition(!expSet.anyExperimentActive && expSet.activeExperimentTags.isEmpty)
         let expOffEnv = expSet.environment
-        for k in ["HAYT_MTL4_RT_LANE", "HAYT_MTL4_RT_M3", "HAYT_WIRE_OVERLAY", "HAYT_WIRE_OVERLAY_STEADY_2X2", "HAYT_FG_MULTIPLIER", "HAYT_FG_EXTRAPOLATE", "HAYT_FSR4", "HAYT_FSR4_MODE", "HAYT_FIRST_LEVEL", "HAYT_WEATHER_FIX", "HAYT_RAIN_FIX", "HAYT_METAL_RT_LOSSY", "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_BOUNDS", "HAYT_METAL_NULL_GUARD", "HAYT_NATIVE_F16", "HAYT_AGX_FAST_VALU", "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "HAYT_MTL4_CLAMP_BARRIER", "HAYT_METAL_NATIVE_LOD_BIAS", "HAYT_DIRECT_TEXTURES", "HAYT_METAL_TARGET_EVICT_ANY", "HAYT_NOFENCE", "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
+        for k in ["HAYT_MTL4_RT_LANE", "HAYT_MTL4_RT_M3", "HAYT_WIRE_OVERLAY", "HAYT_WIRE_OVERLAY_STEADY_2X2", "HAYT_FG_MULTIPLIER", "HAYT_FG_EXTRAPOLATE", "HAYT_FG_HOLDOVER", "HAYT_FSR4", "HAYT_FSR4_MODE", "HAYT_FIRST_LEVEL", "HAYT_WEATHER_FIX", "HAYT_RAIN_FIX", "HAYT_METAL_RT_LOSSY", "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_BOUNDS", "HAYT_METAL_NULL_GUARD", "HAYT_NATIVE_F16", "HAYT_AGX_FAST_VALU", "HAYT_METAL_DIRECT_INDIRECT_COMPUTE", "HAYT_MTL4_CLAMP_BARRIER", "HAYT_METAL_NATIVE_LOD_BIAS", "HAYT_DIRECT_TEXTURES", "HAYT_METAL_TARGET_EVICT_ANY", "HAYT_NOFENCE", "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
             precondition(expOffEnv[k] == nil, "experiment key \(k) leaked after disableAllExperiments()")
         }
         var raysOnlySet = Settings(exe: exe.path, folder: temp.path)
@@ -1475,20 +1487,24 @@ struct LauncherTests {
 
         // Shader pre-warm tagging & 1-click "Try all recommended" sizing
         precondition(ExperimentID.allCases.filter(\.requiresShaderPrewarm) == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence, .m1m2Rays])
-        precondition(ExperimentID.allCases.filter { !$0.requiresShaderPrewarm } == [.directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane, .m1m2WireOverlay, .fgAuto, .fsr4LiteRg, .directTextures, .targetEvictAny, .firstLevel, .weatherRainFix, .rtLossy])
+        precondition(ExperimentID.allCases.filter { !$0.requiresShaderPrewarm } == [.directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane, .m1m2WireOverlay, .fgAuto, .fgHoldover, .fsr4LiteRg, .directTextures, .targetEvictAny, .firstLevel, .weatherRainFix, .rtLossy])
         var recM1 = Settings(exe: exe.path, folder: temp.path)
         recM1.enableRecommendedExperiments(from: m1_fsr_rg, ramGB: 16)
         precondition(recM1.meshPullStep == .lowRAM, "16 GB M1 recommended must pick 256M ring")
         precondition(recM1.boundsTestStep == .compute && recM1.noFenceStep == .fog, "recommended batch must stay conservative on compute-only bounds and fog nofence")
         precondition(recM1.isRectVertexEnabled && recM1.isNoBoundsComputeEnabled && recM1.isNativeF16ValuEnabled && recM1.isDirectIndirectComputeEnabled && recM1.isClampBarrierEnabled && recM1.isNativeLodBiasEnabled && recM1.isNoFenceEnabled && recM1.isDirectTexturesEnabled && recM1.isTargetEvictAnyEnabled)
-        precondition(!recM1.isFirstLevelEnabled && !recM1.isFsr4LiteRgEnabled && !recM1.isM1M2WireOverlayEnabled, "recommended batch must leave optional pop-in firstLevel, fsr4LiteRg, and m1m2WireOverlay off")
+        precondition(!recM1.isFirstLevelEnabled && !recM1.isFsr4LiteRgEnabled && !recM1.isM1M2WireOverlayEnabled && !recM1.isFgHoldoverEnabled, "recommended batch must leave optional pop-in firstLevel, fsr4LiteRg, m1m2WireOverlay, and fgHoldover off")
         var recM2 = Settings(exe: exe.path, folder: temp.path)
         recM2.enableRecommendedExperiments(from: m2_36, ramGB: 36)
         precondition(recM2.meshPullStep == .full, "36 GB M2 recommended must pick Full ring")
         precondition(!recM2.isDirectTexturesEnabled && !recM2.isTargetEvictAnyEnabled && !recM2.isM1M2RaysEnabled && !recM2.isM1M2WireOverlayEnabled, "recommended batch must leave opt-in m1m2Rays and m1m2WireOverlay off on 36 GB M2")
         var recM4 = Settings(exe: exe.path, folder: temp.path)
         recM4.enableRecommendedExperiments(from: m4_studio_120hz, ramGB: 64)
-        precondition(recM4.isNoFenceEnabled && recM4.isRtLaneEnabled && !recM4.isFgAutoEnabled && !recM4.isMeshPullEnabled && !recM4.isRectVertexEnabled && !recM4.isNativeF16ValuEnabled, "recommended batch must exclude fgAuto")
+        precondition(recM4.isNoFenceEnabled && recM4.isRtLaneEnabled && !recM4.isFgAutoEnabled && !recM4.isFgHoldoverEnabled && !recM4.isMeshPullEnabled && !recM4.isRectVertexEnabled && !recM4.isNativeF16ValuEnabled, "recommended batch must exclude fgAuto and fgHoldover")
+        var hoBypass = Settings(exe: exe.path, folder: temp.path)
+        hoBypass.setExperiment(.fgHoldover, enabled: true)
+        let hoBypassProc = hoBypass.process(root: repo, bypassExperiments: true)
+        precondition(hoBypassProc.environment?["HAYT_FG_HOLDOVER"] == nil, "bypassExperiments must strip HAYT_FG_HOLDOVER")
 
         // 28b. PGO progress line parser, status JSON parser, and Play-gating invariants
         let prog = PgoProgressLine.parse("HAYT_PGO_PROGRESS pct=65 step=3/4 label=Building tuned Metal bridge")
