@@ -200,6 +200,16 @@ private func testLaunchPhaseParsing() {
             && prewarmPhase.progressFraction == 0.5,
         "prewarm percent parse mismatch"
     )
+    let savingPhase = LaunchPhase.parse(output: "hayt-prewarm: stage=shaders done=100 total=100 pct=100\nhayt-prewarm: stage=saving scope=shaders done=0 total=0 pct=0 elapsed_s=12")
+    expect(
+        savingPhase == .savingShaderCache
+            && savingPhase.progressFraction == nil
+            && savingPhase.badgeText == nil
+            && savingPhase.title == "Saving Metal cache…",
+        "saving shader cache parse mismatch"
+    )
+    let doneAfterSaving = LaunchPhase.parse(output: "hayt-prewarm: stage=saving scope=shaders done=0 total=0 pct=0 elapsed_s=12\nhayt-prewarm: stage=done warm=1")
+    expect(doneAfterSaving == .launchingGame, "done after saving should transition to launchingGame")
     let corePhase = LaunchPhase.parse(output: """
         hayt: checking shader cache for profile 'default'
         hayt-prewarm: stage=done warm=1

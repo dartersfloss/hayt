@@ -1799,7 +1799,9 @@ struct StickyLaunchBar: View {
                     ?? ((s.prewarmMode == "pipelines" || (s.prewarmMode == "auto" && s.prewarmHasEarlyPipelines)) ? (1, 2) : nil)
                 let stepTag = stepInfo.map { "Step \($0.step)/\($0.total) · " } ?? ""
                 let stageText: String
-                if p?.stage == "pipelines" {
+                if p?.stage == "saving" {
+                    stageText = "Saving Metal cache…"
+                } else if p?.stage == "pipelines" {
                     stageText = (p?.total ?? 0) > 0 ? "Building pipelines (\(p?.pct ?? 0)%)" : "Indexing pipelines…"
                 } else {
                     stageText = (p?.total ?? 0) > 0 ? "Preparing shaders (\(p?.pct ?? 0)%)" : "Preparing shaders…"
