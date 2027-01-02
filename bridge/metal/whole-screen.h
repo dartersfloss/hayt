@@ -15,10 +15,13 @@ static BOOL whole_screen(void)
 // Mast gives a window that covers its display macOS's own full screen, which ends below the camera, so there the title's window
 // ends one point above the bottom (`cover_height`, crates/hayt-hle/src/display_mode.rs). This black window lies behind it: nobody
 // sees the desktop in that row, and macOS, which turns Game Mode on for a covered display only, does so. Main thread.
+// The title's window has no shadow meanwhile: macOS draws a light line around the window with it, which would be seen along the
+// display's edges.
 static void whole_back_main(NSWindow *w, BOOL wanted)
 {
     static NSWindow *back;
     if (!wanted || !w || !w.screen) {
+        back.parentWindow.hasShadow = YES;
         [back.parentWindow removeChildWindow:back];
         [back orderOut:nil];
         return;
@@ -31,6 +34,7 @@ static void whole_back_main(NSWindow *w, BOOL wanted)
         back.ignoresMouseEvents = YES;
         back.collectionBehavior = NSWindowCollectionBehaviorFullScreenNone | NSWindowCollectionBehaviorIgnoresCycle;
     }
+    if (w.hasShadow) w.hasShadow = NO;
     if (!NSEqualRects(back.frame, w.screen.frame)) [back setFrame:w.screen.frame display:YES];
     if (back.parentWindow != w) {
         [back.parentWindow removeChildWindow:back];
