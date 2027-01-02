@@ -4632,6 +4632,7 @@ pub(crate) fn barrier_group_counts() -> [u64; 5] {
 ///
 /// # Safety
 /// Each group's `records` is null or `count` records of its kind.
+#[cfg(test)]
 unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2], bool, u64), &'static str> {
     // SAFETY: forwarded from caller.
     let (textures, _events, records, need_barrier, scope) = unsafe { group_texture_events(groups) }?;
