@@ -34,6 +34,9 @@ pub(crate) mod texture;
 // `HAYT_METAL_SMALL_ATOMICS`: R8_UINT/R16_UINT UAV textures backed by R32_UINT.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod wide_small;
+// `HAYT_WHOLE_SCREEN`: whether the title has drawn its world.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod world;
 // `HAYT_WIRE_OVERLAY`: overhead wires drawn again at output resolution after the upscale.
 #[cfg(windows)]
 pub(crate) mod wire_overlay;
@@ -1171,6 +1174,7 @@ impl FrameTimes {
 /// The window's layer and what presenting cost.
 #[derive(Default)]
 struct Presenting {
+    world: world::World,
     budget: crate::frame_budget::Budget,
     /// The window, once it has a layer.
     window: Option<usize>,
@@ -1463,7 +1467,8 @@ impl Metal {
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in Hayt's window. `pq`: the plane is the title's
     /// HDR10 picture (`HAYT_HDR`), shown as it is on the HDR10 layer.
-    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, pq: bool, overlay: Handle) {
+    /// `draws`: the title's draws since the start, read when the title presented.
+    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, pq: bool, overlay: Handle, draws: u64) {
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;
@@ -1479,7 +1484,7 @@ impl Metal {
         crate::heapprof::tick();
         let mut args = PresentArgs {
             frame,
-            refit: u64::from(frame % REFIT == 0),
+            refit: u64::from(frame % REFIT == 0) | u64::from(p.world.frame(draws)) << 1,
             texture,
             overlay,
             pipes_left: crate::pipeline::making(),

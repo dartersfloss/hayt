@@ -49,3 +49,87 @@ static BOOL whole_covers(NSUInteger width, NSUInteger height, NSUInteger pw, NSU
     const double across = (double)width * ph, down = (double)height * pw;
     return whole_screen() && pw && ph && fabs(across - down) <= down * 0.0105;
 }
+
+// The highest thing of the title's that matters is the round mark of its compass, 1.87 % of the height from the top (its menus' words
+// begin at 3.17 %), and the camera's strip (`hidden` points of a window `window` high) is higher than that. So many points lower there
+// are four between the two; 0 where nothing is hidden.
+static double whole_lower_points(double window, double hidden)
+{
+    return hidden > 0 ? fmin(fmax(hidden + 4 - window * 0.0187, 0), window * 0.03) : 0;
+}
+
+// In rows of the drawable, written on the main thread and read by the presenting one: how much of it lies beside the camera, and how
+// much lower the top of the interface goes.
+static _Atomic int whole_hidden, whole_lower;
+// The title has drawn its world: what it shows before that are whole pictures, and they stay where they are. An upscale says so, or, where
+// the title upscales by itself, hayt.exe by the draws (crates/hayt-gpu/src/metal/world.rs).
+static _Atomic int whole_world;
+
+// On the main thread, when the layer gets its size. Under Mast there is no `view`, and the layer fills the window.
+static void whole_look(NSWindow *window, NSView *view, CGSize points, CGSize pixels)
+{
+    if (!whole_screen()) return;
+    if (![view isKindOfClass:[NSView class]] || view.window != window) view = window.contentView;
+    NSScreen *screen = window.screen;
+    double hidden = 0;
+    if (view && screen && screen.safeAreaInsets.top > 0) {
+        const double strip = screen.safeAreaInsets.top;
+        const double top = NSMaxY([window convertRectToScreen:[view convertRect:view.bounds toView:nil]]);
+        hidden = fmin(fmax(top - (NSMaxY(screen.frame) - strip), 0), strip);
+    }
+    const double scale = points.height >= 1 ? pixels.height / points.height : 0;
+    const int rows = (int)lround(whole_lower_points(points.height, hidden) * scale);
+    atomic_store(&whole_hidden, (int)lround(hidden * scale));
+    if (atomic_exchange(&whole_lower, rows) != rows)
+        fprintf(stderr, "hayt_metal: whole screen: %.0fx%.0f points, %.0f of them beside the camera, interface %d rows lower\n",
+                points.width, points.height, hidden, rows);
+}
+
+// How many rows lower than the picture at `v` the interface goes. A picture with bars above it is clear of the camera.
+static int whole_rows(MTLViewport v)
+{
+    const int rows = atomic_load_explicit(&whole_lower, memory_order_relaxed);
+    return rows > 0 && v.originY < 1 && rows * 8 < v.height && atomic_load_explicit(&whole_world, memory_order_relaxed) ? rows : 0;
+}
+
+// How far from the picture's top one of Hayt's own panels goes: `inset` is its usual distance. The one in the middle of the top
+// (`place` 2) would be behind the camera.
+static float whole_panel_top(uint64_t place, float inset, MTLViewport v)
+{
+    return place == 2 && v.originY < 1 ? inset + (float)atomic_load_explicit(&whole_hidden, memory_order_relaxed) : inset;
+}
+
+// Where a row of the interface is shown, both as shares of the picture's height, `lower` the share it goes down at the top. As far as
+// WHOLE_HEAD (the compass, the bar of a menu) everything goes down as it is. From there to WHOLE_STILL it comes closer together by
+// about 5 %, and below that it stays where the title put it: the sight is where the shots go, and nothing is lost at the bottom.
+#define WHOLE_HEAD 0.082
+#define WHOLE_STILL 0.45
+static double whole_shown(double at, double lower)
+{
+    if (at <= WHOLE_HEAD) return at + lower;
+    return at >= WHOLE_STILL ? at : WHOLE_STILL - (WHOLE_STILL - at) * (WHOLE_STILL - WHOLE_HEAD - lower) / (WHOLE_STILL - WHOLE_HEAD);
+}
+
+// Draws the interface (`draw`) over a picture at `v`; `place` sets the encoder's viewport and scissor. The rows that get free at
+// the top show what the interface has above its compass, so the back of a menu still goes up to the edge. Every picture on the screen
+// goes through here, the title's own and the made ones: the interface would tremble between them otherwise.
+static void whole_interface(MTLViewport v, void (^place)(MTLViewport view, MTLScissorRect cut), void (^draw)(void))
+{
+    const NSUInteger rows = whole_rows(v), x = v.originX, y = v.originY, w = v.width, h = v.height;
+    if (!rows) { draw(); return; }
+    const double lower = (double)rows / v.height;
+    const NSUInteger head = lround(whole_shown(WHOLE_HEAD, lower) * v.height), still = lround(WHOLE_STILL * v.height);
+    const double free = fmin(rows, v.height * 0.016), closer = (WHOLE_STILL - WHOLE_HEAD - lower) / (WHOLE_STILL - WHOLE_HEAD);
+    const struct { NSUInteger from, to; double origin, scale; } parts[] = {
+        { 0, rows, 0, rows / free },
+        { rows, head, rows, 1 },
+        { head, still, WHOLE_STILL * v.height * (1 - closer), closer },
+        { still, h, 0, 1 },
+    };
+    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
+        place((MTLViewport){ v.originX, v.originY + parts[i].origin, v.width, v.height * parts[i].scale, 0, 1 },
+              (MTLScissorRect){ x, y + parts[i].from, w, parts[i].to - parts[i].from });
+        draw();
+    }
+    place(v, (MTLScissorRect){ x, y, w, h });
+}

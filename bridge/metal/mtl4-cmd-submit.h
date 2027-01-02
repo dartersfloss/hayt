@@ -3896,6 +3896,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             }
             case K_SPATIAL_UPSCALE: {
                 if (len != 7) { ok = 0; break; }
+                atomic_store_explicit(&whole_world, 1, memory_order_relaxed);
                 id<MTLTexture> src_tex = o[0] ? OBJ(o[0]) : nil;
                 id<MTLTexture> dst_tex = o[1] ? OBJ(o[1]) : nil;
                 if (!src_tex || !dst_tex) { ok = 0; break; }
@@ -3932,6 +3933,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             }
             case K_TEMPORAL_UPSCALE: {
                 if (len != 16) { ok = 0; break; }
+                atomic_store_explicit(&whole_world, 1, memory_order_relaxed);
                 if (fg_pass_capture_enabled()) {
                     fg_temporal_seen = 1;
                     fg_snap_from_pass = 0;

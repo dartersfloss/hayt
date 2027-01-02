@@ -694,7 +694,7 @@ static void mtl4_draw_panels(
         memset(&u, 0, sizeof(u));
         u64 place = i < PANELS ? pplace[i] : 1;
         u.rect[0] = place == 1 ? inset : floorf((tw - w) * 0.5f);
-        u.rect[1] = place == 0 ? floorf((th - h) * 0.5f) : inset;
+        u.rect[1] = place == 0 ? floorf((th - h) * 0.5f) : whole_panel_top(place, inset, viewport);
         u.rect[2] = w;
         u.rect[3] = h;
         u.inv_target[0] = tw > 0.0f ? 1.0f / tw : 0.0f;
@@ -2654,7 +2654,8 @@ static BOOL present_mtl4_body_impl(
                 if (ov) [disp_i_retain addObject:ov];
                 [ienc setRenderPipelineState:overlay_pipeline];
                 [at_f setTexture:ov.gpuResourceID atIndex:0];
-                [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                whole_interface(iviewport, ^(MTLViewport view, MTLScissorRect cut) { [ienc setViewport:view]; [ienc setScissorRect:cut]; },
+                                ^{ [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; });
             }
             if (fps_overlay_enabled() && fps_hud_pipeline && fg_hud_saved && fg_hud_tex) {
                 [disp_i_retain addObject:fg_hud_tex];
@@ -2904,7 +2905,8 @@ static BOOL present_mtl4_body_impl(
             if (ov) [real_retain addObject:ov];
             [renc setRenderPipelineState:overlay_pipeline];
             [at_f setTexture:ov.gpuResourceID atIndex:0];
-            [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            whole_interface(viewport, ^(MTLViewport view, MTLScissorRect cut) { [renc setViewport:view]; [renc setScissorRect:cut]; },
+                            ^{ [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; });
         }
     }
     if (fps_overlay_enabled() && fps_hud_pipeline) {

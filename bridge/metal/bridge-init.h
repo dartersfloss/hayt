@@ -226,6 +226,7 @@ static CGSize fit_layer_main(void)
         fg_present_invalidate_surface();
         layer.drawableSize = pixels;
     }
+    whole_look(disp_window_for_layer_main(), (__bridge NSView *)metal_view, points, pixels);
     disp_presenter_surface_main();
     return layer.drawableSize;
 }
