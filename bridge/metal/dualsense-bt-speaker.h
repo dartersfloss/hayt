@@ -333,6 +333,9 @@ static unsigned bt_overflows;
 static uint64_t bt_active_connection;
 static unsigned bt_active_level;
 static unsigned bt_active_scanner;
+static unsigned bt_last_logged_state;
+static bool bt_logged_wait_hz;
+static IOReturn bt_last_open_err;
 
 static dispatch_queue_t bt_queue(void)
 {
@@ -423,8 +426,8 @@ static bool bt_speaker_select_locked(bool on)
     }
     bool ok = (rc31 == kIOReturnSuccess);
     if (ok) bt_routed = on;
-    if (trace) fprintf(stderr, "DualSense BT speaker path=%s r31=0x%08x r32=0x%08x inHz=%.1f\n",
-                       on ? "speaker" : "jack", (unsigned)rc31, (unsigned)rc32, bt_in_hz);
+    fprintf(stderr, "hayt_metal: DualSense BT speaker path=%s r31=0x%08x r32=0x%08x inHz=%.1f\n",
+            on ? "speaker" : "jack", (unsigned)rc31, (unsigned)rc32, bt_in_hz);
     return ok;
 }
 
@@ -631,11 +634,19 @@ static bool bt_speaker_open_locked(void)
     bt_select_profile();
     bt_pad = bt_pad_find();
     if (!bt_pad) return false;
-    if (IOHIDDeviceOpen(bt_pad, kIOHIDOptionsTypeNone) != kIOReturnSuccess) {
+    IOReturn open_rc = IOHIDDeviceOpen(bt_pad, kIOHIDOptionsTypeNone);
+    if (open_rc != kIOReturnSuccess) {
+        if (open_rc != bt_last_open_err) {
+            bt_last_open_err = open_rc;
+            fprintf(stderr, "hayt_metal: DualSense BT speaker open failed rc=0x%08x\n", (unsigned)open_rc);
+        }
         CFRelease(bt_pad);
         bt_pad = NULL;
         return false;
     }
+    bt_last_open_err = kIOReturnSuccess;
+    bt_last_logged_state = 0;
+    bt_logged_wait_hz = false;
     bt_opus = hayt_bt_opus_new(bt_frame_bytes);
     if (!bt_opus) {
         IOHIDDeviceClose(bt_pad, kIOHIDOptionsTypeNone);
@@ -680,8 +691,8 @@ static bool bt_speaker_open_locked(void)
     dispatch_source_set_timer(bt_stream_timer, DISPATCH_TIME_NOW, BT_DRAIN_INTERVAL_NS, 500 * NSEC_PER_USEC);
     dispatch_source_set_event_handler(bt_stream_timer, ^{ @autoreleasepool { bt_stream_tick(); } });
     dispatch_resume(bt_stream_timer);
-    if (trace) fprintf(stderr, "DualSense BT speaker opened report=0x%02X len=%zu frame=%uB pace=%.2fms force=%d\n",
-                       bt_report_id, bt_report_len, bt_frame_bytes, bt_pace_sec * 1000.0, bt_force_rate);
+    fprintf(stderr, "hayt_metal: DualSense BT speaker opened report=0x%02X len=%zu frame=%uB pace=%.2fms force=%d\n",
+            bt_report_id, bt_report_len, bt_frame_bytes, bt_pace_sec * 1000.0, bt_force_rate);
     return true;
 }
 
@@ -708,6 +719,8 @@ static bool bt_speaker_close_locked(void)
     }
     bt_removed = bt_routed = bt_jack_clear = bt_was_streaming = bt_rate_ok = false;
     bt_rate_low_streak = bt_lead_left = 0;
+    bt_last_logged_state = 0;
+    bt_logged_wait_hz = false;
     bt_in_hz = bt_last_active = bt_next_send_time = bt_last_stats_time = 0.0;
     bt_in_flight = 0;
     bt_pcm_reset(&bt_pcm);
@@ -725,36 +738,61 @@ static bool bt_speaker_close(void)
     return ok;
 }
 
+static unsigned bt_log_state_transition_locked(unsigned state, unsigned level, unsigned scanner)
+{
+    if (state == 6) {
+        if (bt_last_logged_state != 6 || (!bt_logged_wait_hz && bt_in_hz > 0.0)) {
+            fprintf(stderr,
+                    "hayt_metal: DualSense BT speaker waiting for Game Mode (inHz=%.1f, need >=95 Hz in native fullscreen)\n",
+                    bt_in_hz);
+            if (bt_in_hz > 0.0) bt_logged_wait_hz = true;
+        }
+    } else {
+        bt_logged_wait_hz = false;
+        if (state == 5 && bt_last_logged_state != 5) {
+            fprintf(stderr,
+                    "hayt_metal: DualSense BT speaker ready (inHz=%.1f, level=%u, mode=%u, pace=%.2fms)\n",
+                    bt_in_hz, level, scanner, bt_pace_sec * 1000.0);
+        } else if (state == 3 && (bt_last_logged_state == 5 || bt_last_logged_state == 6)) {
+            fprintf(stderr,
+                    "hayt_metal: DualSense BT speaker paused (jack_clear=%d, inHz=%.1f)\n",
+                    (int)bt_jack_clear, bt_in_hz);
+        }
+    }
+    bt_last_logged_state = state;
+    return state;
+}
+
 static unsigned bt_speaker_update_locked(uint64_t connection, unsigned level, unsigned scanner, double now)
 {
     if (!level || !connection) {
         bt_speaker_close_locked();
         bt_retry_after = 0.0;
-        return level ? 2 : 1;
+        return bt_log_state_transition_locked(level ? 2 : 1, level, scanner);
     }
     if (!bt_pad) {
-        if (now < bt_retry_after) return 2;
+        if (now < bt_retry_after) return bt_log_state_transition_locked(2, level, scanner);
         bt_retry_after = now + 2.0;
         os_unfair_lock_lock(&stream_lock);
         bt_active_connection = connection;
         bt_active_level = level;
         bt_active_scanner = scanner;
         os_unfair_lock_unlock(&stream_lock);
-        if (!bt_speaker_open_locked()) return 2;
-        return 3;
+        if (!bt_speaker_open_locked()) return bt_log_state_transition_locked(2, level, scanner);
+        return bt_log_state_transition_locked(3, level, scanner);
     }
     if (bt_removed) {
         bt_speaker_close_locked();
         bt_retry_after = now + 2.0;
-        return 2;
+        return bt_log_state_transition_locked(2, level, scanner);
     }
     if (!bt_jack_clear || now - bt_jack_time > 0.5) {
         if (bt_routed) bt_speaker_select_locked(false);
-        return 3;
+        return bt_log_state_transition_locked(3, level, scanner);
     }
     if (!(bt_force_rate || bt_rate_ok)) {
         if (bt_routed) bt_speaker_select_locked(false);
-        return 6; // Waiting for native fullscreen (Game Mode) to raise BT rate above ~95 Hz
+        return bt_log_state_transition_locked(6, level, scanner); // Waiting for native fullscreen (Game Mode) to raise BT rate above ~95 Hz
     }
     if (!bt_routed || bt_active_connection != connection || bt_active_level != level || bt_active_scanner != scanner) {
         os_unfair_lock_lock(&stream_lock);
@@ -767,9 +805,9 @@ static unsigned bt_speaker_update_locked(uint64_t connection, unsigned level, un
     if (!bt_routed && !bt_speaker_select_locked(true)) {
         bt_speaker_close_locked();
         bt_retry_after = now + 2.0;
-        return 3;
+        return bt_log_state_transition_locked(3, level, scanner);
     }
-    return 5; // Bluetooth speaker ready
+    return bt_log_state_transition_locked(5, level, scanner); // Bluetooth speaker ready
 }
 
 static unsigned bt_speaker_update(uint64_t connection, unsigned level, unsigned scanner, double now)
