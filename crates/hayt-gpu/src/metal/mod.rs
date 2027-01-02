@@ -1115,6 +1115,7 @@ struct FrameTimeSummary {
     p50_ms: f64,
     p95_ms: f64,
     p99_ms: f64,
+    low1_ms: f64,
     max_ms: f64,
     over_100ms: u32,
 }
@@ -1144,10 +1145,17 @@ impl FrameTimes {
         } else {
             (self.samples[n / 2 - 1] as f64 + self.samples[n / 2] as f64) * 0.5
         };
+        let tail_n = n.div_ceil(100); // max(1, ceil(n * 0.01))
+        let low1_ns = self.samples[n - tail_n..]
+            .iter()
+            .map(|&ns| ns as f64)
+            .sum::<f64>()
+            / tail_n as f64;
         let summary = FrameTimeSummary {
             p50_ms: p50_ns / 1e6,
             p95_ms: self.samples[last * 95 / 100] as f64 / 1e6,
             p99_ms: self.samples[last * 99 / 100] as f64 / 1e6,
+            low1_ms: low1_ns / 1e6,
             max_ms: self.samples[last] as f64 / 1e6,
             over_100ms: self.samples.iter().filter(|&&ns| ns >= 100_000_000).count() as u32,
         };
@@ -1629,6 +1637,7 @@ impl Metal {
                     p50_ms = format_args!("{:.1}", ft.p50_ms),
                     p95_ms = format_args!("{:.1}", ft.p95_ms),
                     p99_ms = format_args!("{:.1}", ft.p99_ms),
+                    low1_ms = format_args!("{:.1}", ft.low1_ms),
                     max_ms = format_args!("{:.1}", ft.max_ms),
                     over_100ms = ft.over_100ms,
                     "metal cpu breakdown"
@@ -1852,6 +1861,7 @@ mod stats_tests {
         assert!((s.p50_ms - 33.5).abs() < 1e-6);
         assert!((s.p95_ms - 33.5).abs() < 1e-6);
         assert!((s.p99_ms - 33.5).abs() < 1e-6);
+        assert!((s.low1_ms - 33.5).abs() < 1e-6);
         assert!((s.max_ms - 33.5).abs() < 1e-6);
         assert_eq!(s.over_100ms, 0);
         // Drained for the next reporting window.
@@ -1868,10 +1878,11 @@ mod stats_tests {
         let s = ft.take_summary();
         // Sorted: [20, 40, 99.999999, 100] -> median = (40 + 99.999999)/2 = 69.9999995 ms
         assert!((s.p50_ms - 69.9999995).abs() < 1e-4);
+        assert!((s.low1_ms - 100.0).abs() < 1e-6);
         assert!((s.max_ms - 100.0).abs() < 1e-6);
         assert_eq!(s.over_100ms, 1, "only >= 100_000_000 ns counts as over_100ms");
 
-        // Odd count: 101 samples from 1 ms..=101 ms -> p50=51, p95=96, p99=100, max=101, over_100ms=2.
+        // Odd count: 101 samples from 1 ms..=101 ms -> p50=51, p95=96, p99=100, low1=mean(100,101)=100.5, max=101, over_100ms=2.
         for ms in (1u64..=101).rev() {
             ft.push(ms * 1_000_000);
         }
@@ -1879,8 +1890,27 @@ mod stats_tests {
         assert!((s.p50_ms - 51.0).abs() < 1e-6);
         assert!((s.p95_ms - 96.0).abs() < 1e-6);
         assert!((s.p99_ms - 100.0).abs() < 1e-6);
+        assert!((s.low1_ms - 100.5).abs() < 1e-6);
         assert!((s.max_ms - 101.0).abs() < 1e-6);
         assert_eq!(s.over_100ms, 2);
+    }
+
+    #[test]
+    fn frame_times_low1_captures_tail_hitch_missed_by_p99() {
+        let mut ft = FrameTimes::default();
+        // 149 clean 33 ms frames + 1 single 150 ms hitch (n=150 -> tail_n=ceil(1.5)=2).
+        for _ in 0..149 {
+            ft.push(33_000_000);
+        }
+        ft.push(150_000_000);
+        let s = ft.take_summary();
+        assert!((s.p99_ms - 33.0).abs() < 1e-6, "p99 boundary misses the single worst hitch");
+        assert!(
+            (s.low1_ms - 91.5).abs() < 1e-6,
+            "true 1% low mean must average the slowest 2 frames: (33 + 150) / 2 = 91.5, got {}",
+            s.low1_ms
+        );
+        assert_eq!(s.over_100ms, 1);
     }
 
     #[test]
