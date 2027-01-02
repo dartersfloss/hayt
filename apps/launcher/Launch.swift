@@ -42,7 +42,6 @@ struct Option: Identifiable {
         case "HAYT_FPS_CAP": "Game default (30 native)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
         case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES", "HAYT_NOFENCE", "HAYT_MTL4_RT_LANE", "HAYT_WEATHER_FIX", "HAYT_RAIN_FIX", "HAYT_METAL_RT_LOSSY": "Off (default)"
-        case "HAYT_FG_EXTRAPOLATE": "Off (default)"
         case "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_MESH_PULL": "Off (default)"
         case "HAYT_DIRECT_TEXTURES", "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS", "HAYT_METAL_BOUNDS": "Automatic (default)"
         default: "Default"
@@ -278,10 +277,6 @@ let display = [
            "Generates 1, 2, or 3 frames per real frame with AMD Redstone. 2× is recommended for most setups; Auto adapts 1–3× to match your display refresh rate; 3× and 4× are built for 120 Hz displays."),
     Option("REDSTONE_NEURAL", "Redstone Neural Engine", "0:Off (GPU)|worker:ANE Worker (recommended)|1:ANE In-process",
            "Offloads AMD Redstone optical-flow and blend networks to the Apple Neural Engine (Core ML), freeing GPU time on GPU-bound scenes. ANE Worker isolates Core ML in a helper process (~25 MB) so disabling FG reclaims 100% of its memory."),
-    Option("FG_EXTRAPOLATE", "Low-latency extrapolation", "1:On|0:Off",
-           "Experimental. Predicts one frame ahead using 6-DOF camera motion instead of holding a real frame back — cuts ~1 frame of input lag and lowers GPU cost on M3/M4/M5 with AMD Redstone.",
-           detail: "Off by default. Standard frame generation holds each real frame back by one frame so it can blend between two known frames. Extrapolation shows each real frame immediately (0-frame holdback) and projects one forward frame ahead, trading occasional edge disocclusion during fast turns for lower input latency and lighter GPU work. Runs at 2× on the GPU (skips 3×/4× and Neural Engine while enabled).",
-           badges: [.experimental]),
     Option("FPS_CAP", "Frame-rate limit", "uncapped:Uncapped (up to 240 FPS)|30:30 FPS|40:40 FPS|45:45 FPS|60:60 FPS|72:72 FPS|80:80 FPS|90:90 FPS|120:120 FPS",
            "Caps your frame rate for steadier pacing, lower heat, and fewer swings. Game default keeps the title’s built-in 30 FPS native limit.",
            detail: "Game default leaves the title’s built-in 30 FPS native limit alone (60 displayed with 2× frame generation; 20 native on fanless MacBook Air). Uncapped unlocks the title’s frame-rate limit up to 240 FPS while keeping physics, animations, and driving at normal speed. Below 60 FPS, Hayt pauses frame generation and renders natively for lower input latency and smooth pacing. At 60 FPS and above with frame generation on, Hayt automatically paces the game so the on-screen frame rate locks cleanly at your target."),
@@ -734,7 +729,6 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
     case m1m2Rays = "m1-m2-rays"
     case m1m2WireOverlay = "m1-m2-wire-overlay"
     case fgAuto = "fg-auto"
-    case fgExtrap = "fg-extrap"
     case fsr4LiteRg = "fsr4-lite-rg"
     case directTextures = "direct-textures"
     case targetEvictAny = "target-evict-any"
@@ -758,7 +752,6 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .m1m2Rays: "Ray tracing on M1/M2 (Metal 3 queue)"
         case .m1m2WireOverlay: "Overhead wires + fast 2×2 resolve"
         case .fgAuto: "Adaptive display-Hz frame gen"
-        case .fgExtrap: "Low-latency frame extrapolation"
         case .fsr4LiteRg: "FSR 4 Lite (reduced grid)"
         case .directTextures: "Direct texture memory"
         case .targetEvictAny: "Free idle render targets"
@@ -777,7 +770,6 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .m1m2Rays: "RT lighting test"
         case .m1m2WireOverlay: "Sharper wires"
         case .fgAuto: "Smoother pacing"
-        case .fgExtrap: "Lower input lag"
         case .fsr4LiteRg: "Sharper upscaling"
         case .directTextures, .targetEvictAny, .firstLevel, .rtLossy: "Saves RAM"
         case .weatherRainFix: "Gameplay fix"
@@ -788,14 +780,14 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         switch self {
         case .meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence, .m1m2Rays: true
         case .directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane,
-             .m1m2WireOverlay, .fgAuto, .fgExtrap, .fsr4LiteRg,
+             .m1m2WireOverlay, .fgAuto, .fsr4LiteRg,
              .directTextures, .targetEvictAny, .firstLevel, .weatherRainFix, .rtLossy: false
         }
     }
 
     var isRecommendedForBulk: Bool {
         switch self {
-        case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays, .m1m2WireOverlay, .weatherRainFix, .rtLossy: false
+        case .firstLevel, .fgAuto, .fsr4LiteRg, .m1m2Rays, .m1m2WireOverlay, .weatherRainFix, .rtLossy: false
         default: true
         }
     }
@@ -814,7 +806,6 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .m1m2Rays: "HAYT_RAYS=1 + HAYT_MTL4_RT_M3=2"
         case .m1m2WireOverlay: "HAYT_WIRE_OVERLAY=1 + HAYT_WIRE_OVERLAY_STEADY_2X2=1"
         case .fgAuto: "HAYT_FG_MULTIPLIER=auto"
-        case .fgExtrap: "HAYT_FG_EXTRAPOLATE=1"
         case .fsr4LiteRg: "HAYT_UPSCALER=temporal + HAYT_FSR4=412 + HAYT_FSR4_MODE=lite-rg"
         case .directTextures: "HAYT_DIRECT_TEXTURES=1"
         case .targetEvictAny: "HAYT_METAL_TARGET_EVICT_ANY=1"
@@ -849,9 +840,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .m1m2WireOverlay:
             "Tests the upgraded overhead power-line overlay (edge fix, dark-triangle guard, and 2×2 steady resolve) on M1/M2 where it is off by default. Confirm wires look clean and check FPS impact."
         case .fgAuto:
-            "Matches AMD Redstone frame generation (2×–4×) to your high-refresh display automatically. Mutually exclusive with frame extrapolation."
-        case .fgExtrap:
-            "Generates 2× frames ahead with lower input delay instead of waiting for the next frame. Mutually exclusive with adaptive display-Hz FG."
+            "Matches AMD Redstone frame generation (2×–4×) to your high-refresh display automatically."
         case .fsr4LiteRg:
             "Tests AMD FSR 4 Lite reduced-grid upscaling on M1/M2 instead of MetalFX temporal so we can measure real-world FPS and stability."
         case .directTextures:
@@ -923,9 +912,6 @@ enum ExperimentCatalog {
         }
         if macosMajor >= 26 && redstoneActive && maxDisplayHz >= 100 {
             list.append(.fgAuto)
-        }
-        if isApple9Plus && macosMajor >= 26 && redstoneActive {
-            list.append(.fgExtrap)
         }
         if isApple7Or8 && fsrInstalled && fsrReducedGrid {
             list.append(.fsr4LiteRg)
@@ -2004,8 +1990,6 @@ struct Settings: Codable {
         if enabled {
             values["HAYT_FG_MULTIPLIER"] = "auto"
             extra.removeValue(forKey: "HAYT_FG_MULTIPLIER")
-            // Mutually exclusive with low-latency frame extrapolation (which forces 2× GPU).
-            setFgExtrapTestEnabled(false)
         } else {
             if values["HAYT_FG_MULTIPLIER"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto" {
                 values.removeValue(forKey: "HAYT_FG_MULTIPLIER")
@@ -2013,25 +1997,6 @@ struct Settings: Codable {
             if extra["HAYT_FG_MULTIPLIER"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto" {
                 extra.removeValue(forKey: "HAYT_FG_MULTIPLIER")
             }
-        }
-    }
-
-    var isFgExtrapEnabled: Bool {
-        let raw = (values["HAYT_FG_EXTRAPOLATE"] ?? extra["HAYT_FG_EXTRAPOLATE"] ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        return ["1", "on", "true", "yes"].contains(raw)
-    }
-
-    mutating func setFgExtrapTestEnabled(_ enabled: Bool) {
-        if enabled {
-            values["HAYT_FG_EXTRAPOLATE"] = "1"
-            extra.removeValue(forKey: "HAYT_FG_EXTRAPOLATE")
-            // Mutually exclusive with adaptive display-Hz FG multiplier.
-            setFgAutoTestEnabled(false)
-        } else {
-            values.removeValue(forKey: "HAYT_FG_EXTRAPOLATE")
-            extra.removeValue(forKey: "HAYT_FG_EXTRAPOLATE")
         }
     }
 
@@ -2179,7 +2144,6 @@ struct Settings: Codable {
         case .m1m2Rays: isM1M2RaysEnabled
         case .m1m2WireOverlay: isM1M2WireOverlayEnabled
         case .fgAuto: isFgAutoEnabled
-        case .fgExtrap: isFgExtrapEnabled
         case .fsr4LiteRg: isFsr4LiteRgEnabled
         case .directTextures: isDirectTexturesEnabled
         case .targetEvictAny: isTargetEvictAnyEnabled
@@ -2220,7 +2184,6 @@ struct Settings: Codable {
         if isM1M2RaysEnabled { tags.append("m1-m2-rays") }
         if isM1M2WireOverlayEnabled { tags.append("m1-m2-wire-overlay") }
         if isFgAutoEnabled { tags.append("fg-auto") }
-        if isFgExtrapEnabled { tags.append("fg-extrap") }
         if isFsr4LiteRgEnabled { tags.append("fsr4-lite-rg") }
         if isDirectTexturesEnabled { tags.append("direct-textures") }
         if isTargetEvictAnyEnabled { tags.append("target-evict-any") }
@@ -2245,7 +2208,6 @@ struct Settings: Codable {
         case .m1m2Rays: setM1M2RaysTestEnabled(enabled)
         case .m1m2WireOverlay: setM1M2WireOverlayTestEnabled(enabled)
         case .fgAuto: setFgAutoTestEnabled(enabled)
-        case .fgExtrap: setFgExtrapTestEnabled(enabled)
         case .fsr4LiteRg: setFsr4LiteRgTestEnabled(enabled)
         case .directTextures: setDirectTexturesTestEnabled(enabled)
         case .targetEvictAny: setTargetEvictAnyTestEnabled(enabled)
@@ -2264,7 +2226,7 @@ struct Settings: Codable {
                  .clampBarrier, .nativeLodBias, .noFence, .rtLane,
                  .directTextures, .targetEvictAny:
                 setExperiment(exp, enabled: true)
-            case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays, .m1m2WireOverlay, .weatherRainFix, .rtLossy:
+            case .firstLevel, .fgAuto, .fsr4LiteRg, .m1m2Rays, .m1m2WireOverlay, .weatherRainFix, .rtLossy:
                 break
             }
         }
@@ -2274,7 +2236,7 @@ struct Settings: Codable {
         for exp in ExperimentID.allCases {
             setExperiment(exp, enabled: false)
         }
-        for key in ["HAYT_METAL_NULL_GUARD", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
+        for key in ["HAYT_FG_EXTRAPOLATE", "HAYT_METAL_NULL_GUARD", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
             values.removeValue(forKey: key)
             extra.removeValue(forKey: key)
         }
@@ -2399,11 +2361,11 @@ struct Settings: Codable {
     func activeOptions(redstoneInstalled: Bool) -> [Option] {
         var opts = active
         if fgPausedByFpsCap {
-            opts.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" || $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" || $0.id == "HAYT_FG_EXTRAPOLATE" }
+            opts.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" || $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" }
         } else if isRedstoneActive(redstoneInstalled: redstoneInstalled) {
             opts.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" }
         } else {
-            opts.removeAll { $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" || $0.id == "HAYT_FG_EXTRAPOLATE" }
+            opts.removeAll { $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" }
         }
         return opts
     }
@@ -2427,7 +2389,6 @@ struct Settings: Codable {
                 $0.id.hasPrefix("HAYT_METALFX_FG")
                     || $0.id == "HAYT_FG_MULTIPLIER"
                     || $0.id == "HAYT_REDSTONE_NEURAL"
-                    || $0.id == "HAYT_FG_EXTRAPOLATE"
             }
         }
         if fgPausedByFpsCap {
@@ -2435,14 +2396,13 @@ struct Settings: Codable {
                 $0.id == "HAYT_METALFX_FG_CLEAN"
                     || $0.id == "HAYT_FG_MULTIPLIER"
                     || $0.id == "HAYT_REDSTONE_NEURAL"
-                    || $0.id == "HAYT_FG_EXTRAPOLATE"
             }
         }
         if values["HAYT_METALFX_FG"] == "0" || values["HAYT_METALFX_FG"] == "redstone" {
             options.removeAll { $0.id == "HAYT_METALFX_FG_CLEAN" }
         }
         if values["HAYT_METALFX_FG"] == "0" || values["HAYT_METALFX_FG"] == "1" {
-            options.removeAll { $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" || $0.id == "HAYT_FG_EXTRAPOLATE" }
+            options.removeAll { $0.id == "HAYT_FG_MULTIPLIER" || $0.id == "HAYT_REDSTONE_NEURAL" }
         }
         return options
     }
@@ -4146,19 +4106,13 @@ extension Settings {
         } else if rawFg == "redstone"
             || (values["HAYT_METALFX_FG"] == nil && !fgPausedByFpsCap && effective == nil && isRedstoneActive(redstoneInstalled: redstoneInstalled))
             || (rawFg == "1" && values["HAYT_METALFX_FG"] == nil && !fgPausedByFpsCap && redstoneInstalled && Self.redstoneDefaultOnChip && effective?.env["HAYT_METALFX_FG"] == "redstone") {
-            let rawExtrap = (values["HAYT_FG_EXTRAPOLATE"] ?? effective?.env["HAYT_FG_EXTRAPOLATE"] ?? "0").lowercased()
-            let extrapOn = ["1", "on", "true", "yes"].contains(rawExtrap)
             let rawMult = (values["HAYT_FG_MULTIPLIER"] ?? effective?.env["HAYT_FG_MULTIPLIER"] ?? "2")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
             let rawAne = (values["HAYT_REDSTONE_NEURAL"] ?? effective?.env["HAYT_REDSTONE_NEURAL"] ?? "0").lowercased()
             let aneOn = ["1", "2", "3", "on", "force", "worker"].contains(rawAne)
-            if extrapOn {
-                fgText = "Redstone FG · Extrap"
-            } else {
-                let base = rawMult == "auto" ? "Redstone FG · Auto" : "Redstone FG"
-                fgText = aneOn ? "\(base) · ANE" : base
-            }
+            let base = rawMult == "auto" ? "Redstone FG · Auto" : "Redstone FG"
+            fgText = aneOn ? "\(base) · ANE" : base
         } else if rawFg == "1" {
             fgText = "FG On"
         } else {

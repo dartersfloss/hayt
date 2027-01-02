@@ -1016,7 +1016,6 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METALFX_FG", category: SettingCategory::UserIntent, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_FG_MULTIPLIER", category: SettingCategory::UserIntent, default_value: "2", affects_shader_cache: false },
     SettingSpec { key: "HAYT_REDSTONE_NEURAL", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
-    SettingSpec { key: "HAYT_FG_EXTRAPOLATE", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_HDR", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_RAYS", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_CROWD_DENSITY", category: SettingCategory::UserIntent, default_value: "0.5", affects_shader_cache: false },
@@ -1362,6 +1361,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METALFX_FG_SETTLE_UNSPLIT", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_LINK_SCALER", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METALFX_FG_PASS_CAPTURE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_FG_EXTRAPOLATE", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_CANONICAL_SPANS", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WATCH_QUIET", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_DISPLAY_SYNC", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
@@ -6161,6 +6161,13 @@ mod tests {
 
     #[test]
     fn fg_extrapolate_normalizes_and_clamps_without_redstone() {
+        let spec = REGISTRY
+            .iter()
+            .find(|s| s.key == "HAYT_FG_EXTRAPOLATE")
+            .expect("HAYT_FG_EXTRAPOLATE must remain registered in REGISTRY");
+        assert_eq!(spec.category, SettingCategory::DiagnosticOrExperimental);
+        assert!(!spec.affects_shader_cache);
+
         let host = HostCaps {
             gpu_family: 9,
             ram_gb: 64,

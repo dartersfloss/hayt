@@ -859,16 +859,11 @@ struct PresetStrip: View {
             let aneOn = ["1", "2", "3", "on", "force", "worker"].contains(rawAne)
             let fg: String
             if rawFg == "redstone" {
-                let extrapOn = ["1", "on", "true", "yes"].contains((cfg.env["HAYT_FG_EXTRAPOLATE"] ?? "0").lowercased())
-                if extrapOn {
-                    fg = "Redstone · Extrap"
-                } else {
-                    let multLower = rawMult.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    let base = multLower == "auto"
-                        ? "Redstone Auto"
-                        : ((multLower == "3" || multLower == "4") ? "Redstone \(multLower)×" : "Redstone")
-                    fg = aneOn ? "\(base) · ANE" : base
-                }
+                let multLower = rawMult.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let base = multLower == "auto"
+                    ? "Redstone Auto"
+                    : ((multLower == "3" || multLower == "4") ? "Redstone \(multLower)×" : "Redstone")
+                fg = aneOn ? "\(base) · ANE" : base
             } else {
                 fg = rawFg == "1" ? "On" : "Off"
             }
@@ -1750,8 +1745,6 @@ struct OptionRow: View {
             case "2", "force": return "Auto (ANE Force)"
             default: return "Auto (Off · GPU)"
             }
-        case "HAYT_FG_EXTRAPOLATE":
-            return ["1", "on", "true", "yes"].contains((cfg.env["HAYT_FG_EXTRAPOLATE"] ?? "0").lowercased()) ? "Auto (On)" : "Auto (Off)"
         case "RAYS":
             let raw = (cfg.env["HAYT_RAYS"] ?? "0").lowercased()
             return ["1", "hw"].contains(raw) ? "Auto (Hardware rays)" : "Auto (No rays)"
