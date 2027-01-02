@@ -360,6 +360,34 @@ impl Controller {
     }
 }
 
+/// What borderless asked of the menu bar and the Dock (`true`: hide them) and
+/// nobody has taken yet. The title's window may be borderless before the
+/// bridge has its Metal layer, and the bridge takes nothing before that.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Bars {
+    owed: Option<bool>,
+}
+
+impl Bars {
+    pub const fn new() -> Self {
+        Self { owed: None }
+    }
+
+    /// The last word counts.
+    pub fn ask(&mut self, hide: bool) {
+        self.owed = Some(hide);
+    }
+
+    /// Passes on what is owed; `send` says whether it was taken. Answers
+    /// whether something is still owed.
+    pub fn settle(&mut self, send: impl FnOnce(bool) -> bool) -> bool {
+        if self.owed.is_some_and(send) {
+            self.owed = None;
+        }
+        self.owed.is_some()
+    }
+}
+
 static CONTROLLER: Mutex<Option<Controller>> = Mutex::new(None);
 /// The fullscreen mode used last, for the toggle key.
 static PREFERRED: AtomicU8 = AtomicU8::new(Mode::Borderless as u8);
@@ -457,6 +485,20 @@ mod tests {
         assert_eq!(cover_height(982, true, false), 982, "Wine covers the display as it is");
         assert_eq!(cover_height(982, false, true), 982, "borderless without the switch is unchanged");
         assert_eq!(cover_height(982, false, false), 982);
+    }
+
+    #[test]
+    fn the_bars_are_asked_for_until_the_bridge_takes_it() {
+        let mut bars = Bars::new();
+        assert!(!bars.settle(|_| panic!("nothing was asked")));
+        bars.ask(true);
+        assert!(bars.settle(|_| false), "no layer yet");
+        assert!(!bars.settle(|hide| hide), "taken, and to hide them");
+        assert!(!bars.settle(|_| panic!("sent once only")));
+        bars.ask(true);
+        assert!(bars.settle(|_| false));
+        bars.ask(false);
+        assert!(!bars.settle(|hide| !hide), "windowed again before the layer came");
     }
 
     #[test]

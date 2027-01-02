@@ -581,6 +581,22 @@ fn display_host() -> display_mode::Host {
     }
 }
 
+/// The menu bar and the Dock, as borderless wants them.
+static BARS: Mutex<display_mode::Bars> = Mutex::new(display_mode::Bars::new());
+
+/// Passes on what [`BARS`] owes; whether the bridge could not take it yet.
+fn settle_bars() -> bool {
+    BARS.lock().unwrap_or_else(|e| e.into_inner()).settle(|hide| {
+        // Without the Metal bridge nobody ever takes it.
+        hayt_metal_bridge::metal_display(None, Some(hide)).is_some() || !hayt_metal_bridge::metal_on()
+    })
+}
+
+fn ask_bars(hide: bool) {
+    BARS.lock().unwrap_or_else(|e| e.into_inner()).ask(hide);
+    settle_bars();
+}
+
 /// The display mode's steps until one has to wait; on the stand-in's
 /// thread.
 fn run_display(hwnd: HWND) {
@@ -599,6 +615,7 @@ fn run_display(hwnd: HWND) {
             crate::settings::display_mode_changed(mode);
         }
         let wait = match step {
+            display_mode::Step::Idle if settle_bars() => display_mode::POLL_MS,
             display_mode::Step::Idle => return,
             display_mode::Step::Borderless => {
                 enter_borderless(hwnd);
@@ -665,7 +682,7 @@ fn enter_borderless(hwnd: HWND) {
         }
         cover(hwnd, style as u32, ex_style as u32);
     }
-    hayt_metal_bridge::metal_display(None, Some(true));
+    ask_bars(true);
 }
 
 /// The borderless window on its monitor's whole area (again after a
@@ -707,7 +724,7 @@ fn cover(hwnd: HWND, style: u32, ex_style: u32) {
 /// Puts the windowed style and placement back.
 fn restore_windowed(hwnd: HWND) {
     let saved = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
-    hayt_metal_bridge::metal_display(None, Some(false));
+    ask_bars(false);
     let Some((style, ex_style, placement)) = saved else {
         tracing::warn!("display: no windowed placement kept; the window stays as it is");
         return;
