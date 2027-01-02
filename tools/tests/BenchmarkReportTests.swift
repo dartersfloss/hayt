@@ -663,9 +663,9 @@ struct BenchmarkReportTests {
         precondition(track3Report.activeExperimentTags == ["mesh-pull full", "nofence-all", "bounds-all"], "unexpected track3 tags: \(track3Report.activeExperimentTags)")
         precondition(track3Report.markdown.contains("one_enc=1, ahead=1"), "expected ahead=1 in markdown: \(track3Report.markdown)")
 
-        // 14c. FG Auto, FG Extrap, and M1/M2 FSR 4 Lite RG tags flow into report markdown
+        // 14c. FG Auto, FG Extrap, FG Holdover, and M1/M2 FSR 4 Lite RG tags flow into report markdown
         let fgExpLog = [
-            "hayt-run: profile=default intent=11111111 effective=22222222 | console=series-x out=2560x1440 up=fsr4/58% rays=1 fg=redstone hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=HAYT_FG_MULTIPLIER=auto fallbacks=0 warnings=0",
+            "hayt-run: profile=default intent=11111111 effective=22222222 | console=series-x out=2560x1440 up=fsr4/58% rays=1 fg=redstone hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=HAYT_FG_MULTIPLIER=auto,HAYT_FG_HOLDOVER=1 fallbacks=0 warnings=0",
             "hayt_metal: shader cache /Users/tester/cache (compiler=metal4, 40 shards read)",
             summaryLine(sec: 10, fps: 30.0, frameMs: 33.3, gpuMs: 28.0),
             summaryLine(sec: 15, fps: 30.0, frameMs: 33.3, gpuMs: 28.1),
@@ -678,13 +678,13 @@ struct BenchmarkReportTests {
             hardware: m1Hardware,
             build: sampleBuild(),
             benchmarkModeLaunch: false,
-            launchedExperiments: ["fg-auto", "fg-extrap", "fsr4-lite-rg"]
+            launchedExperiments: ["fg-auto", "fg-extrap", "fg-holdover", "fsr4-lite-rg"]
         )
         guard case .ready(let fgExpReport) = fgExpParsed else {
             fatalError("expected .ready fgExp report, got \(fgExpParsed)")
         }
-        precondition(fgExpReport.activeExperimentTags == ["fg-auto", "fg-extrap", "fsr4-lite-rg"], "unexpected fgExp tags: \(fgExpReport.activeExperimentTags)")
-        precondition(fgExpReport.markdown.contains("- **Active Experiments:** fg-auto, fg-extrap, fsr4-lite-rg"))
+        precondition(fgExpReport.activeExperimentTags == ["fg-auto", "fg-holdover", "fg-extrap", "fsr4-lite-rg"], "unexpected fgExp tags: \(fgExpReport.activeExperimentTags)")
+        precondition(fgExpReport.markdown.contains("- **Active Experiments:** fg-auto, fg-holdover, fg-extrap, fsr4-lite-rg"))
         precondition(track3Report.markdown.contains("nofence-all (3 shaders)"), "expected nofence-all shader count in markdown: \(track3Report.markdown)")
 
         // 15. Matching baseline store, deltas, 30-cap detection, mismatch rejection, and feedback prefill

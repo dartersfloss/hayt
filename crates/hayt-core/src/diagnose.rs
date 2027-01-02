@@ -1658,6 +1658,19 @@ pub fn analyze_session(
             names.push("Low-latency frame extrapolation");
             rollbacks.insert("HAYT_FG_EXTRAPOLATE".to_owned(), "0".to_owned());
         }
+        if is_opt_in("HAYT_FG_HOLDOVER")
+            && matches!(
+                resolved
+                    .get("HAYT_FG_HOLDOVER")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        {
+            names.push("Hitch-resilient holdover frames");
+            rollbacks.insert("HAYT_FG_HOLDOVER".to_owned(), "0".to_owned());
+        }
         if is_opt_in("HAYT_WEATHER_FIX")
             && matches!(
                 resolved
@@ -5361,5 +5374,27 @@ mod tests {
         let lossy_top = &lossy_rep.candidates[0];
         assert!(!lossy_top.rebuilds_shaders);
         assert_eq!(lossy_top.env_overrides.get("HAYT_METAL_RT_LOSSY").map(String::as_str), Some("0"));
+
+        // 6. Hitch-resilient holdover opt-in rolls back HAYT_FG_HOLDOVER=0 without shader rebuild.
+        let mut ho_env = BTreeMap::new();
+        ho_env.insert("HAYT_FG_HOLDOVER".to_owned(), "1".to_owned());
+        let ho_res = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            explicit_env: ho_env,
+            ..Default::default()
+        });
+        let ho_rep = analyze_session(
+            fault_log,
+            None,
+            Some(0),
+            &ho_res,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(ho_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        assert!(!ho_rep.candidates[0].rebuilds_shaders);
+        assert_eq!(ho_rep.candidates[0].env_overrides.get("HAYT_FG_HOLDOVER").map(String::as_str), Some("0"));
     }
 }

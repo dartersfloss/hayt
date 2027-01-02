@@ -519,6 +519,9 @@ struct BenchmarkReport: Codable, Equatable {
             if tokens.contains(where: { ["hayt_fg_extrapolate=1", "hayt_fg_extrapolate=on", "hayt_fg_extrapolate=true"].contains($0.lowercased()) }) {
                 appendUnique("fg-extrap")
             }
+            if tokens.contains(where: { ["hayt_fg_holdover=1", "hayt_fg_holdover=on", "hayt_fg_holdover=true"].contains($0.lowercased()) }) {
+                appendUnique("fg-holdover")
+            }
             if tokens.contains(where: { ["hayt_weather_fix=1", "hayt_weather_fix=on", "hayt_weather_fix=true", "hayt_weather_fix=yes"].contains($0.lowercased()) }) {
                 appendUnique("weather-fix")
             }

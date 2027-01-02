@@ -729,6 +729,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
     case m1m2Rays = "m1-m2-rays"
     case m1m2WireOverlay = "m1-m2-wire-overlay"
     case fgAuto = "fg-auto"
+    case fgHoldover = "fg-holdover"
     case fsr4LiteRg = "fsr4-lite-rg"
     case directTextures = "direct-textures"
     case targetEvictAny = "target-evict-any"
@@ -752,6 +753,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .m1m2Rays: "Ray tracing on M1/M2 (Metal 3 queue)"
         case .m1m2WireOverlay: "Overhead wires + fast 2×2 resolve"
         case .fgAuto: "Adaptive display-Hz frame gen"
+        case .fgHoldover: "Hitch-resilient holdover frames"
         case .fsr4LiteRg: "FSR 4 Lite (reduced grid)"
         case .directTextures: "Direct texture memory"
         case .targetEvictAny: "Free idle render targets"
@@ -770,6 +772,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .m1m2Rays: "RT lighting test"
         case .m1m2WireOverlay: "Sharper wires"
         case .fgAuto: "Smoother pacing"
+        case .fgHoldover: "Fewer stutters"
         case .fsr4LiteRg: "Sharper upscaling"
         case .directTextures, .targetEvictAny, .firstLevel, .rtLossy: "Saves RAM"
         case .weatherRainFix: "Gameplay fix"
@@ -780,14 +783,14 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         switch self {
         case .meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence, .m1m2Rays: true
         case .directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane,
-             .m1m2WireOverlay, .fgAuto, .fsr4LiteRg,
+             .m1m2WireOverlay, .fgAuto, .fgHoldover, .fsr4LiteRg,
              .directTextures, .targetEvictAny, .firstLevel, .weatherRainFix, .rtLossy: false
         }
     }
 
     var isRecommendedForBulk: Bool {
         switch self {
-        case .firstLevel, .fgAuto, .fsr4LiteRg, .m1m2Rays, .m1m2WireOverlay, .weatherRainFix, .rtLossy: false
+        case .firstLevel, .fgAuto, .fgHoldover, .fsr4LiteRg, .m1m2Rays, .m1m2WireOverlay, .weatherRainFix, .rtLossy: false
         default: true
         }
     }
@@ -806,6 +809,7 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .m1m2Rays: "HAYT_RAYS=1 + HAYT_MTL4_RT_M3=2"
         case .m1m2WireOverlay: "HAYT_WIRE_OVERLAY=1 + HAYT_WIRE_OVERLAY_STEADY_2X2=1"
         case .fgAuto: "HAYT_FG_MULTIPLIER=auto"
+        case .fgHoldover: "HAYT_FG_HOLDOVER=1"
         case .fsr4LiteRg: "HAYT_UPSCALER=temporal + HAYT_FSR4=412 + HAYT_FSR4_MODE=lite-rg"
         case .directTextures: "HAYT_DIRECT_TEXTURES=1"
         case .targetEvictAny: "HAYT_METAL_TARGET_EVICT_ANY=1"
@@ -841,6 +845,8 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
             "Tests the upgraded overhead power-line overlay (edge fix, dark-triangle guard, and 2×2 steady resolve) on M1/M2 where it is off by default. Confirm wires look clean and check FPS impact."
         case .fgAuto:
             "Matches AMD Redstone frame generation (2×–4×) to your high-refresh display automatically."
+        case .fgHoldover:
+            "Fills brief shader or streaming stutters (>50 ms) with up to 2 short extrapolated frames so motion stays smooth (capped at 100 ms; works with 2×–4×, Auto, and ANE)."
         case .fsr4LiteRg:
             "Tests AMD FSR 4 Lite reduced-grid upscaling on M1/M2 instead of MetalFX temporal so we can measure real-world FPS and stability."
         case .directTextures:
@@ -912,6 +918,9 @@ enum ExperimentCatalog {
         }
         if macosMajor >= 26 && redstoneActive && maxDisplayHz >= 100 {
             list.append(.fgAuto)
+        }
+        if macosMajor >= 26 && redstoneActive {
+            list.append(.fgHoldover)
         }
         if isApple7Or8 && fsrInstalled && fsrReducedGrid {
             list.append(.fsr4LiteRg)
@@ -2000,6 +2009,23 @@ struct Settings: Codable {
         }
     }
 
+    var isFgHoldoverEnabled: Bool {
+        let raw = (values["HAYT_FG_HOLDOVER"] ?? extra["HAYT_FG_HOLDOVER"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return ["1", "on", "true", "yes"].contains(raw)
+    }
+
+    mutating func setFgHoldoverTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_FG_HOLDOVER"] = "1"
+            extra.removeValue(forKey: "HAYT_FG_HOLDOVER")
+        } else {
+            values.removeValue(forKey: "HAYT_FG_HOLDOVER")
+            extra.removeValue(forKey: "HAYT_FG_HOLDOVER")
+        }
+    }
+
     var isFsr4LiteRgEnabled: Bool {
         if values[upscaler.id] == "fsr4-lite-rg" {
             return true
@@ -2144,6 +2170,7 @@ struct Settings: Codable {
         case .m1m2Rays: isM1M2RaysEnabled
         case .m1m2WireOverlay: isM1M2WireOverlayEnabled
         case .fgAuto: isFgAutoEnabled
+        case .fgHoldover: isFgHoldoverEnabled
         case .fsr4LiteRg: isFsr4LiteRgEnabled
         case .directTextures: isDirectTexturesEnabled
         case .targetEvictAny: isTargetEvictAnyEnabled
@@ -2184,6 +2211,7 @@ struct Settings: Codable {
         if isM1M2RaysEnabled { tags.append("m1-m2-rays") }
         if isM1M2WireOverlayEnabled { tags.append("m1-m2-wire-overlay") }
         if isFgAutoEnabled { tags.append("fg-auto") }
+        if isFgHoldoverEnabled { tags.append("fg-holdover") }
         if isFsr4LiteRgEnabled { tags.append("fsr4-lite-rg") }
         if isDirectTexturesEnabled { tags.append("direct-textures") }
         if isTargetEvictAnyEnabled { tags.append("target-evict-any") }
@@ -2208,6 +2236,7 @@ struct Settings: Codable {
         case .m1m2Rays: setM1M2RaysTestEnabled(enabled)
         case .m1m2WireOverlay: setM1M2WireOverlayTestEnabled(enabled)
         case .fgAuto: setFgAutoTestEnabled(enabled)
+        case .fgHoldover: setFgHoldoverTestEnabled(enabled)
         case .fsr4LiteRg: setFsr4LiteRgTestEnabled(enabled)
         case .directTextures: setDirectTexturesTestEnabled(enabled)
         case .targetEvictAny: setTargetEvictAnyTestEnabled(enabled)
@@ -2226,7 +2255,7 @@ struct Settings: Codable {
                  .clampBarrier, .nativeLodBias, .noFence, .rtLane,
                  .directTextures, .targetEvictAny:
                 setExperiment(exp, enabled: true)
-            case .firstLevel, .fgAuto, .fsr4LiteRg, .m1m2Rays, .m1m2WireOverlay, .weatherRainFix, .rtLossy:
+            case .firstLevel, .fgAuto, .fgHoldover, .fsr4LiteRg, .m1m2Rays, .m1m2WireOverlay, .weatherRainFix, .rtLossy:
                 break
             }
         }
@@ -2564,6 +2593,11 @@ struct Settings: Codable {
             result["HAYT_METAL_RT_LOSSY"] = "1"
         } else {
             result.removeValue(forKey: "HAYT_METAL_RT_LOSSY")
+        }
+        if isFgHoldoverEnabled {
+            result["HAYT_FG_HOLDOVER"] = "1"
+        } else {
+            result.removeValue(forKey: "HAYT_FG_HOLDOVER")
         }
         return result
     }

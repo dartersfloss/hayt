@@ -110,6 +110,7 @@ for test_script in \
     tools/tests/visual-shot-roundtrip.sh \
     tools/tests/present-in-turn.sh \
     tools/tests/fg-presenter.sh \
+    tools/tests/fg-holdover.sh \
     tools/tests/fg-pacing.sh \
     tools/tests/wire-resolve-steady.sh \
     tools/tests/redstone-times.sh \

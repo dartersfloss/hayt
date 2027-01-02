@@ -1036,12 +1036,330 @@ static BOOL fg_project_encode_mtl4(
     return YES;
 }
 
+#include "fg-holdover.h"
+
+@interface HaytHoldoverCtx : NSObject {
+@public
+    id<MTLTexture> wcur;
+    id<MTLTexture> depth;
+    id<MTLTexture> motion;
+    id<MTLTexture> cover;
+    id<MTLTexture> real_hud;
+    id<MTLTexture> cur_color;
+    CAMetalLayer *surface;
+    id<MTLRenderPipelineState> copy;
+    id<MTLRenderPipelineState> present_pipeline;
+    id<MTLResidencySet> residency;
+    id<MTLCommandQueue> rs_q;
+    id<MTLTexture> hud_tex;
+    struct fps_hud_uniform hud_uniform;
+    BOOL has_hud;
+    BOOL fit;
+    RsHudMode hud_mode;
+    MTLPixelFormat net_fmt;
+    MTLPixelFormat out_fmt;
+    NSUInteger out_w, out_h;
+    BOOL pq;
+    float fov;
+    u64 epoch;
+    double arm_s;
+    double ema_dt;
+    int fired;
+}
+@end
+@implementation HaytHoldoverCtx
+@end
+static os_unfair_lock fg_holdover_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic u64 fg_holdover_gen;
+static dispatch_source_t fg_holdover_timer;
+static dispatch_queue_t fg_holdover_queue;
+static id<MTLSharedEvent> fg_holdover_ev;
+static u64 fg_holdover_ev_val;
+static u64 fg_holdover_wait_pending;
+static _Atomic u64 fg_holdover_fired_total;
+static id<MTLTexture> rs_holdover_net;
+static u64 rs_holdover_nw, rs_holdover_nh, rs_holdover_nfmt;
+static id<MTLTexture> rs_holdover_out[FG_HOLDOVER_MAX_FRAMES];
+static u64 rs_holdover_ow, rs_holdover_oh, rs_holdover_ofmt;
+static id<MTLResidencySet> rs_holdover_residency;
+
+static void fg_holdover_cancel(void);
+
+static int fg_holdover_enabled(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("HAYT_FG_HOLDOVER");
+        mode = (e && !strcmp(e, "1")) ? 1 : 0;
+        if (mode) {
+            fg_holdover_cancel_hook = fg_holdover_cancel;
+            fprintf(stderr, "hayt_metal: hitch-resilient holdover presenter enabled (HAYT_FG_HOLDOVER=1, max=%d, cap=%.0f ms)\n",
+                    FG_HOLDOVER_MAX_FRAMES, FG_HOLDOVER_MAX_SPAN_S * 1000.0);
+        }
+    }
+    return mode;
+}
+
+static BOOL fg_holdover_ensure_targets(NSUInteger w, NSUInteger h, MTLPixelFormat net_fmt, MTLPixelFormat out_fmt)
+{
+    MTLTextureUsage cu = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    BOOL need_net = !rs_holdover_net || rs_holdover_nw != (u64)w || rs_holdover_nh != (u64)h || rs_holdover_nfmt != (u64)net_fmt;
+    BOOL need_out = !rs_holdover_out[0] || !rs_holdover_out[1] || rs_holdover_ow != (u64)w || rs_holdover_oh != (u64)h || rs_holdover_ofmt != (u64)out_fmt;
+    if (!need_net && !need_out && rs_holdover_residency) return YES;
+    if (need_net) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:net_fmt width:w height:h mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = cu;
+        rs_holdover_net = [device newTextureWithDescriptor:d];
+        rs_holdover_nw = (u64)w; rs_holdover_nh = (u64)h; rs_holdover_nfmt = (u64)net_fmt;
+    }
+    if (need_out) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out_fmt width:w height:h mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = cu | MTLTextureUsageRenderTarget;
+        for (int i = 0; i < FG_HOLDOVER_MAX_FRAMES; i++)
+            rs_holdover_out[i] = [device newTextureWithDescriptor:d];
+        rs_holdover_ow = (u64)w; rs_holdover_oh = (u64)h; rs_holdover_ofmt = (u64)out_fmt;
+    }
+    if (!rs_holdover_net || !rs_holdover_out[0] || !rs_holdover_out[1]) return NO;
+    if (!rs_holdover_residency) {
+        MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
+        rd.initialCapacity = FG_HOLDOVER_MAX_FRAMES;
+        rd.label = @"Hayt FG holdover output";
+        rs_holdover_residency = [device newResidencySetWithDescriptor:rd error:nil];
+    }
+    if (!rs_holdover_residency) return NO;
+    [rs_holdover_residency removeAllAllocations];
+    for (int i = 0; i < FG_HOLDOVER_MAX_FRAMES; i++)
+        [rs_holdover_residency addAllocation:rs_holdover_out[i]];
+    [rs_holdover_residency commit];
+    return YES;
+}
+
+static void fg_holdover_cancel(void)
+{
+    dispatch_source_t t = nil;
+    os_unfair_lock_lock(&fg_holdover_lock);
+    atomic_fetch_add_explicit(&fg_holdover_gen, 1, memory_order_release);
+    t = fg_holdover_timer;
+    fg_holdover_timer = nil;
+    if (fg_holdover_ev_val > fg_holdover_wait_pending)
+        fg_holdover_wait_pending = fg_holdover_ev_val;
+    os_unfair_lock_unlock(&fg_holdover_lock);
+    if (t) dispatch_source_cancel(t);
+}
+
+static u64 fg_holdover_take_pending_wait(void)
+{
+    os_unfair_lock_lock(&fg_holdover_lock);
+    u64 v = fg_holdover_wait_pending;
+    fg_holdover_wait_pending = 0;
+    os_unfair_lock_unlock(&fg_holdover_lock);
+    return v;
+}
+
+static void fg_holdover_schedule_next(HaytHoldoverCtx *ctx, u64 gen) API_AVAILABLE(macos(26.0))
+{
+    if (!ctx || !fg_holdover_enabled() || ctx->fired >= FG_HOLDOVER_MAX_FRAMES) return;
+    double target_dt = fg_holdover_deadline_s(ctx->ema_dt);
+    double wait_s = (ctx->fired == 0) ? target_dt : fmax(0.016, FG_HOLDOVER_MAX_SPAN_S - (CACurrentMediaTime() - ctx->arm_s));
+    if ((CACurrentMediaTime() - ctx->arm_s) + wait_s > FG_HOLDOVER_MAX_SPAN_S + 0.004) return;
+    if (!fg_holdover_queue)
+        fg_holdover_queue = dispatch_queue_create("hayt.fg.holdover", DISPATCH_QUEUE_SERIAL);
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, fg_holdover_queue);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait_s * 1e9)), DISPATCH_TIME_FOREVER, 2 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        @autoreleasepool {
+            os_unfair_lock_lock(&fg_holdover_lock);
+            BOOL same_gen = (atomic_load_explicit(&fg_holdover_gen, memory_order_acquire) == gen);
+            if (same_gen) fg_holdover_timer = nil;
+            os_unfair_lock_unlock(&fg_holdover_lock);
+            if (!same_gen) return;
+            float t_extra = 0.0f;
+            double elapsed = CACurrentMediaTime() - ctx->arm_s;
+            float cur_share = redstone_last_share();
+            os_unfair_lock_lock(&fg_present_lock);
+            BOOL pres_ok = fg_present_active && ctx->epoch == fg_present_epoch && fg_present_copy_queue != nil;
+            os_unfair_lock_unlock(&fg_present_lock);
+            if (!pres_ok || !fg_holdover_can_fire(1, cur_share, 1, ctx->fired, elapsed, ctx->ema_dt, &t_extra))
+                return;
+            if (!ctx->rs_q || !ctx->surface || !ctx->copy) return;
+            id<MTLCommandBuffer> cb = nil;
+            id<MTLTexture> hout = nil;
+            id<MTLResidencySet> ho_set = nil;
+            // Hold fg_holdover_lock only across the fast encode+commit so cancel waits on sig_val cleanly.
+            os_unfair_lock_lock(&fg_holdover_lock);
+            if (atomic_load_explicit(&fg_holdover_gen, memory_order_acquire) != gen) {
+                os_unfair_lock_unlock(&fg_holdover_lock);
+                return;
+            }
+            if (!fg_holdover_ensure_targets(ctx->out_w, ctx->out_h, ctx->net_fmt, ctx->out_fmt)) {
+                os_unfair_lock_unlock(&fg_holdover_lock);
+                return;
+            }
+            id<MTLTexture> hnet = rs_holdover_net;
+            hout = rs_holdover_out[ctx->fired % FG_HOLDOVER_MAX_FRAMES];
+            ho_set = rs_holdover_residency;
+            struct redstone_picture rp = {
+                .now = ctx->wcur, .before = ctx->wcur, .depth = ctx->depth, .depth_before = nil,
+                .motion = ctx->motion, .out = hnet, .fence = rs_hud.fence,
+                .fov = ctx->fov, .reset = 0, .wires = nil,
+            };
+            cb = [ctx->rs_q commandBuffer];
+            char why[160] = "";
+            if (!cb || redstone_extrapolate_holdover(cb, &rp, t_extra, why, sizeof why) != 1) {
+                os_unfair_lock_unlock(&fg_holdover_lock);
+                return;
+            }
+            rs_hud_encode_output(&rs_hud, cb, rs_hud.fence, ctx->hud_mode, hnet,
+                                 ctx->real_hud, ctx->cur_color, ctx->cover, hout, ctx->pq);
+            if (!fg_holdover_ev) fg_holdover_ev = [device newSharedEvent];
+            u64 sig_val = ++fg_holdover_ev_val;
+            fg_holdover_wait_pending = sig_val;
+            if (fg_holdover_ev) [cb encodeSignalEvent:fg_holdover_ev value:sig_val];
+            [cb commit];
+            os_unfair_lock_unlock(&fg_holdover_lock);
+
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) return;
+            // Re-check generation after GPU work before touching the drawable.
+            if (atomic_load_explicit(&fg_holdover_gen, memory_order_acquire) != gen) return;
+            id<CAMetalDrawable> drawable = [ctx->surface nextDrawable];
+            id<MTLTexture> dst = drawable.texture;
+            if (!drawable || !dst) return;
+            BOOL use_present_pipe = (ctx->present_pipeline != nil);
+            if (!use_present_pipe && (dst.width != hout.width || dst.height != hout.height || dst.pixelFormat != hout.pixelFormat))
+                return;
+            id<MTL4CommandQueue> cq = fg_present_copy_queue;
+            id<MTL4CommandAllocator> alloc = [device newCommandAllocator];
+            id<MTL4CommandBuffer> ccb = [device newCommandBuffer];
+            id<MTLResidencySet> lset = ctx->surface.residencySet;
+            if (!cq || !alloc || !ccb || !lset || !ho_set) return;
+            [ccb beginCommandBufferWithAllocator:alloc];
+            [ccb useResidencySet:ho_set];
+            [ccb useResidencySet:lset];
+            id<MTL4ArgumentTable> tbl = nil;
+            id<MTL4ArgumentTable> tbl_v = nil;
+            id<MTL4ArgumentTable> tbl_hud_f = nil;
+            id<MTLBuffer> hud_buf = nil;
+            id<MTLResidencySet> hud_rset = nil;
+            BOOL draw_hud = NO;
+            if (!use_present_pipe) {
+                tbl = fg_present_encode_copy(ccb, ctx->copy, hout, dst);
+            } else {
+                MTLViewport vp = picture_viewport(dst.width, dst.height, ctx->fit, hout.width, hout.height);
+                draw_hud = (fps_overlay_enabled() && fps_hud_pipeline && ctx->has_hud && ctx->hud_tex);
+                if (draw_hud) {
+                    struct fps_hud_uniform hu = ctx->hud_uniform;
+                    fit_fps_hud_rect(&hu, ctx->hud_tex, dst.width, vp.width, vp.height);
+                    hud_buf = [device newBufferWithBytes:&hu length:sizeof(hu) options:MTLResourceStorageModeShared];
+                    MTLResidencySetDescriptor *hrd = [MTLResidencySetDescriptor new];
+                    hrd.initialCapacity = 2;
+                    hud_rset = [device newResidencySetWithDescriptor:hrd error:nil];
+                    if (hud_buf && hud_rset) {
+                        [hud_rset addAllocation:ctx->hud_tex];
+                        [hud_rset addAllocation:hud_buf];
+                        [hud_rset commit];
+                        [ccb useResidencySet:hud_rset];
+                    } else {
+                        draw_hud = NO;
+                    }
+                }
+                MTL4ArgumentTableDescriptor *fd = [MTL4ArgumentTableDescriptor new];
+                fd.maxTextureBindCount = 1;
+                tbl = [device newArgumentTableWithDescriptor:fd error:nil];
+                if (draw_hud) {
+                    MTL4ArgumentTableDescriptor *vd = [MTL4ArgumentTableDescriptor new];
+                    vd.maxBufferBindCount = 1;
+                    tbl_v = [device newArgumentTableWithDescriptor:vd error:nil];
+                    tbl_hud_f = [device newArgumentTableWithDescriptor:fd error:nil];
+                }
+                if (tbl) {
+                    MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+                    rp.colorAttachments[0].texture = dst;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    if (ctx->fit) {
+                        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+                    } else {
+                        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                    }
+                    id<MTL4RenderCommandEncoder> renc = [ccb renderCommandEncoderWithDescriptor:rp];
+                    if (renc) {
+                        if (ctx->fit) {
+                            [renc setViewport:vp];
+                            [renc setScissorRect:(MTLScissorRect){ (NSUInteger)vp.originX, (NSUInteger)vp.originY,
+                                                                   (NSUInteger)vp.width, (NSUInteger)vp.height }];
+                        }
+                        [renc setArgumentTable:tbl atStages:MTLRenderStageFragment];
+                        [renc setRenderPipelineState:ctx->present_pipeline];
+                        [tbl setTexture:hout.gpuResourceID atIndex:0];
+                        [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                        if (draw_hud && tbl_v && tbl_hud_f && hud_buf) {
+                            [renc setArgumentTable:tbl_v atStages:MTLRenderStageVertex];
+                            [renc setArgumentTable:tbl_hud_f atStages:MTLRenderStageFragment];
+                            [renc setRenderPipelineState:fps_hud_pipeline];
+                            [tbl_v setAddress:hud_buf.gpuAddress atIndex:0];
+                            [tbl_hud_f setTexture:ctx->hud_tex.gpuResourceID atIndex:0];
+                            [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                        }
+                        [renc endEncoding];
+                    } else {
+                        tbl = nil;
+                    }
+                }
+            }
+            [ccb endCommandBuffer];
+            if (!tbl) return;
+            MTL4CommitOptions *opts = [MTL4CommitOptions new];
+            BOOL committed = NO;
+            os_unfair_lock_lock(&fg_present_lock);
+            BOOL live_now = fg_present_active && ctx->epoch == fg_present_epoch
+                && fg_present_copy_queue == cq
+                && atomic_load_explicit(&fg_holdover_gen, memory_order_acquire) == gen;
+            if (live_now) {
+                fg_present_last_at = 0.0;
+                fg_present_copies++;
+                [opts addFeedbackHandler:^(id<MTL4CommitFeedback> done) {
+                    (void)alloc; (void)ccb; (void)tbl; (void)tbl_v; (void)tbl_hud_f; (void)hud_buf; (void)hud_rset;
+                    (void)ho_set; (void)lset; (void)drawable;
+                    if (done.error) {
+                        fprintf(stderr, "hayt_metal: holdover present failed: %s\n",
+                                done.error.localizedDescription.UTF8String ?: "?");
+                        note_present_error(done.error);
+                    }
+                    os_unfair_lock_lock(&fg_present_lock);
+                    fg_present_copies--;
+                    os_unfair_lock_unlock(&fg_present_lock);
+                }];
+                fg_present_commit(cq, ccb, opts, drawable, 0.0);
+                committed = YES;
+            }
+            os_unfair_lock_unlock(&fg_present_lock);
+            if (!committed) return;
+            ctx->fired++;
+            atomic_fetch_add_explicit(&fg_holdover_fired_total, 1, memory_order_relaxed);
+            fg_holdover_schedule_next(ctx, gen);
+        }
+    });
+    os_unfair_lock_lock(&fg_holdover_lock);
+    if (atomic_load_explicit(&fg_holdover_gen, memory_order_acquire) == gen) {
+        fg_holdover_timer = timer;
+        dispatch_resume(timer);
+    } else {
+        dispatch_source_cancel(timer);
+        dispatch_resume(timer);
+    }
+    os_unfair_lock_unlock(&fg_holdover_lock);
+}
+
 static BOOL present_mtl4_body_impl(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
     id<MTLTexture> target, BOOL fit, MTLViewport viewport, id<MTLRenderPipelineState> pipeline,
     u64 start, u64 before_fg, u64 before_real, u64 real_ns, HaytFGPresent *job, BOOL want_fg) API_AVAILABLE(macos(26.0))
 {
     if (!mtl4_fx_is_ready || !mtl4_disp_queue) return NO;
+    if (fg_holdover_enabled()) fg_holdover_cancel();
     mtl4_check_queue_health_locked();
     mtl4_check_disp_queue_health_locked(&mtl4_disp_queue, &mtl4_disp_fence, &mtl4_disp_fence_armed, &mtl4_disp_done_val);
     mtl4_check_fg_queue_health_locked();
@@ -1055,6 +1373,10 @@ static BOOL present_mtl4_body_impl(
     }
 
     id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)mtl4_queue;
+    if (fg_holdover_enabled()) {
+        u64 ho_wait = fg_holdover_take_pending_wait();
+        if (ho_wait > 0 && fg_holdover_ev) hg_wait(q4, fg_holdover_ev, ho_wait);
+    }
     id<MTL4CommandQueue> dq4 = (id<MTL4CommandQueue>)mtl4_disp_queue;
     id<MTL4ArgumentTable> at_v = (id<MTL4ArgumentTable>)mtl4_at_pres_v;
     id<MTL4ArgumentTable> at_f = (id<MTL4ArgumentTable>)mtl4_at_pres_f;
@@ -2742,9 +3064,14 @@ static BOOL present_mtl4_body_impl(
                             snprintf(cad_buf, sizeof cad_buf, " vrr_rst=%d", vrr_rst_now);
                     }
                     (void)nom_now;
-                    fprintf(stderr, "hayt_metal: Redstone paced FG (5 s): mult=%dx avg_made=%.2f dropped_late=%llu reals=%llu known=%d missed=%d%s%s%s%s\n",
+                    char ho_buf[32] = "";
+                    if (fg_holdover_enabled()) {
+                        snprintf(ho_buf, sizeof ho_buf, " holdover=%llu",
+                                 (unsigned long long)atomic_load_explicit(&fg_holdover_fired_total, memory_order_relaxed));
+                    }
+                    fprintf(stderr, "hayt_metal: Redstone paced FG (5 s): mult=%dx avg_made=%.2f dropped_late=%llu reals=%llu known=%d missed=%d%s%s%s%s%s\n",
                             mult_cfg, avg_made, (unsigned long long)dropped_delta, (unsigned long long)rs_row_reals,
-                            known_now, missed_now, cad_buf, sk_buf,
+                            known_now, missed_now, cad_buf, sk_buf, ho_buf,
                             why ? " note=" : "", why ?: "");
                 } else {
                     atomic_store_explicit(&rs_stat_slot_drop, 0, memory_order_relaxed);
@@ -2798,6 +3125,38 @@ static BOOL present_mtl4_body_impl(
                                    }
                                });
             });
+            if (fg_holdover_enabled() && !disp_reset_fg && disp_cur_c && disp_depth_tex && disp_motion_tex && job->surface && job->copy) {
+                HaytHoldoverCtx *ho = [HaytHoldoverCtx new];
+                MTLPixelFormat ho_net_fmt = rs_hud_net_format(src.pixelFormat);
+                ho->wcur = (ho_net_fmt != src.pixelFormat && rs_work_prev) ? rs_work_prev : disp_cur_c;
+                ho->depth = disp_depth_tex;
+                ho->motion = disp_motion_tex;
+                ho->cover = (rs_prev_hud_mode == RS_HUD_LAYER) ? fg_scene_cover : nil;
+                ho->real_hud = (rs_prev_hud_mode == RS_HUD_LAYER) ? src : disp_cur_c;
+                ho->cur_color = disp_cur_c;
+                ho->surface = job->surface;
+                ho->copy = job->copy;
+                ho->present_pipeline = (filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline;
+                ho->fit = fit;
+                ho->has_hud = (fg_hud_saved && fg_hud_tex != nil);
+                ho->hud_tex = fg_hud_tex;
+                ho->hud_uniform = fg_hud_last;
+                ho->residency = job->residency;
+                ho->rs_q = hayt_rs_queue_ensure(device) ?: queue;
+                ho->hud_mode = rs_prev_hud_mode;
+                ho->net_fmt = ho_net_fmt;
+                ho->out_fmt = src.pixelFormat;
+                ho->out_w = src.width;
+                ho->out_h = src.height;
+                ho->pq = (a->pq != 0);
+                ho->fov = fg_snap_fov;
+                ho->epoch = job->epoch;
+                ho->arm_s = CACurrentMediaTime();
+                ho->ema_dt = fg_ema_dt;
+                ho->fired = 0;
+                u64 ho_gen = atomic_load_explicit(&fg_holdover_gen, memory_order_acquire);
+                fg_holdover_schedule_next(ho, ho_gen);
+            }
         } else {
             present_in_turn(nil, 0, 0, ^{ fg_present_pair(job, made_submitted, hold); });
         }
