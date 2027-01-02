@@ -924,22 +924,13 @@ struct LauncherTests {
         autoMultSet.values["HAYT_FPS_CAP"] = "40"
         precondition(!autoMultSet.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_MULTIPLIER" })
 
-        let fgExtrapOpt = allOptions.first { $0.id == "HAYT_FG_EXTRAPOLATE" }
-        precondition(fgExtrapOpt != nil)
-        precondition(fgExtrapOpt!.badges.contains(.experimental))
+        precondition(allOptions.first { $0.id == "HAYT_FG_EXTRAPOLATE" } == nil, "HAYT_FG_EXTRAPOLATE must be retired from Hayt.app options")
         var extrapSet = Settings(exe: exe.path, folder: temp.path)
-        precondition(extrapSet.values["HAYT_FG_EXTRAPOLATE"] == nil && extrapSet.environment["HAYT_FG_EXTRAPOLATE"] == nil, "Extrapolation must remain off by default")
         extrapSet.values["HAYT_METALFX_FG"] = "redstone"
-        precondition(extrapSet.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_EXTRAPOLATE" })
         extrapSet.values["HAYT_FG_EXTRAPOLATE"] = "1"
-        precondition(extrapSet.environment["HAYT_FG_EXTRAPOLATE"] == "1")
-        precondition(extrapSet.recipeSummary(effective: nil, fsrInstalled: false, redstoneInstalled: true).contains("Redstone FG · Extrap"))
-        extrapSet.values["HAYT_METALFX_FG"] = "1"
-        precondition(!extrapSet.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_EXTRAPOLATE" })
-        precondition(extrapSet.environment["HAYT_FG_EXTRAPOLATE"] == nil, "MetalFX FG must omit HAYT_FG_EXTRAPOLATE")
-        extrapSet.values["HAYT_METALFX_FG"] = "redstone"
-        extrapSet.values["HAYT_FPS_CAP"] = "40"
-        precondition(!extrapSet.activeOptions(redstoneInstalled: true).contains { $0.id == "HAYT_FG_EXTRAPOLATE" })
+        precondition(extrapSet.environment["HAYT_FG_EXTRAPOLATE"] == nil, "Legacy saved HAYT_FG_EXTRAPOLATE must be ignored on launch")
+        let extrapSummary = extrapSet.recipeSummary(effective: nil, fsrInstalled: false, redstoneInstalled: true)
+        precondition(extrapSummary.contains("Redstone FG") && !extrapSummary.contains("Extrap"), "Retired extrapolation must not surface in recipeSummary: \(extrapSummary)")
 
         var capSet = Settings(exe: exe.path, folder: temp.path)
         capSet.values["HAYT_METALFX_FG"] = "redstone"
@@ -1376,27 +1367,27 @@ struct LauncherTests {
         let m4_old_os = ExperimentCatalog.eligible(gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 15, raysEnabled: true)
         precondition(m4_old_os == [.noFence, .weatherRainFix, .rtLossy], "macOS <26 must omit Metal 4 rtLane: \(m4_old_os)")
 
-        // Hardware gating for v0.5.1 Help Improve Hayt additions (fgAuto, fgExtrap, fsr4LiteRg)
+        // Hardware gating for v0.5.1 Help Improve Hayt additions (fgAuto, fsr4LiteRg)
         let m5_air_60hz = ExperimentCatalog.eligible(
             gpuFamily: 10, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false,
             maxDisplayHz: 60, redstoneActive: true, fsrInstalled: true, fsrReducedGrid: true
         )
-        precondition(m5_air_60hz == [.noFence, .fgExtrap, .firstLevel, .weatherRainFix, .rtLossy], "60 Hz M5 Air must include fgExtrap and omit fgAuto & fsr4LiteRg: \(m5_air_60hz)")
+        precondition(m5_air_60hz == [.noFence, .firstLevel, .weatherRainFix, .rtLossy], "60 Hz M5 Air must omit fgAuto & fsr4LiteRg: \(m5_air_60hz)")
         let m4_studio_120hz = ExperimentCatalog.eligible(
             gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 27, raysEnabled: true,
             maxDisplayHz: 120, redstoneActive: true, fsrInstalled: true, fsrReducedGrid: true
         )
-        precondition(m4_studio_120hz == [.noFence, .rtLane, .fgAuto, .fgExtrap, .weatherRainFix, .rtLossy], "120 Hz M4 Studio with Redstone must include fgAuto + fgExtrap and omit fsr4LiteRg: \(m4_studio_120hz)")
+        precondition(m4_studio_120hz == [.noFence, .rtLane, .fgAuto, .weatherRainFix, .rtLossy], "120 Hz M4 Studio with Redstone must include fgAuto and omit fsr4LiteRg: \(m4_studio_120hz)")
         let m4_120hz_no_rs = ExperimentCatalog.eligible(
             gpuFamily: 9, fallbackApple7Or8: false, ramGB: 64, macosMajor: 27, raysEnabled: true,
             maxDisplayHz: 120, redstoneActive: false, fsrInstalled: true, fsrReducedGrid: true
         )
-        precondition(m4_120hz_no_rs == [.noFence, .rtLane, .weatherRainFix, .rtLossy], "Redstone inactive must omit fgAuto & fgExtrap: \(m4_120hz_no_rs)")
+        precondition(m4_120hz_no_rs == [.noFence, .rtLane, .weatherRainFix, .rtLossy], "Redstone inactive must omit fgAuto: \(m4_120hz_no_rs)")
         let m1_fsr_rg = ExperimentCatalog.eligible(
             gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false,
             maxDisplayHz: 60, redstoneActive: false, fsrInstalled: true, fsrReducedGrid: true
         )
-        precondition(m1_fsr_rg.contains(.fsr4LiteRg) && m1_fsr_rg.contains(.m1m2WireOverlay) && !m1_fsr_rg.contains(.fgAuto) && !m1_fsr_rg.contains(.fgExtrap), "M1 with FSR4 RG must include fsr4LiteRg and m1m2WireOverlay only: \(m1_fsr_rg)")
+        precondition(m1_fsr_rg.contains(.fsr4LiteRg) && m1_fsr_rg.contains(.m1m2WireOverlay) && !m1_fsr_rg.contains(.fgAuto), "M1 with FSR4 RG must include fsr4LiteRg and m1m2WireOverlay only: \(m1_fsr_rg)")
         let m1_fsr_no_rg = ExperimentCatalog.eligible(
             gpuFamily: 7, fallbackApple7Or8: false, ramGB: 16, macosMajor: 27, raysEnabled: false,
             maxDisplayHz: 60, redstoneActive: false, fsrInstalled: true, fsrReducedGrid: false
@@ -1425,8 +1416,8 @@ struct LauncherTests {
         precondition(expSet.activeExperimentTags.contains("m1-m2-rays"))
         precondition(expSet.environment["HAYT_WIRE_OVERLAY"] == "1" && expSet.environment["HAYT_WIRE_OVERLAY_STEADY_2X2"] == "1")
         precondition(expSet.activeExperimentTags.contains("m1-m2-wire-overlay"))
-        precondition(expSet.environment["HAYT_FG_EXTRAPOLATE"] == "1")
-        precondition(expSet.environment["HAYT_FG_MULTIPLIER"] == nil, "fgExtrap enabled after fgAuto must mutually exclude fgAuto")
+        precondition(expSet.environment["HAYT_FG_MULTIPLIER"] == "auto")
+        precondition(expSet.environment["HAYT_FG_EXTRAPOLATE"] == nil)
         precondition(expSet.environment["HAYT_FSR4"] == "412" && expSet.environment["HAYT_FSR4_MODE"] == "lite-rg")
         precondition(expSet.environment["HAYT_FIRST_LEVEL"] == "1")
         precondition(expSet.environment["HAYT_METAL_RECT_VERTEX"] == "1")
@@ -1442,11 +1433,9 @@ struct LauncherTests {
         precondition(expSet.environment["HAYT_NOFENCE"] == "1")
         precondition(expSet.environment["HAYT_METAL_MESH_PULL"] == "all")
 
-        // Mutual exclusion & preservation of non-experiment user values
+        // Preservation of non-experiment user values & scrubbing legacy HAYT_FG_EXTRAPOLATE
         expSet.setExperiment(.fgAuto, enabled: true)
-        precondition(expSet.isFgAutoEnabled && !expSet.isFgExtrapEnabled && expSet.environment["HAYT_FG_MULTIPLIER"] == "auto" && expSet.environment["HAYT_FG_EXTRAPOLATE"] == nil)
-        expSet.setExperiment(.fgExtrap, enabled: true)
-        precondition(expSet.isFgExtrapEnabled && !expSet.isFgAutoEnabled && expSet.environment["HAYT_FG_EXTRAPOLATE"] == "1" && expSet.environment["HAYT_FG_MULTIPLIER"] == nil)
+        precondition(expSet.isFgAutoEnabled && expSet.environment["HAYT_FG_MULTIPLIER"] == "auto")
         expSet.values["HAYT_FG_MULTIPLIER"] = "3"
         expSet.setExperiment(.fgAuto, enabled: false)
         precondition(expSet.values["HAYT_FG_MULTIPLIER"] == "3", "turning off fgAuto must not clobber explicit 3x multiplier")
@@ -1464,6 +1453,7 @@ struct LauncherTests {
         precondition(expSet.values["HAYT_WIRE_OVERLAY"] == "0" && expSet.values["HAYT_WIRE_OVERLAY_STEADY_2X2"] == nil, "turning off m1m2WireOverlay must not clobber explicit wire overlay off")
         expSet.values.removeValue(forKey: "HAYT_WIRE_OVERLAY")
 
+        expSet.extra["HAYT_FG_EXTRAPOLATE"] = "1"
         expSet.disableAllExperiments()
         precondition(!expSet.anyExperimentActive && expSet.activeExperimentTags.isEmpty)
         let expOffEnv = expSet.environment
@@ -1485,7 +1475,7 @@ struct LauncherTests {
 
         // Shader pre-warm tagging & 1-click "Try all recommended" sizing
         precondition(ExperimentID.allCases.filter(\.requiresShaderPrewarm) == [.meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence, .m1m2Rays])
-        precondition(ExperimentID.allCases.filter { !$0.requiresShaderPrewarm } == [.directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane, .m1m2WireOverlay, .fgAuto, .fgExtrap, .fsr4LiteRg, .directTextures, .targetEvictAny, .firstLevel, .weatherRainFix, .rtLossy])
+        precondition(ExperimentID.allCases.filter { !$0.requiresShaderPrewarm } == [.directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane, .m1m2WireOverlay, .fgAuto, .fsr4LiteRg, .directTextures, .targetEvictAny, .firstLevel, .weatherRainFix, .rtLossy])
         var recM1 = Settings(exe: exe.path, folder: temp.path)
         recM1.enableRecommendedExperiments(from: m1_fsr_rg, ramGB: 16)
         precondition(recM1.meshPullStep == .lowRAM, "16 GB M1 recommended must pick 256M ring")
@@ -1498,7 +1488,7 @@ struct LauncherTests {
         precondition(!recM2.isDirectTexturesEnabled && !recM2.isTargetEvictAnyEnabled && !recM2.isM1M2RaysEnabled && !recM2.isM1M2WireOverlayEnabled, "recommended batch must leave opt-in m1m2Rays and m1m2WireOverlay off on 36 GB M2")
         var recM4 = Settings(exe: exe.path, folder: temp.path)
         recM4.enableRecommendedExperiments(from: m4_studio_120hz, ramGB: 64)
-        precondition(recM4.isNoFenceEnabled && recM4.isRtLaneEnabled && !recM4.isFgAutoEnabled && !recM4.isFgExtrapEnabled && !recM4.isMeshPullEnabled && !recM4.isRectVertexEnabled && !recM4.isNativeF16ValuEnabled, "recommended batch must exclude fgAuto and fgExtrap")
+        precondition(recM4.isNoFenceEnabled && recM4.isRtLaneEnabled && !recM4.isFgAutoEnabled && !recM4.isMeshPullEnabled && !recM4.isRectVertexEnabled && !recM4.isNativeF16ValuEnabled, "recommended batch must exclude fgAuto")
 
         // 28b. PGO progress line parser, status JSON parser, and Play-gating invariants
         let prog = PgoProgressLine.parse("HAYT_PGO_PROGRESS pct=65 step=3/4 label=Building tuned Metal bridge")

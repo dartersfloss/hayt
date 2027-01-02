@@ -73,8 +73,8 @@ enum TopCommand {
         /// Redstone Apple Neural Engine offload mode: off, on, force, or worker.
         #[arg(long)]
         fg_ane: Option<String>,
-        /// Low-latency 6-DOF Redstone frame extrapolation (0-frame holdback, experimental): on or off.
-        #[arg(long)]
+        /// [Diagnostic] Low-latency 6-DOF Redstone frame extrapolation (0-frame holdback; known 3rd-person silhouette artifacts): on or off.
+        #[arg(long, hide = true)]
         fg_extrapolate: Option<String>,
         /// Target displayed frame-rate cap (10-240, uncapped, or off). Hayt coordinates frame generation automatically.
         #[arg(long, alias = "fps-cap")]
