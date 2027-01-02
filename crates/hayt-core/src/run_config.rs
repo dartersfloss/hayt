@@ -913,6 +913,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_DUALSENSE_BRAKE", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DUALSENSE_BT_FORCE", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DUALSENSE_BT_KBPS", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_DUALSENSE_BT_PACE_MS", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DUALSENSE_CONTROLLER_SPEAKER", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DUALSENSE_EARLY_BRAKE", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DUALSENSE_EFFECTS", category: SettingCategory::UserIntent, default_value: "", affects_shader_cache: false },

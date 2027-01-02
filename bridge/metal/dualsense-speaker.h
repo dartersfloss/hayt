@@ -188,18 +188,20 @@ static void speaker_pull(SpeakerQueue *q, float *out, unsigned frames, double no
 
 #if defined(WM_BT_SPEAKER) || defined(WM_BT_SPEAKER_FIXTURE)
 // Shared mono pull for Bluetooth DualSense speaker transport.
-// Returns true if any active cue or game sample was rendered.
-static bool speaker_pull_mono(SpeakerQueue *q, float *out_mono, unsigned frames, double now)
+// Returns the exact number of real cue or game samples rendered (no zero-padding).
+// Sets *active_out true if any active cue or non-silent game sample was rendered.
+static unsigned speaker_pull_mono(SpeakerQueue *q, float *out_mono, unsigned frames, double now, bool *active_out)
 {
-    memset(out_mono, 0, frames * sizeof(float));
+    if (active_out) *active_out = false;
     float gain = speaker_gain(q->level);
-    if (!gain || !q->connection) { speaker_flush(q); return false; }
+    if (!gain || !q->connection) { speaker_flush(q); return 0; }
     SpeakerStats *stats = &q->stats;
     if (q->cue_left && now > q->cue_deadline) {
         stats->expired++;
         q->cue_left = 0;
     }
     if (now < q->last_mix || now - q->last_mix > .25) q->envelope = 0;
+    unsigned rendered = 0;
     bool active = false;
     for (unsigned i = 0; i < frames; i++) {
         float value;
@@ -213,7 +215,7 @@ static bool speaker_pull_mono(SpeakerQueue *q, float *out_mono, unsigned frames,
             q->last_mix = now;
         }
         float output = speaker_limit((cue ? value : speaker_voice(q, value)) * gain, stats);
-        out_mono[i] = output;
+        out_mono[rendered++] = output;
         stats->input_peak = fmaxf(stats->input_peak, fabsf(value));
         stats->input_energy += value * value;
         stats->peak = fmaxf(stats->peak, fabsf(output));
@@ -221,7 +223,8 @@ static bool speaker_pull_mono(SpeakerQueue *q, float *out_mono, unsigned frames,
         stats->rendered++;
         if (cue || fabsf(output) > 1e-5f) active = true;
     }
-    return active;
+    if (active_out) *active_out = active;
+    return rendered;
 }
 #endif
 

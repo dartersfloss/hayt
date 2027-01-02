@@ -3,9 +3,10 @@
 // Uses proven Game Mode sweet-spot framing (verified on macOS 27.2.1):
 //   - Default: report 0x32 (142 B), two 60-byte 48 kbps CBR CELT frames (~6.69 KB/s)
 //   - Optional: HAYT_DUALSENSE_BT_KBPS=64 -> report 0x33 (206 B), two 80-byte frames (~9.51 KB/s)
-//   - Paced at 2 * 480 / 48000 s (20.000 ms) with async IOHIDDeviceSetReportWithCallback
+//   - Optional: HAYT_DUALSENSE_BT_PACE_MS (default 20.0, clamped 18.0..24.0 ms)
+//   - Drains game ring every 10 ms into a 4096-sample jitter ring (30 ms prime, 40 ms lead silence)
 //   - Silence hangover gate stops all BT audio packets after 1.5 s of silence
-//   - Game Mode input-rate gate (bt_in_hz >= 95 Hz, overridable via HAYT_DUALSENSE_BT_FORCE=1)
+//   - Game Mode input-rate gate with hysteresis (enter >= 95 Hz, exit < 75 Hz for 1.5 s; HAYT_DUALSENSE_BT_FORCE=1)
 //
 // Protocol Research Credits:
 //   Based on public DualSense Bluetooth HID protocol documentation and community research:
@@ -49,6 +50,7 @@ enum {
     BT_REPORT_LEN_33 = 206,
 
     BT_OPUS_FRAME_SAMPLES = 480,
+    BT_OPUS_PACKET_SAMPLES = 960,
     BT_OPUS_BYTES_48K = 60,
     BT_OPUS_BYTES_64K = 80,
     BT_MAX_OPUS_BYTES = 80,
@@ -56,12 +58,20 @@ enum {
     BT_BUF_LEN_HINT = 48,
     BT_POOL_SIZE = 8,
     BT_MAX_IN_FLIGHT = 4,
-    BT_INTERVAL_NS = 20000000ULL, // 2 * 480 / 48000 s (exact 20 ms Opus cadence)
+    BT_DRAIN_INTERVAL_NS = 10000000ULL, // 10.0 ms drain tick
+    BT_INTERVAL_NS = 20000000ULL,       // 2 * 480 / 48000 s (exact 20 ms Opus cadence)
+
+    BT_PCM_RING = 4096,            // ~85.3 ms @ 48 kHz
+    BT_PRIME_SAMPLES = 1440,       // 30 ms prime target before first active packet
+    BT_MAX_BACKLOG_SAMPLES = 3600, // 75 ms max backlog (fits 30 ms prime + 40 ms lead-in with 0 trims)
+    BT_LEAD_SILENCE_PKTS = 2,      // 40 ms silent Opus lead-in to wake BT DSP
+    BT_RATE_LOW_STREAK_LIMIT = 3,  // 3 * 0.5 s = 1.5 s below exit threshold
 };
 
 static const uint32_t BT_CRC32_SEED_A2 = 0xEADA2D49u;
 static const double BT_HANGOVER_SEC = 1.5;
 static const double BT_GAME_MODE_MIN_HZ = 95.0;
+static const double BT_GAME_MODE_EXIT_HZ = 75.0;
 
 static uint32_t bt_crc32_table[256];
 static bool bt_crc32_ready;
@@ -185,16 +195,101 @@ static inline bool bt_hangover_active(bool frame_active, double now, double *las
     return *last_active > 0.0 && (now - *last_active) <= BT_HANGOVER_SEC;
 }
 
-static inline bool bt_wait_for_burst(bool was_streaming, bool has_cue, unsigned max_count, double oldest_age, double now)
+static inline bool bt_rate_gate_update(bool was_ready, double hz, bool force, unsigned *low_streak)
 {
-    return !was_streaming && !has_cue && max_count > 0 && max_count < (2u * BT_OPUS_FRAME_SAMPLES)
-        && oldest_age > 0.0 && now >= oldest_age && (now - oldest_age) < 0.015;
+    if (force) {
+        if (low_streak) *low_streak = 0;
+        return true;
+    }
+    if (!was_ready) {
+        if (hz >= BT_GAME_MODE_MIN_HZ) {
+            if (low_streak) *low_streak = 0;
+            return true;
+        }
+        return false;
+    }
+    if (hz < BT_GAME_MODE_EXIT_HZ) {
+        unsigned streak = low_streak ? ++(*low_streak) : BT_RATE_LOW_STREAK_LIMIT;
+        return streak < BT_RATE_LOW_STREAK_LIMIT;
+    }
+    if (low_streak) *low_streak = 0;
+    return true;
+}
+
+static inline float bt_makeup_gain(float sample)
+{
+    float s = sample * 2.5f;
+    float mag = fabsf(s);
+    if (mag <= 0.70f) return s;
+    float over = mag - 0.70f;
+    float y = 0.70f + 0.15f * (over / (over + 0.15f));
+    return copysignf(y, s);
+}
+
+typedef struct {
+    float data[BT_PCM_RING];
+    unsigned head;
+    unsigned count;
+    double first_active_time;
+} BtPcmRing;
+
+static inline void bt_pcm_reset(BtPcmRing *r)
+{
+    r->head = 0;
+    r->count = 0;
+    r->first_active_time = 0.0;
+}
+
+static inline void bt_pcm_push(BtPcmRing *r, const float *samples, unsigned n, bool active, double now, unsigned *overflows)
+{
+    if (active && r->first_active_time == 0.0) r->first_active_time = now;
+    for (unsigned i = 0; i < n; i++) {
+        if (r->count == BT_PCM_RING) {
+            r->head = (r->head + 1u) % BT_PCM_RING;
+            r->count--;
+            if (overflows) (*overflows)++;
+        }
+        unsigned at = (r->head + r->count++) % BT_PCM_RING;
+        r->data[at] = bt_makeup_gain(samples[i]);
+    }
+    while (r->count > BT_MAX_BACKLOG_SAMPLES) {
+        r->head = (r->head + BT_OPUS_FRAME_SAMPLES) % BT_PCM_RING;
+        r->count -= BT_OPUS_FRAME_SAMPLES;
+        if (overflows) (*overflows)++;
+    }
+}
+
+static inline bool bt_pcm_ready_to_pop(const BtPcmRing *r, bool streaming, bool has_cue, double now)
+{
+    if (r->count >= BT_PRIME_SAMPLES) return true;
+    if (streaming && r->count >= BT_OPUS_PACKET_SAMPLES) return true;
+    if (has_cue && r->count >= BT_OPUS_PACKET_SAMPLES) return true;
+    return r->count > 0 && !has_cue && r->first_active_time > 0.0
+        && now >= r->first_active_time && (now - r->first_active_time) >= 0.025;
+}
+
+static inline void bt_pcm_pop(BtPcmRing *r, float out[BT_OPUS_PACKET_SAMPLES], bool count_underrun, unsigned *underruns)
+{
+    if (r->count > 0 && r->count < BT_OPUS_PACKET_SAMPLES && count_underrun && underruns) {
+        (*underruns)++;
+    }
+    unsigned take = r->count < BT_OPUS_PACKET_SAMPLES ? r->count : BT_OPUS_PACKET_SAMPLES;
+    for (unsigned i = 0; i < take; i++) {
+        out[i] = r->data[r->head];
+        r->head = (r->head + 1u) % BT_PCM_RING;
+    }
+    r->count -= take;
+    if (take < BT_OPUS_PACKET_SAMPLES) {
+        memset(out + take, 0, (BT_OPUS_PACKET_SAMPLES - take) * sizeof(float));
+    }
+    if (r->count == 0) r->first_active_time = 0.0;
 }
 
 #ifndef WM_BT_SPEAKER_FIXTURE
 
 typedef struct {
     uint8_t buf[BT_REPORT_LEN_33];
+    double submit_time;
     bool in_use;
 } BtAsyncSlot;
 
@@ -205,6 +300,7 @@ static HaytBtOpus *bt_opus;
 static uint8_t bt_report_id = BT_REPORT_ID_32;
 static size_t bt_report_len = BT_REPORT_LEN_32;
 static uint8_t bt_frame_bytes = BT_OPUS_BYTES_48K;
+static double bt_pace_sec = 0.020;
 static uint8_t bt_seq;
 static uint8_t bt_pkt_counter;
 static bool bt_removed;
@@ -212,16 +308,28 @@ static bool bt_routed;
 static bool bt_jack_clear;
 static bool bt_was_streaming;
 static bool bt_force_rate;
+static bool bt_rate_ok;
+static unsigned bt_rate_low_streak;
 static double bt_jack_time;
 static double bt_rate_window_start;
 static unsigned bt_rate_window_count;
 static double bt_in_hz;
 static double bt_last_active;
+static double bt_next_send_time;
 static double bt_retry_after;
+static double bt_last_stats_time;
+static BtPcmRing bt_pcm;
+static unsigned bt_lead_left;
 static BtAsyncSlot bt_slots[BT_POOL_SIZE];
 static int bt_in_flight;
+static unsigned bt_sent_pkts;
 static unsigned bt_dropped_inflight;
 static unsigned bt_cb_errors;
+static double bt_cb_lat_sum_ms;
+static unsigned bt_cb_lat_count;
+static double bt_cb_lat_max_ms;
+static unsigned bt_underruns;
+static unsigned bt_overflows;
 static uint64_t bt_active_connection;
 static unsigned bt_active_level;
 static unsigned bt_active_scanner;
@@ -251,6 +359,18 @@ static void bt_select_profile(void)
     }
     const char *force = getenv("HAYT_DUALSENSE_BT_FORCE");
     bt_force_rate = force && !strcmp(force, "1");
+    double pace_ms = 20.0;
+    const char *pace_env = getenv("HAYT_DUALSENSE_BT_PACE_MS");
+    if (pace_env && pace_env[0]) {
+        char *end = NULL;
+        double parsed = strtod(pace_env, &end);
+        if (end && end != pace_env && isfinite(parsed)) {
+            if (parsed < 18.0) parsed = 18.0;
+            if (parsed > 24.0) parsed = 24.0;
+            pace_ms = parsed;
+        }
+    }
+    bt_pace_sec = pace_ms / 1000.0;
 }
 
 static IOHIDDeviceRef bt_pad_find(void)
@@ -320,6 +440,15 @@ static void bt_async_cb(void *context,
     if (sender != bt_pad) return;
     BtAsyncSlot *slot = (BtAsyncSlot *)context;
     if (!slot) return;
+    if (slot->submit_time > 0.0) {
+        double lat_ms = (CACurrentMediaTime() - slot->submit_time) * 1000.0;
+        if (lat_ms >= 0.0) {
+            bt_cb_lat_sum_ms += lat_ms;
+            bt_cb_lat_count++;
+            if (lat_ms > bt_cb_lat_max_ms) bt_cb_lat_max_ms = lat_ms;
+        }
+        slot->submit_time = 0.0;
+    }
     slot->in_use = false;
     if (bt_in_flight > 0) bt_in_flight--;
     if (result != kIOReturnSuccess) bt_cb_errors++;
@@ -332,7 +461,10 @@ static void bt_removal_cb(void *context, IOReturn rc, void *sender)
     bt_removed = true;
     bt_jack_clear = false;
     bt_routed = false;
+    bt_rate_ok = false;
+    bt_rate_low_streak = 0;
     bt_in_hz = 0.0;
+    bt_pcm_reset(&bt_pcm);
     os_unfair_lock_lock(&stream_lock);
     speaker.level = 0;
     speaker_flush(&speaker);
@@ -354,6 +486,7 @@ static void bt_input_cb(void *context, IOReturn rc, void *sender, IOHIDReportTyp
     if (elapsed >= 0.5) {
         double sample_hz = (double)bt_rate_window_count / elapsed;
         bt_in_hz = bt_in_hz > 0.0 ? (0.4 * bt_in_hz + 0.6 * sample_hz) : sample_hz;
+        bt_rate_ok = bt_rate_gate_update(bt_rate_ok, bt_in_hz, bt_force_rate, &bt_rate_low_streak);
         bt_rate_window_start = now;
         bt_rate_window_count = 0;
     }
@@ -369,58 +502,70 @@ static void bt_input_cb(void *context, IOReturn rc, void *sender, IOHIDReportTyp
     }
 }
 
+static void bt_log_stats_locked(double now)
+{
+    if (!trace || now - bt_last_stats_time < 2.0) return;
+    bt_last_stats_time = now;
+    if (bt_sent_pkts == 0 && bt_dropped_inflight == 0 && bt_cb_errors == 0 && bt_underruns == 0 && bt_overflows == 0) return;
+    double cb_avg = bt_cb_lat_count ? (bt_cb_lat_sum_ms / (double)bt_cb_lat_count) : 0.0;
+    fprintf(stderr,
+            "DualSense BT stats: sent=%u inFlight=%d dropInflight=%u cbErr=%u cbAvg=%.1fms cbMax=%.1fms "
+            "inHz=%.1f rateOk=%d ring=%u underrun=%u overflow=%u pace=%.2fms\n",
+            bt_sent_pkts, bt_in_flight, bt_dropped_inflight, bt_cb_errors, cb_avg, bt_cb_lat_max_ms,
+            bt_in_hz, (int)(bt_force_rate || bt_rate_ok), bt_pcm.count, bt_underruns, bt_overflows,
+            bt_pace_sec * 1000.0);
+    bt_sent_pkts = bt_dropped_inflight = bt_cb_errors = 0;
+    bt_cb_lat_sum_ms = bt_cb_lat_max_ms = 0.0;
+    bt_cb_lat_count = bt_underruns = bt_overflows = 0;
+}
+
 static void bt_stream_tick(void)
 {
     if (!bt_pad || bt_removed || !bt_routed || !bt_opus) return;
     double now = CACurrentMediaTime();
-    if (!bt_jack_clear || now - bt_jack_time > 0.5 || !bt_rate_ready(bt_in_hz, bt_force_rate)) {
+    if (!bt_jack_clear || now - bt_jack_time > 0.5 || !(bt_force_rate || bt_rate_ok)) {
         bt_was_streaming = false;
+        bt_lead_left = 0;
+        bt_next_send_time = 0.0;
+        bt_pcm_reset(&bt_pcm);
         return;
     }
 
-    float pcm0[BT_OPUS_FRAME_SAMPLES];
-    float pcm1[BT_OPUS_FRAME_SAMPLES];
-    bool a0 = false, a1 = false;
-    bool defer_burst = false;
+    // 1. Drain exact available game/cue samples into the BT jitter ring every 10 ms.
+    float drain_buf[1024];
+    bool drain_active = false;
+    bool cue_active = false;
     os_unfair_lock_lock(&stream_lock);
-    uint64_t conn = bt_active_connection;
-    unsigned lvl = bt_active_level;
-    unsigned scn = bt_active_scanner;
-    configure_speaker(&speaker, conn, lvl, scn);
-    if (!bt_was_streaming && !speaker.cue_left) {
-        unsigned max_count = 0;
-        double oldest_age = 0.0;
-        for (unsigned i = 0; i < DS_SOURCES; i++) {
-            const SpeakerRing *ring = &speaker.sources[i];
-            if (ring->count > max_count) max_count = ring->count;
-            if (ring->count > 0) {
-                double age = ring->age[ring->head];
-                if (oldest_age == 0.0 || age < oldest_age) oldest_age = age;
-            }
-        }
-        defer_burst = bt_wait_for_burst(bt_was_streaming, false, max_count, oldest_age, now);
-    }
-    if (!defer_burst) {
-        a0 = speaker_pull_mono(&speaker, pcm0, BT_OPUS_FRAME_SAMPLES, now);
-        a1 = speaker_pull_mono(&speaker, pcm1, BT_OPUS_FRAME_SAMPLES, now);
-    }
+    configure_speaker(&speaker, bt_active_connection, bt_active_level, bt_active_scanner);
+    unsigned drained = speaker_pull_mono(&speaker, drain_buf, 1024u, now, &drain_active);
+    cue_active = (speaker.cue_left != 0);
     os_unfair_lock_unlock(&stream_lock);
-    if (defer_burst) return;
 
-    bool active = a0 || a1;
-    if (!bt_hangover_active(active, now, &bt_last_active)) {
+    if (drained > 0 && (drain_active || cue_active || bt_pcm.count > 0)) {
+        bt_pcm_push(&bt_pcm, drain_buf, drained, drain_active || cue_active, now, &bt_overflows);
+    }
+    if (drain_active || cue_active) {
+        bt_last_active = now;
+    }
+
+    bt_log_stats_locked(now);
+
+    // 2. Send phase paced strictly at bt_pace_sec (default 20.000 ms).
+    if (bt_next_send_time > 0.0 && now + 0.001 < bt_next_send_time) return;
+
+    if (!bt_hangover_active(drain_active || cue_active || bt_pcm.count > 0, now, &bt_last_active)) {
         bt_was_streaming = false;
+        bt_lead_left = 0;
+        bt_next_send_time = 0.0;
+        bt_pcm_reset(&bt_pcm);
         return;
     }
-    if (!bt_was_streaming) {
-        hayt_bt_opus_reset(bt_opus);
-        bt_was_streaming = true;
-    }
+
+    // Check in-flight capacity and slot availability BEFORE consuming buffered samples.
     if (bt_in_flight >= BT_MAX_IN_FLIGHT) {
         bt_dropped_inflight++;
         return;
     }
-
     BtAsyncSlot *slot = NULL;
     for (int i = 0; i < BT_POOL_SIZE; i++) {
         if (!bt_slots[i].in_use) {
@@ -433,20 +578,47 @@ static void bt_stream_tick(void)
         return;
     }
 
+    if (!bt_was_streaming) {
+        if (!bt_pcm_ready_to_pop(&bt_pcm, false, cue_active, now)) return;
+        hayt_bt_opus_reset(bt_opus);
+        bt_was_streaming = true;
+        bt_lead_left = BT_LEAD_SILENCE_PKTS;
+        bt_next_send_time = now;
+    }
+
+    float pkt_pcm[BT_OPUS_PACKET_SAMPLES];
+    if (bt_lead_left > 0) {
+        bt_lead_left--;
+        memset(pkt_pcm, 0, sizeof(pkt_pcm));
+    } else if (bt_pcm_ready_to_pop(&bt_pcm, true, cue_active, now)) {
+        bt_pcm_pop(&bt_pcm, pkt_pcm, bt_pcm.count < BT_OPUS_PACKET_SAMPLES && cue_active, &bt_underruns);
+    } else {
+        memset(pkt_pcm, 0, sizeof(pkt_pcm));
+    }
+
+    if (bt_next_send_time == 0.0 || now - bt_next_send_time > 0.060) {
+        bt_next_send_time = now + bt_pace_sec;
+    } else {
+        bt_next_send_time += bt_pace_sec;
+    }
+
     uint8_t two_opus[2 * BT_MAX_OPUS_BYTES];
-    int32_t n0 = hayt_bt_opus_encode_mono(bt_opus, pcm0, two_opus, bt_frame_bytes);
-    int32_t n1 = hayt_bt_opus_encode_mono(bt_opus, pcm1, two_opus + bt_frame_bytes, bt_frame_bytes);
+    int32_t n0 = hayt_bt_opus_encode_mono(bt_opus, pkt_pcm, two_opus, bt_frame_bytes);
+    int32_t n1 = hayt_bt_opus_encode_mono(bt_opus, pkt_pcm + BT_OPUS_FRAME_SAMPLES, two_opus + bt_frame_bytes, bt_frame_bytes);
     if (n0 != (int32_t)bt_frame_bytes || n1 != (int32_t)bt_frame_bytes) return;
 
     bt_build_report_audio(slot->buf, bt_report_id, bt_report_len,
                           &bt_seq, &bt_pkt_counter, bt_frame_bytes, two_opus);
+    slot->submit_time = now;
     slot->in_use = true;
     bt_in_flight++;
+    bt_sent_pkts++;
 
     IOReturn r = IOHIDDeviceSetReportWithCallback(
         bt_pad, kIOHIDReportTypeOutput, (CFIndex)bt_report_id,
         slot->buf, (CFIndex)bt_report_len, 1.0, bt_async_cb, slot);
     if (r != kIOReturnSuccess) {
+        slot->submit_time = 0.0;
         slot->in_use = false;
         if (bt_in_flight > 0) bt_in_flight--;
         bt_cb_errors++;
@@ -476,10 +648,13 @@ static bool bt_speaker_open_locked(void)
     CFIndex feat_len = 41;
     (void)IOHIDDeviceGetReport(bt_pad, kIOHIDReportTypeFeature, 0x05, feat05, &feat_len);
 
-    bt_removed = bt_routed = bt_jack_clear = bt_was_streaming = false;
-    bt_jack_time = bt_rate_window_start = bt_in_hz = bt_last_active = 0.0;
-    bt_rate_window_count = bt_dropped_inflight = bt_cb_errors = 0;
+    bt_removed = bt_routed = bt_jack_clear = bt_was_streaming = bt_rate_ok = false;
+    bt_jack_time = bt_rate_window_start = bt_in_hz = bt_last_active = bt_next_send_time = bt_last_stats_time = 0.0;
+    bt_rate_window_count = bt_rate_low_streak = bt_lead_left = 0;
+    bt_sent_pkts = bt_dropped_inflight = bt_cb_errors = bt_cb_lat_count = bt_underruns = bt_overflows = 0;
+    bt_cb_lat_sum_ms = bt_cb_lat_max_ms = 0.0;
     bt_in_flight = 0;
+    bt_pcm_reset(&bt_pcm);
     memset(bt_slots, 0, sizeof(bt_slots));
 
     IOHIDDeviceRef pad = bt_pad;
@@ -502,11 +677,11 @@ static bool bt_speaker_open_locked(void)
     IOHIDDeviceActivate(pad);
 
     bt_stream_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, bt_hid_queue);
-    dispatch_source_set_timer(bt_stream_timer, DISPATCH_TIME_NOW, BT_INTERVAL_NS, 500 * NSEC_PER_USEC);
+    dispatch_source_set_timer(bt_stream_timer, DISPATCH_TIME_NOW, BT_DRAIN_INTERVAL_NS, 500 * NSEC_PER_USEC);
     dispatch_source_set_event_handler(bt_stream_timer, ^{ @autoreleasepool { bt_stream_tick(); } });
     dispatch_resume(bt_stream_timer);
-    if (trace) fprintf(stderr, "DualSense BT speaker opened report=0x%02X len=%zu frame=%uB force=%d\n",
-                       bt_report_id, bt_report_len, bt_frame_bytes, bt_force_rate);
+    if (trace) fprintf(stderr, "DualSense BT speaker opened report=0x%02X len=%zu frame=%uB pace=%.2fms force=%d\n",
+                       bt_report_id, bt_report_len, bt_frame_bytes, bt_pace_sec * 1000.0, bt_force_rate);
     return true;
 }
 
@@ -531,9 +706,11 @@ static bool bt_speaker_close_locked(void)
         hayt_bt_opus_free(bt_opus);
         bt_opus = NULL;
     }
-    bt_removed = bt_routed = bt_jack_clear = bt_was_streaming = false;
-    bt_in_hz = bt_last_active = 0.0;
+    bt_removed = bt_routed = bt_jack_clear = bt_was_streaming = bt_rate_ok = false;
+    bt_rate_low_streak = bt_lead_left = 0;
+    bt_in_hz = bt_last_active = bt_next_send_time = bt_last_stats_time = 0.0;
     bt_in_flight = 0;
+    bt_pcm_reset(&bt_pcm);
     memset(bt_slots, 0, sizeof(bt_slots));
     return ok;
 }
@@ -575,7 +752,7 @@ static unsigned bt_speaker_update_locked(uint64_t connection, unsigned level, un
         if (bt_routed) bt_speaker_select_locked(false);
         return 3;
     }
-    if (!bt_rate_ready(bt_in_hz, bt_force_rate)) {
+    if (!(bt_force_rate || bt_rate_ok)) {
         if (bt_routed) bt_speaker_select_locked(false);
         return 6; // Waiting for native fullscreen (Game Mode) to raise BT rate above ~95 Hz
     }

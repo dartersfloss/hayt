@@ -62,9 +62,10 @@ int main(void)
     HaytBtOpus *enc60 = hayt_bt_opus_new(BT_OPUS_BYTES_48K);
     assert(enc60 != NULL);
     float pcm0[BT_OPUS_FRAME_SAMPLES], pcm1[BT_OPUS_FRAME_SAMPLES];
-    bool a0 = speaker_pull_mono(&q, pcm0, BT_OPUS_FRAME_SAMPLES, 10.0);
-    bool a1 = speaker_pull_mono(&q, pcm1, BT_OPUS_FRAME_SAMPLES, 10.01);
-    assert(a0 && a1);
+    bool a0 = false, a1 = false;
+    unsigned r0 = speaker_pull_mono(&q, pcm0, BT_OPUS_FRAME_SAMPLES, 10.0, &a0);
+    unsigned r1 = speaker_pull_mono(&q, pcm1, BT_OPUS_FRAME_SAMPLES, 10.01, &a1);
+    assert(r0 == BT_OPUS_FRAME_SAMPLES && r1 == BT_OPUS_FRAME_SAMPLES && a0 && a1);
 
     uint8_t opus120[120];
     assert(hayt_bt_opus_encode_mono(enc60, pcm0, opus120, 60) == 60);
@@ -112,26 +113,89 @@ int main(void)
     assert(bt_hangover_active(false, 3.0, &last_active));
     assert(!bt_hangover_active(false, 3.6, &last_active));
 
-    // All-zero game blocks must report inactive so hangover stops BT packets;
+    // All-zero game blocks must report inactive and return exact sample count (256);
     // non-zero game blocks must report active.
     SpeakerQueue q2 = {0};
     configure_speaker(&q2, 1, 5, 1);
     float zeros[DS_FRAME] = {0};
     speaker_push(&q2, DS_PAD_VOICE, zeros, 1, 20.0);
     float out_sil[BT_OPUS_FRAME_SAMPLES];
-    assert(!speaker_pull_mono(&q2, out_sil, BT_OPUS_FRAME_SAMPLES, 20.005));
+    bool act = true;
+    unsigned got = speaker_pull_mono(&q2, out_sil, BT_OPUS_FRAME_SAMPLES, 20.005, &act);
+    assert(got == DS_FRAME && !act);
 
     float tone[DS_FRAME];
     for (unsigned i = 0; i < DS_FRAME; i++) tone[i] = 0.25f;
     speaker_push(&q2, DS_PAD_VOICE, tone, 1, 20.01);
-    assert(speaker_pull_mono(&q2, out_sil, BT_OPUS_FRAME_SAMPLES, 20.015));
+    got = speaker_pull_mono(&q2, out_sil, BT_OPUS_FRAME_SAMPLES, 20.015, &act);
+    assert(got == DS_FRAME && act);
 
-    // Short burst prebuffer waits at most one tick (< 15 ms) when idle without cue.
-    assert(bt_wait_for_burst(false, false, 256, 10.000, 10.002));
-    assert(!bt_wait_for_burst(false, false, 960, 10.000, 10.002));
-    assert(!bt_wait_for_burst(false, false, 256, 10.000, 10.016));
-    assert(!bt_wait_for_burst(false, true, 256, 10.000, 10.002));
-    assert(!bt_wait_for_burst(true, false, 256, 10.000, 10.002));
+    // 6. Rate-gate hysteresis (enter >= 95 Hz, exit < 75 Hz for 3 windows).
+    unsigned low_streak = 0;
+    assert(!bt_rate_gate_update(false, 66.0, false, &low_streak));
+    assert(bt_rate_gate_update(false, 95.0, false, &low_streak));
+    assert(bt_rate_gate_update(true, 80.0, false, &low_streak));
+    assert(bt_rate_gate_update(true, 70.0, false, &low_streak) && low_streak == 1);
+    assert(bt_rate_gate_update(true, 70.0, false, &low_streak) && low_streak == 2);
+    assert(!bt_rate_gate_update(true, 70.0, false, &low_streak) && low_streak == 3);
+    assert(bt_rate_gate_update(true, 85.0, false, &low_streak) && low_streak == 0);
+    assert(bt_rate_gate_update(false, 60.0, true, &low_streak));
+
+    // 7. Linear 2.5x BT makeup gain with smooth soft limiter above 0.70.
+    assert(fabsf(bt_makeup_gain(0.10f) - 0.25f) < 1e-5f);
+    assert(fabsf(bt_makeup_gain(-0.10f) + 0.25f) < 1e-5f);
+    assert(bt_makeup_gain(1.0f) > 0.70f && bt_makeup_gain(1.0f) <= 0.85f);
+    assert(bt_makeup_gain(-1.0f) < -0.70f && bt_makeup_gain(-1.0f) >= -0.85f);
+
+    // 8. BT jitter ring: priming, short-click timeout, 100-pkt continuous radio (0 underruns), overflow trim.
+    BtPcmRing ring = {0};
+    unsigned underruns = 0, overflows = 0;
+    float click[DS_FRAME];
+    for (unsigned i = 0; i < DS_FRAME; i++) click[i] = 0.05f;
+    bt_pcm_push(&ring, click, DS_FRAME, true, 1.000, &overflows);
+    assert(!bt_pcm_ready_to_pop(&ring, false, false, 1.010));
+    assert(bt_pcm_ready_to_pop(&ring, false, false, 1.026)); // short click flushes at 25 ms
+    float popped[BT_OPUS_PACKET_SAMPLES];
+    bt_pcm_pop(&ring, popped, false, &underruns);
+    assert(ring.count == 0 && underruns == 0);
+
+    // Simulate 2 seconds of continuous 48 kHz 256-sample game radio drained into the BT ring
+    // and popped in 960-sample packets every 20 ms after priming to 1440 samples.
+    bt_pcm_reset(&ring);
+    double t = 0.0;
+    double next_push = 0.0;
+    double next_pop = 0.0;
+    bool streaming = false;
+    unsigned pkts_popped = 0;
+    while (pkts_popped < 100) {
+        if (t >= next_push) {
+            bt_pcm_push(&ring, click, DS_FRAME, true, t, &overflows);
+            next_push += (double)DS_FRAME / 48000.0;
+        }
+        if (t >= next_pop) {
+            if (!streaming) {
+                if (bt_pcm_ready_to_pop(&ring, false, false, t)) {
+                    streaming = true;
+                    bt_pcm_pop(&ring, popped, true, &underruns);
+                    pkts_popped++;
+                    next_pop = t + 0.020;
+                }
+            } else {
+                bt_pcm_pop(&ring, popped, true, &underruns);
+                pkts_popped++;
+                next_pop += 0.020;
+            }
+        }
+        t += 0.0005;
+    }
+    assert(underruns == 0 && overflows == 0);
+
+    // Backlog cap trims oldest 480 samples cleanly.
+    bt_pcm_reset(&ring);
+    float bulk[BT_MAX_BACKLOG_SAMPLES + 10];
+    memset(bulk, 0, sizeof(bulk));
+    bt_pcm_push(&ring, bulk, BT_MAX_BACKLOG_SAMPLES + 10, true, 5.0, &overflows);
+    assert(overflows == 1 && ring.count == BT_MAX_BACKLOG_SAMPLES + 10 - BT_OPUS_FRAME_SAMPLES);
 
     puts("test-dualsense-bt-speaker: ALL PASS");
     return 0;
