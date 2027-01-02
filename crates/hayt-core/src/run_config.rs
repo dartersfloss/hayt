@@ -2703,23 +2703,23 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
     } else if h.ram_gb >= 48 {
         set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "4096", ValueSource::HardwarePolicy("ram-48gb+"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "4096", ValueSource::HardwarePolicy("ram-48gb+"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "1024", ValueSource::HardwarePolicy("ram-48gb+"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "512", ValueSource::HardwarePolicy("ram-48gb+"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "4096", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-48gb+"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "60", ValueSource::HardwarePolicy("ram-32gb+-idle"));
     } else if h.ram_gb >= 32 {
         set(&mut entries, "HAYT_METAL_TEX_HEAP_MB", "64", ValueSource::HardwarePolicy("ram-32gb+"));
         set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "2048", ValueSource::HardwarePolicy("ram-32gb+"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "1024", ValueSource::HardwarePolicy("ram-32gb+"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "512", ValueSource::HardwarePolicy("ram-32gb+"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "256", ValueSource::HardwarePolicy("ram-32gb+"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "1536", ValueSource::HardwarePolicy("ram-32gb+"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-32gb+"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "60", ValueSource::HardwarePolicy("ram-32gb+-idle"));
     } else {
         set(&mut entries, "HAYT_METAL_GOVERNOR", "1", ValueSource::HardwarePolicy("ram-24gb"));
         set(&mut entries, "HAYT_METAL_BUF_HEAP_MB", "128", ValueSource::HardwarePolicy("ram-24gb"));
         set(&mut entries, "HAYT_METAL_KEPT_MIPS_MB", "512", ValueSource::HardwarePolicy("ram-24gb+"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "512", ValueSource::HardwarePolicy("ram-24gb+"));
-        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "256", ValueSource::HardwarePolicy("ram-24gb+"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_MB", "256", ValueSource::HardwarePolicy("ram-24gb+"));
+        set(&mut entries, "HAYT_DSTORAGE_MEMCACHE_ZLIB_MB", "512", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_METAL_RT_POSITIONS_MB", "512", ValueSource::HardwarePolicy("ram-24gb+"));
         set(&mut entries, "HAYT_IDLE_TEXTURE_MEMORY", "30", ValueSource::HardwarePolicy("ram-24gb-idle"));
         set(&mut entries, "HAYT_LEAN_SHADERS", "1", ValueSource::HardwarePolicy("ram-24gb-lean-shaders"));
@@ -4116,21 +4116,22 @@ mod tests {
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "4096");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE"), "1");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB"), "1");
-                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "4096");
-                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "1024");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "512");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "4096");
                         } else if ram_gb >= 32 {
                             assert_eq!(resolved.get("HAYT_METAL_TEX_HEAP_MB"), "64");
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "2048");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE"), "1");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB"), "1");
-                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "1024");
-                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "512");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "256");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "1536");
                         } else if ram_gb > 16 {
                             assert_eq!(resolved.get("HAYT_METAL_BUF_HEAP_MB"), "128");
                             assert_eq!(resolved.get("HAYT_METAL_KEPT_MIPS_MB"), "512");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE"), "1");
                             assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB"), "1");
-                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "512");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_MB"), "256");
+                            assert_eq!(resolved.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "512");
                         }
                         // Invariant 8: RAY_EMPTY_PROGRAMS is never enabled by default
                         assert_eq!(resolved.get("HAYT_RAY_EMPTY_PROGRAMS"), "");
@@ -5830,7 +5831,8 @@ mod tests {
         assert_eq!(m5_pro_24.get("HAYT_SHADER_CLEAN_PASSES"), "991");
         assert_eq!(m5_pro_24.get("HAYT_METAL_BUF_HEAP_MB"), "128");
         assert_eq!(m5_pro_24.get("HAYT_METAL_KEPT_MIPS_MB"), "512");
-        assert_eq!(m5_pro_24.get("HAYT_DSTORAGE_MEMCACHE_MB"), "512");
+        assert_eq!(m5_pro_24.get("HAYT_DSTORAGE_MEMCACHE_MB"), "256");
+        assert_eq!(m5_pro_24.get("HAYT_DSTORAGE_MEMCACHE_ZLIB_MB"), "512");
         let m5_pro_24_mem = m5_pro_24.memory_estimate();
         assert_eq!(m5_pro_24_mem.status, FitStatus::Tight, "{m5_pro_24_mem:?}");
         assert_eq!(m5_pro_24_mem.overflow_mb, 0);
