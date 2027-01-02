@@ -488,6 +488,7 @@ struct BenchmarkReport: Codable, Equatable {
     var noFenceAll: Bool = false
     var rtLaneMode: String? = nil
     var launchedExperiments: [String] = []
+    var launchedOptionalFeatures: [String]? = nil
     var renderResolution: String? = nil
     var reducedRTSwitches: Bool = false
     var worldDensityReduced: Bool? = nil
@@ -496,8 +497,8 @@ struct BenchmarkReport: Codable, Equatable {
     var isWorldDensityReduced: Bool { worldDensityReduced == true }
 
     var fpsLow1: Double? {
-        guard let p99 = p99MsMedian, p99 > 0 else { return nil }
-        return 1000.0 / p99
+        guard let low1 = low1MsMean, low1 > 0 else { return nil }
+        return 1000.0 / low1
     }
 
     var activeExperimentTags: [String] {
@@ -518,6 +519,15 @@ struct BenchmarkReport: Codable, Equatable {
             if tokens.contains(where: { ["hayt_fg_extrapolate=1", "hayt_fg_extrapolate=on", "hayt_fg_extrapolate=true"].contains($0.lowercased()) }) {
                 appendUnique("fg-extrap")
             }
+            if tokens.contains(where: { ["hayt_weather_fix=1", "hayt_weather_fix=on", "hayt_weather_fix=true", "hayt_weather_fix=yes"].contains($0.lowercased()) }) {
+                appendUnique("weather-fix")
+            }
+            if tokens.contains(where: { ["hayt_rain_fix=1", "hayt_rain_fix=on", "hayt_rain_fix=true", "hayt_rain_fix=yes"].contains($0.lowercased()) }) {
+                appendUnique("rain-fix")
+            }
+            if tokens.contains(where: { $0.lowercased() == "hayt_metal_rt_lossy=1" }) {
+                appendUnique("rt-lossy")
+            }
         }
         if let resolved = FrameGenMode.resolveRedstoneTokens(from: manifest?.fg, hint: redstoneModeHint) {
             if resolved.mode == "auto" { appendUnique("fg-auto") }
@@ -533,6 +543,8 @@ struct BenchmarkReport: Codable, Equatable {
     }
 
     var hasActiveExperiments: Bool { !activeExperimentTags.isEmpty }
+
+    var activeOptionalFeatures: [String] { launchedOptionalFeatures ?? [] }
 
     var peakRamGB: Double? {
         telemetry.peakProcessTreeBytes > 0
@@ -655,6 +667,7 @@ struct BenchmarkReport: Codable, Equatable {
     var gpuMsMean: Double
     var cpuGapMsMedian: Double
     var p99MsMedian: Double?
+    var low1MsMean: Double? = nil
     var worstMsMax: Double
 
     var hitchesTotal: Int
@@ -752,7 +765,8 @@ struct BenchmarkReport: Codable, Equatable {
 
     private struct CPUBreakdownRow {
         var ts: Date?
-        var p99Ms: Double
+        var p99Ms: Double?
+        var low1Ms: Double?
         var over100Ms: Int
     }
 
@@ -914,7 +928,8 @@ struct BenchmarkReport: Codable, Equatable {
         hardware: BenchmarkHardware,
         build: BuildMeta,
         benchmarkModeLaunch: Bool,
-        launchedExperiments: [String] = []
+        launchedExperiments: [String] = [],
+        launchedOptionalFeatures: [String] = []
     ) -> BenchmarkReportParseResult {
         var manifest: Manifest?
         var metalCompiler: String?
@@ -1202,9 +1217,11 @@ struct BenchmarkReport: Codable, Equatable {
             }
 
             if isCPU {
-                guard let p99 = kv["p99_ms"].flatMap(Double.init) else { continue }
+                let p99 = kv["p99_ms"].flatMap(Double.init)
+                let low1 = kv["low1_ms"].flatMap(Double.init)
+                guard p99 != nil || low1 != nil else { continue }
                 let over100 = kv["over_100ms"].flatMap({ Double($0) }).map({ Int($0) }) ?? 0
-                cpuRows.append(CPUBreakdownRow(ts: ts, p99Ms: p99, over100Ms: over100))
+                cpuRows.append(CPUBreakdownRow(ts: ts, p99Ms: p99, low1Ms: low1, over100Ms: over100))
             }
         }
 
@@ -1241,7 +1258,10 @@ struct BenchmarkReport: Codable, Equatable {
             matchedCPUs = cpuRows
         }
 
-        let p99Median: Double? = matchedCPUs.isEmpty ? nil : median(matchedCPUs.map(\.p99Ms))
+        let p99Values = matchedCPUs.compactMap(\.p99Ms)
+        let p99Median: Double? = p99Values.isEmpty ? nil : median(p99Values)
+        let low1Values = matchedCPUs.compactMap(\.low1Ms)
+        let low1Mean: Double? = low1Values.isEmpty ? nil : mean(low1Values)
         let over100Total: Int? = matchedCPUs.isEmpty ? nil : matchedCPUs.reduce(0) { $0 + $1.over100Ms }
 
         let hitchesTotal = measured.reduce(0) { $0 + $1.hitches }
@@ -1317,6 +1337,7 @@ struct BenchmarkReport: Codable, Equatable {
             noFenceAll: noFenceAll,
             rtLaneMode: rtLaneMode,
             launchedExperiments: launchedExperiments,
+            launchedOptionalFeatures: launchedOptionalFeatures.isEmpty ? nil : launchedOptionalFeatures,
             renderResolution: renderResolution ?? fallbackRenderResolution,
             reducedRTSwitches: reducedRTSwitches && (manifest?.rays == "1" || manifest?.rays == "compute"),
             worldDensityReduced: worldDensityReduced ? true : nil,
@@ -1335,6 +1356,7 @@ struct BenchmarkReport: Codable, Equatable {
             gpuMsMean: mean(gpuValues),
             cpuGapMsMedian: median(cpuGapValues),
             p99MsMedian: p99Median,
+            low1MsMean: low1Mean,
             worstMsMax: measured.map(\.worstMs).max() ?? 0,
             hitchesTotal: hitchesTotal,
             over100MsTotal: over100Total,
@@ -1619,6 +1641,9 @@ struct BenchmarkReport: Codable, Equatable {
         if let p99 = p99MsMedian, let low1 = fpsLow1 {
             let over = over100MsTotal ?? 0
             lines.append(String(format: "- Frame pacing: 1%% low %.1f FPS (p99 %.1f ms), worst %.0f ms, %d frames >100 ms, skipped=%d", low1, p99, worstMsMax, over, skippedTotal))
+        } else if let low1 = fpsLow1 {
+            let over = over100MsTotal ?? 0
+            lines.append(String(format: "- Frame pacing: 1%% low %.1f FPS, worst %.0f ms, %d frames >100 ms, skipped=%d", low1, worstMsMax, over, skippedTotal))
         } else if let p99 = p99MsMedian {
             let over = over100MsTotal ?? 0
             lines.append(String(format: "- Frame pacing: p99 %.1f ms, worst %.0f ms, %d frames >100 ms, skipped=%d", p99, worstMsMax, over, skippedTotal))
@@ -1722,6 +1747,81 @@ struct BenchmarkReport: Codable, Equatable {
         }
         items.append(URLQueryItem(name: "report", value: reportBody))
         components.queryItems = items
+        if let encoded = components.percentEncodedQuery {
+            components.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
+        }
+        return components.url
+    }
+
+    func optionalFeatureIssueURL(overrideBase: String? = nil) -> URL? {
+        Self.optionalFeatureIssueURL(
+            features: activeOptionalFeatures,
+            hardware: hardware,
+            build: build,
+            report: self,
+            overrideBase: overrideBase
+        )
+    }
+
+    static func optionalFeatureIssueURL(
+        features: [String],
+        hardware: BenchmarkHardware,
+        build: BuildMeta,
+        report: BenchmarkReport? = nil,
+        overrideBase: String? = nil
+    ) -> URL? {
+        let cleanedFeatures = features
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleanedFeatures.isEmpty else { return nil }
+        let baseRaw: String
+        if let override = overrideBase?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+            guard override.hasPrefix("https://") else { return nil }
+            baseRaw = override
+        } else {
+            baseRaw = Self.haytIssueBaseURL
+        }
+        guard var components = URLComponents(string: baseRaw), components.scheme == "https" else {
+            return nil
+        }
+
+        let chip = hardware.shortChip.isEmpty ? "Apple Silicon" : hardware.shortChip
+        let featureList = cleanedFeatures.joined(separator: ", ")
+        let title: String
+        if let resTag = report?.manifest?.output, !resTag.isEmpty {
+            title = String(format: "[Optional Feature] %@ (%d GB) %@: %@", chip, hardware.ramGB, resTag, featureList)
+        } else {
+            title = String(format: "[Optional Feature] %@ (%d GB): %@", chip, hardware.ramGB, featureList)
+        }
+
+        let gpuTag = report?.gpuFamilyTag ?? "apple-silicon"
+        let sourceCard = "Hayt.app New & Optional Features (\(build.displayString))"
+        var bodyLines: [String] = [
+            "<!-- hayt-optional-feature-card: \(gpuTag) -->",
+            "- **Submitted from:** \(sourceCard)",
+            "- **Optional feature(s) tried:** \(featureList)",
+            "",
+            "### Feedback / Issue",
+            "- **How did it look or feel?** ",
+            "- **Any visual glitches, stutters, or crashes?** ",
+            "- **Notes:** ",
+            "",
+        ]
+        if let report {
+            bodyLines.append(report.markdown)
+        } else {
+            bodyLines.append("### Hardware & Build")
+            bodyLines.append("- **Hardware:** \(chip) (\(hardware.ramGB) GB RAM, macOS \(hardware.macOSVersion))")
+            bodyLines.append("- **Build:** \(build.displayString)")
+            bodyLines.append("- **Session:** Ended before a full 30 s benchmark window completed.")
+        }
+        let body = Self.sanitize(bodyLines.joined(separator: "\n"))
+
+        components.queryItems = [
+            URLQueryItem(name: "labels", value: "optional-feature"),
+            URLQueryItem(name: "title", value: title),
+            URLQueryItem(name: "body", value: body),
+        ]
         if let encoded = components.percentEncodedQuery {
             components.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
         }

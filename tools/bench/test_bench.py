@@ -853,12 +853,19 @@ def _synthetic_summary(
     )
 
 
-def _synthetic_cpu(sec: int, p99_ms: float, over_100ms: int = 0) -> str:
+def _synthetic_cpu(
+    sec: int,
+    p99_ms: float,
+    over_100ms: int = 0,
+    low1_ms: float | None = None,
+    omit_low1: bool = False,
+) -> str:
     ts = f"2026-12-28T06:{sec // 60:02d}:{sec % 60:02d}.000Z"
+    low1_part = "" if omit_low1 else f" low1_ms={(p99_ms if low1_ms is None else low1_ms):.1f}"
     return (
         f"{ts} INFO hayt_gpu::metal: metal cpu breakdown "
         f"frame={sec * 8} sync_ms=3.0 sub_ms=0.2 p50_ms=25.0 p95_ms=28.0 "
-        f"p99_ms={p99_ms:.1f} max_ms=34.0 over_100ms={over_100ms}"
+        f"p99_ms={p99_ms:.1f}{low1_part} max_ms=34.0 over_100ms={over_100ms}"
     )
 
 
@@ -1646,8 +1653,9 @@ class BenchReportTests(unittest.TestCase):
                 ])
             self.assertEqual(rc, 2)
 
-            # History entry with p99MsMedian + renderResolution emits 1% low, res_in->res_out, and MW_BENCH_V22.
-            hist_entry[0]["report"]["p99MsMedian"] = 40.0
+            # History entry with low1MsMean + renderResolution emits true 1% low, res_in->res_out, and MW_BENCH_V22.
+            hist_entry[0]["report"]["p99MsMedian"] = 35.0
+            hist_entry[0]["report"]["low1MsMean"] = 40.0
             hist_entry[0]["report"]["renderResolution"] = "1280x720"
             hist_entry[0]["report"]["worldDensityReduced"] = False
             hist_entry[0]["report"]["over100MsTotal"] = 2
@@ -1742,7 +1750,7 @@ class BenchReportTests(unittest.TestCase):
             self.assertEqual(p2["low1"], 20.0)
             self.assertEqual(p2["world_density"], "reduced")
 
-            # Case 3: native resolution (no scaler line) + no p99_ms => explicit out->out, no MW_BENCH_V22
+            # Case 3: native resolution (no scaler line) + no low1_ms => explicit out->out, no MW_BENCH_V22
             nat_lines = [
                 "2027-01-01T10:00:00.000Z INFO hayt-run: profile=default intent=a1 effective=b2 | console=series-s out=1920x1080 up=none rays=0 fg=0 hdr=0 | host=apple9/24g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
                 "2027-01-01T10:00:01.000Z INFO hayt_metal: shader cache /tmp/c (compiler=metal4, 48 shards read)",
@@ -1756,6 +1764,45 @@ class BenchReportTests(unittest.TestCase):
             self.assertIn("1920x1080->1920x1080", rep3["visuals_line"])
             self.assertNotIn("1% low", rep3["metrics_line"])
             self.assertIsNone(rep3["mw_bench_v22"])
+
+            # Case 4: single hitch window lowers true 1% low via arithmetic mean (not hidden by median or p99)
+            hitch_lines = [
+                "2027-01-01T10:00:00.000Z INFO hayt-run: profile=default intent=a1 effective=b2 | console=series-s out=1920x1080 up=metalfx/balanced rays=1 fg=0 hdr=0 | host=apple9/24g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                "2027-01-01T10:00:01.000Z INFO hayt_metal: shader cache /tmp/c (compiler=metal4, 48 shards read)",
+                "2027-01-01T10:00:02.000Z INFO hayt_metal: MetalFX temporal scaler created 1280x720 -> 1920x1080 (cfmt=1 dfmt=1 mfmt=1 rfmt=1 auto_exp=1 dyn=0)",
+            ]
+            # 10 gameplay windows -> 2 trimmed warmup -> 8 measured windows (indices 2..9).
+            # Put 1 hitch window (index 5: p99=33.0, low1_ms=91.5) among 7 clean windows (33.3 ms).
+            for i in range(10):
+                hitch_lines.append(_synthetic_summary(10 + i * 5, 30.0, 33.3, 28.0))
+                if i == 5:
+                    hitch_lines.append(_synthetic_cpu(10 + i * 5, 33.0, over_100ms=1, low1_ms=91.5))
+                else:
+                    hitch_lines.append(_synthetic_cpu(10 + i * 5, 33.3, over_100ms=0, low1_ms=33.3))
+            hitch_log = tmp / "hitch.log"
+            hitch_log.write_text("\n".join(hitch_lines) + "\n", encoding="utf-8")
+            rep_h = report_bench.generate_report(hitch_log, chip_override="Apple M4 Pro", ram_gb_override=24)
+            expected_mean_ms = (7 * 33.3 + 91.5) / 8.0
+            expected_low1 = round(1000.0 / expected_mean_ms, 1)  # 24.6 FPS vs 30.0 FPS from 1000/p99
+            ph = json.loads(rep_h["mw_bench_v22"][len("MW_BENCH_V22 "):])
+            self.assertEqual(ph["low1"], expected_low1)
+            self.assertLess(ph["low1"], 26.0)
+            self.assertIn(f"1% low {expected_low1:.1f} FPS (p99 33.3 ms)", rep_h["markdown"])
+
+            # Case 5: legacy log with p99_ms only (no low1_ms) prints p99 and omits 1% low & MW_BENCH_V22
+            leg_lines = [
+                "2027-01-01T10:00:00.000Z INFO hayt-run: profile=default intent=a1 effective=b2 | console=series-s out=1920x1080 up=metalfx/balanced rays=1 fg=0 hdr=0 | host=apple9/24g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+                "2027-01-01T10:00:01.000Z INFO hayt_metal: shader cache /tmp/c (compiler=metal4, 48 shards read)",
+            ]
+            for i in range(10):
+                leg_lines.append(_synthetic_summary(10 + i * 5, 30.0, 33.3, 28.0))
+                leg_lines.append(_synthetic_cpu(10 + i * 5, 40.0, over_100ms=0, omit_low1=True))
+            leg_log = tmp / "legacy.log"
+            leg_log.write_text("\n".join(leg_lines) + "\n", encoding="utf-8")
+            rep_leg = report_bench.generate_report(leg_log, chip_override="Apple M4 Pro", ram_gb_override=24)
+            self.assertNotIn("1% low", rep_leg["metrics_line"])
+            self.assertIn("Frame pacing: p99 40.0 ms", rep_leg["markdown"])
+            self.assertIsNone(rep_leg["mw_bench_v22"])
 
 
 if __name__ == "__main__":

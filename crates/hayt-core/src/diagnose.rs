@@ -1658,6 +1658,36 @@ pub fn analyze_session(
             names.push("Low-latency frame extrapolation");
             rollbacks.insert("HAYT_FG_EXTRAPOLATE".to_owned(), "0".to_owned());
         }
+        if is_opt_in("HAYT_WEATHER_FIX")
+            && matches!(
+                resolved
+                    .get("HAYT_WEATHER_FIX")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        {
+            names.push("Dynamic weather fix");
+            rollbacks.insert("HAYT_WEATHER_FIX".to_owned(), "0".to_owned());
+        }
+        if is_opt_in("HAYT_RAIN_FIX")
+            && matches!(
+                resolved
+                    .get("HAYT_RAIN_FIX")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        {
+            names.push("Free-roam rain fix");
+            rollbacks.insert("HAYT_RAIN_FIX".to_owned(), "0".to_owned());
+        }
+        if is_opt_in("HAYT_METAL_RT_LOSSY") && resolved.get("HAYT_METAL_RT_LOSSY").trim() == "1" {
+            names.push("Lossy render-target compression");
+            rollbacks.insert("HAYT_METAL_RT_LOSSY".to_owned(), "0".to_owned());
+        }
         if resolved.host.gpu_family <= 8
             && is_opt_in("HAYT_FSR4")
             && matches!(resolved.get("HAYT_FSR4").trim(), "1" | "412")
@@ -5283,5 +5313,53 @@ mod tests {
             None,
         );
         assert!(!a9_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+
+        // 4. Dynamic weather & free-roam rain fix opt-in rolls back without shader rebuild.
+        let mut wr_env = BTreeMap::new();
+        wr_env.insert("HAYT_WEATHER_FIX".to_owned(), "1".to_owned());
+        wr_env.insert("HAYT_RAIN_FIX".to_owned(), "1".to_owned());
+        let wr_res = resolve(&ResolveInput {
+            host: sample_host(9, 64, WineRuntime::Arm64Mast),
+            explicit_env: wr_env,
+            ..Default::default()
+        });
+        let wr_rep = analyze_session(
+            fault_log,
+            None,
+            Some(0),
+            &wr_res,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(wr_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        let wr_top = &wr_rep.candidates[0];
+        assert!(!wr_top.rebuilds_shaders);
+        assert_eq!(wr_top.env_overrides.get("HAYT_WEATHER_FIX").map(String::as_str), Some("0"));
+        assert_eq!(wr_top.env_overrides.get("HAYT_RAIN_FIX").map(String::as_str), Some("0"));
+
+        // 5. Lossy RT compression opt-in rolls back HAYT_METAL_RT_LOSSY=0 without shader rebuild.
+        let mut lossy_env = BTreeMap::new();
+        lossy_env.insert("HAYT_METAL_RT_LOSSY".to_owned(), "1".to_owned());
+        let lossy_res = resolve(&ResolveInput {
+            host: sample_host(10, 16, WineRuntime::Arm64Mast),
+            explicit_env: lossy_env,
+            ..Default::default()
+        });
+        let lossy_rep = analyze_session(
+            fault_log,
+            None,
+            Some(0),
+            &lossy_res,
+            &sample_health(),
+            &WorkaroundsFile::default(),
+            None,
+            None,
+        );
+        assert!(lossy_rep.findings.iter().any(|f| f.id == "active-experiments-fault"));
+        let lossy_top = &lossy_rep.candidates[0];
+        assert!(!lossy_top.rebuilds_shaders);
+        assert_eq!(lossy_top.env_overrides.get("HAYT_METAL_RT_LOSSY").map(String::as_str), Some("0"));
     }
 }

@@ -2680,6 +2680,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             if (pk == K_END_PASS) { o2_after = pi + pl; break; }
                             if (pk == K_PASS) { o2_after = pi; break; }
                             if (pk == K_BARRIER) o2_barrier = 1;
+                            // A later query needs its own visibility attachment and batch.
+                            if (pk == K_QUERY_BEGIN || pk == K_QUERY_END) { body_ok = 0; break; }
                             if (pk == K_EXPAND_RECTS_INDIRECT || pk == K_PULL_ARGS) { body_ok = 0; break; }
                             if (pk == K_INDIRECT && pl == 17) {
                                 if (w[pi + 1] == 2 || !clamped_at || !clamped_at[o2_ind]) { body_ok = 0; break; }

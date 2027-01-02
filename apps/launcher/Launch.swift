@@ -41,7 +41,7 @@ struct Option: Identifiable {
         case "HAYT_PROFILE": "Default (Auto for this Mac)"
         case "HAYT_FPS_CAP": "Game default (30 native)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
-        case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES", "HAYT_NOFENCE", "HAYT_MTL4_RT_LANE": "Off (default)"
+        case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES", "HAYT_NOFENCE", "HAYT_MTL4_RT_LANE", "HAYT_WEATHER_FIX", "HAYT_RAIN_FIX", "HAYT_METAL_RT_LOSSY": "Off (default)"
         case "HAYT_FG_EXTRAPOLATE": "Off (default)"
         case "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_MESH_PULL": "Off (default)"
         case "HAYT_DIRECT_TEXTURES", "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS", "HAYT_METAL_BOUNDS": "Automatic (default)"
@@ -441,6 +441,15 @@ let advancedExperimental = [
     Option("MTL4_RT_LANE", "Async Metal 4 RT lane (M3–M5 test)", "1:On|0:Off",
            "Off by default (experimental, M3/M4/M5 with ray tracing). Runs Metal 4 RT structure builds on an async compute lane beside drawing.",
            detail: "Designed for Apple 9+ (M3/M4/M5) Macs on macOS 26+ with Hardware Rays enabled. Leave Off if you see ray-tracing flicker or stalls.",
+           badges: [.experimental]),
+    Option("WEATHER_FIX", "Dynamic weather fix", "1:On|0:Off",
+           "Off by default (experimental). Restores dynamic weather progression without rebuilding shaders.",
+           badges: [.experimental]),
+    Option("RAIN_FIX", "Free-roam rain fix", "1:On|0:Off",
+           "Off by default (experimental). Restores free-roam rain precipitation and height-range sync without rebuilding shaders.",
+           badges: [.experimental]),
+    Option("METAL_RT_LOSSY", "Lossy render-target compression (M2–M5 test)", "1:On|0:Off",
+           "Off by default (experimental, Apple 8+ / M2–M5). Uses hardware lossy compression on eligible color render targets to trim ~150 MiB of GPU memory without rebuilding shaders.",
            badges: [.experimental])
 ]
 let compute = [Option("COMPUTE_PACK", "Compute helpers of your shader folder"), Option("BVH_BRANCH", "Traversal mode", "2:Previous|3:Standard|4:Experimental")]
@@ -730,6 +739,8 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
     case directTextures = "direct-textures"
     case targetEvictAny = "target-evict-any"
     case firstLevel = "first-level"
+    case weatherRainFix = "weather-rain-fix"
+    case rtLossy = "rt-lossy"
 
     var id: String { rawValue }
 
@@ -752,6 +763,8 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .directTextures: "Direct texture memory"
         case .targetEvictAny: "Free idle render targets"
         case .firstLevel: "Lower memory spikes"
+        case .weatherRainFix: "Dynamic weather & free-roam rain"
+        case .rtLossy: "Lossy render-target compression"
         }
     }
 
@@ -766,7 +779,8 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .fgAuto: "Smoother pacing"
         case .fgExtrap: "Lower input lag"
         case .fsr4LiteRg: "Sharper upscaling"
-        case .directTextures, .targetEvictAny, .firstLevel: "Saves RAM"
+        case .directTextures, .targetEvictAny, .firstLevel, .rtLossy: "Saves RAM"
+        case .weatherRainFix: "Gameplay fix"
         }
     }
 
@@ -775,13 +789,13 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .meshPull, .rectVertex, .noBoundsCompute, .nativeF16Valu, .noFence, .m1m2Rays: true
         case .directIndirectCompute, .clampBarrier, .nativeLodBias, .rtLane,
              .m1m2WireOverlay, .fgAuto, .fgExtrap, .fsr4LiteRg,
-             .directTextures, .targetEvictAny, .firstLevel: false
+             .directTextures, .targetEvictAny, .firstLevel, .weatherRainFix, .rtLossy: false
         }
     }
 
     var isRecommendedForBulk: Bool {
         switch self {
-        case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays, .m1m2WireOverlay: false
+        case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays, .m1m2WireOverlay, .weatherRainFix, .rtLossy: false
         default: true
         }
     }
@@ -805,6 +819,8 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
         case .directTextures: "HAYT_DIRECT_TEXTURES=1"
         case .targetEvictAny: "HAYT_METAL_TARGET_EVICT_ANY=1"
         case .firstLevel: "HAYT_FIRST_LEVEL=1"
+        case .weatherRainFix: "HAYT_WEATHER_FIX=1 + HAYT_RAIN_FIX=1"
+        case .rtLossy: "HAYT_METAL_RT_LOSSY=1"
         }
     }
 
@@ -844,6 +860,10 @@ enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
             "Releases unused render targets across cutscenes and new areas to curb RAM pile-up (default on M5)."
         case .firstLevel:
             "Delays full-resolution textures until viewed to cut RAM spikes during fast travel (may cause brief pop-in)."
+        case .weatherRainFix:
+            "Restores dynamic weather progression and free-roam rain without rebuilding shaders. Test across free-roam and missions so we can verify stability before enabling by default."
+        case .rtLossy:
+            "Uses Apple Silicon lossy compression on color render targets (M2–M5) to trim ~150 MiB of GPU memory and slightly reduce GPU time. Confirm colors and gradients look clean and share your session report."
         }
     }
 }
@@ -854,6 +874,7 @@ enum ExperimentCatalog {
     static func eligible(
         gpuFamily: Int?,
         fallbackApple7Or8: Bool,
+        fallbackApple8Plus: Bool? = nil,
         ramGB: Int,
         macosMajor: Int,
         raysEnabled: Bool,
@@ -863,14 +884,17 @@ enum ExperimentCatalog {
         fsrReducedGrid: Bool = false
     ) -> [ExperimentID] {
         let isApple7Or8: Bool
+        let isApple8Plus: Bool
         let isApple9Plus: Bool
         let isApple7To9: Bool
         if let fam = gpuFamily, fam > 0 {
             isApple7Or8 = fam >= 7 && fam <= 8
+            isApple8Plus = fam >= 8
             isApple9Plus = fam >= 9
             isApple7To9 = fam >= 7 && fam <= 9
         } else {
             isApple7Or8 = fallbackApple7Or8
+            isApple8Plus = fallbackApple8Plus ?? !fallbackApple7Or8
             isApple9Plus = !fallbackApple7Or8
             isApple7To9 = fallbackApple7Or8 || !Settings.fsrNative
         }
@@ -913,6 +937,10 @@ enum ExperimentCatalog {
         if ramGB > 0 && ramGB <= 24 {
             list.append(.firstLevel)
         }
+        list.append(.weatherRainFix)
+        if isApple8Plus {
+            list.append(.rtLossy)
+        }
         return list
     }
 
@@ -928,6 +956,225 @@ enum ExperimentCatalog {
     ) -> Bool {
         guard (!eligible.isEmpty || pgoActiveOrBusy), !needsSetup, !running, !settingUp, hasExe else { return false }
         return anyActive || pgoActiveOrBusy || !dismissed
+    }
+}
+
+/// Settings page that owns the permanent control for a Tier 2 optional feature.
+enum OptionalFeatureDestination: String, Equatable {
+    case graphics
+    case controls
+}
+
+/// Single-source-of-truth spotlight entry for Tier 2 permanent opt-in / enthusiast features
+/// surfaced in the Play-screen New & Optional Features card. Never marks sessions as active
+/// experiments for `[Experiment Test]` issue reporting.
+struct OptionalFeatureSpec: Identifiable, Equatable {
+    let id: String
+    let optionId: String
+    /// When set, the entry only activates if the underlying `Option` exposes this choice value.
+    let requiredChoiceValue: String?
+    let title: String
+    let summary: String
+    let badge: String
+    /// Release version that introduced the feature (e.g. `"0.5.1"`). Drives `"New"` pills
+    /// and automatic one-time re-appearance after updating Hayt.
+    let addedInVersion: String?
+    let destination: OptionalFeatureDestination
+    let requiresRays: Bool
+    let requiresHDRDisplay: Bool
+    let minRamGB: Int?
+
+    init(
+        id: String,
+        optionId: String,
+        requiredChoiceValue: String? = nil,
+        title: String,
+        summary: String,
+        badge: String,
+        addedInVersion: String? = nil,
+        destination: OptionalFeatureDestination,
+        requiresRays: Bool = false,
+        requiresHDRDisplay: Bool = false,
+        minRamGB: Int? = nil
+    ) {
+        self.id = id
+        self.optionId = optionId
+        self.requiredChoiceValue = requiredChoiceValue
+        self.title = title
+        self.summary = summary
+        self.badge = badge
+        self.addedInVersion = addedInVersion
+        self.destination = destination
+        self.requiresRays = requiresRays
+        self.requiresHDRDisplay = requiresHDRDisplay
+        self.minRamGB = minRamGB
+    }
+}
+
+struct ResolvedOptionalFeature: Identifiable {
+    let spec: OptionalFeatureSpec
+    let option: Option
+    let isNew: Bool
+    var id: String { spec.id }
+}
+
+/// Pure catalog & release-spotlight policy for the Play-screen New & Optional Features card.
+enum OptionalFeatureCatalog {
+    static let all: [OptionalFeatureSpec] = [
+        OptionalFeatureSpec(
+            id: "ultra-gi",
+            optionId: "HAYT_TITLE_FIELD_global_illumination_quality",
+            requiredChoiceValue: "3",
+            title: "Ultra Global Illumination (3)",
+            summary: "Raises global illumination to Ultra for richer indirect bounce lighting at extra GPU and memory cost.",
+            badge: "36+ GB · Extra GPU",
+            addedInVersion: "0.5.1",
+            destination: .graphics,
+            minRamGB: 32
+        ),
+        OptionalFeatureSpec(
+            id: "anisotropy",
+            optionId: "HAYT_ANISOTROPY",
+            requiredChoiceValue: "16",
+            title: "8× / 16× Anisotropic filtering",
+            summary: "Sharpens roads, markings, and angled surfaces at a slight GPU cost without rebuilding shaders.",
+            badge: "Visual",
+            addedInVersion: "0.5.1",
+            destination: .graphics
+        ),
+        OptionalFeatureSpec(
+            id: "mip-bias",
+            optionId: "HAYT_MIP_BIAS",
+            requiredChoiceValue: "0.5",
+            title: "Texture sharpness (mip bias)",
+            summary: "Tunes texture mip-level sharpness — calm oversharpened upscaler shimmer or sharpen distant surfaces.",
+            badge: "Visual",
+            addedInVersion: "0.5.1",
+            destination: .graphics
+        ),
+        OptionalFeatureSpec(
+            id: "dualsense-smooth",
+            optionId: "HAYT_DUALSENSE_NOTCH",
+            requiredChoiceValue: "smooth",
+            title: "Smooth progressive driving triggers",
+            summary: "Even progressive DualSense R2 pedal tension instead of the 70% notch stop.",
+            badge: "DualSense",
+            addedInVersion: "0.5.1",
+            destination: .controls
+        ),
+        OptionalFeatureSpec(
+            id: "pro-look",
+            optionId: "HAYT_PRO_LOOK",
+            title: "Pro graphics preset",
+            summary: "Raises 38 visual settings, 5 RT tiers, and full-detail RT reflections above Series X defaults.",
+            badge: "Extra GPU",
+            destination: .graphics,
+            minRamGB: 32
+        ),
+        OptionalFeatureSpec(
+            id: "rt-dir-shadows",
+            optionId: "HAYT_TITLE_FIELD_rt_directional_shadows",
+            title: "RT directional shadows",
+            summary: "Adds ray-traced sun and directional shadows (Medium or High) at extra GPU cost.",
+            badge: "Extra GPU",
+            destination: .graphics,
+            requiresRays: true,
+            minRamGB: 24
+        ),
+        OptionalFeatureSpec(
+            id: "water-res",
+            optionId: "HAYT_TITLE_FIELD_water_res",
+            title: "High-res water reflections",
+            summary: "Doubles water reflection resolution to 1024 × 512 for crisper coastal and canal reflections.",
+            badge: "Visual",
+            destination: .graphics,
+            minRamGB: 24
+        ),
+        OptionalFeatureSpec(
+            id: "hdr10",
+            optionId: "HAYT_HDR",
+            title: "HDR10 highlights",
+            summary: "Extends bright specular highlights beyond SDR white on XDR and HDR external displays.",
+            badge: "HDR display",
+            destination: .graphics,
+            requiresHDRDisplay: true
+        ),
+    ]
+
+    private static func normalizeVersion(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let stripped = trimmed.hasPrefix("v") || trimmed.hasPrefix("V") ? String(trimmed.dropFirst()) : trimmed
+        guard stripped.range(of: #"^[0-9]+(\.[0-9]+)*$"#, options: .regularExpression) != nil else { return nil }
+        return stripped
+    }
+
+    static func isFeatureNew(addedInVersion: String?, currentVersion: String?) -> Bool {
+        guard let added = normalizeVersion(addedInVersion) else { return false }
+        guard let current = normalizeVersion(currentVersion) else { return true }
+        return added.compare(current, options: .numeric) != .orderedAscending
+    }
+
+    static func eligible(
+        options: [Option] = allOptions + PadOptions.all,
+        ramGB: Int,
+        raysEnabled: Bool,
+        hasHDRDisplay: Bool,
+        currentVersion: String?
+    ) -> [ResolvedOptionalFeature] {
+        var optionById: [String: Option] = [:]
+        for opt in options where optionById[opt.id] == nil {
+            optionById[opt.id] = opt
+        }
+        var result: [ResolvedOptionalFeature] = []
+        for spec in all {
+            guard let opt = optionById[spec.optionId] else { continue }
+            if let req = spec.requiredChoiceValue, !opt.choices.contains(where: { $0.0 == req }) {
+                continue
+            }
+            if let minRam = spec.minRamGB, ramGB > 0, ramGB < minRam {
+                continue
+            }
+            if spec.requiresRays && !raysEnabled {
+                continue
+            }
+            if spec.requiresHDRDisplay && !hasHDRDisplay {
+                continue
+            }
+            let isNew = isFeatureNew(addedInVersion: spec.addedInVersion, currentVersion: currentVersion)
+            result.append(ResolvedOptionalFeature(spec: spec, option: opt, isNew: isNew))
+        }
+        return result
+    }
+
+    static func spotlightSignature(for entries: [ResolvedOptionalFeature]) -> String {
+        let newTokens = entries
+            .filter(\.isNew)
+            .map { "\($0.spec.id)@\(normalizeVersion($0.spec.addedInVersion) ?? "")" }
+            .sorted()
+        return newTokens.isEmpty ? "base" : newTokens.joined(separator: "|")
+    }
+
+    static func latestNewVersion(in entries: [ResolvedOptionalFeature]) -> String? {
+        entries
+            .filter(\.isNew)
+            .compactMap { normalizeVersion($0.spec.addedInVersion) }
+            .max { $0.compare($1, options: .numeric) == .orderedAscending }
+    }
+
+    static func shouldShowCard(
+        entries: [ResolvedOptionalFeature],
+        needsSetup: Bool,
+        running: Bool,
+        settingUp: Bool,
+        hasExe: Bool,
+        anyCustomized: Bool,
+        hasPostRunFeedback: Bool = false,
+        dismissedSignature: String
+    ) -> Bool {
+        guard !entries.isEmpty, !needsSetup, !running, !settingUp, hasExe else { return false }
+        return anyCustomized || hasPostRunFeedback || dismissedSignature != spotlightSignature(for: entries)
     }
 }
 
@@ -1434,6 +1681,11 @@ struct Settings: Codable {
         return hasApple7 && !hasApple9
     } ?? false
 
+    /// Whether this Mac uses Apple GPU family 8 or newer (M2–M5), which supports hardware lossy compression.
+    static var isApple8Plus = MTLCreateSystemDefaultDevice().map { device in
+        MTLGPUFamily(rawValue: 1008).map(device.supportsFamily) ?? false
+    } ?? false
+
     /// Incremental compute mesh-pull test steps for M1/M2 (Apple 7–8) testers.
     enum MeshPullStep: String, CaseIterable, Identifiable {
         case full = "all"
@@ -1858,6 +2110,54 @@ struct Settings: Codable {
         }
     }
 
+    var isWeatherFixEnabled: Bool {
+        let raw = (values["HAYT_WEATHER_FIX"] ?? extra["HAYT_WEATHER_FIX"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return ["1", "on", "true", "yes"].contains(raw)
+    }
+
+    var isRainFixEnabled: Bool {
+        let raw = (values["HAYT_RAIN_FIX"] ?? extra["HAYT_RAIN_FIX"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return ["1", "on", "true", "yes"].contains(raw)
+    }
+
+    var isWeatherRainFixEnabled: Bool {
+        isWeatherFixEnabled || isRainFixEnabled
+    }
+
+    mutating func setWeatherRainFixTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_WEATHER_FIX"] = "1"
+            values["HAYT_RAIN_FIX"] = "1"
+            extra.removeValue(forKey: "HAYT_WEATHER_FIX")
+            extra.removeValue(forKey: "HAYT_RAIN_FIX")
+        } else {
+            values.removeValue(forKey: "HAYT_WEATHER_FIX")
+            values.removeValue(forKey: "HAYT_RAIN_FIX")
+            extra.removeValue(forKey: "HAYT_WEATHER_FIX")
+            extra.removeValue(forKey: "HAYT_RAIN_FIX")
+        }
+    }
+
+    var isRtLossyEnabled: Bool {
+        let raw = (values["HAYT_METAL_RT_LOSSY"] ?? extra["HAYT_METAL_RT_LOSSY"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw == "1"
+    }
+
+    mutating func setRtLossyTestEnabled(_ enabled: Bool) {
+        if enabled {
+            values["HAYT_METAL_RT_LOSSY"] = "1"
+            extra.removeValue(forKey: "HAYT_METAL_RT_LOSSY")
+        } else {
+            if values["HAYT_METAL_RT_LOSSY"] == "1" { values.removeValue(forKey: "HAYT_METAL_RT_LOSSY") }
+            if extra["HAYT_METAL_RT_LOSSY"] == "1" { extra.removeValue(forKey: "HAYT_METAL_RT_LOSSY") }
+        }
+    }
+
     func effectiveRaysEnabled(effective: EffectiveConfig?) -> Bool {
         let raw = (values["RAYS"] ?? effective?.env["HAYT_RAYS"] ?? "0")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1884,6 +2184,8 @@ struct Settings: Codable {
         case .directTextures: isDirectTexturesEnabled
         case .targetEvictAny: isTargetEvictAnyEnabled
         case .firstLevel: isFirstLevelEnabled
+        case .weatherRainFix: isWeatherRainFixEnabled
+        case .rtLossy: isRtLossyEnabled
         }
     }
 
@@ -1923,6 +2225,9 @@ struct Settings: Codable {
         if isDirectTexturesEnabled { tags.append("direct-textures") }
         if isTargetEvictAnyEnabled { tags.append("target-evict-any") }
         if isFirstLevelEnabled { tags.append("first-level") }
+        if isWeatherFixEnabled { tags.append("weather-fix") }
+        if isRainFixEnabled { tags.append("rain-fix") }
+        if isRtLossyEnabled { tags.append("rt-lossy") }
         return tags
     }
 
@@ -1945,6 +2250,8 @@ struct Settings: Codable {
         case .directTextures: setDirectTexturesTestEnabled(enabled)
         case .targetEvictAny: setTargetEvictAnyTestEnabled(enabled)
         case .firstLevel: setFirstLevelTestEnabled(enabled)
+        case .weatherRainFix: setWeatherRainFixTestEnabled(enabled)
+        case .rtLossy: setRtLossyTestEnabled(enabled)
         }
     }
 
@@ -1957,7 +2264,7 @@ struct Settings: Codable {
                  .clampBarrier, .nativeLodBias, .noFence, .rtLane,
                  .directTextures, .targetEvictAny:
                 setExperiment(exp, enabled: true)
-            case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays, .m1m2WireOverlay:
+            case .firstLevel, .fgAuto, .fgExtrap, .fsr4LiteRg, .m1m2Rays, .m1m2WireOverlay, .weatherRainFix, .rtLossy:
                 break
             }
         }
@@ -1970,6 +2277,50 @@ struct Settings: Codable {
         for key in ["HAYT_METAL_NULL_GUARD", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONCE", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_MB"] {
             values.removeValue(forKey: key)
             extra.removeValue(forKey: key)
+        }
+    }
+
+    /// Reads the saved value for a Tier 2 optional feature directly from Settings (single source of truth).
+    func optionalFeatureValue(_ spec: OptionalFeatureSpec) -> String? {
+        values[spec.optionId]
+    }
+
+    /// Writes a Tier 2 optional feature directly to its underlying Settings key without marking experiments active.
+    mutating func setOptionalFeature(_ spec: OptionalFeatureSpec, value: String?) {
+        let normalized = value.flatMap { $0.isEmpty ? nil : $0 }
+        if PadOptions.keys.contains(spec.optionId) {
+            selectPad(spec.optionId, normalized)
+        } else {
+            values[spec.optionId] = normalized
+        }
+    }
+
+    /// Whether the user has explicitly selected a non-default choice for this Tier 2 optional feature.
+    func isOptionalFeatureCustomized(_ spec: OptionalFeatureSpec) -> Bool {
+        guard let raw = values[spec.optionId]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return false
+        }
+        return raw != "0"
+    }
+
+    mutating func resetOptionalFeatures(in entries: [ResolvedOptionalFeature]) {
+        for entry in entries {
+            setOptionalFeature(entry.spec, value: nil)
+        }
+    }
+
+    /// Human-readable labels of currently active Tier 2 optional features for post-run feedback
+    /// (e.g. `"Pro graphics preset"`, `"RT directional shadows: High (2)"`). Never mixed into
+    /// `activeExperimentTags` or `[Experiment Test]` reporting.
+    func activeOptionalFeatureLabels(from entries: [ResolvedOptionalFeature]) -> [String] {
+        entries.compactMap { entry in
+            guard isOptionalFeatureCustomized(entry.spec),
+                  let raw = optionalFeatureValue(entry.spec) else { return nil }
+            if entry.option.resolvedControlStyle == .toggle {
+                return entry.spec.title
+            }
+            let choiceLabel = entry.option.choices.first(where: { $0.0 == raw })?.1 ?? raw
+            return "\(entry.spec.title): \(choiceLabel)"
         }
     }
 
@@ -2248,6 +2599,11 @@ struct Settings: Codable {
         }
         if !isFirstLevelEnabled {
             result.removeValue(forKey: "HAYT_FIRST_LEVEL")
+        }
+        if isRtLossyEnabled {
+            result["HAYT_METAL_RT_LOSSY"] = "1"
+        } else {
+            result.removeValue(forKey: "HAYT_METAL_RT_LOSSY")
         }
         return result
     }

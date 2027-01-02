@@ -50,7 +50,8 @@ HDR
 enum {
     K_DISPATCH = 1, K_BARRIER = 2, K_COPY = 3, K_PASS = 5, K_END_PASS = 6,
     K_RENDER_PIPELINE = 7, K_VIEWPORTS = 9, K_SCISSORS = 10,
-    K_DRAW = 14, K_DOWNLOAD = 18, K_INDIRECT = 21, K_DISCARD = 46
+    K_DRAW = 14, K_DOWNLOAD = 18, K_INDIRECT = 21, K_DISCARD = 46,
+    K_QUERY_BEGIN = 47, K_QUERY_END = 48
 };
 
 static u64 f32_bits(float v) { uint32_t u = 0; memcpy(&u, &v, 4); return (u64)u; }
@@ -210,6 +211,16 @@ int main(int argc, char **argv) {
         put_vp_sc(0, 0, 4, 4);
         put_draw_quad((u64)(uintptr_t)(__bridge void *)pso_red);
         put_end_pass();
+        // An otherwise compatible follower needs its own visibility result buffer.
+        struct new_buffer_args query = { .len = 8 };
+        if (calls[16](&query) || !query.ok) return 17;
+        *(u64 *)(uintptr_t)query.cpu = 0;
+        put_pass(t2.handle, 0 /*Load*/, 0 /*Store*/, 0, 0, 0, 1, 16, 16);
+        put_vp_sc(12, 0, 4, 4);
+        put(K_QUERY_BEGIN, (u64[]){ query.handle, 0 }, 2);
+        put_draw_quad((u64)(uintptr_t)(__bridge void *)pso_red);
+        put(K_QUERY_END, (u64[]){ query.handle, 0 }, 2);
+        put_end_pass();
         put(K_DOWNLOAD, (u64[]){ t2.handle, 0, 0, 0, 0, 0, 16, 16, 1, b_read.handle, 256, 256, 4096 }, 13);
 
         // Test 3: Two indirect compute dispatches separated by a scoped WAR barrier (vis_dev=0) => clamp batch merges!
@@ -231,6 +242,10 @@ int main(int argc, char **argv) {
         if (read_px != 0x0000FF00u) {
             fprintf(stderr, "Test 1 failed: compute read t1=(0x%08x), expected green (0x0000FF00)\n", read_px);
             return 12;
+        }
+        if (*(u64 *)(uintptr_t)query.cpu == 0) {
+            fprintf(stderr, "Test 2 failed: no visible samples in the queried follower\n");
+            return 18;
         }
         const uint8_t *t2p = (const uint8_t *)(uintptr_t)(b_read.cpu + 256);
         // (0,0) overwritten red in pass 3; (6,8) blue from pass 1; (10,8) red from pass 2.

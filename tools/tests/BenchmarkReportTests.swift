@@ -55,10 +55,12 @@ struct BenchmarkReportTests {
             + "wrapped_mib=\(wrappedMiB) physical_mib=\(physicalMiB)"
     }
 
-    static func cpuLine(sec: Int, p99Ms: Double, over100Ms: Int = 0) -> String {
+    static func cpuLine(sec: Int, p99Ms: Double, low1Ms: Double? = nil, omitLow1: Bool = false, over100Ms: Int = 0) -> String {
         let ts = String(format: "2026-12-28T06:%02d:%02d.000Z", sec / 60, sec % 60)
+        let low1Part = omitLow1 ? "" : String(format: " low1_ms=%.1f", low1Ms ?? p99Ms)
         return "\(ts) INFO hayt_gpu::metal: metal cpu breakdown frame=\(sec * 8) p50_ms=25.0 p95_ms=28.0 "
-            + String(format: "p99_ms=%.1f max_ms=33.0 over_100ms=%d", p99Ms, over100Ms)
+            + String(format: "p99_ms=%.1f", p99Ms) + low1Part
+            + String(format: " max_ms=33.0 over_100ms=%d", over100Ms)
     }
 
     static func main() throws {
@@ -995,8 +997,9 @@ struct BenchmarkReportTests {
         )
         precondition(badVisAdv?.primaryAction == .turnAllOff && badVisAdv?.secondaryAction == .openTroubleshoot)
 
-        // 13. MetalWatch v2.2: 1% low, multi-upscaler res_in->res_out, world_density, MW_BENCH_V22, legacy decode
-        precondition(report.fpsLow1 != nil && approx(report.fpsLow1!, 1000.0 / 31.5), "expected fpsLow1=1000/p99")
+        // 13. MetalWatch v2.2: true 1% low, multi-upscaler res_in->res_out, world_density, MW_BENCH_V22, legacy decode
+        precondition(report.low1MsMean != nil && approx(report.low1MsMean!, 31.5), "expected low1MsMean=31.5")
+        precondition(report.fpsLow1 != nil && approx(report.fpsLow1!, 1000.0 / 31.5), "expected fpsLow1=1000/low1MsMean")
         precondition(report.metricsLine.contains("1% low 31.7, p10 "), "metricsLine missing 1% low next to p10: \(report.metricsLine)")
         precondition(report.markdown.contains("Frame pacing: 1% low 31.7 FPS (p99 31.5 ms)"), "markdown missing 1% low frame pacing line")
         precondition(report.visualsLine.contains("2560x1440->2560x1440"), "native visualsLine must include explicit res_in->res_out: \(report.visualsLine)")
@@ -1068,15 +1071,146 @@ struct BenchmarkReportTests {
         precondition((mfxV22Obj["low1"] as? Double).map { approx($0, 25.0, tol: 0.1) } == true)
         precondition(((mfxV22Obj["extended"] as? [String: Any])?["power"] as? String) == "battery")
 
-        // Backwards-compatible decode without worldDensityReduced or redstoneModeHint fields
+        // Backwards-compatible decode without worldDensityReduced, redstoneModeHint, or low1MsMean fields
         let enc = try! JSONEncoder().encode(report)
         var rawDict = try! JSONSerialization.jsonObject(with: enc) as! [String: Any]
         rawDict.removeValue(forKey: "worldDensityReduced")
         rawDict.removeValue(forKey: "redstoneModeHint")
+        rawDict.removeValue(forKey: "low1MsMean")
         let legacyData = try! JSONSerialization.data(withJSONObject: rawDict)
         let decodedLegacy = try! JSONDecoder().decode(BenchmarkReport.self, from: legacyData)
         precondition(!decodedLegacy.isWorldDensityReduced)
         precondition(decodedLegacy.redstoneModeHint == nil)
+        precondition(decodedLegacy.low1MsMean == nil)
+        precondition(decodedLegacy.fpsLow1 == nil)
+        precondition(decodedLegacy.mwBenchV22Line == nil)
+        precondition(decodedLegacy.activeOptionalFeatures.isEmpty)
+
+        // Single hitch window lowers true 1% low via arithmetic mean (distinct from p99MsMedian)
+        var hitchLines: [String] = [
+            "2026-12-28T06:00:00.000Z INFO hayt-run: profile=default intent=a1 effective=b2 | console=series-s out=1920x1080 up=metalfx/balanced rays=1 fg=0 hdr=0 | host=apple9/24g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+            "2026-12-28T06:00:01.000Z INFO hayt_metal: shader cache /tmp/c (compiler=metal4, 48 shards read)",
+            "2026-12-28T06:00:02.000Z INFO hayt_metal: MetalFX temporal scaler created 1280x720 -> 1920x1080 (cfmt=1 dfmt=1 mfmt=1 rfmt=1 auto_exp=1 dyn=0)",
+        ]
+        for i in 0..<10 {
+            let sec = 10 + i * 5
+            hitchLines.append(summaryLine(sec: sec, fps: 30.0, frameMs: 33.3, gpuMs: 28.0))
+            if i == 5 {
+                hitchLines.append(cpuLine(sec: sec, p99Ms: 33.0, low1Ms: 91.5, over100Ms: 1))
+            } else {
+                hitchLines.append(cpuLine(sec: sec, p99Ms: 33.3, low1Ms: 33.3, over100Ms: 0))
+            }
+        }
+        guard case .ready(let hitchRep) = BenchmarkReport.parse(
+            logText: hitchLines.joined(separator: "\n"),
+            telemetry: sampleTelemetry(),
+            hardware: sampleHardware(),
+            build: sampleBuild(),
+            benchmarkModeLaunch: true
+        ) else { fatalError("expected ready hitch report") }
+        let expectedHitchMean = (7.0 * 33.3 + 91.5) / 8.0
+        precondition(hitchRep.p99MsMedian != nil && approx(hitchRep.p99MsMedian!, 33.3))
+        precondition(hitchRep.low1MsMean != nil && approx(hitchRep.low1MsMean!, expectedHitchMean))
+        precondition(hitchRep.fpsLow1 != nil && approx(hitchRep.fpsLow1!, 1000.0 / expectedHitchMean))
+        let hitchV22 = try! JSONSerialization.jsonObject(
+            with: Data(hitchRep.mwBenchV22Line!.dropFirst("MW_BENCH_V22 ".count).utf8)
+        ) as! [String: Any]
+        precondition((hitchV22["low1"] as? Double).map { approx($0, 24.6, tol: 0.1) } == true)
+
+        // Legacy log with p99_ms only (no low1_ms) prints p99 and omits 1% low & MW_BENCH_V22
+        var legLines: [String] = [
+            "2026-12-28T06:00:00.000Z INFO hayt-run: profile=default intent=a1 effective=b2 | console=series-s out=1920x1080 up=metalfx/balanced rays=1 fg=0 hdr=0 | host=apple9/24g/macos27/arm64-mast | overrides=0 fallbacks=0 warnings=0",
+        ]
+        for i in 0..<10 {
+            let sec = 10 + i * 5
+            legLines.append(summaryLine(sec: sec, fps: 30.0, frameMs: 33.3, gpuMs: 28.0))
+            legLines.append(cpuLine(sec: sec, p99Ms: 40.0, omitLow1: true, over100Ms: 0))
+        }
+        guard case .ready(let legRep) = BenchmarkReport.parse(
+            logText: legLines.joined(separator: "\n"),
+            telemetry: sampleTelemetry(),
+            hardware: sampleHardware(),
+            build: sampleBuild(),
+            benchmarkModeLaunch: true
+        ) else { fatalError("expected ready legacy report") }
+        precondition(legRep.p99MsMedian != nil && approx(legRep.p99MsMedian!, 40.0))
+        precondition(legRep.low1MsMean == nil && legRep.fpsLow1 == nil)
+        precondition(!legRep.metricsLine.contains("1% low"))
+        precondition(legRep.markdown.contains("Frame pacing: p99 40.0 ms"))
+        precondition(legRep.mwBenchV22Line == nil)
+
+        // Tier 2 Optional Feature post-run feedback URL stays completely separate from [Experiment Test]
+        let optFeatLog = [
+            "hayt-run: profile=default intent=a1 effective=b2 | console=series-x out=2560x1440 up=fsr4/balanced rays=1 fg=0 hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=1 fallbacks=0 warnings=0",
+            "hayt_metal: shader cache /Users/tester/cache (compiler=metal4, 48 shards read)",
+            summaryLine(sec: 10, fps: 30.0, frameMs: 33.3, gpuMs: 26.5),
+            cpuLine(sec: 10, p99Ms: 35.0, over100Ms: 0),
+            summaryLine(sec: 15, fps: 30.0, frameMs: 33.3, gpuMs: 26.4),
+            cpuLine(sec: 15, p99Ms: 34.5, over100Ms: 0),
+        ].joined(separator: "\n")
+        guard case .ready(let optRep) = BenchmarkReport.parse(
+            logText: optFeatLog,
+            telemetry: sampleTelemetry(),
+            hardware: sampleHardware(),
+            build: sampleBuild(),
+            benchmarkModeLaunch: false,
+            launchedExperiments: [],
+            launchedOptionalFeatures: ["Pro graphics preset", "RT directional shadows: High (2)"]
+        ) else { fatalError("expected ready optional feature report") }
+        precondition(!optRep.hasActiveExperiments, "Tier 2 optional features must never mark hasActiveExperiments")
+        precondition(optRep.activeExperimentTags.isEmpty)
+        precondition(optRep.activeOptionalFeatures == ["Pro graphics preset", "RT directional shadows: High (2)"])
+        guard let optURL = optRep.optionalFeatureIssueURL() else {
+            fatalError("expected valid optionalFeatureIssueURL")
+        }
+        let optItems = URLComponents(url: optURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func oq(_ name: String) -> String? { optItems.first(where: { $0.name == name })?.value }
+        precondition(oq("labels") == "optional-feature")
+        precondition(oq("title")?.hasPrefix("[Optional Feature]") == true, "unexpected title: \(oq("title") ?? "")")
+        precondition(oq("title")?.contains("Pro graphics preset, RT directional shadows: High (2)") == true)
+        precondition(oq("body")?.contains("<!-- hayt-optional-feature-card: apple9 -->") == true)
+        precondition(oq("body")?.contains("Submitted from:** Hayt.app New & Optional Features") == true)
+        precondition(oq("body")?.contains("/Users/") == false, "user path leaked in optional feature issue body")
+        // Early-exit fallback (report == nil) still produces a valid sanitized issue URL
+        guard let shortOptURL = BenchmarkReport.optionalFeatureIssueURL(
+            features: ["Ultra Global Illumination (3)"],
+            hardware: sampleHardware(),
+            build: sampleBuild(),
+            report: nil
+        ) else { fatalError("expected valid short-run optionalFeatureIssueURL") }
+        let shortOptItems = URLComponents(url: shortOptURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        precondition(shortOptItems.first(where: { $0.name == "title" })?.value?.contains("[Optional Feature]") == true)
+        precondition(shortOptItems.first(where: { $0.name == "body" })?.value?.contains("Ultra Global Illumination (3)") == true)
+        precondition(BenchmarkReport.optionalFeatureIssueURL(features: [], hardware: sampleHardware(), build: sampleBuild()) == nil)
+
+        // Weather & rain fix manifest overrides surface as active experiment tags
+        let wrLog = """
+        hayt-run: profile=default intent=a1 effective=b2 | console=series-x out=2560x1440 up=fsr4/balanced rays=1 fg=0 hdr=0 | host=apple9/64g/macos27/arm64-mast | overrides=HAYT_WEATHER_FIX=1,HAYT_RAIN_FIX=1 fallbacks=0 warnings=0
+        \(summaryLine(sec: 10, fps: 35.0, frameMs: 28.5, gpuMs: 26.0))
+        \(cpuLine(sec: 10, p99Ms: 32.0, over100Ms: 0))
+        \(summaryLine(sec: 15, fps: 36.0, frameMs: 27.8, gpuMs: 25.5))
+        \(cpuLine(sec: 15, p99Ms: 31.0, over100Ms: 0))
+        """
+        guard case .ready(let wrRep) = BenchmarkReport.parse(
+            logText: wrLog, telemetry: sampleTelemetry(), hardware: sampleHardware(), build: sampleBuild(), benchmarkModeLaunch: false
+        ) else { fatalError("expected ready weather/rain report") }
+        precondition(wrRep.activeExperimentTags.contains("weather-fix"), "missing weather-fix tag: \(wrRep.activeExperimentTags)")
+        precondition(wrRep.activeExperimentTags.contains("rain-fix"), "missing rain-fix tag: \(wrRep.activeExperimentTags)")
+        precondition(wrRep.hasActiveExperiments)
+
+        // Lossy RT compression manifest override surfaces as active experiment tag
+        let lossyLog = """
+        hayt-run: profile=default intent=a1 effective=b2 | console=series-s out=1920x1080 up=fsr4/balanced rays=1 fg=0 hdr=0 | host=apple10/16g/macos27/arm64-mast | overrides=HAYT_METAL_RT_LOSSY=1 fallbacks=0 warnings=0
+        \(summaryLine(sec: 10, fps: 30.0, frameMs: 33.3, gpuMs: 28.0))
+        \(cpuLine(sec: 10, p99Ms: 36.0, over100Ms: 0))
+        \(summaryLine(sec: 15, fps: 31.0, frameMs: 32.2, gpuMs: 27.5))
+        \(cpuLine(sec: 15, p99Ms: 35.0, over100Ms: 0))
+        """
+        guard case .ready(let lossyRep) = BenchmarkReport.parse(
+            logText: lossyLog, telemetry: sampleTelemetry(), hardware: sampleHardware(), build: sampleBuild(), benchmarkModeLaunch: false
+        ) else { fatalError("expected ready rt-lossy report") }
+        precondition(lossyRep.activeExperimentTags.contains("rt-lossy"), "missing rt-lossy tag: \(lossyRep.activeExperimentTags)")
+        precondition(lossyRep.hasActiveExperiments)
 
         print("BenchmarkReport tests passed")
     }
