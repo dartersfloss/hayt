@@ -420,7 +420,7 @@ struct LauncherTests {
         for opt in proGraphics {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
-        precondition(advancedExperimental.count == 11, "expected 11 curated advanced switches, got \(advancedExperimental.count)")
+        precondition(advancedExperimental.count == 13, "expected 13 curated advanced switches, got \(advancedExperimental.count)")
         for opt in advancedExperimental {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
@@ -430,12 +430,16 @@ struct LauncherTests {
         adv.values["HAYT_FULL_REFLECTIONS"] = "1"
         adv.values["HAYT_IDLE_TEXTURE_MEMORY"] = "30"
         adv.values["HAYT_SERIES_S_POOLS"] = "fit"
+        adv.values["HAYT_WEATHER_FIX"] = "1"
+        adv.values["HAYT_RAIN_FIX"] = "1"
         let advEnv = adv.environment
         precondition(advEnv["HAYT_DIRECT_TEXTURES"] == "1")
         precondition(advEnv["HAYT_PRO_LOOK"] == "1")
         precondition(advEnv["HAYT_FULL_REFLECTIONS"] == "1")
         precondition(advEnv["HAYT_IDLE_TEXTURE_MEMORY"] == "30")
         precondition(advEnv["HAYT_SERIES_S_POOLS"] == "fit")
+        precondition(advEnv["HAYT_WEATHER_FIX"] == "1")
+        precondition(advEnv["HAYT_RAIN_FIX"] == "1")
         for proProfile in ["seriesx-1440p-pro-rt", "seriesx-4k-pro-rt"] {
             var p = Settings(exe: exe.path, folder: temp.path)
             p.values[runProfile.id] = proProfile

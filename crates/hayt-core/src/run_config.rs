@@ -1289,6 +1289,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_CHARACTER_GRAPH", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_PRO_LOOK", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
     SettingSpec { key: "HAYT_FULL_REFLECTIONS", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: true },
+    SettingSpec { key: "HAYT_WEATHER_FIX", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_RAIN_FIX", category: SettingCategory::UserIntent, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SERIES_S_POOLS", category: SettingCategory::HardwarePolicy, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_IDLE_TEXTURE_MEMORY", category: SettingCategory::HardwarePolicy, default_value: "60", affects_shader_cache: false },
     SettingSpec { key: "HAYT_DIRECT_TEXTURES", category: SettingCategory::HardwarePolicy, default_value: "0", affects_shader_cache: false },
@@ -6811,5 +6813,31 @@ Load command 10
             assert_eq!(r.get("HAYT_METAL_PULL_LEAN"), "reads");
             assert!(!r.has_conflicts(), "unexpected diagnostics: {:?}", r.diagnostics);
         }
+    }
+
+    #[test]
+    fn weather_and_rain_fix_switches_are_registered_and_non_shader() {
+        let base = resolve(&ResolveInput::default());
+        for key in ["HAYT_WEATHER_FIX", "HAYT_RAIN_FIX"] {
+            let spec = REGISTRY
+                .iter()
+                .find(|s| s.key == key)
+                .unwrap_or_else(|| panic!("{key} must be registered in REGISTRY"));
+            assert_eq!(spec.category, SettingCategory::UserIntent);
+            assert!(!spec.affects_shader_cache);
+            assert_eq!(base.get(key), "0");
+        }
+        let mut env = BTreeMap::new();
+        env.insert("HAYT_WEATHER_FIX".to_owned(), "1".to_owned());
+        env.insert("HAYT_RAIN_FIX".to_owned(), "1".to_owned());
+        let r = resolve(&ResolveInput {
+            explicit_env: env,
+            ..Default::default()
+        });
+        assert_eq!(r.get("HAYT_WEATHER_FIX"), "1");
+        assert_eq!(r.get("HAYT_RAIN_FIX"), "1");
+        assert!(!r.has_conflicts());
+        assert_eq!(r.warning_count(), 0);
+        assert_eq!(r.shader_option_bitmask(), base.shader_option_bitmask());
     }
 }

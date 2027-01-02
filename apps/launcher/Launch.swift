@@ -441,6 +441,12 @@ let advancedExperimental = [
     Option("MTL4_RT_LANE", "Async Metal 4 RT lane (M3–M5 test)", "1:On|0:Off",
            "Off by default (experimental, M3/M4/M5 with ray tracing). Runs Metal 4 RT structure builds on an async compute lane beside drawing.",
            detail: "Designed for Apple 9+ (M3/M4/M5) Macs on macOS 26+ with Hardware Rays enabled. Leave Off if you see ray-tracing flicker or stalls.",
+           badges: [.experimental]),
+    Option("WEATHER_FIX", "Dynamic weather fix", "1:On|0:Off",
+           "Off by default (experimental). Restores dynamic weather progression without rebuilding shaders.",
+           badges: [.experimental]),
+    Option("RAIN_FIX", "Free-roam rain fix", "1:On|0:Off",
+           "Off by default (experimental). Restores free-roam rain precipitation and height-range sync without rebuilding shaders.",
            badges: [.experimental])
 ]
 let compute = [Option("COMPUTE_PACK", "Compute helpers of your shader folder"), Option("BVH_BRANCH", "Traversal mode", "2:Previous|3:Standard|4:Experimental")]
